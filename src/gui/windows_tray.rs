@@ -7,6 +7,7 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn},
         System::LibraryLoader::GetModuleHandleW,
         UI::{Shell::*, WindowsAndMessaging::*},
     },
@@ -42,7 +43,7 @@ pub(super) struct Tray {
     message_alerts: super::TrayMessageAlerts,
 }
 
-/// The main window retains its normal placement while parked as a tool window.
+/// The main window stays iconic for repaint events, with an empty region to hide its minimized bar.
 struct ParkedWindow {
     hwnd: HWND,
     style: isize,
@@ -70,7 +71,7 @@ impl ParkedWindow {
 
     fn park(&self) -> io::Result<()> {
         let tray_style = (self.style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
-        // SAFETY: This runs on the main window's owning thread.
+        // SAFETY: The GUI thread owns the window and any region Win32 has not taken.
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, tray_style);
@@ -78,6 +79,20 @@ impl ParkedWindow {
                 self.restore();
                 return Err(io::Error::other(
                     "Windows did not apply the tray window style",
+                ));
+            }
+            let region = CreateRectRgn(0, 0, 0, 0);
+            if region.is_null() {
+                self.restore();
+                return Err(io::Error::other(
+                    "Windows could not create an empty window region",
+                ));
+            }
+            if SetWindowRgn(self.hwnd, region, 0) == 0 {
+                DeleteObject(region);
+                self.restore();
+                return Err(io::Error::other(
+                    "Windows could not hide the minimized window",
                 ));
             }
             ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
@@ -101,6 +116,7 @@ impl ParkedWindow {
         // SAFETY: The app still owns hwnd and placement was read from this window.
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
+            SetWindowRgn(self.hwnd, null_mut(), 0);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, self.style);
             if SetWindowPlacement(self.hwnd, &placement) == 0 {
                 ShowWindow(self.hwnd, SW_RESTORE);
