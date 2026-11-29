@@ -7,7 +7,9 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn},
+        Graphics::Gdi::{
+            CreateRectRgn, DeleteObject, RedrawWindow, SetWindowRgn, RDW_INTERNALPAINT,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{Shell::*, WindowsAndMessaging::*},
     },
@@ -29,6 +31,7 @@ pub(super) enum Action {
 
 struct Callbacks {
     ctx: egui::Context,
+    main_window: HWND,
     taskbar_created: u32,
     action: Cell<Option<Action>>,
 }
@@ -151,6 +154,7 @@ impl Tray {
             }
             let callbacks = Rc::new(Callbacks {
                 ctx: ctx.clone(),
+                main_window: parked_window.hwnd,
                 taskbar_created,
                 action: Cell::new(None),
             });
@@ -288,7 +292,9 @@ unsafe extern "system" fn window_proc(
             } else if message == TRAY_MESSAGE {
                 let event = (lparam as u32) & 0xffff;
                 match event {
-                    NIN_SELECT | KEY_SELECT | NIN_BALLOONUSERCLICK => Some(Action::Open),
+                    WM_LBUTTONUP | NIN_SELECT | KEY_SELECT | NIN_BALLOONUSERCLICK => {
+                        Some(Action::Open)
+                    }
                     WM_CONTEXTMENU => {
                         let ptr = callbacks as *const Callbacks;
                         Rc::increment_strong_count(ptr);
@@ -316,7 +322,18 @@ fn queue_action(callbacks: &Callbacks, action: Action) {
     let queued = callbacks.action.get();
     if queued != Some(Action::Quit) && (action != Action::ExplorerRestarted || queued.is_none()) {
         callbacks.action.set(Some(action));
-        callbacks.ctx.request_repaint();
+        // SAFETY: The GUI thread owns the main window, and the redraw only queues a paint.
+        if unsafe {
+            RedrawWindow(
+                callbacks.main_window,
+                std::ptr::null(),
+                null_mut(),
+                RDW_INTERNALPAINT,
+            )
+        } == 0
+        {
+            callbacks.ctx.request_repaint();
+        }
     }
 }
 
