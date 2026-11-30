@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use zalo_rust::updater::{
-    download_release, install_release, stage_portable_release, validate_asset_name, DownloadLimits,
-    DownloadRequest, InstallTarget,
+    download_release, install_release, portable_install_path, stage_portable_release,
+    validate_asset_name, DownloadLimits, DownloadRequest, InstallTarget,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -437,4 +437,43 @@ fn deferred_portable_unwind_restores_original() {
     assert!(panic.is_err());
     assert_eq!(fs::read(&destination).unwrap(), b"old executable");
     assert_eq!(fs::read_dir(&sandbox.0).unwrap().count(), 1);
+}
+
+#[test]
+fn portable_target_is_appimage_when_running_from_its_mount() {
+    let target = portable_install_path(
+        PathBuf::from("/tmp/.mount_ctdozlAbc/usr/bin/ctdozlite"),
+        Some("/home/u/.local/bin/ctdozlite".into()),
+        Some("/tmp/.mount_ctdozlAbc".into()),
+    );
+    assert_eq!(target, PathBuf::from("/home/u/.local/bin/ctdozlite"));
+}
+
+#[test]
+fn portable_target_ignores_appimage_inherited_from_another_process() {
+    let exe = PathBuf::from("/home/u/.local/bin/ctdozlite");
+    let target = portable_install_path(
+        exe.clone(),
+        Some("/home/u/Apps/Other.AppImage".into()),
+        Some("/tmp/.mount_OtherXyz".into()),
+    );
+    assert_eq!(target, exe);
+}
+
+#[test]
+fn portable_target_ignores_appimage_without_appdir() {
+    let exe = PathBuf::from("/opt/ctdozlite/ctdozlite");
+    let target = portable_install_path(exe.clone(), Some("/home/u/Other.AppImage".into()), None);
+    assert_eq!(target, exe);
+}
+
+#[test]
+fn portable_target_rejects_empty_appdir() {
+    let exe = PathBuf::from("/opt/ctdozlite/ctdozlite");
+    let target = portable_install_path(
+        exe.clone(),
+        Some("/home/u/Other.AppImage".into()),
+        Some("".into()),
+    );
+    assert_eq!(target, exe);
 }
