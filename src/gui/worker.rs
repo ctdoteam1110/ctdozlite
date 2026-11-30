@@ -5838,7 +5838,12 @@ async fn apply_github_release_update(
             || (cfg!(target_os = "linux") && name_low.ends_with(".appimage"));
 
     if is_portable_bin {
-        if let Ok(exe_path) = std::env::current_exe() {
+        // Inside an AppImage, current_exe() is in the read-only FUSE mount; $APPIMAGE is the real file.
+        let exe_path = std::env::var_os("APPIMAGE")
+            .filter(|_| cfg!(target_os = "linux"))
+            .map(std::path::PathBuf::from)
+            .map_or_else(std::env::current_exe, Ok);
+        if let Ok(exe_path) = exe_path {
             #[cfg(target_os = "windows")]
             {
                 // On Windows a running .exe cannot be overwritten directly, so rename current exe
