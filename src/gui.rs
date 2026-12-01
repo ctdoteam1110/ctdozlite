@@ -5704,6 +5704,9 @@ impl ZaloGuiApp {
                     errors,
                     cancelled,
                 } => {
+                    if added > 0 {
+                        self.history_reached_start.clear();
+                    }
                     let mut msg = if !cancelled && added == 0 && errors.is_empty() {
                         let total_have: usize = self
                             .threads
@@ -5889,6 +5892,9 @@ impl ZaloGuiApp {
                     warnings,
                 } => {
                     self.phone_sync_progress = 0.0;
+                    if added > 0 || !threads.is_empty() {
+                        self.history_reached_start.clear();
+                    }
                     if !threads.is_empty() {
                         for nt in threads {
                             let is_pinned = nt.presentation.pinned

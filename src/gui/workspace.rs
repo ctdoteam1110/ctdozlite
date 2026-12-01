@@ -2421,7 +2421,8 @@ impl ZaloGuiApp {
                             is_group,
                         });
                     } else {
-                        if self.selected_thread_index != resolved_idx {
+                        let switched_thread = self.selected_thread_index != resolved_idx;
+                        if switched_thread {
                             self.switch_thread_with_draft(resolved_idx);
                         }
                         self.reaction_unread_counts.remove(&tid);
@@ -2469,21 +2470,21 @@ impl ZaloGuiApp {
                                 }
                             }
                         }
-                        let is_cloud = self
+                        let current_len = self
                             .threads
                             .get(resolved_idx)
-                            .map(|t| t.name.contains("Cloud của tôi"))
-                            .unwrap_or(false);
-                        let needs_history = self
-                            .threads
-                            .get(resolved_idx)
-                            .map_or(true, |t| t.messages.is_empty());
-                        if (is_group || is_cloud) && needs_history {
+                            .map_or(0, |t| t.messages.len());
+                        // Startup/refresh only preloads `PRELOAD_MSGS` (20) messages per thread;
+                        // hydrate deeper from SQLite (and cloud for groups/Cloud) when opening a thread.
+                        let needs_history = (switched_thread || current_len == 0)
+                            && current_len <= crate::store::MessageStore::PRELOAD_MSGS
+                            && !self.history_reached_start.contains(&tid);
+                        if needs_history {
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::LoadGroupHistory {
                                     group_id: tid,
                                     is_group,
-                                    have: 0,
+                                    have: current_len,
                                 });
                             }
                         }
@@ -3450,6 +3451,7 @@ impl ZaloGuiApp {
                                                 ctx.request_repaint();
                                             }
                                             if should_sync {
+                                                self.history_reached_start.remove(d_id.as_str());
                                                 if let Some(tx) = WORKER_TX.get() {
                                                     let _ = tx.send(WorkerCmd::RefreshThreads);
                                                     let _ = tx.send(WorkerCmd::LoadGroupHistory {
@@ -3489,6 +3491,7 @@ impl ZaloGuiApp {
                                                     .on_hover_cursor(CursorIcon::PointingHand)
                                                     .clicked()
                                                 {
+                                                    self.history_reached_start.remove(d_id.as_str());
                                                     if let Some(tx) = WORKER_TX.get() {
                                                         let _ = tx.send(WorkerCmd::RefreshThreads);
                                                         let _ = tx.send(WorkerCmd::LoadGroupHistory {

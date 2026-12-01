@@ -151,16 +151,26 @@ fn sync_error_summary(error: &anyhow::Error) -> String {
     }
 }
 
+/// Returns `true` for numeric server message IDs accepted as `/api/cm/getoldv2` cursors.
+/// Local synthetic IDs (`out_*`, `msg_*`, `{thread}_{ts}`) and `"0"` are rejected by the server.
+pub fn is_server_msg_id(id: &str) -> bool {
+    !id.is_empty() && id != "0" && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Scan `messages` (assumed sorted oldest-first) for the oldest valid numeric server message ID.
+pub fn oldest_server_msg_id(messages: &[chat::ChatMessage]) -> Option<String> {
+    messages
+        .iter()
+        .map(|m| m.id.as_str())
+        .find(|id| is_server_msg_id(id))
+        .map(str::to_string)
+}
+
 /// The oldest server message id after a merge, or `None` when the page didn't move the cursor
 /// back (the server returned only messages we already had); continuing would loop forever.
 /// Local echoes (`out_*`) are not valid cursors, hence the digits-only filter.
 fn next_cursor(t: &Thread, current: &str) -> Option<String> {
-    let oldest = t
-        .messages
-        .iter()
-        .map(|m| m.id.as_str())
-        .find(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))?;
-    (oldest != current).then(|| oldest.to_string())
+    oldest_server_msg_id(&t.messages).filter(|oldest| oldest != current)
 }
 
 fn require_next_cursor(candidate: Option<String>, current: &str) -> Result<String> {

@@ -1795,6 +1795,19 @@ impl MessageStore {
             .ok()
     }
 
+    /// Total number of persisted messages for `thread_id` (uses `idx_thread_ts`).
+    pub fn message_count(&self, thread_id: &str) -> usize {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_id = ?1",
+                params![thread_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+    }
+
     /// Retrieve the newest `limit` messages for a thread, ordered by timestamp ascending.
     pub fn messages_for(&self, thread_id: &str, limit: usize) -> Result<Vec<StoredMessage>> {
         let mut stmt = self.conn.prepare(
