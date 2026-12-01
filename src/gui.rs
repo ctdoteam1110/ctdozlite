@@ -1353,7 +1353,11 @@ impl Default for AppSettings {
             friend_src_qr: true,
             friend_src_group: true,
             friend_src_card: true,
-            theme_mode: "dark".into(),
+            theme_mode: if cfg!(target_os = "macos") {
+                "system".into()
+            } else {
+                "dark".into()
+            },
             use_avatar_as_wallpaper: false,
             font_family: "default".into(),
             font_scale: 1.0,
@@ -1815,6 +1819,7 @@ pub struct ZaloGuiApp {
     ime_just_committed: bool,
     ime_is_cjk: bool,
     history_reached_start: HashSet<String>,
+    loading_history_threads: HashSet<String>,
     force_scroll_to_bottom: bool,
     #[cfg(target_os = "windows")]
     win_hwnd: usize,
@@ -1874,6 +1879,8 @@ impl ZaloGuiApp {
             loaded_settings.block_delivered,
             loaded_settings.block_seen,
         );
+        #[cfg(target_os = "macos")]
+        macos_glass::register_system_theme_waker(&cc.egui_ctx);
         let dark_mode = resolve_dark_mode(&loaded_settings.theme_mode, &cc.egui_ctx);
         let mut initial_palette = ThemePalette::load_with_custom_override(dark_mode);
         initial_palette.apply_custom_colors(
@@ -2177,6 +2184,7 @@ impl ZaloGuiApp {
             ime_just_committed: false,
             ime_is_cjk: false,
             history_reached_start: HashSet::new(),
+            loading_history_threads: HashSet::new(),
             force_scroll_to_bottom: false,
             #[cfg(target_os = "windows")]
             win_hwnd: {
@@ -2831,6 +2839,7 @@ impl ZaloGuiApp {
                         self.reaction_unread_counts.clear();
                         self.notified_msg_ids.clear();
                         self.history_reached_start.clear();
+                        self.loading_history_threads.clear();
                         self.draft_map.clear();
                         self.draft_reply_map.clear();
                         self.draft_threads.clear();
@@ -2927,6 +2936,12 @@ impl ZaloGuiApp {
                                     .map(|m| m.id.clone())
                                     .collect();
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                if !existing.messages.is_empty() {
+                                    self.loading_history_threads.remove(&existing.id);
+                                    if was_empty && existing.id == active_tid {
+                                        self.force_scroll_to_bottom = true;
+                                    }
+                                }
                                 if was_empty && existing.unread.last_seen_id.is_none() {
                                     // Empty thread receiving its initial history snapshot must not fire alerts.
                                     let _ = advance_thread_read_point(existing);
@@ -3108,7 +3123,14 @@ impl ZaloGuiApp {
                                 !update_ids.contains(&t.id)
                                     && crate::chat::threads_represent_same_contact(t, &nt)
                             }) {
+                                let was_empty_contact = existing.messages.is_empty();
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                if !existing.messages.is_empty() {
+                                    self.loading_history_threads.remove(&existing.id);
+                                    if was_empty_contact && existing.id == active_tid {
+                                        self.force_scroll_to_bottom = true;
+                                    }
+                                }
                             } else if !nt.id.is_empty() && nt.id != "0" {
                                 // Brand-new thread chưa có read-point (#1445): đây là lần
                                 // đầu thấy thread (history load hoặc poll đầu), KHÔNG
@@ -3406,6 +3428,7 @@ impl ZaloGuiApp {
                     self.selected_thread_index = 0;
                     self.status_msg = format!("Đã chuyển sang tài khoản {name}");
                     self.history_reached_start.clear();
+                    self.loading_history_threads.clear();
                     // Group Workspace cache theo tài khoản cũ → xoá để nạp lại từ DB mới.
                     self.group_note_drafts.clear();
                     self.group_note_loaded.clear();
@@ -4398,8 +4421,11 @@ impl ZaloGuiApp {
                     ctx.request_repaint();
                 }
                 GuiEvent::HistoryReachedStart(tid) => {
+                    let was_auto_loading = self.loading_history_threads.remove(&tid);
                     self.history_reached_start.insert(tid);
-                    self.show_toast("Đã hiển thị toàn bộ lịch sử tin nhắn của cuộc trò chuyện này");
+                    if !was_auto_loading {
+                        self.show_toast("Đã hiển thị toàn bộ lịch sử tin nhắn của cuộc trò chuyện này");
+                    }
                 }
                 GuiEvent::GroupNoteLoaded {
                     thread_id,
@@ -4796,6 +4822,9 @@ impl ZaloGuiApp {
                             if let Some(existing) = self.threads.iter_mut().find(|t| t.id == nt.id)
                             {
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                if !existing.messages.is_empty() {
+                                    self.loading_history_threads.remove(&existing.id);
+                                }
                                 if is_pinned {
                                     existing.presentation.pinned = true;
                                 }
@@ -6679,16 +6708,24 @@ pub(super) fn resolve_dark_mode(theme_mode: &str, ctx: &egui::Context) -> bool {
     match theme_mode {
         "light" => false,
         "system" => {
-            if let Some(sys) = ctx.input(|i| i.raw.system_theme) {
-                sys == egui::Theme::Dark
-            } else {
-                #[cfg(target_os = "windows")]
-                {
-                    detect_windows_os_dark_mode().unwrap_or(true)
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    true
+            #[cfg(target_os = "macos")]
+            {
+                let _ = ctx;
+                macos_glass::is_system_dark_mode()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if let Some(sys) = ctx.input(|i| i.raw.system_theme) {
+                    sys == egui::Theme::Dark
+                } else {
+                    #[cfg(target_os = "windows")]
+                    {
+                        detect_windows_os_dark_mode().unwrap_or(true)
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        true
+                    }
                 }
             }
         }

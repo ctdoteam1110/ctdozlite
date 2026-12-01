@@ -496,13 +496,16 @@ impl ZaloGuiApp {
                             .find(|(_, t)| t.name.contains("Cloud của tôi"))
                         {
                             let cid = cthread.id.clone();
+                            let needs_hist = cthread.messages.is_empty();
                             self.switch_thread_with_draft(cidx);
-                            if let Some(tx) = WORKER_TX.get() {
-                                let _ = tx.send(WorkerCmd::LoadGroupHistory {
-                                    group_id: cid,
-                                    is_group: false,
-                                    have: 0,
-                                });
+                            if needs_hist && self.loading_history_threads.insert(cid.clone()) {
+                                if let Some(tx) = WORKER_TX.get() {
+                                    let _ = tx.send(WorkerCmd::LoadGroupHistory {
+                                        group_id: cid,
+                                        is_group: false,
+                                        have: 0,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1146,13 +1149,18 @@ impl ZaloGuiApp {
                                                 .find(|(_, t)| t.is_group)
                                             {
                                                 let gid = gthread.id.clone();
+                                                let needs_hist = gthread.messages.is_empty();
                                                 self.switch_thread_with_draft(gidx);
-                                                if let Some(tx) = WORKER_TX.get() {
-                                                    let _ = tx.send(WorkerCmd::LoadGroupHistory {
-                                                        group_id: gid,
-                                                        is_group: true,
-                                                        have: 0,
-                                                    });
+                                                if needs_hist
+                                                    && self.loading_history_threads.insert(gid.clone())
+                                                {
+                                                    if let Some(tx) = WORKER_TX.get() {
+                                                        let _ = tx.send(WorkerCmd::LoadGroupHistory {
+                                                            group_id: gid,
+                                                            is_group: true,
+                                                            have: 0,
+                                                        });
+                                                    }
                                                 }
                                             }
                                             if group_tab_cnt == 0
@@ -2608,7 +2616,10 @@ impl ZaloGuiApp {
                         .threads
                         .get(resolved_idx)
                         .map_or(true, |t| t.messages.is_empty());
-                    if (is_group || is_cloud) && needs_history {
+                    if (is_group || is_cloud)
+                        && needs_history
+                        && self.loading_history_threads.insert(tid.clone())
+                    {
                         if let Some(tx) = WORKER_TX.get() {
                             let _ = tx.send(WorkerCmd::LoadGroupHistory {
                                 group_id: tid,
@@ -7199,6 +7210,7 @@ impl ZaloGuiApp {
                         ui.available_height(),
                         base_composer_h + composer_extra_h + picker_reserve,
                     );
+                    let was_forcing_bottom = self.force_scroll_to_bottom;
                     let chat_scroll_out = egui::ScrollArea::vertical()
                         .id_salt(Id::new(("chat_scroll", &thread_id)))
                         .max_height(msg_area_height)
@@ -7215,13 +7227,24 @@ impl ZaloGuiApp {
                                         if thread.messages.is_empty() {
                                             ui.vertical_centered(|ui| {
                                                 ui.add_space(60.0);
-                                                ui.label(
-                                                    RichText::new(
-                                                        "Chưa có tin nhắn trong cuộc trò chuyện này.",
-                                                    )
-                                                    .size(14.0)
-                                                    .color(pal.text_muted),
-                                                );
+                                                if self.loading_history_threads.contains(&thread_id)
+                                                {
+                                                    ui.spinner();
+                                                    ui.add_space(8.0);
+                                                    ui.label(
+                                                        RichText::new("Đang tải lịch sử tin nhắn…")
+                                                            .size(13.5)
+                                                            .color(pal.text_muted),
+                                                    );
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Chưa có tin nhắn trong cuộc trò chuyện này.",
+                                                        )
+                                                        .size(14.0)
+                                                        .color(pal.text_muted),
+                                                    );
+                                                }
                                             });
                                         } else {
                                             if !self.in_chat_search_open
@@ -7558,6 +7581,7 @@ impl ZaloGuiApp {
                                             if self.force_scroll_to_bottom {
                                                 ui.scroll_to_rect(bottom_rect, Some(Align::BOTTOM));
                                                 self.force_scroll_to_bottom = false;
+                                                ctx.request_discard("scroll chat to bottom");
                                             }
                                         }
                                     }
@@ -7567,7 +7591,7 @@ impl ZaloGuiApp {
                     let dist_from_bottom = (chat_scroll_out.content_size.y
                         - (chat_scroll_out.state.offset.y + chat_scroll_out.inner_rect.height()))
                         .max(0.0);
-                    if dist_from_bottom > 180.0 {
+                    if !was_forcing_bottom && dist_from_bottom > 180.0 {
                         let btn_size = 36.0;
                         let btn_pos = Pos2::new(
                             chat_scroll_out.inner_rect.right() - btn_size - 22.0,

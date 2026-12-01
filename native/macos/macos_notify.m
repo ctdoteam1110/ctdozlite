@@ -193,7 +193,43 @@ void ctdozlite_macos_set_appearance(void *win_ptr, void *view_ptr, int dark_mode
 }
 
 static _Atomic int64_t g_macos_paste_ms = 0;
+static _Atomic int g_macos_system_dark = -1;
+static void (*g_macos_theme_cb)(void) = NULL;
 static id g_macos_paste_monitor = nil;
+static id g_macos_theme_observer = nil;
+
+void ctdozlite_macos_set_theme_callback(void (*cb)(void)) {
+    g_macos_theme_cb = cb;
+}
+
+static int ctdozlite_read_system_dark_mode(void) {
+    CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+    CFPropertyListRef val = CFPreferencesCopyAppValue(
+        CFSTR("AppleInterfaceStyle"),
+        kCFPreferencesAnyApplication
+    );
+    int is_dark = 0;
+    if (val != NULL) {
+        if (CFGetTypeID(val) == CFStringGetTypeID()) {
+            is_dark = (CFStringCompare(
+                (CFStringRef)val,
+                CFSTR("Dark"),
+                kCFCompareCaseInsensitive
+            ) == kCFCompareEqualTo) ? 1 : 0;
+        }
+        CFRelease(val);
+    }
+    return is_dark;
+}
+
+int ctdozlite_macos_is_system_dark_mode(void) {
+    int cached = atomic_load(&g_macos_system_dark);
+    if (cached < 0) {
+        cached = ctdozlite_read_system_dark_mode();
+        atomic_store(&g_macos_system_dark, cached);
+    }
+    return cached;
+}
 
 static int64_t ctdozlite_uptime_ms(void) {
     return (int64_t)([[NSProcessInfo processInfo] systemUptime] * 1000.0);
@@ -203,6 +239,17 @@ void ctdozlite_macos_install_reopen_handler(void) {
     @autoreleasepool {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
+            atomic_store(&g_macos_system_dark, ctdozlite_read_system_dark_mode());
+            g_macos_theme_observer = [[NSDistributedNotificationCenter defaultCenter]
+                addObserverForName:@"AppleInterfaceStyleChangedNotification"
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(__unused NSNotification *note) {
+                atomic_store(&g_macos_system_dark, ctdozlite_read_system_dark_mode());
+                if (g_macos_theme_cb != NULL) {
+                    g_macos_theme_cb();
+                }
+            }];
             id delegate = [[NSApplication sharedApplication] delegate];
             if (delegate != nil) {
                 Class cls = object_getClass(delegate);

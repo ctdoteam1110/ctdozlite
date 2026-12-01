@@ -39,6 +39,30 @@ extern "C" {
 extern "C" {
     fn ctdozlite_macos_install_reopen_handler();
     fn ctdozlite_macos_set_appearance(win_ptr: *mut c_void, view_ptr: *mut c_void, dark_mode: i32);
+    fn ctdozlite_macos_is_system_dark_mode() -> i32;
+    fn ctdozlite_macos_set_theme_callback(cb: extern "C" fn());
+}
+
+static THEME_REPAINT_CTX: std::sync::OnceLock<eframe::egui::Context> = std::sync::OnceLock::new();
+
+extern "C" fn on_macos_system_theme_changed() {
+    if let Some(ctx) = THEME_REPAINT_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+/// Registers an egui repaint wakeup for macOS `AppleInterfaceStyleChangedNotification`.
+pub(super) fn register_system_theme_waker(ctx: &eframe::egui::Context) {
+    let _ = THEME_REPAINT_CTX.set(ctx.clone());
+    unsafe {
+        ctdozlite_macos_set_theme_callback(on_macos_system_theme_changed);
+        ctdozlite_macos_install_reopen_handler();
+    }
+}
+
+/// Returns `true` when the macOS system appearance (`AppleInterfaceStyle`) is currently Dark.
+pub(super) fn is_system_dark_mode() -> bool {
+    unsafe { ctdozlite_macos_is_system_dark_mode() != 0 }
 }
 
 static VIBRANCY_WINDOW: AtomicUsize = AtomicUsize::new(0);
