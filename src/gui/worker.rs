@@ -3436,6 +3436,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let _inflight_guard = inflight_guard;
                                 let mut current_req = initial_req;
+                                let mut delivered_count = current_req.have;
                                 loop {
                                     let s = session_clone.lock().await.clone();
                                     let account_still_active = s.login.is_some()
@@ -3845,7 +3846,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                 inflight_key.clone(),
                                                                 (cursor, is_old),
                                                             );
-                                                        } else if server_exhausted {
+                                                        } else if server_exhausted
+                                                            || t.messages.len() > loaded_from_db
+                                                        {
                                                             resume_map.remove(&inflight_key);
                                                         }
                                                     }
@@ -3919,6 +3922,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     == poll_epoch
                                             {
                                                 if has_thread_payload {
+                                                    delivered_count = delivered_count.max(cnt);
                                                     let _ = gui_tx_clone.send(
                                                         GuiEvent::HistoryThreadsLoaded {
                                                             threads: vec![t],
@@ -4037,7 +4041,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         followup
                                     };
                                     match next_req {
-                                        Some(req) => current_req = req,
+                                        Some(mut req) => {
+                                            req.have = req.have.max(delivered_count);
+                                            current_req = req;
+                                        }
                                         None => break,
                                     }
                                 }

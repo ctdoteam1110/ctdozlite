@@ -6207,6 +6207,8 @@ impl ZaloGuiApp {
                                                                 )
                                                                 .clicked()
                                                             {
+                                                                self.vanish_user_disabled
+                                                                    .remove(&thread_id);
                                                                 if let Some(tx) = WORKER_TX.get() {
                                                                     let _ = tx.send(
                                                                         WorkerCmd::SetThreadVanish {
@@ -6234,6 +6236,8 @@ impl ZaloGuiApp {
                                                                 )
                                                                 .clicked()
                                                         {
+                                                            self.vanish_user_disabled
+                                                                .insert(thread_id.clone());
                                                             if let Some(tx) = WORKER_TX.get() {
                                                                 let _ = tx.send(
                                                                     WorkerCmd::SetThreadVanish {
