@@ -57,6 +57,7 @@ pub fn portable_install_path(
         (Some(image), Some(dir))
             if Path::new(&image).is_absolute()
                 && Path::new(&dir).is_absolute()
+                && Path::new(&dir).parent().is_some()
                 && exe.starts_with(&dir) =>
         {
             PathBuf::from(image)
