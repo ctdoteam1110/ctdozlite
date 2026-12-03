@@ -2032,15 +2032,19 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
                 let history_wipe_gen =
                     std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                // Tier 4 locks for LoadGroupHistory coalescing, DB window escalation, and cloud resume.
+                let history_wipe_gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+                // Tier 4 locks for LoadGroupHistory coalescing, DB window, cloud resume, and pending writes.
                 let history_load_inflight = std::sync::Arc::new(std::sync::Mutex::new(
-                    std::collections::HashMap::<(u64, String), HistoryLoadInflightEntry>::new(),
+                    std::collections::HashMap::<(u64, u64, String), HistoryLoadInflightEntry>::new(),
                 ));
                 let history_db_min_window = std::sync::Arc::new(std::sync::Mutex::new(
-                    std::collections::HashMap::<(u64, String), usize>::new(),
+                    std::collections::HashMap::<(u64, u64, String), usize>::new(),
                 ));
                 let history_cloud_resume = std::sync::Arc::new(std::sync::Mutex::new(
-                    std::collections::HashMap::<(u64, String), (String, bool)>::new(),
+                    std::collections::HashMap::<(u64, u64, String), (String, bool)>::new(),
+                ));
+                let history_pending_persist = std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::<(u64, u64, String), Thread>::new(),
                 ));
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
@@ -2175,27 +2179,36 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let s = session.lock().await;
                                 s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default()
                             };
-                            if crate::account_manager::is_safe_uin(&cur_uin) {
-                                let db = crate::store::db_path_for_account(&cur_uin);
-                                let _ = std::fs::remove_file(&db);
-                                let _ = std::fs::remove_file(format!("{db}-wal"));
-                                let _ = std::fs::remove_file(format!("{db}-shm"));
-                                let _ = std::fs::remove_file(
-                                    crate::account_manager::threads_snapshot_path(&cur_uin),
-                                );
+                            {
+                                let _wipe_lock = history_wipe_gate
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                history_wipe_gen
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if crate::account_manager::is_safe_uin(&cur_uin) {
+                                    let db = crate::store::db_path_for_account(&cur_uin);
+                                    let _ = std::fs::remove_file(&db);
+                                    let _ = std::fs::remove_file(format!("{db}-wal"));
+                                    let _ = std::fs::remove_file(format!("{db}-shm"));
+                                    let _ = std::fs::remove_file(
+                                        crate::account_manager::threads_snapshot_path(&cur_uin),
+                                    );
+                                }
+                                crate::account_manager::remove_legacy_shared_caches();
+                                history_cloud_resume
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clear();
+                                history_db_min_window
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clear();
+                                history_pending_persist
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clear();
+                                let _ = gui_tx.send(GuiEvent::LocalDataWiped);
                             }
-                            crate::account_manager::remove_legacy_shared_caches();
-                            history_wipe_gen
-                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            history_cloud_resume
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clear();
-                            history_db_min_window
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clear();
-                            let _ = gui_tx.send(GuiEvent::LocalDataWiped);
                             egui_ctx.request_repaint();
                         }
                         WorkerCmd::RefreshBoardPins {
@@ -3380,7 +3393,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             user_initiated,
                         } => {
                             let poll_epoch = crate::account_manager::account_epoch();
-                            let inflight_key = (poll_epoch, group_id.clone());
+                            let admission_wipe_gen =
+                                history_wipe_gen.load(std::sync::atomic::Ordering::SeqCst);
+                            let inflight_key =
+                                (poll_epoch, admission_wipe_gen, group_id.clone());
                             let initial_req = HistoryLoadRequest {
                                 is_group,
                                 have,
@@ -3413,12 +3429,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 map: std::sync::Arc<
                                     std::sync::Mutex<
                                         std::collections::HashMap<
-                                            (u64, String),
+                                            (u64, u64, String),
                                             HistoryLoadInflightEntry,
                                         >,
                                     >,
                                 >,
-                                key: (u64, String),
+                                key: (u64, u64, String),
                                 owner_id: u64,
                             }
                             impl Drop for HistoryLoadInflightGuard {
@@ -3444,7 +3460,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let db_window_map_clone = std::sync::Arc::clone(&history_db_min_window);
                             let cloud_resume_map_clone =
                                 std::sync::Arc::clone(&history_cloud_resume);
+                            let pending_persist_map_clone =
+                                std::sync::Arc::clone(&history_pending_persist);
                             let wipe_gen_clone = std::sync::Arc::clone(&history_wipe_gen);
+                            let wipe_gate_clone = std::sync::Arc::clone(&history_wipe_gate);
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
@@ -3453,13 +3472,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let mut current_req = initial_req;
                                 let mut delivered_count = current_req.have;
                                 loop {
-                                    let start_wipe_gen =
-                                        wipe_gen_clone.load(std::sync::atomic::Ordering::SeqCst);
                                     let mut performed_open_refresh = false;
                                     let s = session_clone.lock().await.clone();
                                     let account_still_active = s.login.is_some()
                                         && session_matches_active(&s)
-                                        && crate::account_manager::account_epoch() == poll_epoch;
+                                        && crate::account_manager::account_epoch() == poll_epoch
+                                        && wipe_gen_clone.load(std::sync::atomic::Ordering::SeqCst)
+                                            == admission_wipe_gen;
                                     if account_still_active {
                                         let is_send2me = s
                                             .login
@@ -3535,9 +3554,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 ),
                                                 Err(je) => {
                                                     join_failed = true;
+                                                    let _wipe_lock = wipe_gate_clone
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
                                                     if session_matches_active(&s)
                                                         && crate::account_manager::account_epoch()
                                                             == poll_epoch
+                                                        && wipe_gen_clone.load(
+                                                            std::sync::atomic::Ordering::SeqCst,
+                                                        ) == admission_wipe_gen
                                                     {
                                                         if current_req.user_initiated {
                                                             let _ = gui_tx_clone.send(
@@ -3569,6 +3594,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             };
 
                                         if !join_failed {
+                                            let pending_unsaved = pending_persist_map_clone
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .get(&inflight_key)
+                                                .cloned();
+                                            let has_pending_unsaved = pending_unsaved.is_some();
+                                            if let Some(pending_t) = pending_unsaved {
+                                                crate::chat::merge_thread_into(
+                                                    &mut t, pending_t, false,
+                                                );
+                                            }
                                             let loaded_from_db = t.messages.len();
                                             let persisted_fp = |msgs: &[crate::chat::ChatMessage]| -> Vec<(String, String, String, String, String, i64, bool, String)> {
                                                 msgs.iter()
@@ -3591,6 +3627,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             let mut api_error: Option<String> = None;
                                             let mut server_exhausted = false;
                                             let mut hit_page_cap_with_more = false;
+                                            let mut ran_older_walk = false;
+                                            let mut older_walk_changed = false;
                                             let mut pending_resume_checkpoint: Option<(String, bool)> =
                                                 None;
                                             let is_cloud_backed =
@@ -3598,7 +3636,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
 
                                             let cloud_open_refresh =
                                                 is_cloud_backed && !current_req.user_initiated;
-                                            if !is_cloud_backed && !current_req.user_initiated {
+                                            if !is_cloud_backed
+                                                && !current_req.user_initiated
+                                                && db_read_ok
+                                            {
                                                 performed_open_refresh = true;
                                             }
 
@@ -3659,7 +3700,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     let mut remaining_pages = MAX_CLOUD_PAGES;
                                                     let saved_resume = if wipe_gen_clone
                                                         .load(std::sync::atomic::Ordering::SeqCst)
-                                                        == start_wipe_gen
+                                                        == admission_wipe_gen
                                                     {
                                                         cloud_resume_map_clone
                                                             .lock()
@@ -3765,6 +3806,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         && can_walk_back
                                                         && remaining_pages > 0
                                                     {
+                                                        ran_older_walk = true;
+                                                        let before_walk_fp =
+                                                            persisted_fp(&t.messages);
                                                         let page_offset =
                                                             MAX_CLOUD_PAGES - remaining_pages;
                                                         let mut cursor = cursor_id.unwrap_or_else(
@@ -3777,7 +3821,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                     != poll_epoch
                                                                 || wipe_gen_clone.load(
                                                                     std::sync::atomic::Ordering::SeqCst,
-                                                                ) != start_wipe_gen
+                                                                ) != admission_wipe_gen
                                                             {
                                                                 walked_to_more = false;
                                                                 break;
@@ -3812,21 +3856,31 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                 &mut t, &cm_old,
                                                             );
                                                             let new_len = t.messages.len();
-                                                            if session_matches_active(&s)
-                                                                && crate::account_manager::account_epoch()
-                                                                    == poll_epoch
                                                             {
-                                                                let display_page =
-                                                                    page_offset + page;
-                                                                let _ = gui_tx_clone.send(
-                                                                    GuiEvent::HistoryStatusUpdate {
-                                                                        text: format!(
-                                                                            "⏳ Đang đồng bộ lịch sử cũ (trang {display_page}/{MAX_CLOUD_PAGES} — {new_len} tin nhắn)…"
-                                                                        ),
-                                                                        account_uin: uin.clone(),
-                                                                    },
-                                                                );
-                                                                ctx_clone.request_repaint();
+                                                                let _wipe_lock = wipe_gate_clone
+                                                                    .lock()
+                                                                    .unwrap_or_else(|e| {
+                                                                        e.into_inner()
+                                                                    });
+                                                                if session_matches_active(&s)
+                                                                    && crate::account_manager::account_epoch()
+                                                                        == poll_epoch
+                                                                    && wipe_gen_clone.load(
+                                                                        std::sync::atomic::Ordering::SeqCst,
+                                                                    ) == admission_wipe_gen
+                                                                {
+                                                                    let display_page =
+                                                                        page_offset + page;
+                                                                    let _ = gui_tx_clone.send(
+                                                                        GuiEvent::HistoryStatusUpdate {
+                                                                            text: format!(
+                                                                                "⏳ Đang đồng bộ lịch sử cũ (trang {display_page}/{MAX_CLOUD_PAGES} — {new_len} tin nhắn)…"
+                                                                            ),
+                                                                            account_uin: uin.clone(),
+                                                                        },
+                                                                    );
+                                                                    ctx_clone.request_repaint();
+                                                                }
                                                             }
                                                             let (
                                                                 more_after,
@@ -3888,6 +3942,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             )
                                                             .await;
                                                         }
+                                                        older_walk_changed =
+                                                            persisted_fp(&t.messages)
+                                                                != before_walk_fp;
                                                         if walked_to_more {
                                                             hit_page_cap_with_more = true;
                                                             pending_resume_checkpoint =
@@ -3917,20 +3974,31 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 !t.messages.is_empty() || !t.name.is_empty();
                                             let remote_msgs_changed =
                                                 persisted_fp(&t.messages) != before_remote_fp;
-                                            let wipe_unchanged = wipe_gen_clone
-                                                .load(std::sync::atomic::Ordering::SeqCst)
-                                                == start_wipe_gen;
+                                            let needs_persist = has_thread_payload
+                                                && (remote_msgs_changed
+                                                    || metadata_resolved
+                                                    || has_pending_unsaved);
                                             if !db_read_ok && cnt <= current_req.have {
                                                 api_error = api_error.or(local_db_err);
                                             }
                                             let mut persist_err: Option<String> = None;
-                                            if has_thread_payload
-                                                && (remote_msgs_changed || metadata_resolved)
-                                                && wipe_unchanged
-                                            {
+                                            if needs_persist {
                                                 let snapshot = t.clone();
                                                 let db_path_write = db_path.clone();
+                                                let wipe_gate_write =
+                                                    std::sync::Arc::clone(&wipe_gate_clone);
+                                                let wipe_gen_write =
+                                                    std::sync::Arc::clone(&wipe_gen_clone);
                                                 match tokio::task::spawn_blocking(move || {
+                                                    let _wipe_lock = wipe_gate_write
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    if wipe_gen_write
+                                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                                        != admission_wipe_gen
+                                                    {
+                                                        return Ok::<(), String>(());
+                                                    }
                                                     let mut store =
                                                         crate::store::MessageStore::open(
                                                             &db_path_write,
@@ -3950,165 +4018,183 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     Err(e) => persist_err = Some(e.to_string()),
                                                 }
                                             }
+                                            let _wipe_lock = wipe_gate_clone
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
                                             let wipe_still_unchanged = wipe_gen_clone
                                                 .load(std::sync::atomic::Ordering::SeqCst)
-                                                == start_wipe_gen;
-                                            if wipe_still_unchanged && persist_err.is_none() {
-                                                {
-                                                    let mut win_map = db_window_map_clone
+                                                == admission_wipe_gen;
+                                            if wipe_still_unchanged {
+                                                if persist_err.is_some() {
+                                                    let mut pending_map = pending_persist_map_clone
                                                         .lock()
                                                         .unwrap_or_else(|e| e.into_inner());
-                                                    if db_read_ok {
-                                                        if let Some(next_win) =
-                                                            crate::history_sync::next_escalated_db_window(
-                                                                load_limit,
-                                                                raw_db_rows,
-                                                                cnt,
-                                                                current_req.have,
-                                                            )
-                                                        {
-                                                            win_map.insert(
-                                                                inflight_key.clone(),
-                                                                next_win,
-                                                            );
-                                                        } else {
-                                                            win_map.remove(&inflight_key);
-                                                        }
-                                                    }
-                                                }
-                                                {
-                                                    let mut resume_map = cloud_resume_map_clone
-                                                        .lock()
-                                                        .unwrap_or_else(|e| e.into_inner());
-                                                    if let Some(cp) = pending_resume_checkpoint {
-                                                        resume_map
-                                                            .insert(inflight_key.clone(), cp);
-                                                    } else if server_exhausted
-                                                        || remote_msgs_changed
-                                                    {
-                                                        resume_map.remove(&inflight_key);
-                                                    }
-                                                }
-                                            }
-                                            if session_matches_active(&s)
-                                                && crate::account_manager::account_epoch()
-                                                    == poll_epoch
-                                            {
-                                                if has_thread_payload && wipe_still_unchanged {
-                                                    delivered_count = delivered_count.max(cnt);
-                                                    let _ = gui_tx_clone.send(
-                                                        GuiEvent::HistoryThreadsLoaded {
-                                                            threads: vec![t],
-                                                            account_uin: uin.clone(),
-                                                        },
-                                                    );
-                                                }
-                                                let effective_raw_rows = if db_read_ok {
-                                                    raw_db_rows
+                                                    pending_map
+                                                        .insert(inflight_key.clone(), t.clone());
                                                 } else {
-                                                    load_limit
-                                                };
-                                                let completed_ok = api_error.is_none()
-                                                    && persist_err.is_none()
-                                                    && db_read_ok
-                                                    && wipe_still_unchanged
-                                                    && !(hit_page_cap_with_more
-                                                        && cnt <= current_req.have);
-                                                if let Some(err) = persist_err {
-                                                    let _ = gui_tx_clone.send(
-                                                        GuiEvent::HistoryStatusUpdate {
-                                                            text: format!(
-                                                                "⚠️ Không thể lưu lịch sử vào máy ({err}) — bấm lại để thử lại"
-                                                            ),
-                                                            account_uin: uin.clone(),
-                                                        },
-                                                    );
-                                                } else if hit_page_cap_with_more
-                                                    && cnt <= current_req.have
-                                                    && api_error.is_none()
-                                                    && wipe_still_unchanged
-                                                {
-                                                    let _ = gui_tx_clone.send(
-                                                        GuiEvent::HistoryStatusUpdate {
-                                                            text: "⏳ Vẫn còn tin nhắn cũ hơn phía sau — bấm 'Tải thêm' để tiếp tục quét"
-                                                                .into(),
-                                                            account_uin: uin.clone(),
-                                                        },
-                                                    );
-                                                } else if wipe_still_unchanged {
-                                                    match crate::history_sync::decide_history_load_outcome(
-                                                        is_cloud_backed,
-                                                        current_req.user_initiated,
-                                                        current_req.have,
-                                                        cnt,
-                                                        effective_raw_rows,
-                                                        load_limit,
-                                                        server_exhausted,
-                                                        api_error.is_some(),
-                                                    ) {
-                                                        crate::history_sync::HistoryLoadOutcome::LoadedMore {
-                                                            added,
-                                                        } => {
-                                                            let _ = gui_tx_clone.send(
-                                                                GuiEvent::HistoryStatusUpdate {
-                                                                    text: format!(
-                                                                        "✅ Đã tải thêm {added} tin nhắn cũ ({cnt} tin trong hội thoại)"
-                                                                    ),
-                                                                    account_uin: uin.clone(),
-                                                                },
-                                                            );
+                                                    pending_persist_map_clone
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner())
+                                                        .remove(&inflight_key);
+                                                    {
+                                                        let mut win_map = db_window_map_clone
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        if db_read_ok {
+                                                            if let Some(next_win) =
+                                                                crate::history_sync::next_escalated_db_window(
+                                                                    load_limit,
+                                                                    raw_db_rows,
+                                                                    cnt,
+                                                                    current_req.have,
+                                                                )
+                                                            {
+                                                                win_map.insert(
+                                                                    inflight_key.clone(),
+                                                                    next_win,
+                                                                );
+                                                            } else {
+                                                                win_map.remove(&inflight_key);
+                                                            }
                                                         }
-                                                        crate::history_sync::HistoryLoadOutcome::TransientError => {
-                                                            if let Some(err) = api_error {
+                                                    }
+                                                    {
+                                                        let mut resume_map = cloud_resume_map_clone
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        if let Some(cp) = pending_resume_checkpoint
+                                                        {
+                                                            resume_map
+                                                                .insert(inflight_key.clone(), cp);
+                                                        } else if server_exhausted
+                                                            || (ran_older_walk
+                                                                && older_walk_changed)
+                                                        {
+                                                            resume_map.remove(&inflight_key);
+                                                        }
+                                                    }
+                                                }
+                                                if session_matches_active(&s)
+                                                    && crate::account_manager::account_epoch()
+                                                        == poll_epoch
+                                                {
+                                                    if has_thread_payload {
+                                                        delivered_count = delivered_count.max(cnt);
+                                                        let _ = gui_tx_clone.send(
+                                                            GuiEvent::HistoryThreadsLoaded {
+                                                                threads: vec![t],
+                                                                account_uin: uin.clone(),
+                                                            },
+                                                        );
+                                                    }
+                                                    let effective_raw_rows = if db_read_ok {
+                                                        raw_db_rows
+                                                    } else {
+                                                        load_limit
+                                                    };
+                                                    let completed_ok = api_error.is_none()
+                                                        && persist_err.is_none()
+                                                        && db_read_ok
+                                                        && !(hit_page_cap_with_more
+                                                            && cnt <= current_req.have);
+                                                    if let Some(err) = persist_err {
+                                                        let _ = gui_tx_clone.send(
+                                                            GuiEvent::HistoryStatusUpdate {
+                                                                text: format!(
+                                                                    "⚠️ Không thể lưu lịch sử vào máy ({err}) — bấm lại để thử lại"
+                                                                ),
+                                                                account_uin: uin.clone(),
+                                                            },
+                                                        );
+                                                    } else if hit_page_cap_with_more
+                                                        && cnt <= current_req.have
+                                                        && api_error.is_none()
+                                                    {
+                                                        let _ = gui_tx_clone.send(
+                                                            GuiEvent::HistoryStatusUpdate {
+                                                                text: "⏳ Vẫn còn tin nhắn cũ hơn phía sau — bấm 'Tải thêm' để tiếp tục quét"
+                                                                    .into(),
+                                                                account_uin: uin.clone(),
+                                                            },
+                                                        );
+                                                    } else {
+                                                        match crate::history_sync::decide_history_load_outcome(
+                                                            is_cloud_backed,
+                                                            current_req.user_initiated,
+                                                            current_req.have,
+                                                            cnt,
+                                                            effective_raw_rows,
+                                                            load_limit,
+                                                            server_exhausted,
+                                                            api_error.is_some(),
+                                                        ) {
+                                                            crate::history_sync::HistoryLoadOutcome::LoadedMore {
+                                                                added,
+                                                            } => {
                                                                 let _ = gui_tx_clone.send(
                                                                     GuiEvent::HistoryStatusUpdate {
                                                                         text: format!(
-                                                                            "⚠️ Không thể tải thêm tin nhắn cũ ({err}) — bấm lại để thử lại"
+                                                                            "✅ Đã tải thêm {added} tin nhắn cũ ({cnt} tin trong hội thoại)"
                                                                         ),
                                                                         account_uin: uin.clone(),
                                                                     },
                                                                 );
                                                             }
+                                                            crate::history_sync::HistoryLoadOutcome::TransientError => {
+                                                                if let Some(err) = api_error {
+                                                                    let _ = gui_tx_clone.send(
+                                                                        GuiEvent::HistoryStatusUpdate {
+                                                                            text: format!(
+                                                                                "⚠️ Không thể tải thêm tin nhắn cũ ({err}) — bấm lại để thử lại"
+                                                                            ),
+                                                                            account_uin: uin.clone(),
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }
+                                                            crate::history_sync::HistoryLoadOutcome::ReachedStart => {
+                                                                let _ = gui_tx_clone.send(
+                                                                    GuiEvent::HistoryReachedStart {
+                                                                        thread_id: group_id.clone(),
+                                                                        account_uin: uin.clone(),
+                                                                    },
+                                                                );
+                                                            }
+                                                            crate::history_sync::HistoryLoadOutcome::DirectChatLocalExhausted => {
+                                                                let _ = gui_tx_clone.send(
+                                                                    GuiEvent::HistoryStatusUpdate {
+                                                                        text: "ℹ️ Đã hiển thị toàn bộ tin nhắn 1-1 đã lưu trên máy. Dùng 'Đồng bộ tin nhắn từ điện thoại' trong Cài đặt để lấy thêm tin cũ."
+                                                                            .into(),
+                                                                        account_uin: uin.clone(),
+                                                                    },
+                                                                );
+                                                            }
+                                                            crate::history_sync::HistoryLoadOutcome::Silent => {}
                                                         }
-                                                        crate::history_sync::HistoryLoadOutcome::ReachedStart => {
-                                                            let _ = gui_tx_clone.send(
-                                                                GuiEvent::HistoryReachedStart {
-                                                                    thread_id: group_id.clone(),
-                                                                    account_uin: uin.clone(),
-                                                                },
-                                                            );
-                                                        }
-                                                        crate::history_sync::HistoryLoadOutcome::DirectChatLocalExhausted => {
-                                                            let _ = gui_tx_clone.send(
-                                                                GuiEvent::HistoryStatusUpdate {
-                                                                    text: "ℹ️ Đã hiển thị toàn bộ tin nhắn 1-1 đã lưu trên máy. Dùng 'Đồng bộ tin nhắn từ điện thoại' trong Cài đặt để lấy thêm tin cũ."
-                                                                        .into(),
-                                                                    account_uin: uin.clone(),
-                                                                },
-                                                            );
-                                                        }
-                                                        crate::history_sync::HistoryLoadOutcome::Silent => {}
                                                     }
+                                                    let _ = gui_tx_clone.send(
+                                                        GuiEvent::HistoryLoadFinished {
+                                                            thread_id: group_id.clone(),
+                                                            account_uin: uin,
+                                                            completed: completed_ok,
+                                                        },
+                                                    );
+                                                    ctx_clone.request_repaint();
                                                 }
-                                                let _ = gui_tx_clone.send(
-                                                    GuiEvent::HistoryLoadFinished {
-                                                        thread_id: group_id.clone(),
-                                                        account_uin: uin,
-                                                        completed: completed_ok,
-                                                    },
-                                                );
-                                                ctx_clone.request_repaint();
                                             }
                                         }
                                     }
-                                    // Atomic handoff: pop explicit/refresh follow-up or remove entry under one lock.
+                                    // Atomic handoff: pop same-generation follow-up or remove entry under one lock.
                                     let next_req = {
                                         let mut map = inflight_map_clone
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner());
-                                        let followup = if crate::account_manager::account_epoch()
+                                        let same_gen = crate::account_manager::account_epoch()
                                             == poll_epoch
-                                        {
+                                            && wipe_gen_clone
+                                                .load(std::sync::atomic::Ordering::SeqCst)
+                                                == admission_wipe_gen;
+                                        let followup = if same_gen {
                                             map.get_mut(&inflight_key)
                                                 .filter(|e| e.owner_id == owner_id)
                                                 .and_then(|entry| {
