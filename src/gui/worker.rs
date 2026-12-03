@@ -2024,15 +2024,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     user_initiated: bool,
                 }
                 struct HistoryLoadInflightEntry {
+                    owner_id: u64,
                     followup: Option<HistoryLoadRequest>,
                 }
-                // Tier 4 locks: per-(account_epoch, thread_id) in-flight coalescing map and
-                // local SQLite window escalation map for `LoadGroupHistory`; never held across `.await`.
+                let history_load_seq =
+                    std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+                // Tier 4 locks for LoadGroupHistory coalescing, DB window escalation, and cloud resume.
                 let history_load_inflight = std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::<(u64, String), HistoryLoadInflightEntry>::new(),
                 ));
                 let history_db_min_window = std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::<(u64, String), usize>::new(),
+                ));
+                let history_cloud_resume = std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::<(u64, String), (String, bool)>::new(),
                 ));
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
@@ -3368,6 +3373,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 have,
                                 user_initiated,
                             };
+                            let owner_id = history_load_seq
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             {
                                 let mut map = history_load_inflight
                                     .lock()
@@ -3382,7 +3389,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                                 map.insert(
                                     inflight_key.clone(),
-                                    HistoryLoadInflightEntry { followup: None },
+                                    HistoryLoadInflightEntry {
+                                        owner_id,
+                                        followup: None,
+                                    },
                                 );
                             }
                             struct HistoryLoadInflightGuard {
@@ -3395,21 +3405,31 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     >,
                                 >,
                                 key: (u64, String),
+                                owner_id: u64,
                             }
                             impl Drop for HistoryLoadInflightGuard {
                                 fn drop(&mut self) {
-                                    self.map
+                                    let mut map = self
+                                        .map
                                         .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&self.key);
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if map
+                                        .get(&self.key)
+                                        .is_some_and(|entry| entry.owner_id == self.owner_id)
+                                    {
+                                        map.remove(&self.key);
+                                    }
                                 }
                             }
                             let inflight_guard = HistoryLoadInflightGuard {
                                 map: std::sync::Arc::clone(&history_load_inflight),
                                 key: inflight_key.clone(),
+                                owner_id,
                             };
                             let inflight_map_clone = std::sync::Arc::clone(&history_load_inflight);
                             let db_window_map_clone = std::sync::Arc::clone(&history_db_min_window);
+                            let cloud_resume_map_clone =
+                                std::sync::Arc::clone(&history_cloud_resume);
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
@@ -3418,10 +3438,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let mut current_req = initial_req;
                                 loop {
                                     let s = session_clone.lock().await.clone();
-                                    if s.login.is_some()
+                                    let account_still_active = s.login.is_some()
                                         && session_matches_active(&s)
-                                        && crate::account_manager::account_epoch() == poll_epoch
-                                    {
+                                        && crate::account_manager::account_epoch() == poll_epoch;
+                                    if account_still_active {
                                         let is_send2me = s
                                             .login
                                             .as_ref()
@@ -3450,423 +3470,571 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let gid_db = group_id.clone();
                                         let db_path_read = db_path.clone();
                                         let req_is_group = current_req.is_group;
-                                        let (mut t, raw_db_rows, db_oldest) =
-                                            match tokio::task::spawn_blocking(move || {
-                                                let mut thread = Thread {
-                                                    presentation: Default::default(),
-                                                    unread: Default::default(),
-                                                    id: gid_db.clone(),
-                                                    name: String::new(),
-                                                    preview: String::new(),
-                                                    time: String::new(),
-                                                    avatar: None,
-                                                    is_group: req_is_group && !is_send2me,
-                                                    messages: Vec::new(),
-                                                    vanish: None,
-                                                };
-                                                let (raw_rows, oldest) =
-                                                    crate::store::MessageStore::open(&db_path_read)
-                                                        .map(|st| {
-                                                            let raw = st
-                                                                .hydrate_single_thread(
-                                                                    &mut thread,
-                                                                    load_limit,
-                                                                )
-                                                                .unwrap_or(0);
-                                                            let oldest = st.oldest_msg_id(&gid_db);
-                                                            (raw, oldest)
-                                                        })
-                                                        .unwrap_or((0, None));
-                                                (thread, raw_rows, oldest)
-                                            })
-                                            .await
-                                            {
-                                                Ok(res) => res,
-                                                Err(_) => {
-                                                    let _ = gui_tx_clone.send(
-                                                        GuiEvent::HistoryLoadFinished {
-                                                            thread_id: group_id.clone(),
-                                                            account_uin: uin,
-                                                            completed: false,
-                                                        },
-                                                    );
-                                                    ctx_clone.request_repaint();
-                                                    break;
+                                        let db_join = tokio::task::spawn_blocking(move || {
+                                            let mut thread = Thread {
+                                                presentation: Default::default(),
+                                                unread: Default::default(),
+                                                id: gid_db.clone(),
+                                                name: String::new(),
+                                                preview: String::new(),
+                                                time: String::new(),
+                                                avatar: None,
+                                                is_group: req_is_group && !is_send2me,
+                                                messages: Vec::new(),
+                                                vanish: None,
+                                            };
+                                            let store =
+                                                crate::store::MessageStore::open(&db_path_read)
+                                                    .map_err(|e| e.to_string())?;
+                                            let raw_rows = store
+                                                .hydrate_single_thread(&mut thread, load_limit)
+                                                .map_err(|e| e.to_string())?;
+                                            let oldest = store.oldest_msg_id(&gid_db);
+                                            Ok::<(Thread, usize, Option<String>), String>((
+                                                thread, raw_rows, oldest,
+                                            ))
+                                        })
+                                        .await;
+
+                                        let mut join_failed = false;
+                                        let (mut t, raw_db_rows, db_oldest, db_read_ok, local_db_err) =
+                                            match db_join {
+                                                Ok(Ok((thread, raw_rows, oldest))) => {
+                                                    (thread, raw_rows, oldest, true, None)
+                                                }
+                                                Ok(Err(db_err)) => (
+                                                    Thread {
+                                                        id: group_id.clone(),
+                                                        is_group: current_req.is_group
+                                                            && !is_send2me,
+                                                        ..Default::default()
+                                                    },
+                                                    0,
+                                                    None,
+                                                    false,
+                                                    Some(db_err),
+                                                ),
+                                                Err(je) => {
+                                                    join_failed = true;
+                                                    if session_matches_active(&s)
+                                                        && crate::account_manager::account_epoch()
+                                                            == poll_epoch
+                                                    {
+                                                        if current_req.user_initiated {
+                                                            let _ = gui_tx_clone.send(
+                                                                GuiEvent::HistoryStatusUpdate {
+                                                                    text: format!(
+                                                                        "⚠️ Không thể đọc lịch sử trên máy ({je}) — bấm lại để thử lại"
+                                                                    ),
+                                                                    account_uin: uin.clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                        let _ = gui_tx_clone.send(
+                                                            GuiEvent::HistoryLoadFinished {
+                                                                thread_id: group_id.clone(),
+                                                                account_uin: uin.clone(),
+                                                                completed: false,
+                                                            },
+                                                        );
+                                                        ctx_clone.request_repaint();
+                                                    }
+                                                    (
+                                                        Thread::default(),
+                                                        0,
+                                                        None,
+                                                        false,
+                                                        Some(je.to_string()),
+                                                    )
                                                 }
                                             };
 
-                                        let loaded_from_db = t.messages.len();
-                                        let mut api_error: Option<String> = None;
-                                        let mut server_exhausted = false;
-                                        let is_cloud_backed = current_req.is_group || is_send2me;
+                                        if !join_failed {
+                                            let loaded_from_db = t.messages.len();
+                                            let mut api_error: Option<String> = None;
+                                            let mut server_exhausted = false;
+                                            let mut hit_page_cap_with_more = false;
+                                            let is_cloud_backed =
+                                                current_req.is_group || is_send2me;
 
-                                        // If SQLite already returned more older messages than the UI had,
-                                        // deliver them immediately without redundant cloud round-trips.
-                                        if loaded_from_db <= current_req.have {
-                                            if !is_cloud_backed && current_req.user_initiated {
-                                                let mut one_list = vec![t.clone()];
-                                                let mut any_ok = false;
-                                                let mut last_err: Option<String> = None;
-                                                match crate::chat::get_last_msgs(
-                                                    &s,
-                                                    std::slice::from_ref(&group_id),
-                                                )
-                                                .await
-                                                {
-                                                    Ok(resp) => {
-                                                        any_ok = true;
-                                                        crate::chat::merge_previews(
-                                                            &mut one_list,
-                                                            &resp,
-                                                        );
-                                                    }
-                                                    Err(e) => {
-                                                        last_err = Some(e.to_string());
-                                                    }
-                                                }
-                                                match crate::chat::get_last_msgs(&s, &[]).await {
-                                                    Ok(resp_all) => {
-                                                        any_ok = true;
-                                                        crate::chat::merge_previews(
-                                                            &mut one_list,
-                                                            &resp_all,
-                                                        );
-                                                    }
-                                                    Err(e) => {
-                                                        if last_err.is_none() {
-                                                            last_err = Some(e.to_string());
-                                                        }
-                                                    }
-                                                }
-                                                if !any_ok {
-                                                    api_error = last_err;
-                                                }
-                                                if let Some(updated) = one_list
-                                                    .into_iter()
-                                                    .find(|x| x.id == group_id)
-                                                {
-                                                    t = updated;
-                                                }
-                                            }
-                                            if is_cloud_backed {
-                                                // Backfill up to 10 pages (500 messages) of older cloud history per click.
-                                                const MAX_CLOUD_PAGES: usize = 10;
-                                                let mut remaining_pages = MAX_CLOUD_PAGES;
-                                                let mut cursor_id =
-                                                    crate::history_sync::oldest_server_msg_id(
-                                                        &t.messages,
-                                                    )
-                                                    .or_else(|| {
-                                                        db_oldest.filter(|id| {
-                                                            crate::history_sync::is_server_msg_id(
-                                                                id,
-                                                            )
-                                                        })
-                                                    });
-                                                let mut is_old = false;
-                                                let mut can_walk_back = cursor_id.is_some();
+                                            let cloud_open_refresh =
+                                                is_send2me && !current_req.user_initiated;
 
-                                                if cursor_id.is_none() {
-                                                    remaining_pages =
-                                                        remaining_pages.saturating_sub(1);
-                                                    match crate::chat::get_cloud_messages(
+                                            if loaded_from_db <= current_req.have
+                                                || cloud_open_refresh
+                                            {
+                                                if !is_cloud_backed
+                                                    && current_req.user_initiated
+                                                    && loaded_from_db <= current_req.have
+                                                {
+                                                    let mut one_list = vec![t.clone()];
+                                                    let mut any_ok = false;
+                                                    let mut last_err: Option<String> = None;
+                                                    match crate::chat::get_last_msgs(
                                                         &s,
-                                                        &group_id,
-                                                        "9223372036854775808",
-                                                        false,
-                                                        50,
+                                                        std::slice::from_ref(&group_id),
                                                     )
                                                     .await
                                                     {
-                                                        Ok(cm_resp) => {
-                                                            crate::chat::merge_group_history(
-                                                                &mut t, &cm_resp,
+                                                        Ok(resp) => {
+                                                            any_ok = true;
+                                                            crate::chat::merge_previews(
+                                                                &mut one_list,
+                                                                &resp,
                                                             );
-                                                            let (
-                                                                has_more,
-                                                                next_is_old,
-                                                                server_cursor,
-                                                            ) = crate::chat::parse_cloud_page_meta(
-                                                                &cm_resp,
-                                                            );
-                                                            is_old = next_is_old;
-                                                            cursor_id =
-                                                                crate::history_sync::oldest_server_msg_id(
-                                                                    &t.messages,
-                                                                )
-                                                                .or_else(|| {
-                                                                    server_cursor.filter(|id| {
-                                                                        crate::history_sync::is_server_msg_id(id)
-                                                                    })
-                                                                });
-                                                            can_walk_back =
-                                                                has_more && cursor_id.is_some();
-                                                            if !has_more {
-                                                                server_exhausted = true;
-                                                            } else if cursor_id.is_none() {
-                                                                api_error = Some(
-                                                                    "Con trỏ phân trang từ máy chủ không hợp lệ"
-                                                                        .into(),
-                                                                );
-                                                            }
-                                                        }
-                                                        Err(e)
-                                                            if crate::chat::is_cloud_stop_retry(
-                                                                &e,
-                                                            ) =>
-                                                        {
-                                                            server_exhausted = true;
                                                         }
                                                         Err(e) => {
-                                                            api_error = Some(e.to_string());
+                                                            last_err = Some(e.to_string());
                                                         }
                                                     }
-                                                }
-
-                                                if api_error.is_none()
-                                                    && can_walk_back
-                                                    && remaining_pages > 0
-                                                {
-                                                    let page_offset =
-                                                        MAX_CLOUD_PAGES - remaining_pages;
-                                                    let mut cursor = cursor_id.unwrap_or_else(
-                                                        || "9223372036854775808".into(),
-                                                    );
-                                                    for page in 1..=remaining_pages {
-                                                        if !session_matches_active(&s)
-                                                            || crate::account_manager::account_epoch(
-                                                            ) != poll_epoch
-                                                        {
-                                                            break;
+                                                    match crate::chat::get_last_msgs(&s, &[]).await
+                                                    {
+                                                        Ok(resp_all) => {
+                                                            any_ok = true;
+                                                            crate::chat::merge_previews(
+                                                                &mut one_list,
+                                                                &resp_all,
+                                                            );
                                                         }
-                                                        let prev_len = t.messages.len();
-                                                        let cm_old =
-                                                            match crate::chat::get_cloud_messages(
-                                                                &s,
-                                                                &group_id,
-                                                                &cursor,
-                                                                is_old,
-                                                                50,
+                                                        Err(e) => {
+                                                            if last_err.is_none() {
+                                                                last_err = Some(e.to_string());
+                                                            }
+                                                        }
+                                                    }
+                                                    if !any_ok {
+                                                        api_error = last_err;
+                                                    }
+                                                    if let Some(updated) = one_list
+                                                        .into_iter()
+                                                        .find(|x| x.id == group_id)
+                                                    {
+                                                        t = updated;
+                                                    }
+                                                }
+                                                if is_cloud_backed {
+                                                    // Backfill up to 10 pages (500 messages) of older cloud history per click.
+                                                    const MAX_CLOUD_PAGES: usize = 10;
+                                                    let mut remaining_pages = MAX_CLOUD_PAGES;
+                                                    let saved_resume = cloud_resume_map_clone
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner())
+                                                        .get(&inflight_key)
+                                                        .cloned();
+                                                    let (mut cursor_id, mut is_old) =
+                                                        if let Some((sc, sio)) = saved_resume {
+                                                            (Some(sc), sio)
+                                                        } else {
+                                                            let cid = crate::history_sync::oldest_server_msg_id(
+                                                                &t.messages,
                                                             )
-                                                            .await
-                                                            {
-                                                                Ok(resp) => resp,
-                                                                Err(e)
-                                                                    if crate::chat::is_cloud_stop_retry(&e) =>
+                                                            .or_else(|| {
+                                                                db_oldest.filter(|id| {
+                                                                    crate::history_sync::is_server_msg_id(id)
+                                                                })
+                                                            });
+                                                            (cid, false)
+                                                        };
+                                                    let had_local_cursor = cursor_id.is_some();
+                                                    let mut can_walk_back = had_local_cursor
+                                                        && loaded_from_db <= current_req.have;
+
+                                                    if cursor_id.is_none() || cloud_open_refresh {
+                                                        remaining_pages =
+                                                            remaining_pages.saturating_sub(1);
+                                                        match crate::chat::get_cloud_messages(
+                                                            &s,
+                                                            &group_id,
+                                                            "9223372036854775808",
+                                                            false,
+                                                            50,
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(cm_resp) => {
+                                                                crate::chat::merge_group_history(
+                                                                    &mut t, &cm_resp,
+                                                                );
+                                                                let (
+                                                                    has_more,
+                                                                    next_is_old,
+                                                                    server_cursor,
+                                                                ) = crate::chat::parse_cloud_page_meta(
+                                                                    &cm_resp,
+                                                                );
+                                                                if !had_local_cursor {
+                                                                    is_old = next_is_old;
+                                                                    cursor_id =
+                                                                        crate::history_sync::oldest_server_msg_id(
+                                                                            &t.messages,
+                                                                        )
+                                                                        .or_else(|| {
+                                                                            server_cursor.filter(|id| {
+                                                                                crate::history_sync::is_server_msg_id(id)
+                                                                            })
+                                                                        });
+                                                                    can_walk_back = has_more
+                                                                        && cursor_id.is_some();
+                                                                    if !has_more {
+                                                                        server_exhausted = true;
+                                                                    } else if cursor_id.is_none() {
+                                                                        api_error = Some(
+                                                                            "Con trỏ phân trang từ máy chủ không hợp lệ"
+                                                                                .into(),
+                                                                        );
+                                                                    }
+                                                                } else if !has_more
+                                                                    && loaded_from_db == 0
                                                                 {
                                                                     server_exhausted = true;
-                                                                    break;
+                                                                    can_walk_back = false;
+                                                                } else if t.messages.len()
+                                                                    > current_req.have
+                                                                {
+                                                                    // Newest Cloud page already added fresh messages.
+                                                                    can_walk_back = false;
                                                                 }
-                                                                Err(e) => {
-                                                                    api_error = Some(e.to_string());
-                                                                    break;
+                                                            }
+                                                            Err(e)
+                                                                if crate::chat::is_cloud_stop_retry(
+                                                                    &e,
+                                                                ) =>
+                                                            {
+                                                                if !had_local_cursor {
+                                                                    server_exhausted = true;
                                                                 }
-                                                            };
-                                                        crate::chat::merge_group_history(
-                                                            &mut t, &cm_old,
-                                                        );
-                                                        let new_len = t.messages.len();
-                                                        if session_matches_active(&s)
-                                                            && crate::account_manager::account_epoch(
-                                                            ) == poll_epoch
-                                                        {
-                                                            let display_page = page_offset + page;
-                                                            let _ = gui_tx_clone.send(
-                                                                GuiEvent::StatusUpdate(format!(
-                                                                    "⏳ Đang đồng bộ lịch sử cũ (trang {display_page}/{MAX_CLOUD_PAGES} — {new_len} tin nhắn)…"
-                                                                )),
-                                                            );
-                                                            ctx_clone.request_repaint();
+                                                                can_walk_back = false;
+                                                            }
+                                                            Err(e) => {
+                                                                api_error = Some(e.to_string());
+                                                                can_walk_back = false;
+                                                            }
                                                         }
-                                                        let (more_after, next_is_old, resp_cursor) =
-                                                            crate::chat::parse_cloud_page_meta(
+                                                    }
+
+                                                    if api_error.is_none()
+                                                        && can_walk_back
+                                                        && remaining_pages > 0
+                                                    {
+                                                        let page_offset =
+                                                            MAX_CLOUD_PAGES - remaining_pages;
+                                                        let mut cursor = cursor_id.unwrap_or_else(
+                                                            || "9223372036854775808".into(),
+                                                        );
+                                                        let mut walked_to_more = false;
+                                                        for page in 1..=remaining_pages {
+                                                            if !session_matches_active(&s)
+                                                                || crate::account_manager::account_epoch()
+                                                                    != poll_epoch
+                                                            {
+                                                                walked_to_more = false;
+                                                                break;
+                                                            }
+                                                            let prev_len = t.messages.len();
+                                                            let cm_old =
+                                                                match crate::chat::get_cloud_messages(
+                                                                    &s,
+                                                                    &group_id,
+                                                                    &cursor,
+                                                                    is_old,
+                                                                    50,
+                                                                )
+                                                                .await
+                                                                {
+                                                                    Ok(resp) => resp,
+                                                                    Err(e)
+                                                                        if crate::chat::is_cloud_stop_retry(&e) =>
+                                                                    {
+                                                                        server_exhausted = true;
+                                                                        walked_to_more = false;
+                                                                        break;
+                                                                    }
+                                                                    Err(e) => {
+                                                                        api_error =
+                                                                            Some(e.to_string());
+                                                                        walked_to_more = false;
+                                                                        break;
+                                                                    }
+                                                                };
+                                                            crate::chat::merge_group_history(
+                                                                &mut t, &cm_old,
+                                                            );
+                                                            let new_len = t.messages.len();
+                                                            if session_matches_active(&s)
+                                                                && crate::account_manager::account_epoch()
+                                                                    == poll_epoch
+                                                            {
+                                                                let display_page =
+                                                                    page_offset + page;
+                                                                let _ = gui_tx_clone.send(
+                                                                    GuiEvent::HistoryStatusUpdate {
+                                                                        text: format!(
+                                                                            "⏳ Đang đồng bộ lịch sử cũ (trang {display_page}/{MAX_CLOUD_PAGES} — {new_len} tin nhắn)…"
+                                                                        ),
+                                                                        account_uin: uin.clone(),
+                                                                    },
+                                                                );
+                                                                ctx_clone.request_repaint();
+                                                            }
+                                                            let (
+                                                                more_after,
+                                                                next_is_old,
+                                                                resp_cursor,
+                                                            ) = crate::chat::parse_cloud_page_meta(
                                                                 &cm_old,
                                                             );
-                                                        let next_cursor = resp_cursor
-                                                            .filter(|nc| {
-                                                                crate::history_sync::is_server_msg_id(nc)
-                                                                    && nc != &cursor
-                                                            })
-                                                            .or_else(|| {
-                                                                crate::history_sync::oldest_server_msg_id(
-                                                                    &t.messages,
-                                                                )
-                                                                .filter(|nc| nc != &cursor)
-                                                            });
-                                                        match crate::history_sync::next_cloud_page_action(
-                                                            &cursor,
-                                                            is_old,
-                                                            prev_len,
-                                                            new_len,
-                                                            more_after,
-                                                            next_is_old,
-                                                            next_cursor,
-                                                        ) {
-                                                            crate::history_sync::CloudPageAction::SwitchToOldStorage => {
-                                                                is_old = true;
+                                                            let next_cursor = resp_cursor
+                                                                .filter(|nc| {
+                                                                    crate::history_sync::is_server_msg_id(nc)
+                                                                        && nc != &cursor
+                                                                })
+                                                                .or_else(|| {
+                                                                    crate::history_sync::oldest_server_msg_id(
+                                                                        &t.messages,
+                                                                    )
+                                                                    .filter(|nc| nc != &cursor)
+                                                                });
+                                                            match crate::history_sync::next_cloud_page_action(
+                                                                &cursor,
+                                                                is_old,
+                                                                prev_len,
+                                                                new_len,
+                                                                more_after,
+                                                                next_is_old,
+                                                                next_cursor,
+                                                            ) {
+                                                                crate::history_sync::CloudPageAction::SwitchToOldStorage => {
+                                                                    is_old = true;
+                                                                    walked_to_more = true;
+                                                                }
+                                                                crate::history_sync::CloudPageAction::Continue {
+                                                                    next_cursor: nc,
+                                                                    next_is_old: nio,
+                                                                } => {
+                                                                    cursor = nc;
+                                                                    is_old = nio;
+                                                                    walked_to_more = true;
+                                                                }
+                                                                crate::history_sync::CloudPageAction::Stalled => {
+                                                                    api_error = Some(
+                                                                        "Con trỏ phân trang từ máy chủ không tiến thêm"
+                                                                            .into(),
+                                                                    );
+                                                                    walked_to_more = false;
+                                                                    break;
+                                                                }
+                                                                crate::history_sync::CloudPageAction::Exhausted => {
+                                                                    server_exhausted = true;
+                                                                    walked_to_more = false;
+                                                                    break;
+                                                                }
                                                             }
-                                                            crate::history_sync::CloudPageAction::Continue {
-                                                                next_cursor: nc,
-                                                                next_is_old: nio,
-                                                            } => {
-                                                                cursor = nc;
-                                                                is_old = nio;
-                                                            }
-                                                            crate::history_sync::CloudPageAction::Stalled => {
-                                                                api_error = Some(
-                                                                    "Con trỏ phân trang từ máy chủ không tiến thêm"
-                                                                        .into(),
-                                                                );
-                                                                break;
-                                                            }
-                                                            crate::history_sync::CloudPageAction::Exhausted => {
-                                                                server_exhausted = true;
-                                                                break;
-                                                            }
+                                                            tokio::time::sleep(
+                                                                std::time::Duration::from_millis(
+                                                                    150,
+                                                                ),
+                                                            )
+                                                            .await;
                                                         }
-                                                        tokio::time::sleep(
-                                                            std::time::Duration::from_millis(150),
-                                                        )
-                                                        .await;
+                                                        let mut resume_map = cloud_resume_map_clone
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        if walked_to_more {
+                                                            hit_page_cap_with_more = true;
+                                                            resume_map.insert(
+                                                                inflight_key.clone(),
+                                                                (cursor, is_old),
+                                                            );
+                                                        } else if server_exhausted {
+                                                            resume_map.remove(&inflight_key);
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                        let mut metadata_resolved = false;
-                                        if current_req.is_group
-                                            && !is_send2me
-                                            && (crate::chat::is_generic_thread_name(&t.name)
-                                                || t.avatar.as_deref().unwrap_or("").is_empty())
-                                        {
-                                            let before_name = t.name.clone();
-                                            let before_avatar = t.avatar.clone();
-                                            crate::chat::resolve_thread_names(
-                                                &s,
-                                                std::slice::from_mut(&mut t),
-                                            )
-                                            .await;
-                                            metadata_resolved =
-                                                t.name != before_name || t.avatar != before_avatar;
-                                        }
-                                        let cnt = t.messages.len();
-                                        let has_thread_payload =
-                                            !t.messages.is_empty() || !t.name.is_empty();
-                                        let fetched_remote = cnt > loaded_from_db;
-                                        // Advance the local SQLite read window when a full raw window
-                                        // collapsed into <= `have` deduped messages, so the next click
-                                        // reaches past the duplicate window instead of re-reading it.
-                                        {
-                                            let mut win_map = db_window_map_clone
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            if let Some(next_win) =
-                                                crate::history_sync::next_escalated_db_window(
-                                                    load_limit,
-                                                    raw_db_rows,
-                                                    cnt,
-                                                    current_req.have,
-                                                )
+                                            let mut metadata_resolved = false;
+                                            if current_req.is_group
+                                                && !is_send2me
+                                                && (crate::chat::is_generic_thread_name(&t.name)
+                                                    || t.avatar.as_deref().unwrap_or("").is_empty())
                                             {
-                                                win_map.insert(inflight_key.clone(), next_win);
-                                            } else {
-                                                win_map.remove(&inflight_key);
+                                                let before_name = t.name.clone();
+                                                let before_avatar = t.avatar.clone();
+                                                crate::chat::resolve_thread_names(
+                                                    &s,
+                                                    std::slice::from_mut(&mut t),
+                                                )
+                                                .await;
+                                                metadata_resolved = t.name != before_name
+                                                    || t.avatar != before_avatar;
                                             }
-                                        }
-                                        // Persist back to SQLite only when remote calls added messages
-                                        // or resolved metadata, using `persist_received_messages` so
-                                        // stored vanish settings and read-point are never overwritten.
-                                        if has_thread_payload
-                                            && (fetched_remote || metadata_resolved)
-                                        {
-                                            let snapshot = t.clone();
-                                            let db_path_write = db_path.clone();
-                                            let _ = tokio::task::spawn_blocking(move || {
-                                                if let Ok(mut store) =
-                                                    crate::store::MessageStore::open(&db_path_write)
-                                                {
-                                                    let _ =
-                                                        crate::store::persist_received_messages(
-                                                            &mut store,
-                                                            std::slice::from_ref(&snapshot),
-                                                        );
-                                                }
-                                            })
-                                            .await;
-                                        }
-                                        if session_matches_active(&s)
-                                            && crate::account_manager::account_epoch() == poll_epoch
-                                        {
-                                            if has_thread_payload {
-                                                let _ = gui_tx_clone.send(
-                                                    GuiEvent::HistoryThreadsLoaded {
-                                                        threads: vec![t],
-                                                        account_uin: uin.clone(),
-                                                    },
-                                                );
+                                            let cnt = t.messages.len();
+                                            let has_thread_payload =
+                                                !t.messages.is_empty() || !t.name.is_empty();
+                                            let fetched_remote = cnt > loaded_from_db;
+                                            if !db_read_ok && cnt <= current_req.have {
+                                                api_error = api_error.or(local_db_err);
                                             }
-                                            let completed_ok = api_error.is_none();
-                                            match crate::history_sync::decide_history_load_outcome(
-                                                is_cloud_backed,
-                                                current_req.user_initiated,
-                                                current_req.have,
-                                                cnt,
-                                                raw_db_rows,
-                                                load_limit,
-                                                server_exhausted,
-                                                api_error.is_some(),
-                                            ) {
-                                                crate::history_sync::HistoryLoadOutcome::LoadedMore {
-                                                    added,
-                                                } => {
-                                                    let _ = gui_tx_clone.send(
-                                                        GuiEvent::StatusUpdate(format!(
-                                                            "✅ Đã tải thêm {added} tin nhắn cũ ({cnt} tin trong hội thoại)"
-                                                        )),
-                                                    );
-                                                }
-                                                crate::history_sync::HistoryLoadOutcome::TransientError => {
-                                                    if let Some(err) = api_error {
-                                                        let _ = gui_tx_clone.send(
-                                                            GuiEvent::StatusUpdate(format!(
-                                                                "⚠️ Không thể tải thêm tin nhắn cũ ({err}) — bấm lại để thử lại"
-                                                            )),
-                                                        );
+                                            {
+                                                let mut win_map = db_window_map_clone
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                if db_read_ok {
+                                                    if let Some(next_win) =
+                                                        crate::history_sync::next_escalated_db_window(
+                                                            load_limit,
+                                                            raw_db_rows,
+                                                            cnt,
+                                                            current_req.have,
+                                                        )
+                                                    {
+                                                        win_map
+                                                            .insert(inflight_key.clone(), next_win);
+                                                    } else {
+                                                        win_map.remove(&inflight_key);
                                                     }
                                                 }
-                                                crate::history_sync::HistoryLoadOutcome::ReachedStart => {
+                                            }
+                                            if has_thread_payload
+                                                && (fetched_remote || metadata_resolved)
+                                            {
+                                                let snapshot = t.clone();
+                                                let db_path_write = db_path.clone();
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    if let Ok(mut store) =
+                                                        crate::store::MessageStore::open(
+                                                            &db_path_write,
+                                                        )
+                                                    {
+                                                        let _ =
+                                                            crate::store::persist_received_messages(
+                                                                &mut store,
+                                                                std::slice::from_ref(&snapshot),
+                                                            );
+                                                    }
+                                                })
+                                                .await;
+                                            }
+                                            if session_matches_active(&s)
+                                                && crate::account_manager::account_epoch()
+                                                    == poll_epoch
+                                            {
+                                                if has_thread_payload {
                                                     let _ = gui_tx_clone.send(
-                                                        GuiEvent::HistoryReachedStart {
-                                                            thread_id: group_id.clone(),
+                                                        GuiEvent::HistoryThreadsLoaded {
+                                                            threads: vec![t],
                                                             account_uin: uin.clone(),
                                                         },
                                                     );
                                                 }
-                                                crate::history_sync::HistoryLoadOutcome::DirectChatLocalExhausted => {
+                                                let effective_raw_rows = if db_read_ok {
+                                                    raw_db_rows
+                                                } else {
+                                                    load_limit
+                                                };
+                                                let completed_ok = api_error.is_none()
+                                                    && db_read_ok
+                                                    && !(hit_page_cap_with_more
+                                                        && cnt <= current_req.have);
+                                                if hit_page_cap_with_more
+                                                    && cnt <= current_req.have
+                                                    && api_error.is_none()
+                                                {
                                                     let _ = gui_tx_clone.send(
-                                                        GuiEvent::StatusUpdate(
-                                                            "ℹ️ Đã hiển thị toàn bộ tin nhắn 1-1 đã lưu trên máy. Dùng 'Đồng bộ tin nhắn từ điện thoại' trong Cài đặt để lấy thêm tin cũ."
+                                                        GuiEvent::HistoryStatusUpdate {
+                                                            text: "⏳ Vẫn còn tin nhắn cũ hơn phía sau — bấm 'Tải thêm' để tiếp tục quét"
                                                                 .into(),
-                                                        ),
+                                                            account_uin: uin.clone(),
+                                                        },
                                                     );
+                                                } else {
+                                                    match crate::history_sync::decide_history_load_outcome(
+                                                        is_cloud_backed,
+                                                        current_req.user_initiated,
+                                                        current_req.have,
+                                                        cnt,
+                                                        effective_raw_rows,
+                                                        load_limit,
+                                                        server_exhausted,
+                                                        api_error.is_some(),
+                                                    ) {
+                                                        crate::history_sync::HistoryLoadOutcome::LoadedMore {
+                                                            added,
+                                                        } => {
+                                                            let _ = gui_tx_clone.send(
+                                                                GuiEvent::HistoryStatusUpdate {
+                                                                    text: format!(
+                                                                        "✅ Đã tải thêm {added} tin nhắn cũ ({cnt} tin trong hội thoại)"
+                                                                    ),
+                                                                    account_uin: uin.clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                        crate::history_sync::HistoryLoadOutcome::TransientError => {
+                                                            if let Some(err) = api_error {
+                                                                let _ = gui_tx_clone.send(
+                                                                    GuiEvent::HistoryStatusUpdate {
+                                                                        text: format!(
+                                                                            "⚠️ Không thể tải thêm tin nhắn cũ ({err}) — bấm lại để thử lại"
+                                                                        ),
+                                                                        account_uin: uin.clone(),
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                        crate::history_sync::HistoryLoadOutcome::ReachedStart => {
+                                                            let _ = gui_tx_clone.send(
+                                                                GuiEvent::HistoryReachedStart {
+                                                                    thread_id: group_id.clone(),
+                                                                    account_uin: uin.clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                        crate::history_sync::HistoryLoadOutcome::DirectChatLocalExhausted => {
+                                                            let _ = gui_tx_clone.send(
+                                                                GuiEvent::HistoryStatusUpdate {
+                                                                    text: "ℹ️ Đã hiển thị toàn bộ tin nhắn 1-1 đã lưu trên máy. Dùng 'Đồng bộ tin nhắn từ điện thoại' trong Cài đặt để lấy thêm tin cũ."
+                                                                        .into(),
+                                                                    account_uin: uin.clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                        crate::history_sync::HistoryLoadOutcome::Silent => {}
+                                                    }
                                                 }
-                                                crate::history_sync::HistoryLoadOutcome::Silent => {}
+                                                let _ = gui_tx_clone.send(
+                                                    GuiEvent::HistoryLoadFinished {
+                                                        thread_id: group_id.clone(),
+                                                        account_uin: uin,
+                                                        completed: completed_ok,
+                                                    },
+                                                );
+                                                ctx_clone.request_repaint();
                                             }
-                                            let _ = gui_tx_clone.send(
-                                                GuiEvent::HistoryLoadFinished {
-                                                    thread_id: group_id.clone(),
-                                                    account_uin: uin,
-                                                    completed: completed_ok,
-                                                },
-                                            );
-                                            ctx_clone.request_repaint();
                                         }
                                     }
+                                    // Atomic handoff: inspect `followup` and remove the entry
+                                    // under one lock so an arriving click can never be lost.
                                     let next_req = {
                                         let mut map = inflight_map_clone
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner());
-                                        map.get_mut(&inflight_key)
-                                            .and_then(|entry| entry.followup.take())
+                                        let followup = if crate::account_manager::account_epoch()
+                                            == poll_epoch
+                                        {
+                                            map.get_mut(&inflight_key)
+                                                .filter(|e| e.owner_id == owner_id)
+                                                .and_then(|entry| entry.followup.take())
+                                        } else {
+                                            None
+                                        };
+                                        if followup.is_none()
+                                            && map
+                                                .get(&inflight_key)
+                                                .is_some_and(|e| e.owner_id == owner_id)
+                                        {
+                                            map.remove(&inflight_key);
+                                        }
+                                        followup
                                     };
                                     match next_req {
                                         Some(req) => current_req = req,
