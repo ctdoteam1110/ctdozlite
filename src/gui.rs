@@ -1497,8 +1497,12 @@ pub(crate) struct IncomingPopupState {
     pub(crate) avatar_url: Option<String>,
     pub(crate) is_group: bool,
     pub(crate) unread_total: usize,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) created_at: std::time::Instant,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) reply_draft: String,
+    #[cfg(target_os = "macos")]
+    pub(crate) native_synced: bool,
 }
 
 impl IncomingPopupState {
@@ -1519,6 +1523,8 @@ impl IncomingPopupState {
             unread_total: unread_total.max(1),
             created_at: std::time::Instant::now(),
             reply_draft: String::new(),
+            #[cfg(target_os = "macos")]
+            native_synced: false,
         }
     }
 }
@@ -4322,6 +4328,7 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::CallStateChanged(state) => {
                     if state == "free" {
+                        crate::os_notify::hide_incoming_call_alert();
                         // Keep modal open if there is a rejection reason so the user can read it
                         let has_error = self
                             .active_call
@@ -4339,7 +4346,8 @@ impl ZaloGuiApp {
                             self.active_call = None;
                         }
                     } else if let Some(ref mut call) = self.active_call {
-                        if state == "incall" || state == "connected" {
+                        if state == "incall" || state == "connected" || state == "connecting" {
+                            crate::os_notify::hide_incoming_call_alert();
                             call.is_incoming_ringing = false;
                         }
                         if call.error_reason.is_none() {
@@ -4356,18 +4364,33 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::IncomingCall {
-                    call_id: _,
+                    call_id,
                     caller_id,
                     caller_name,
                     is_video,
                     is_group,
                 } => {
-                    let resolved_name = self
-                        .threads
-                        .iter()
-                        .find(|t| t.id == caller_id)
+                    let matched_thread = self.threads.iter().find(|t| t.id == caller_id);
+                    let resolved_name = matched_thread
                         .map(|t| t.name.clone())
                         .unwrap_or(caller_name);
+                    let avatar_path = matched_thread
+                        .and_then(|t| t.avatar.as_deref())
+                        .and_then(|u| {
+                            let key = format!("thumb_{}", crate::crypto::md5_hex(u));
+                            let p = crate::account_manager::media_cache_dir()
+                                .join(format!("{key}.png"));
+                            p.exists().then(|| p.to_string_lossy().into_owned())
+                        });
+                    crate::os_notify::show_incoming_call_alert(
+                        call_id as u64,
+                        &resolved_name,
+                        avatar_path.as_deref(),
+                        is_video,
+                        is_group,
+                        self.settings.play_notification_sound,
+                        Some(self.dark_mode),
+                    );
                     self.status_msg = format!(
                         "📲 Cuộc gọi {} đến từ {resolved_name}…",
                         if is_video { "video" } else { "thoại" }
@@ -4396,6 +4419,7 @@ impl ZaloGuiApp {
                     ));
                 }
                 GuiEvent::CallRejected { code, reason } => {
+                    crate::os_notify::hide_incoming_call_alert();
                     self.status_msg = format!("⚠️ Từ chối cuộc gọi (mã {code}): {reason}");
                     if let Some(ref mut call) = self.active_call {
                         call.state_label = "Không thể thực hiện cuộc gọi".into();
@@ -5267,11 +5291,45 @@ impl ZaloGuiApp {
 
         self.check_events(ctx);
 
+        if let Some(call_act) = crate::os_notify::poll_incoming_call_action() {
+            match call_act {
+                crate::os_notify::IncomingCallAction::Accept => {
+                    if let Some(ref mut call) = self.active_call {
+                        if call.is_incoming_ringing {
+                            call.is_incoming_ringing = false;
+                            call.state_label = "Đang kết nối cuộc gọi…".into();
+                        }
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                crate::os_notify::IncomingCallAction::AcceptCamOff => {
+                    if let Some(ref mut call) = self.active_call {
+                        if call.is_incoming_ringing {
+                            call.is_incoming_ringing = false;
+                            call.state_label = "Đang kết nối cuộc gọi…".into();
+                        }
+                        call.cam_enabled = false;
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                crate::os_notify::IncomingCallAction::Decline => {
+                    self.active_call = None;
+                }
+            }
+        }
+
         let scr_check = ctx.screen_rect();
         if scr_check.width() < 64.0 || scr_check.height() < 64.0 {
+            let pal = self.cached_palette.clone();
             if self.incoming_popup.is_some() && self.settings.enable_notifications {
-                let pal = self.cached_palette.clone();
                 self.render_toast_overlay(ctx, &pal);
+            }
+            if self.active_call.is_some() {
+                self.render_call_overlay(ctx, &pal);
             }
             return;
         }

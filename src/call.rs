@@ -3232,6 +3232,7 @@ impl CallBridge {
                                             }
                                         }
                                     }
+                                    crate::os_notify::hide_incoming_call_alert();
                                     let _ = gui_tx_clone
                                         .send(GuiEvent::CallStateChanged("connected".into()));
                                     let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
@@ -3242,6 +3243,7 @@ impl CallBridge {
                                     let partner_id = st.thread_id.clone();
                                     let was_video = st.is_video;
                                     *guard = None;
+                                    crate::os_notify::hide_incoming_call_alert();
                                     let _ = gui_tx_clone
                                         .send(GuiEvent::CallStateChanged("free".into()));
                                     let _ = gui_tx_clone.send(GuiEvent::MessageSent {
@@ -3578,6 +3580,7 @@ impl CallBridge {
                                     msg_id: format!("call_{}", crate::login::unix_now()),
                                 });
                             }
+                            crate::os_notify::hide_incoming_call_alert();
                             let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
                             egui_ctx.request_repaint();
 
@@ -3902,6 +3905,7 @@ impl CallBridge {
                                     eprintln!("[call] dismiss: mobile handled call {}, eff_status={}", ev_call_id, eff_status);
                                     let _taken = guard.take();
                                     dismissed_by_peer.insert(ev_call_id);
+                                    crate::os_notify::hide_incoming_call_alert();
                                     let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
                                     let msg = if eff_status == 0 {
                                         if is_group {
@@ -4379,6 +4383,7 @@ impl CallBridge {
                                         msg_id: format!("call_{}", crate::login::unix_now()),
                                     });
                                 }
+                                crate::os_notify::hide_incoming_call_alert();
                                 let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
                                 let _ = gui_tx.send(GuiEvent::StatusUpdate(
                                     "Cuộc gọi đã kết thúc từ phía đối phương".into(),
@@ -4617,6 +4622,15 @@ impl CallBridge {
 
                                 // Show incoming call window in GUI immediately (before 280ms UDP probe)
                                 if !is_upgrade {
+                                    crate::os_notify::show_incoming_call_alert(
+                                        call_id as u64,
+                                        &caller_name,
+                                        None,
+                                        is_video,
+                                        is_group,
+                                        true,
+                                        None,
+                                    );
                                     let _ = gui_tx_clone.send(GuiEvent::IncomingCall {
                                         call_id,
                                         caller_id: effective_thread_id.clone(),
@@ -4643,6 +4657,7 @@ impl CallBridge {
                                                 && !st.ringing_sent
                                             {
                                                 *g = None;
+                                                crate::os_notify::hide_incoming_call_alert();
                                                 let _ = gui_tx_timeout.send(
                                                     GuiEvent::CallStateChanged("free".into()),
                                                 );

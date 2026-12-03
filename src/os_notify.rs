@@ -17,6 +17,89 @@ extern "C" {
         body_utf8: *const std::ffi::c_char,
         sound_utf8: *const std::ffi::c_char,
     ) -> std::ffi::c_int;
+    #[cfg(not(test))]
+    fn ctdozlite_macos_show_incoming_call(
+        call_id: u64,
+        caller_name_utf8: *const std::ffi::c_char,
+        avatar_path_utf8: *const std::ffi::c_char,
+        is_video: std::ffi::c_int,
+        is_group: std::ffi::c_int,
+        play_sound: std::ffi::c_int,
+        dark_mode: std::ffi::c_int,
+    );
+    #[cfg(not(test))]
+    fn ctdozlite_macos_hide_incoming_call();
+    #[cfg(not(test))]
+    fn ctdozlite_macos_poll_incoming_call_action() -> std::ffi::c_int;
+}
+
+/// User actions emitted by the native OS incoming-call alert panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncomingCallAction {
+    Accept,
+    Decline,
+    AcceptCamOff,
+}
+
+/// Display or update the always-on-top native incoming call panel + ringtone (thread-safe).
+#[allow(unused_variables)]
+pub fn show_incoming_call_alert(
+    call_id: u64,
+    caller_name: &str,
+    avatar_path: Option<&str>,
+    is_video: bool,
+    is_group: bool,
+    play_sound: bool,
+    dark_mode: Option<bool>,
+) {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let c_name = std::ffi::CString::new(caller_name.replace('\0', "")).unwrap_or_default();
+        let c_ava =
+            std::ffi::CString::new(avatar_path.unwrap_or("").replace('\0', "")).unwrap_or_default();
+        let dark_arg = match dark_mode {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        };
+        unsafe {
+            ctdozlite_macos_show_incoming_call(
+                call_id,
+                c_name.as_ptr(),
+                c_ava.as_ptr(),
+                if is_video { 1 } else { 0 },
+                if is_group { 1 } else { 0 },
+                if play_sound { 1 } else { 0 },
+                dark_arg,
+            );
+        }
+    }
+}
+
+/// Immediately stop the ringtone and dismiss the native incoming call panel (thread-safe).
+pub fn hide_incoming_call_alert() {
+    #[cfg(all(target_os = "macos", not(test)))]
+    unsafe {
+        ctdozlite_macos_hide_incoming_call();
+    }
+}
+
+/// Poll and consume any pending action clicked on the native incoming call panel.
+pub fn poll_incoming_call_action() -> Option<IncomingCallAction> {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let act = unsafe { ctdozlite_macos_poll_incoming_call_action() };
+        match act {
+            1 => Some(IncomingCallAction::Accept),
+            2 => Some(IncomingCallAction::Decline),
+            3 => Some(IncomingCallAction::AcceptCamOff),
+            _ => None,
+        }
+    }
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    {
+        None
+    }
 }
 
 /// Register the native macOS `UNUserNotificationCenter` delegate when running inside `.app`.

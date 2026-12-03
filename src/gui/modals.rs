@@ -601,6 +601,7 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_toast_overlay(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        #[cfg(not(target_os = "macos"))]
         fn get_desktop_bottom_right_pos(ctx: &egui::Context, popup_w: f32, popup_h: f32) -> Pos2 {
             #[cfg(target_os = "windows")]
             if let Some(work) = super::win32_frameless::active_window_work_area() {
@@ -626,11 +627,64 @@ impl ZaloGuiApp {
         }
         let screen = ctx.screen_rect();
 
-        // 1. Native desktop corner mini popup (`show_viewport_immediate`, zero PowerShell latency)
+        // 1. Native desktop corner mini popup
         let mut jump_to_tid: Option<String> = None;
         let mut quick_reply_send: Option<(String, bool, String)> = None;
         let mut close_popup = false;
 
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(act) = super::macos_glass::poll_corner_popup_action() {
+                match act {
+                    super::macos_glass::CornerPopupAction::OpenChat(tid) => {
+                        if !tid.is_empty() {
+                            jump_to_tid = Some(tid);
+                        }
+                        close_popup = true;
+                    }
+                    super::macos_glass::CornerPopupAction::QuickReply {
+                        thread_id,
+                        is_group,
+                        text,
+                    } => {
+                        if !thread_id.is_empty() && !text.trim().is_empty() {
+                            quick_reply_send = Some((thread_id, is_group, text));
+                        }
+                        close_popup = true;
+                    }
+                    super::macos_glass::CornerPopupAction::Dismissed => {
+                        close_popup = true;
+                    }
+                }
+            }
+            if let Some(ref mut popup) = self.incoming_popup {
+                if !self.settings.enable_notifications {
+                    close_popup = true;
+                } else if !popup.native_synced {
+                    let av_path = popup.avatar_url.as_deref().and_then(|u| {
+                        let key = format!("thumb_{}", crate::crypto::md5_hex(u));
+                        let p = crate::account_manager::media_cache_dir()
+                            .join(format!("{key}.png"));
+                        p.exists().then(|| p.to_string_lossy().into_owned())
+                    });
+                    super::macos_glass::show_corner_popup(
+                        &popup.thread_id,
+                        &popup.sender_name,
+                        &popup.preview_text,
+                        av_path.as_deref(),
+                        popup.is_group,
+                        popup.unread_total,
+                        self.dark_mode,
+                    );
+                    popup.native_synced = true;
+                }
+            }
+            if close_popup || self.incoming_popup.is_none() {
+                super::macos_glass::hide_corner_popup();
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
         if let Some(ref mut popup) = self.incoming_popup {
             const POPUP_DURATION_MS: u64 = 8000;
             let elapsed_ms = popup.created_at.elapsed().as_millis() as u64;
@@ -5625,6 +5679,10 @@ impl ZaloGuiApp {
         let Some(mut call) = self.active_call.clone() else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        if call.is_incoming_ringing && call.error_reason.is_none() {
+            return;
+        }
         // Keep timer and video textures updating smoothly while call window is open
         ctx.request_repaint_after(Duration::from_millis(66));
 
@@ -5751,10 +5809,13 @@ impl ZaloGuiApp {
             }
         }
         let viewport_id = egui::ViewportId::from_hash_of("zalo_dedicated_call_window");
-        let builder = egui::ViewportBuilder::default()
+        let mut builder = egui::ViewportBuilder::default()
             .with_title(win_title)
             .with_inner_size([default_w, default_h])
             .with_min_inner_size([520.0, 460.0]);
+        if call.is_incoming_ringing {
+            builder = builder.with_always_on_top();
+        }
 
         ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, _class| {
             if vp_ctx.input(|i| i.viewport().close_requested()) {
