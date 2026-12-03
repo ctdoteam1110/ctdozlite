@@ -175,7 +175,10 @@ pub enum CloudPageAction {
         next_cursor: String,
         next_is_old: bool,
     },
-    /// Server reported no older history or failed to advance the cursor.
+    /// Server reported `more_after = true` but did not return a distinct valid cursor.
+    /// Treated as a retryable failure so the thread is never permanently locked out.
+    Stalled,
+    /// Server explicitly reported `more_after = false` (no older history).
     Exhausted,
 }
 
@@ -204,7 +207,29 @@ pub fn next_cloud_page_action(
             next_cursor: nc,
             next_is_old,
         },
-        None => CloudPageAction::Exhausted,
+        None => CloudPageAction::Stalled,
+    }
+}
+
+/// Compute the SQLite read window for a `LoadGroupHistory` request, respecting any prior
+/// window escalation (`min_window`) when earlier clicks hit a full raw window of duplicate rows.
+pub fn compute_local_db_window(have: usize, min_window: usize) -> usize {
+    have.saturating_add(300).max(min_window).max(500)
+}
+
+/// Compute the escalated minimum SQLite window for the next click when a full raw window
+/// (`raw_db_rows >= load_limit`) yielded no additional deduplicated messages (`loaded_len <= have`).
+/// Returns `None` when the window should reset (more messages were delivered or DB is exhausted).
+pub fn next_escalated_db_window(
+    load_limit: usize,
+    raw_db_rows: usize,
+    loaded_len: usize,
+    have: usize,
+) -> Option<usize> {
+    if raw_db_rows >= load_limit && loaded_len <= have {
+        Some(load_limit.saturating_add(300))
+    } else {
+        None
     }
 }
 

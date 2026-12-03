@@ -1,9 +1,10 @@
-use zalo_rust::chat::{ChatMessage, Thread};
+use zalo_rust::chat::{ChatMessage, Thread, VanishSetting};
 use zalo_rust::history_sync::{
-    decide_history_load_outcome, is_server_msg_id, next_cloud_page_action, oldest_server_msg_id,
+    compute_local_db_window, decide_history_load_outcome, is_server_msg_id,
+    next_cloud_page_action, next_escalated_db_window, oldest_server_msg_id,
     should_auto_hydrate_thread, CloudPageAction, HistoryLoadOutcome,
 };
-use zalo_rust::store::{MessageStore, StoredMessage};
+use zalo_rust::store::{persist_received_messages, MessageStore, StoredMessage, StoredThread};
 
 fn sample_stored_msg(thread_id: &str, msg_id: &str, text: &str, ts: i64) -> StoredMessage {
     StoredMessage {
@@ -146,18 +147,19 @@ fn next_cloud_page_action_continues_when_page_has_no_new_messages_but_cursor_adv
         CloudPageAction::Exhausted
     );
 
-    // Non-advancing or invalid ("0") cursor stops pagination to avoid infinite loops.
+    // Non-advancing or invalid ("0") cursor with more_after=true is Stalled (retryable),
+    // NOT Exhausted, so it never permanently locks out load-more.
     assert_eq!(
         next_cloud_page_action("500100", true, 20, 20, true, true, Some("500100".into())),
-        CloudPageAction::Exhausted
+        CloudPageAction::Stalled
     );
     assert_eq!(
         next_cloud_page_action("500100", true, 20, 20, true, true, Some("0".into())),
-        CloudPageAction::Exhausted
+        CloudPageAction::Stalled
     );
     assert_eq!(
         next_cloud_page_action("500100", true, 20, 20, true, true, None),
-        CloudPageAction::Exhausted
+        CloudPageAction::Stalled
     );
 }
 
@@ -227,4 +229,72 @@ fn should_auto_hydrate_thread_hydrates_dm_once_then_stops_on_subsequent_clicks()
     ));
     // Threads marked reached_start do not auto-hydrate.
     assert!(!should_auto_hydrate_thread(true, 12, preload, false, true));
+}
+
+#[test]
+fn local_db_window_escalates_past_duplicate_window_and_resets_on_progress() {
+    let first = compute_local_db_window(20, 0);
+    assert_eq!(first, 500);
+    // Full raw window (500 rows) collapsed to 20 deduped messages -> escalate next click to 800.
+    let escalated = next_escalated_db_window(first, 500, 20, 20);
+    assert_eq!(escalated, Some(800));
+    assert_eq!(compute_local_db_window(20, escalated.unwrap()), 800);
+
+    // Once new messages are delivered or DB is exhausted (< load_limit), escalation resets.
+    assert_eq!(next_escalated_db_window(800, 800, 45, 20), None);
+    assert_eq!(next_escalated_db_window(800, 620, 20, 20), None);
+}
+
+#[test]
+fn history_persist_preserves_stored_vanish_and_read_point() {
+    let mut store = MessageStore::open(":memory:").unwrap();
+    store
+        .upsert_thread_with_vanish_intent(
+            &StoredThread {
+                thread_id: "t_vanish".into(),
+                name: "Group A".into(),
+                is_group: true,
+                last_ts: 10_000,
+                vanish_duration_sec: 3600,
+                vanish_started_at_sec: 1_700_000_000,
+                last_read_msg_id: "999999".into(),
+            },
+            true,
+        )
+        .unwrap();
+
+    // Simulate a stale history snapshot with older vanish settings and older read point.
+    let mut stale_snapshot = Thread {
+        id: "t_vanish".into(),
+        name: "Group A".into(),
+        is_group: true,
+        vanish: Some(VanishSetting {
+            duration_sec: 60,
+            started_at_sec: 1_600_000_000,
+        }),
+        ..Default::default()
+    };
+    stale_snapshot.unread.last_seen_id = Some("111111".into());
+    stale_snapshot.messages.push(ChatMessage {
+        id: "500001".into(),
+        sender: "Alice".into(),
+        text: "older history msg".into(),
+        ts: 5_000,
+        ..Default::default()
+    });
+
+    persist_received_messages(&mut store, &[stale_snapshot]).unwrap();
+
+    let mut reloaded = Thread {
+        id: "t_vanish".into(),
+        ..Default::default()
+    };
+    store.hydrate_single_thread(&mut reloaded, 50).unwrap();
+    assert_eq!(reloaded.vanish.as_ref().map(|v| v.duration_sec), Some(3600));
+    assert_eq!(
+        reloaded.vanish.as_ref().map(|v| v.started_at_sec),
+        Some(1_700_000_000)
+    );
+    assert_eq!(reloaded.unread.last_seen_id.as_deref(), Some("999999"));
+    assert_eq!(reloaded.messages.len(), 1);
 }

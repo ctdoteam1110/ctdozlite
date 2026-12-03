@@ -716,6 +716,11 @@ pub enum GuiEvent {
     ThreadsUpdated(Vec<Thread>),
     /// A batch received directly from a live message transport.
     LiveThreadsUpdated(Vec<Thread>),
+    /// Hydrated historical messages loaded from SQLite/cloud; merged for display without firing live triggers.
+    HistoryThreadsLoaded {
+        threads: Vec<Thread>,
+        account_uin: String,
+    },
     /// The Windows settings worker completed the queued write.
     #[cfg(windows)]
     SettingsSaveFailed,
@@ -964,7 +969,16 @@ pub enum GuiEvent {
         err: String,
     },
     LoggedOut,
-    HistoryReachedStart(String),
+    HistoryReachedStart {
+        thread_id: String,
+        account_uin: String,
+    },
+    /// Worker finished a `LoadGroupHistory` request; `completed` is false on retryable error/drop.
+    HistoryLoadFinished {
+        thread_id: String,
+        account_uin: String,
+        completed: bool,
+    },
     /// An account that is signed in but not shown received new messages.
     BackgroundAccountActivity(crate::background_accounts::BackgroundActivity),
     AccountSwitched {
@@ -2154,8 +2168,10 @@ pub struct ZaloGuiApp {
     ime_just_committed: bool,
     ime_is_cjk: bool,
     history_reached_start: HashSet<String>,
-    /// Threads already auto-hydrated once when opened; prevents repeated SQLite/HTTP work on 1-1 DMs.
+    /// Threads whose initial auto-hydration completed successfully; prevents repeated SQLite/HTTP work on 1-1 DMs.
     hydrated_threads: HashSet<String>,
+    /// Threads with an in-flight auto-hydration request awaiting worker completion.
+    hydrating_threads: HashSet<String>,
     force_scroll_to_bottom: bool,
     #[cfg(target_os = "windows")]
     win_hwnd: usize,
@@ -2583,6 +2599,7 @@ impl ZaloGuiApp {
             ime_is_cjk: false,
             history_reached_start: HashSet::new(),
             hydrated_threads: HashSet::new(),
+            hydrating_threads: HashSet::new(),
             force_scroll_to_bottom: false,
             #[cfg(target_os = "windows")]
             win_hwnd: {
@@ -3910,6 +3927,15 @@ impl ZaloGuiApp {
                 continue;
             }
             let live_delivery = matches!(&event, GuiEvent::LiveThreadsUpdated(_));
+            let is_history_delivery = matches!(&event, GuiEvent::HistoryThreadsLoaded { .. });
+            if let GuiEvent::HistoryThreadsLoaded { account_uin, .. } = &event {
+                if !account_uin.is_empty()
+                    && !self.user_uin.is_empty()
+                    && account_uin != &self.user_uin
+                {
+                    continue;
+                }
+            }
             match event {
                 GuiEvent::NotificationAuthorization { request_id, result } => {
                     self.notification_authorization.finish(request_id, result);
@@ -3967,6 +3993,7 @@ impl ZaloGuiApp {
                         self.notified_msg_ids.clear();
                         self.history_reached_start.clear();
                         self.hydrated_threads.clear();
+                        self.hydrating_threads.clear();
                         self.draft_map.clear();
                         self.draft_reply_map.clear();
                         self.draft_threads.clear();
@@ -3998,7 +4025,11 @@ impl ZaloGuiApp {
                     self.finish_windows_quit(ctx);
                     break;
                 }
-                GuiEvent::ThreadsUpdated(updates) | GuiEvent::LiveThreadsUpdated(updates) => {
+                GuiEvent::ThreadsUpdated(updates)
+                | GuiEvent::LiveThreadsUpdated(updates)
+                | GuiEvent::HistoryThreadsLoaded {
+                    threads: updates, ..
+                } => {
                     let parked = self.is_parked_in_windows_tray();
                     let parked_live = parked && live_delivery;
                     if !parked {
@@ -4207,7 +4238,7 @@ impl ZaloGuiApp {
                                     // load (LoadGroupHistory merge) không bắn toast trùng.
                                     // Tôn trọng mute thread + toggle notifications; không cộng
                                     // unread riêng cho watch (tin đã có unread thread).
-                                    if existing.is_group {
+                                    if !is_history_delivery && existing.is_group {
                                         let fresh: Vec<&ChatMessage> = existing
                                             .messages
                                             .iter()
@@ -4238,7 +4269,8 @@ impl ZaloGuiApp {
                                     }
                                     // Script per-thread trigger on_message/on_keyword: gom vào hàng đợi
                                     // (tránh borrow self.threads trong iter_mut), chạy sau merge.
-                                    {
+                                    // Exclude hydrated history so opening an older chat never fires live scripts.
+                                    if !is_history_delivery {
                                         let fresh_msgs: Vec<ChatMessage> = existing
                                             .messages
                                             .iter()
@@ -4537,6 +4569,7 @@ impl ZaloGuiApp {
                     self.status_msg = format!("Đã chuyển sang tài khoản {name}");
                     self.history_reached_start.clear();
                     self.hydrated_threads.clear();
+                    self.hydrating_threads.clear();
                     // Group Workspace cache theo tài khoản cũ → xoá để nạp lại từ DB mới.
                     self.group_note_drafts.clear();
                     self.group_note_loaded.clear();
@@ -5583,9 +5616,34 @@ impl ZaloGuiApp {
                     // Drawer Scripts đọc log trực tiếp từ DB khi render nên chỉ cần repaint.
                     ctx.request_repaint();
                 }
-                GuiEvent::HistoryReachedStart(tid) => {
-                    self.history_reached_start.insert(tid);
+                GuiEvent::HistoryReachedStart {
+                    thread_id,
+                    account_uin,
+                } => {
+                    if !account_uin.is_empty()
+                        && !self.user_uin.is_empty()
+                        && account_uin != self.user_uin
+                    {
+                        continue;
+                    }
+                    self.history_reached_start.insert(thread_id);
                     self.show_toast("Đã hiển thị toàn bộ lịch sử tin nhắn của cuộc trò chuyện này");
+                }
+                GuiEvent::HistoryLoadFinished {
+                    thread_id,
+                    account_uin,
+                    completed,
+                } => {
+                    if !account_uin.is_empty()
+                        && !self.user_uin.is_empty()
+                        && account_uin != self.user_uin
+                    {
+                        continue;
+                    }
+                    self.hydrating_threads.remove(&thread_id);
+                    if completed {
+                        self.hydrated_threads.insert(thread_id);
+                    }
                 }
                 GuiEvent::GroupNoteLoaded { thread_id, uin, note, watch, error } => {
                     self.group_note_loading.remove(&thread_id);
@@ -5712,6 +5770,7 @@ impl ZaloGuiApp {
                     if added > 0 {
                         self.history_reached_start.clear();
                         self.hydrated_threads.clear();
+                        self.hydrating_threads.clear();
                     }
                     let mut msg = if !cancelled && added == 0 && errors.is_empty() {
                         let total_have: usize = self
@@ -5901,6 +5960,7 @@ impl ZaloGuiApp {
                     if added > 0 || !threads.is_empty() {
                         self.history_reached_start.clear();
                         self.hydrated_threads.clear();
+                        self.hydrating_threads.clear();
                     }
                     if !threads.is_empty() {
                         for nt in threads {

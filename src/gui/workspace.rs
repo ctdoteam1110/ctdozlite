@@ -484,12 +484,13 @@ impl ZaloGuiApp {
                             .find(|(_, t)| t.name.contains("Cloud của tôi"))
                         {
                             let cid = cthread.id.clone();
+                            let cur_len = cthread.messages.len();
                             self.switch_thread_with_draft(cidx);
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::LoadGroupHistory {
                                     group_id: cid,
                                     is_group: false,
-                                    have: 0,
+                                    have: cur_len,
                                     user_initiated: false,
                                 });
                             }
@@ -1138,12 +1139,13 @@ impl ZaloGuiApp {
                                                 .find(|(_, t)| t.is_group)
                                             {
                                                 let gid = gthread.id.clone();
+                                                let cur_len = gthread.messages.len();
                                                 self.switch_thread_with_draft(gidx);
                                                 if let Some(tx) = WORKER_TX.get() {
                                                     let _ = tx.send(WorkerCmd::LoadGroupHistory {
                                                         group_id: gid,
                                                         is_group: true,
-                                                        have: 0,
+                                                        have: cur_len,
                                                         user_initiated: false,
                                                     });
                                                 }
@@ -2482,18 +2484,23 @@ impl ZaloGuiApp {
                             switched_thread,
                             current_len,
                             crate::store::MessageStore::PRELOAD_MSGS,
-                            self.hydrated_threads.contains(&tid),
+                            self.hydrated_threads.contains(&tid)
+                                || self.hydrating_threads.contains(&tid),
                             self.history_reached_start.contains(&tid),
                         );
                         if needs_history {
-                            self.hydrated_threads.insert(tid.clone());
                             if let Some(tx) = WORKER_TX.get() {
-                                let _ = tx.send(WorkerCmd::LoadGroupHistory {
-                                    group_id: tid,
-                                    is_group,
-                                    have: current_len,
-                                    user_initiated: false,
-                                });
+                                if tx
+                                    .send(WorkerCmd::LoadGroupHistory {
+                                        group_id: tid.clone(),
+                                        is_group,
+                                        have: current_len,
+                                        user_initiated: false,
+                                    })
+                                    .is_ok()
+                                {
+                                    self.hydrating_threads.insert(tid);
+                                }
                             }
                         }
                     }
@@ -3461,6 +3468,7 @@ impl ZaloGuiApp {
                                             if should_sync {
                                                 self.history_reached_start.remove(d_id.as_str());
                                                 self.hydrated_threads.remove(d_id.as_str());
+                                                self.hydrating_threads.remove(d_id.as_str());
                                                 if let Some(tx) = WORKER_TX.get() {
                                                     let _ = tx.send(WorkerCmd::RefreshThreads);
                                                     let _ = tx.send(WorkerCmd::LoadGroupHistory {
@@ -3503,6 +3511,7 @@ impl ZaloGuiApp {
                                                 {
                                                     self.history_reached_start.remove(d_id.as_str());
                                                     self.hydrated_threads.remove(d_id.as_str());
+                                                    self.hydrating_threads.remove(d_id.as_str());
                                                     if let Some(tx) = WORKER_TX.get() {
                                                         let _ = tx.send(WorkerCmd::RefreshThreads);
                                                         let _ = tx.send(WorkerCmd::LoadGroupHistory {
