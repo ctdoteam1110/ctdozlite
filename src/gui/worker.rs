@@ -2025,10 +2025,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 }
                 struct HistoryLoadInflightEntry {
                     owner_id: u64,
-                    followup: Option<HistoryLoadRequest>,
+                    followup_explicit: Option<HistoryLoadRequest>,
+                    followup_refresh: Option<HistoryLoadRequest>,
                 }
                 let history_load_seq =
                     std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+                let history_wipe_gen =
+                    std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 // Tier 4 locks for LoadGroupHistory coalescing, DB window escalation, and cloud resume.
                 let history_load_inflight = std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::<(u64, String), HistoryLoadInflightEntry>::new(),
@@ -2182,6 +2185,16 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 );
                             }
                             crate::account_manager::remove_legacy_shared_caches();
+                            history_wipe_gen
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            history_cloud_resume
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clear();
+                            history_db_min_window
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clear();
                             let _ = gui_tx.send(GuiEvent::LocalDataWiped);
                             egui_ctx.request_repaint();
                         }
@@ -3380,10 +3393,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
                                 if let Some(entry) = map.get_mut(&inflight_key) {
-                                    // Never discard an explicit user click behind a background
-                                    // hydration: queue one explicit follow-up after it finishes.
                                     if user_initiated {
-                                        entry.followup = Some(initial_req);
+                                        entry.followup_explicit = Some(initial_req);
+                                    } else {
+                                        entry.followup_refresh = Some(initial_req);
                                     }
                                     continue;
                                 }
@@ -3391,7 +3404,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     inflight_key.clone(),
                                     HistoryLoadInflightEntry {
                                         owner_id,
-                                        followup: None,
+                                        followup_explicit: None,
+                                        followup_refresh: None,
                                     },
                                 );
                             }
@@ -3430,6 +3444,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let db_window_map_clone = std::sync::Arc::clone(&history_db_min_window);
                             let cloud_resume_map_clone =
                                 std::sync::Arc::clone(&history_cloud_resume);
+                            let wipe_gen_clone = std::sync::Arc::clone(&history_wipe_gen);
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
@@ -3438,6 +3453,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let mut current_req = initial_req;
                                 let mut delivered_count = current_req.have;
                                 loop {
+                                    let start_wipe_gen =
+                                        wipe_gen_clone.load(std::sync::atomic::Ordering::SeqCst);
+                                    let mut performed_open_refresh = false;
                                     let s = session_clone.lock().await.clone();
                                     let account_still_active = s.login.is_some()
                                         && session_matches_active(&s)
@@ -3552,14 +3570,37 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
 
                                         if !join_failed {
                                             let loaded_from_db = t.messages.len();
+                                            let persisted_fp = |msgs: &[crate::chat::ChatMessage]| -> Vec<(String, String, String, String, String, i64, bool, String)> {
+                                                msgs.iter()
+                                                    .map(|m| {
+                                                        let sm = crate::store::StoredMessage::from(m);
+                                                        (
+                                                            sm.msg_id,
+                                                            sm.sender_id,
+                                                            sm.sender_name,
+                                                            sm.text,
+                                                            sm.msg_type,
+                                                            sm.ts,
+                                                            sm.is_outgoing,
+                                                            sm.raw_json,
+                                                        )
+                                                    })
+                                                    .collect()
+                                            };
+                                            let before_remote_fp = persisted_fp(&t.messages);
                                             let mut api_error: Option<String> = None;
                                             let mut server_exhausted = false;
                                             let mut hit_page_cap_with_more = false;
+                                            let mut pending_resume_checkpoint: Option<(String, bool)> =
+                                                None;
                                             let is_cloud_backed =
                                                 current_req.is_group || is_send2me;
 
                                             let cloud_open_refresh =
-                                                is_send2me && !current_req.user_initiated;
+                                                is_cloud_backed && !current_req.user_initiated;
+                                            if !is_cloud_backed && !current_req.user_initiated {
+                                                performed_open_refresh = true;
+                                            }
 
                                             if loaded_from_db <= current_req.have
                                                 || cloud_open_refresh
@@ -3614,14 +3655,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     }
                                                 }
                                                 if is_cloud_backed {
-                                                    // Backfill up to 10 pages (500 messages) of older cloud history per click.
                                                     const MAX_CLOUD_PAGES: usize = 10;
                                                     let mut remaining_pages = MAX_CLOUD_PAGES;
-                                                    let saved_resume = cloud_resume_map_clone
-                                                        .lock()
-                                                        .unwrap_or_else(|e| e.into_inner())
-                                                        .get(&inflight_key)
-                                                        .cloned();
+                                                    let saved_resume = if wipe_gen_clone
+                                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                                        == start_wipe_gen
+                                                    {
+                                                        cloud_resume_map_clone
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner())
+                                                            .get(&inflight_key)
+                                                            .cloned()
+                                                    } else {
+                                                        None
+                                                    };
                                                     let (mut cursor_id, mut is_old) =
                                                         if let Some((sc, sio)) = saved_resume {
                                                             (Some(sc), sio)
@@ -3653,6 +3700,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         .await
                                                         {
                                                             Ok(cm_resp) => {
+                                                                performed_open_refresh = true;
                                                                 crate::chat::merge_group_history(
                                                                     &mut t, &cm_resp,
                                                                 );
@@ -3692,7 +3740,6 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                 } else if t.messages.len()
                                                                     > current_req.have
                                                                 {
-                                                                    // Newest Cloud page already added fresh messages.
                                                                     can_walk_back = false;
                                                                 }
                                                             }
@@ -3701,6 +3748,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                     &e,
                                                                 ) =>
                                                             {
+                                                                performed_open_refresh = true;
                                                                 if !had_local_cursor {
                                                                     server_exhausted = true;
                                                                 }
@@ -3727,6 +3775,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             if !session_matches_active(&s)
                                                                 || crate::account_manager::account_epoch()
                                                                     != poll_epoch
+                                                                || wipe_gen_clone.load(
+                                                                    std::sync::atomic::Ordering::SeqCst,
+                                                                ) != start_wipe_gen
                                                             {
                                                                 walked_to_more = false;
                                                                 break;
@@ -3837,19 +3888,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             )
                                                             .await;
                                                         }
-                                                        let mut resume_map = cloud_resume_map_clone
-                                                            .lock()
-                                                            .unwrap_or_else(|e| e.into_inner());
                                                         if walked_to_more {
                                                             hit_page_cap_with_more = true;
-                                                            resume_map.insert(
-                                                                inflight_key.clone(),
-                                                                (cursor, is_old),
-                                                            );
-                                                        } else if server_exhausted
-                                                            || t.messages.len() > loaded_from_db
-                                                        {
-                                                            resume_map.remove(&inflight_key);
+                                                            pending_resume_checkpoint =
+                                                                Some((cursor, is_old));
                                                         }
                                                     }
                                                 }
@@ -3873,55 +3915,86 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             let cnt = t.messages.len();
                                             let has_thread_payload =
                                                 !t.messages.is_empty() || !t.name.is_empty();
-                                            let fetched_remote = cnt > loaded_from_db;
+                                            let remote_msgs_changed =
+                                                persisted_fp(&t.messages) != before_remote_fp;
+                                            let wipe_unchanged = wipe_gen_clone
+                                                .load(std::sync::atomic::Ordering::SeqCst)
+                                                == start_wipe_gen;
                                             if !db_read_ok && cnt <= current_req.have {
                                                 api_error = api_error.or(local_db_err);
                                             }
-                                            {
-                                                let mut win_map = db_window_map_clone
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner());
-                                                if db_read_ok {
-                                                    if let Some(next_win) =
-                                                        crate::history_sync::next_escalated_db_window(
-                                                            load_limit,
-                                                            raw_db_rows,
-                                                            cnt,
-                                                            current_req.have,
-                                                        )
-                                                    {
-                                                        win_map
-                                                            .insert(inflight_key.clone(), next_win);
-                                                    } else {
-                                                        win_map.remove(&inflight_key);
-                                                    }
-                                                }
-                                            }
+                                            let mut persist_err: Option<String> = None;
                                             if has_thread_payload
-                                                && (fetched_remote || metadata_resolved)
+                                                && (remote_msgs_changed || metadata_resolved)
+                                                && wipe_unchanged
                                             {
                                                 let snapshot = t.clone();
                                                 let db_path_write = db_path.clone();
-                                                let _ = tokio::task::spawn_blocking(move || {
-                                                    if let Ok(mut store) =
+                                                match tokio::task::spawn_blocking(move || {
+                                                    let mut store =
                                                         crate::store::MessageStore::open(
                                                             &db_path_write,
                                                         )
-                                                    {
-                                                        let _ =
-                                                            crate::store::persist_received_messages(
-                                                                &mut store,
-                                                                std::slice::from_ref(&snapshot),
-                                                            );
-                                                    }
+                                                        .map_err(|e| e.to_string())?;
+                                                    crate::store::persist_received_messages(
+                                                        &mut store,
+                                                        std::slice::from_ref(&snapshot),
+                                                    )
+                                                    .map_err(|e| e.to_string())?;
+                                                    Ok::<(), String>(())
                                                 })
-                                                .await;
+                                                .await
+                                                {
+                                                    Ok(Ok(())) => {}
+                                                    Ok(Err(e)) => persist_err = Some(e),
+                                                    Err(e) => persist_err = Some(e.to_string()),
+                                                }
+                                            }
+                                            let wipe_still_unchanged = wipe_gen_clone
+                                                .load(std::sync::atomic::Ordering::SeqCst)
+                                                == start_wipe_gen;
+                                            if wipe_still_unchanged && persist_err.is_none() {
+                                                {
+                                                    let mut win_map = db_window_map_clone
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    if db_read_ok {
+                                                        if let Some(next_win) =
+                                                            crate::history_sync::next_escalated_db_window(
+                                                                load_limit,
+                                                                raw_db_rows,
+                                                                cnt,
+                                                                current_req.have,
+                                                            )
+                                                        {
+                                                            win_map.insert(
+                                                                inflight_key.clone(),
+                                                                next_win,
+                                                            );
+                                                        } else {
+                                                            win_map.remove(&inflight_key);
+                                                        }
+                                                    }
+                                                }
+                                                {
+                                                    let mut resume_map = cloud_resume_map_clone
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    if let Some(cp) = pending_resume_checkpoint {
+                                                        resume_map
+                                                            .insert(inflight_key.clone(), cp);
+                                                    } else if server_exhausted
+                                                        || remote_msgs_changed
+                                                    {
+                                                        resume_map.remove(&inflight_key);
+                                                    }
+                                                }
                                             }
                                             if session_matches_active(&s)
                                                 && crate::account_manager::account_epoch()
                                                     == poll_epoch
                                             {
-                                                if has_thread_payload {
+                                                if has_thread_payload && wipe_still_unchanged {
                                                     delivered_count = delivered_count.max(cnt);
                                                     let _ = gui_tx_clone.send(
                                                         GuiEvent::HistoryThreadsLoaded {
@@ -3936,12 +4009,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     load_limit
                                                 };
                                                 let completed_ok = api_error.is_none()
+                                                    && persist_err.is_none()
                                                     && db_read_ok
+                                                    && wipe_still_unchanged
                                                     && !(hit_page_cap_with_more
                                                         && cnt <= current_req.have);
-                                                if hit_page_cap_with_more
+                                                if let Some(err) = persist_err {
+                                                    let _ = gui_tx_clone.send(
+                                                        GuiEvent::HistoryStatusUpdate {
+                                                            text: format!(
+                                                                "⚠️ Không thể lưu lịch sử vào máy ({err}) — bấm lại để thử lại"
+                                                            ),
+                                                            account_uin: uin.clone(),
+                                                        },
+                                                    );
+                                                } else if hit_page_cap_with_more
                                                     && cnt <= current_req.have
                                                     && api_error.is_none()
+                                                    && wipe_still_unchanged
                                                 {
                                                     let _ = gui_tx_clone.send(
                                                         GuiEvent::HistoryStatusUpdate {
@@ -3950,7 +4035,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             account_uin: uin.clone(),
                                                         },
                                                     );
-                                                } else {
+                                                } else if wipe_still_unchanged {
                                                     match crate::history_sync::decide_history_load_outcome(
                                                         is_cloud_backed,
                                                         current_req.user_initiated,
@@ -4016,8 +4101,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             }
                                         }
                                     }
-                                    // Atomic handoff: inspect `followup` and remove the entry
-                                    // under one lock so an arriving click can never be lost.
+                                    // Atomic handoff: pop explicit/refresh follow-up or remove entry under one lock.
                                     let next_req = {
                                         let mut map = inflight_map_clone
                                             .lock()
@@ -4027,7 +4111,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         {
                                             map.get_mut(&inflight_key)
                                                 .filter(|e| e.owner_id == owner_id)
-                                                .and_then(|entry| entry.followup.take())
+                                                .and_then(|entry| {
+                                                    if performed_open_refresh {
+                                                        entry.followup_refresh = None;
+                                                    }
+                                                    entry
+                                                        .followup_explicit
+                                                        .take()
+                                                        .or_else(|| entry.followup_refresh.take())
+                                                })
                                         } else {
                                             None
                                         };
