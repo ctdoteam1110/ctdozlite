@@ -490,6 +490,7 @@ impl ZaloGuiApp {
                                     group_id: cid,
                                     is_group: false,
                                     have: 0,
+                                    user_initiated: false,
                                 });
                             }
                         }
@@ -1143,6 +1144,7 @@ impl ZaloGuiApp {
                                                         group_id: gid,
                                                         is_group: true,
                                                         have: 0,
+                                                        user_initiated: false,
                                                     });
                                                 }
                                             }
@@ -2475,16 +2477,22 @@ impl ZaloGuiApp {
                             .get(resolved_idx)
                             .map_or(0, |t| t.messages.len());
                         // Startup/refresh only preloads `PRELOAD_MSGS` (20) messages per thread;
-                        // hydrate deeper from SQLite (and cloud for groups/Cloud) when opening a thread.
-                        let needs_history = (switched_thread || current_len == 0)
-                            && current_len <= crate::store::MessageStore::PRELOAD_MSGS
-                            && !self.history_reached_start.contains(&tid);
+                        // hydrate deeper once from SQLite (and cloud for groups/Cloud) on first open.
+                        let needs_history = crate::history_sync::should_auto_hydrate_thread(
+                            switched_thread,
+                            current_len,
+                            crate::store::MessageStore::PRELOAD_MSGS,
+                            self.hydrated_threads.contains(&tid),
+                            self.history_reached_start.contains(&tid),
+                        );
                         if needs_history {
+                            self.hydrated_threads.insert(tid.clone());
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::LoadGroupHistory {
                                     group_id: tid,
                                     is_group,
                                     have: current_len,
+                                    user_initiated: false,
                                 });
                             }
                         }
@@ -3452,12 +3460,14 @@ impl ZaloGuiApp {
                                             }
                                             if should_sync {
                                                 self.history_reached_start.remove(d_id.as_str());
+                                                self.hydrated_threads.remove(d_id.as_str());
                                                 if let Some(tx) = WORKER_TX.get() {
                                                     let _ = tx.send(WorkerCmd::RefreshThreads);
                                                     let _ = tx.send(WorkerCmd::LoadGroupHistory {
                                                         group_id: d_id.clone(),
                                                         is_group: d_is_group,
                                                         have: d_msg_count,
+                                                        user_initiated: true,
                                                     });
                                                 }
                                                 self.show_toast("Đang đồng bộ dữ liệu hội thoại…");
@@ -3492,12 +3502,14 @@ impl ZaloGuiApp {
                                                     .clicked()
                                                 {
                                                     self.history_reached_start.remove(d_id.as_str());
+                                                    self.hydrated_threads.remove(d_id.as_str());
                                                     if let Some(tx) = WORKER_TX.get() {
                                                         let _ = tx.send(WorkerCmd::RefreshThreads);
                                                         let _ = tx.send(WorkerCmd::LoadGroupHistory {
                                                             group_id: d_id.clone(),
                                                             is_group: d_is_group,
                                                             have: d_msg_count,
+                                                            user_initiated: true,
                                                         });
                                                     }
                                                     self.show_toast("Đang đồng bộ lịch sử hội thoại…");
@@ -7122,6 +7134,7 @@ impl ZaloGuiApp {
                                                                             group_id: thread_id.clone(),
                                                                             is_group,
                                                                             have: thread.messages.len(),
+                                                                            user_initiated: true,
                                                                         },
                                                                     );
                                                                 }

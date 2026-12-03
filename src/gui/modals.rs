@@ -5616,6 +5616,7 @@ impl ZaloGuiApp {
                                                 group_id: thread_id,
                                                 is_group,
                                                 have: 0,
+                                                user_initiated: false,
                                             });
                                         }
                                     }
@@ -12088,6 +12089,7 @@ impl ZaloGuiApp {
                                     group_id: tid,
                                     is_group: true,
                                     have: 0,
+                                    user_initiated: false,
                                 });
                             }
                         }

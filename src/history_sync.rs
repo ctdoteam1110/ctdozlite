@@ -68,14 +68,13 @@ pub async fn sync_thread(s: &Session, t: &mut Thread) -> Result<usize> {
 
     let db_for_load = db_path.clone();
     let id_for_load = id.clone();
-    let mut loaded_vec = vec![t.clone()];
+    let mut loaded_thread = t.clone();
     let (loaded_thread, oldest_db) = tokio::task::spawn_blocking(move || {
-        store::load_history_into_threads(&db_for_load, &mut loaded_vec, 1000);
-        let oldest = MessageStore::open(&db_for_load)
-            .ok()
-            .and_then(|st| st.oldest_msg_id(&id_for_load));
-        let loaded = loaded_vec.into_iter().next().unwrap_or_default();
-        (loaded, oldest)
+        let oldest = MessageStore::open(&db_for_load).ok().and_then(|st| {
+            let _ = st.hydrate_single_thread(&mut loaded_thread, 1000);
+            st.oldest_msg_id(&id_for_load)
+        });
+        (loaded_thread, oldest)
     })
     .await?;
     *t = loaded_thread;
@@ -164,6 +163,116 @@ pub fn oldest_server_msg_id(messages: &[chat::ChatMessage]) -> Option<String> {
         .map(|m| m.id.as_str())
         .find(|id| is_server_msg_id(id))
         .map(str::to_string)
+}
+
+/// Next pagination step after merging one cloud history page (`/api/cm/getrecentv2` or `getoldv2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudPageAction {
+    /// Retry the same cursor against cold storage (`isOld = 1` / `getoldv2`).
+    SwitchToOldStorage,
+    /// Advance to `next_cursor` and request the next older page.
+    Continue {
+        next_cursor: String,
+        next_is_old: bool,
+    },
+    /// Server reported no older history or failed to advance the cursor.
+    Exhausted,
+}
+
+/// Decide the next cloud pagination step from the merged page metadata.
+///
+/// Unlike a naive `new_len == prev_len` check, a page containing only already-persisted or
+/// filtered messages still advances when `more_after` is `true` and the cursor moves to a
+/// distinct valid server message ID; the caller bounds total iterations via `MAX_CLOUD_PAGES`.
+pub fn next_cloud_page_action(
+    cursor: &str,
+    is_old: bool,
+    prev_len: usize,
+    new_len: usize,
+    more_after: bool,
+    next_is_old: bool,
+    next_cursor: Option<String>,
+) -> CloudPageAction {
+    if new_len == prev_len && !is_old && next_is_old && more_after {
+        return CloudPageAction::SwitchToOldStorage;
+    }
+    if !more_after {
+        return CloudPageAction::Exhausted;
+    }
+    match next_cursor.filter(|nc| is_server_msg_id(nc) && nc != cursor) {
+        Some(nc) => CloudPageAction::Continue {
+            next_cursor: nc,
+            next_is_old,
+        },
+        None => CloudPageAction::Exhausted,
+    }
+}
+
+/// Final UI notification outcome after a `LoadGroupHistory` request finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryLoadOutcome {
+    /// Delivered `added` older messages to the thread.
+    LoadedMore { added: usize },
+    /// Transient network or API failure; never lock out the load-more button.
+    TransientError,
+    /// Group/Cloud history is exhausted both locally and on the server.
+    ReachedStart,
+    /// User explicitly requested older 1-1 DM history and local SQLite is exhausted.
+    DirectChatLocalExhausted,
+    /// Silent completion (for example, auto-hydrate on a 1-1 DM with no extra local rows).
+    Silent,
+}
+
+/// Decide which UI event to emit after a `LoadGroupHistory` run completes.
+///
+/// Local exhaustion is determined by comparing `raw_db_rows < load_limit` (raw SQLite rows
+/// returned before in-memory deduplication) instead of comparing deduped `loaded_len >= COUNT(*)`,
+/// which can stay false forever if any near-duplicate pair was merged in RAM.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_history_load_outcome(
+    is_cloud_backed: bool,
+    user_initiated: bool,
+    have: usize,
+    loaded_len: usize,
+    raw_db_rows: usize,
+    load_limit: usize,
+    server_exhausted: bool,
+    has_api_error: bool,
+) -> HistoryLoadOutcome {
+    if loaded_len > have {
+        return HistoryLoadOutcome::LoadedMore {
+            added: loaded_len - have,
+        };
+    }
+    if has_api_error {
+        return HistoryLoadOutcome::TransientError;
+    }
+    let local_db_exhausted = raw_db_rows < load_limit;
+    if is_cloud_backed && server_exhausted && local_db_exhausted {
+        return HistoryLoadOutcome::ReachedStart;
+    }
+    if !is_cloud_backed && user_initiated && local_db_exhausted {
+        return HistoryLoadOutcome::DirectChatLocalExhausted;
+    }
+    HistoryLoadOutcome::Silent
+}
+
+/// Returns `true` when selecting a thread should trigger a one-shot hydration from SQLite
+/// (and cloud for groups / Cloud của tôi).
+///
+/// `already_hydrated` is tracked separately from `reached_start` so 1-1 DMs with `<= preload_limit`
+/// messages are hydrated once instead of re-triggering on every conversation switch.
+pub fn should_auto_hydrate_thread(
+    switched_thread: bool,
+    current_len: usize,
+    preload_limit: usize,
+    already_hydrated: bool,
+    reached_start: bool,
+) -> bool {
+    (switched_thread || current_len == 0)
+        && current_len <= preload_limit
+        && !already_hydrated
+        && !reached_start
 }
 
 /// The oldest server message id after a merge, or `None` when the page didn't move the cursor

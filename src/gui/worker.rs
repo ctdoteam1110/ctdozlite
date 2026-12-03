@@ -454,6 +454,9 @@ pub enum WorkerCmd {
         /// Messages the GUI already holds. SQLite is read `have + 300` deep, so each
         /// "Tải thêm" reaches further back instead of re-reading the same newest 500.
         have: usize,
+        /// `true` when triggered by an explicit user click ("Tải thêm" / "Đồng bộ"),
+        /// `false` for background auto-hydration on thread open.
+        user_initiated: bool,
     },
     /// Page group / Cloud history back from the server into SQLite: (id, name, is_group).
     SyncHistory {
@@ -2014,6 +2017,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     crate::media_resources::ACTIVE_JOBS,
                 ));
                 let media_fetch_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+                // Tier 4 lock: per-thread dedup set for `LoadGroupHistory` tasks; critical
+                // sections only insert/remove a `String` and are never held across `.await`.
+                let history_load_inflight = std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::HashSet::<String>::new(),
+                ));
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
                         WorkerCmd::ReadNotificationAuthorization { request_id }
@@ -3339,11 +3347,38 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             group_id,
                             is_group,
                             have,
+                            user_initiated,
                         } => {
+                            let inflight_acquired = history_load_inflight
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(group_id.clone());
+                            if !inflight_acquired {
+                                continue;
+                            }
+                            struct HistoryLoadInflightGuard {
+                                set: std::sync::Arc<
+                                    std::sync::Mutex<std::collections::HashSet<String>>,
+                                >,
+                                thread_id: String,
+                            }
+                            impl Drop for HistoryLoadInflightGuard {
+                                fn drop(&mut self) {
+                                    self.set
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&self.thread_id);
+                                }
+                            }
+                            let inflight_guard = HistoryLoadInflightGuard {
+                                set: std::sync::Arc::clone(&history_load_inflight),
+                                thread_id: group_id.clone(),
+                            };
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
+                                let _inflight_guard = inflight_guard;
                                 let s = session_clone.lock().await.clone();
                                 let poll_epoch = crate::account_manager::account_epoch();
                                 if s.login.is_some() && session_matches_active(&s) {
@@ -3361,9 +3396,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let load_limit = (have + 300).max(500);
                                     let gid_db = group_id.clone();
                                     let db_path_read = db_path.clone();
-                                    let (mut t, db_total, db_oldest) =
+                                    let (mut t, raw_db_rows, db_oldest) =
                                         match tokio::task::spawn_blocking(move || {
-                                            let mut t_list = vec![Thread {
+                                            let mut thread = Thread {
                                                 presentation: Default::default(),
                                                 unread: Default::default(),
                                                 id: gid_db.clone(),
@@ -3374,30 +3409,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 is_group: is_group && !is_send2me,
                                                 messages: Vec::new(),
                                                 vanish: None,
-                                            }];
-                                            crate::store::load_history_into_threads(
-                                                &db_path_read,
-                                                &mut t_list,
-                                                load_limit,
-                                            );
-                                            let (total, oldest) =
+                                            };
+                                            let (raw_rows, oldest) =
                                                 crate::store::MessageStore::open(&db_path_read)
                                                     .map(|st| {
-                                                        (
-                                                            st.message_count(&gid_db),
-                                                            st.oldest_msg_id(&gid_db),
-                                                        )
+                                                        let raw = st
+                                                            .hydrate_single_thread(
+                                                                &mut thread,
+                                                                load_limit,
+                                                            )
+                                                            .unwrap_or(0);
+                                                        let oldest = st.oldest_msg_id(&gid_db);
+                                                        (raw, oldest)
                                                     })
                                                     .unwrap_or((0, None));
-                                            let thread = t_list
-                                                .into_iter()
-                                                .find(|x| x.id == gid_db)
-                                                .unwrap_or_else(|| Thread {
-                                                    id: gid_db,
-                                                    is_group: is_group && !is_send2me,
-                                                    ..Default::default()
-                                                });
-                                            (thread, total, oldest)
+                                            (thread, raw_rows, oldest)
                                         })
                                         .await
                                         {
@@ -3408,11 +3434,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let loaded_from_db = t.messages.len();
                                     let mut api_error: Option<String> = None;
                                     let mut server_exhausted = false;
+                                    let is_cloud_backed = is_group || is_send2me;
 
                                     // If SQLite already returned more older messages than the UI had,
                                     // deliver them immediately without redundant cloud round-trips.
                                     if loaded_from_db <= have {
-                                        if !is_group && !is_send2me {
+                                        if !is_cloud_backed && user_initiated {
                                             let mut one_list = vec![t.clone()];
                                             if let Ok(resp) = crate::chat::get_last_msgs(
                                                 &s,
@@ -3436,12 +3463,16 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 t = updated;
                                             }
                                         }
-                                        if is_group || is_send2me {
+                                        if is_cloud_backed {
                                             let mut cursor_id =
                                                 crate::history_sync::oldest_server_msg_id(
                                                     &t.messages,
                                                 )
-                                                .or(db_oldest);
+                                                .or_else(|| {
+                                                    db_oldest.filter(|id| {
+                                                        crate::history_sync::is_server_msg_id(id)
+                                                    })
+                                                });
                                             let mut is_old = false;
                                             let mut can_walk_back = cursor_id.is_some();
 
@@ -3468,7 +3499,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             crate::history_sync::oldest_server_msg_id(
                                                                 &t.messages,
                                                             )
-                                                            .or(server_cursor);
+                                                            .or_else(|| {
+                                                                server_cursor.filter(|id| {
+                                                                    crate::history_sync::is_server_msg_id(id)
+                                                                })
+                                                            });
                                                         can_walk_back = has_more && cursor_id.is_some();
                                                         if !has_more {
                                                             server_exhausted = true;
@@ -3489,6 +3524,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 let mut cursor = cursor_id
                                                     .unwrap_or_else(|| "9223372036854775808".into());
                                                 for page in 1..=MAX_CLOUD_PAGES {
+                                                    if !session_matches_active(&s)
+                                                        || crate::account_manager::account_epoch()
+                                                            != poll_epoch
+                                                    {
+                                                        break;
+                                                    }
                                                     let prev_len = t.messages.len();
                                                     let cm_old = match crate::chat::get_cloud_messages(
                                                         &s,
@@ -3513,44 +3554,53 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         &mut t, &cm_old,
                                                     );
                                                     let new_len = t.messages.len();
-                                                    let _ = gui_tx_clone.send(
-                                                        GuiEvent::StatusUpdate(format!(
-                                                            "⏳ Đang đồng bộ lịch sử cũ (trang {page}/{MAX_CLOUD_PAGES} — {new_len} tin nhắn)…"
-                                                        )),
-                                                    );
-                                                    ctx_clone.request_repaint();
+                                                    if session_matches_active(&s)
+                                                        && crate::account_manager::account_epoch()
+                                                            == poll_epoch
+                                                    {
+                                                        let _ = gui_tx_clone.send(
+                                                            GuiEvent::StatusUpdate(format!(
+                                                                "⏳ Đang đồng bộ lịch sử cũ (trang {page}/{MAX_CLOUD_PAGES} — {new_len} tin nhắn)…"
+                                                            )),
+                                                        );
+                                                        ctx_clone.request_repaint();
+                                                    }
                                                     let (more_after, next_is_old, resp_cursor) =
                                                         crate::chat::parse_cloud_page_meta(&cm_old);
-                                                    if new_len == prev_len
-                                                        && !is_old
-                                                        && next_is_old
-                                                        && more_after
-                                                    {
-                                                        is_old = true;
-                                                        tokio::time::sleep(
-                                                            std::time::Duration::from_millis(150),
-                                                        )
-                                                        .await;
-                                                        continue;
-                                                    }
-                                                    is_old = next_is_old;
                                                     let next_cursor = resp_cursor
-                                                        .filter(|nc| nc != &cursor)
+                                                        .filter(|nc| {
+                                                            crate::history_sync::is_server_msg_id(nc)
+                                                                && nc != &cursor
+                                                        })
                                                         .or_else(|| {
                                                             crate::history_sync::oldest_server_msg_id(
                                                                 &t.messages,
                                                             )
                                                             .filter(|nc| nc != &cursor)
                                                         });
-                                                    if !more_after
-                                                        || new_len == prev_len
-                                                        || next_cursor.is_none()
-                                                    {
-                                                        server_exhausted = true;
-                                                        break;
-                                                    }
-                                                    if let Some(nc) = next_cursor {
-                                                        cursor = nc;
+                                                    match crate::history_sync::next_cloud_page_action(
+                                                        &cursor,
+                                                        is_old,
+                                                        prev_len,
+                                                        new_len,
+                                                        more_after,
+                                                        next_is_old,
+                                                        next_cursor,
+                                                    ) {
+                                                        crate::history_sync::CloudPageAction::SwitchToOldStorage => {
+                                                            is_old = true;
+                                                        }
+                                                        crate::history_sync::CloudPageAction::Continue {
+                                                            next_cursor: nc,
+                                                            next_is_old: nio,
+                                                        } => {
+                                                            cursor = nc;
+                                                            is_old = nio;
+                                                        }
+                                                        crate::history_sync::CloudPageAction::Exhausted => {
+                                                            server_exhausted = true;
+                                                            break;
+                                                        }
                                                     }
                                                     tokio::time::sleep(
                                                         std::time::Duration::from_millis(150),
@@ -3572,7 +3622,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         .await;
                                     }
                                     let cnt = t.messages.len();
-                                    if !t.messages.is_empty() || !t.name.is_empty() {
+                                    let has_thread_payload =
+                                        !t.messages.is_empty() || !t.name.is_empty();
+                                    let fetched_remote = cnt > loaded_from_db;
+                                    // Persist back to SQLite only when remote calls added/updated data
+                                    // or thread metadata was resolved; pure local reads need no rewrite.
+                                    if has_thread_payload && (fetched_remote || is_group) {
                                         let snapshot = t.clone();
                                         let db_path_write = db_path.clone();
                                         let _ = tokio::task::spawn_blocking(move || {
@@ -3586,33 +3641,56 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             }
                                         })
                                         .await;
-                                        if session_matches_active(&s)
-                                            && crate::account_manager::account_epoch() == poll_epoch
-                                        {
-                                            let _ = gui_tx_clone.send(GuiEvent::ThreadsUpdated(vec![t]));
-                                        }
                                     }
-                                    if cnt > have {
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                            "✅ Đã tải thêm {} tin nhắn cũ ({cnt} tin trong hội thoại)",
-                                            cnt.saturating_sub(have)
-                                        )));
-                                    } else if let Some(err) = api_error {
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                            "⚠️ Không thể tải thêm tin nhắn cũ ({err}) — bấm lại để thử lại"
-                                        )));
-                                    } else if (is_group || is_send2me)
-                                        && server_exhausted
-                                        && cnt >= db_total
+                                    if session_matches_active(&s)
+                                        && crate::account_manager::account_epoch() == poll_epoch
                                     {
-                                        let _ = gui_tx_clone
-                                            .send(GuiEvent::HistoryReachedStart(group_id.clone()));
-                                    } else if !is_group && !is_send2me && cnt >= db_total {
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
-                                            "ℹ️ Đã hiển thị toàn bộ tin nhắn 1-1 đã lưu trên máy. Dùng 'Đồng bộ tin nhắn từ điện thoại' trong Cài đặt để lấy thêm tin cũ.".into(),
-                                        ));
+                                        if has_thread_payload {
+                                            let _ = gui_tx_clone
+                                                .send(GuiEvent::ThreadsUpdated(vec![t]));
+                                        }
+                                        match crate::history_sync::decide_history_load_outcome(
+                                            is_cloud_backed,
+                                            user_initiated,
+                                            have,
+                                            cnt,
+                                            raw_db_rows,
+                                            load_limit,
+                                            server_exhausted,
+                                            api_error.is_some(),
+                                        ) {
+                                            crate::history_sync::HistoryLoadOutcome::LoadedMore {
+                                                added,
+                                            } => {
+                                                let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
+                                                    format!(
+                                                        "✅ Đã tải thêm {added} tin nhắn cũ ({cnt} tin trong hội thoại)"
+                                                    ),
+                                                ));
+                                            }
+                                            crate::history_sync::HistoryLoadOutcome::TransientError => {
+                                                if let Some(err) = api_error {
+                                                    let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
+                                                        format!(
+                                                            "⚠️ Không thể tải thêm tin nhắn cũ ({err}) — bấm lại để thử lại"
+                                                        ),
+                                                    ));
+                                                }
+                                            }
+                                            crate::history_sync::HistoryLoadOutcome::ReachedStart => {
+                                                let _ = gui_tx_clone.send(
+                                                    GuiEvent::HistoryReachedStart(group_id.clone()),
+                                                );
+                                            }
+                                            crate::history_sync::HistoryLoadOutcome::DirectChatLocalExhausted => {
+                                                let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
+                                                    "ℹ️ Đã hiển thị toàn bộ tin nhắn 1-1 đã lưu trên máy. Dùng 'Đồng bộ tin nhắn từ điện thoại' trong Cài đặt để lấy thêm tin cũ.".into(),
+                                                ));
+                                            }
+                                            crate::history_sync::HistoryLoadOutcome::Silent => {}
+                                        }
+                                        ctx_clone.request_repaint();
                                     }
-                                    ctx_clone.request_repaint();
                                 }
                             });
                         }
