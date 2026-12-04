@@ -111,6 +111,9 @@ fn main() -> Result<()> {
     let force_qr = args.iter().any(|a| a == "--qr");
     let force_logout = args.iter().any(|a| a == "--logout");
     let force_mcp = args.iter().any(|a| a == "--mcp");
+    if args.iter().any(|a| a == "--minimized") {
+        gui::START_MINIMIZED.store(true, std::sync::atomic::Ordering::Release);
+    }
     // --auth status|set <key>|clear : manage the LLM API key (own auth, never opencode's).
     if let Some(i) = args.iter().position(|a| a == "--auth") {
         let sub = args.get(i + 1).cloned().unwrap_or_else(|| "status".into());
@@ -220,11 +223,21 @@ fn main() -> Result<()> {
     // session of a GUI that is running on the same data folder.
     if launches_gui || force_logout {
         let here = std::path::Path::new(".");
+        // A launch that names no data folder (shortcut, tray, Start menu, Run entry) means
+        // "bring my app back": it also raises instances running on other data folders.
+        // A `--minimized` launch must not pop other windows up at login.
+        let plain_launch = !args
+            .iter()
+            .any(|a| a == "--minimized" || a.starts_with("--data-dir") || a.starts_with("--profile"));
         match single_instance::acquire(here) {
             // A probe-only launch drops the guard at once, releasing the lock.
             Ok(single_instance::Acquired::Primary(guard)) => {
                 if launches_gui {
                     instance_guard = Some(guard);
+                    single_instance::register_instance(here);
+                    if plain_launch {
+                        single_instance::notify_other_instances(here);
+                    }
                 }
             }
             Ok(single_instance::Acquired::AlreadyRunning) if !launches_gui => {
@@ -232,6 +245,9 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             Ok(single_instance::Acquired::AlreadyRunning) => {
+                if plain_launch {
+                    single_instance::notify_other_instances(here);
+                }
                 // This process exits right away, so the in-memory log would lose it.
                 match single_instance::notify_running(here) {
                     Ok(()) => println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có."),

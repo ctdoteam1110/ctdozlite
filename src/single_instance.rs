@@ -361,6 +361,91 @@ fn serve(listener: std::os::unix::net::UnixListener, on_show: impl Fn()) {
     }
 }
 
+/// Folder (under `%LOCALAPPDATA%`) listing the data folders of running GUIs, one record file
+/// each. A plain relaunch walks it to raise every instance, not only the one for its own
+/// working directory (e.g. one window per account on separate data folders).
+#[cfg(windows)]
+fn registry_base() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|base| std::path::PathBuf::from(base).join("ctdozlite").join("instances"))
+}
+
+/// Record file name for `dir`: a hash of its text keeps the name filesystem safe.
+fn record_file_name(dir: &Path) -> String {
+    let text = dir.to_string_lossy().to_lowercase();
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("{hash:016x}.dir")
+}
+
+/// Write the record of a running instance into `base` (best effort).
+pub fn register_instance_in(base: &Path, dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(base)?;
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    std::fs::write(
+        base.join(record_file_name(&canonical)),
+        canonical.to_string_lossy().as_bytes(),
+    )
+}
+
+/// Call `notify` for every recorded instance except `own`; returns how many were reached.
+/// Records whose instance no longer answers are deleted.
+pub fn notify_other_instances_in(
+    base: &Path,
+    own: &Path,
+    notify: impl Fn(&Path) -> std::io::Result<()>,
+) -> usize {
+    let own = std::fs::canonicalize(own).unwrap_or_else(|_| own.to_path_buf());
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return 0;
+    };
+    let mut reached = 0;
+    for entry in entries.flatten() {
+        let record = entry.path();
+        let Ok(text) = std::fs::read_to_string(&record) else {
+            continue;
+        };
+        let dir = std::path::PathBuf::from(text.trim());
+        if dir == own {
+            continue;
+        }
+        if notify(&dir).is_ok() {
+            reached += 1;
+        } else {
+            let _ = std::fs::remove_file(&record);
+        }
+    }
+    reached
+}
+
+/// Remember this running GUI so a plain relaunch can raise it. No-op off Windows.
+pub fn register_instance(dir: &Path) {
+    #[cfg(windows)]
+    if let Some(base) = registry_base() {
+        if let Err(err) = register_instance_in(&base, dir) {
+            crate::logger::log_error("single_instance::register_instance", &err.to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = dir;
+}
+
+/// Raise every other running GUI (other data folders). Returns how many were reached.
+pub fn notify_other_instances(own: &Path) -> usize {
+    #[cfg(windows)]
+    {
+        registry_base()
+            .map(|base| notify_other_instances_in(&base, own, notify_running))
+            .unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = own;
+        0
+    }
+}
+
 /// Bring the GUI window back from the tray, a minimized state, or behind other windows.
 pub fn show_window(ctx: &eframe::egui::Context) {
     #[cfg(windows)]

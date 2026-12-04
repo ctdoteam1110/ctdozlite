@@ -2011,6 +2011,8 @@ pub struct ZaloGuiApp {
     checking_friend_status: HashSet<String>,
     /// When each `friend_status_map` entry was last confirmed (drives the re-check interval).
     friend_status_checked_at: HashMap<String, std::time::Instant>,
+    /// Last `autostart_on_boot` value pushed to the registry (`None` = not synced yet).
+    autostart_synced: Option<bool>,
     /// Friend-accept notice message ids that already triggered a status re-check.
     friend_notice_handled: HashSet<String>,
     group_members_map: HashMap<String, Vec<crate::chat::SidebarMember>>,
@@ -2477,6 +2479,7 @@ impl ZaloGuiApp {
             friend_status_map: HashMap::new(),
             checking_friend_status: HashSet::new(),
             friend_status_checked_at: HashMap::new(),
+            autostart_synced: None,
             friend_notice_handled: HashSet::new(),
             group_members_map: HashMap::new(),
             fetching_group_members: HashSet::new(),
@@ -6391,7 +6394,33 @@ impl eframe::App for ZaloGuiApp {
 }
 
 impl ZaloGuiApp {
+    /// Pushes `autostart_on_boot` to the Windows Run key at startup and whenever it changes.
+    /// The registry call runs on its own thread so the UI never waits on it.
+    fn sync_autostart_setting(&mut self) {
+        let enabled = self.settings.autostart_on_boot;
+        if self.autostart_synced == Some(enabled) {
+            return;
+        }
+        self.autostart_synced = Some(enabled);
+        if !cfg!(windows) {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("autostart-sync".into())
+            .spawn(move || {
+                let data_dir = std::env::current_dir().unwrap_or_default();
+                match crate::autostart::sync_current(enabled, &data_dir) {
+                    Ok(_) => {}
+                    Err(err) => crate::logger::log_error("gui::autostart", &err),
+                }
+            });
+        if let Err(err) = spawned {
+            crate::logger::log_error("gui::autostart", &err.to_string());
+        }
+    }
+
     fn update_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_autostart_setting();
         #[cfg(windows)]
         self.update_windows_close(ctx);
         if !self.is_parked_in_windows_tray() {
@@ -8279,6 +8308,29 @@ impl ZaloGuiApp {
             }
             _ => {}
         }
+        // Launched by the Run entry: start hidden instead of popping a window at login.
+        // A signed-out app keeps its window so the user can scan the QR code.
+        let start_hidden = START_MINIMIZED.swap(false, std::sync::atomic::Ordering::AcqRel)
+            && self.is_logged_in
+            && !self.allow_quit;
+        if start_hidden && self.windows_tray.is_none() {
+            if self.settings.close_to_tray {
+                let hwnd = self.resolve_windows_hwnd();
+                match windows_tray::Tray::new(ctx, hwnd) {
+                    Ok(tray) => {
+                        self.windows_tray = Some(tray);
+                        self.incoming_popup = None;
+                        self.try_trigger_lock(ctx);
+                    }
+                    Err(err) => {
+                        crate::logger::log_error("gui::windows_tray", &err.to_string());
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                }
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
         if crate::single_instance::take_show_request()
             && !self.allow_quit
             && action != Some(Action::Quit)
@@ -8410,6 +8462,9 @@ pub enum WindowsCloseAction {
     Minimize,
     Park,
 }
+
+/// Set by `--minimized` (the Run entry): the first frame hides the window to the tray.
+pub static START_MINIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(any(windows, test))]
 pub fn windows_close_action(quit: bool, close_to_tray: bool, active_call: bool) -> WindowsCloseAction {
