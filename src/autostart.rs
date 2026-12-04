@@ -9,6 +9,8 @@
 //! access is Windows specific. Registry calls can block, so callers run [`sync`] on a worker
 //! thread, never on the UI thread.
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 
 /// Registry key (under `HKEY_CURRENT_USER`) Windows reads for per-user startup programs.
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -31,8 +33,57 @@ pub enum RunEntryPlan {
 /// `\\?\C:\...`, which Run-entry parsers and humans do not expect.
 pub fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
 }
+
+/// Latest requested autostart value plus a lock that serialises registry writes.
+///
+/// Toggling quickly starts several writer threads. Each one records the new value first and
+/// then applies whatever value is latest while holding the lock, so the last write always
+/// matches the last toggle even when threads finish out of order.
+pub struct LatestSetting {
+    desired: AtomicU8,
+    apply_lock: Mutex<()>,
+}
+
+impl LatestSetting {
+    pub const fn new() -> Self {
+        Self {
+            desired: AtomicU8::new(0),
+            apply_lock: Mutex::new(()),
+        }
+    }
+
+    /// Records `enabled` as the newest request. Call before spawning the writer.
+    pub fn request(&self, enabled: bool) {
+        self.desired
+            .store(if enabled { 2 } else { 1 }, Ordering::Release);
+    }
+
+    /// Runs `apply` with the newest requested value, one writer at a time.
+    pub fn apply_latest<R>(&self, apply: impl FnOnce(bool) -> R) -> Option<R> {
+        let _guard = self
+            .apply_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.desired.load(Ordering::Acquire) {
+            0 => None,
+            value => Some(apply(value == 2)),
+        }
+    }
+}
+
+impl Default for LatestSetting {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Process-wide request slot used by the GUI autostart writer threads.
+pub static LATEST: LatestSetting = LatestSetting::new();
 
 fn comparable(path: &Path) -> String {
     display_path(path)
