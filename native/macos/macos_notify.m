@@ -991,13 +991,24 @@ static _Atomic int g_incoming_call_pending_action = 0;
 @property (nonatomic, strong) NSButton *declineBtn;
 @property (nonatomic, strong) NSButton *acceptCamOffBtn;
 @property (nonatomic, strong) NSButton *acceptBtn;
+@property (nonatomic, strong) NSButton *muteBtn;
+@property (nonatomic, strong) NSButton *openAppBtn;
+@property (nonatomic, strong) NSButton *hangupBtn;
 @property (nonatomic, strong) NSSound *ringSound;
 @property (nonatomic, strong) NSTimer *ringTimer;
 @property (nonatomic, strong) NSTimer *ringEchoTimer;
 @property (nonatomic, strong) NSTimer *pulseTimer;
 @property (nonatomic, strong) NSTimer *autoDismissTimer;
+@property (nonatomic, strong) NSTimer *durationTimer;
+@property (nonatomic, strong) NSDate *connectedSince;
+@property (nonatomic, copy) NSString *activeStatusPrefix;
 @property (nonatomic, assign) double pulsePhase;
 @property (nonatomic, assign) BOOL currentIsVideo;
+@property (nonatomic, assign) BOOL currentIsGroup;
+@property (nonatomic, assign) BOOL inActiveCallMode;
+@property (nonatomic, assign) BOOL activeConnected;
+@property (nonatomic, assign) BOOL activeMicMuted;
+@property (nonatomic, assign) BOOL lastDarkMode;
 @property (nonatomic, assign) uint64_t currentCallId;
 @property (nonatomic, assign) uint64_t dismissedCallId;
 @end
@@ -1041,10 +1052,13 @@ static NSAttributedString *ctdozlite_centered_btn_title(NSString *text, CGFloat 
     self.panel.hasShadow = YES;
     self.panel.hidesOnDeactivate = NO;
     self.panel.releasedWhenClosed = NO;
+    self.panel.movableByWindowBackground = YES;
 
     __weak typeof(self) weakSelf = self;
     self.panel.onEscape = ^{
-        [weakSelf handleDecline:nil];
+        if (weakSelf != nil && !weakSelf.inActiveCallMode) {
+            [weakSelf handleDecline:nil];
+        }
     };
 
     self.effectView = [[NSVisualEffectView alloc] initWithFrame:frame];
@@ -1156,6 +1170,36 @@ static NSAttributedString *ctdozlite_centered_btn_title(NSString *text, CGFloat 
     self.acceptBtn.action = @selector(handleAccept:);
     [self.contentRoot addSubview:self.acceptBtn];
 
+    self.muteBtn = [[NSButton alloc] initWithFrame:NSMakeRect(14, 92, 116, 32)];
+    self.muteBtn.bordered = NO;
+    self.muteBtn.wantsLayer = YES;
+    self.muteBtn.layer.cornerRadius = 9.0;
+    self.muteBtn.target = self;
+    self.muteBtn.action = @selector(handleToggleMute:);
+    self.muteBtn.hidden = YES;
+    [self.contentRoot addSubview:self.muteBtn];
+
+    self.openAppBtn = [[NSButton alloc] initWithFrame:NSMakeRect(138, 92, 96, 32)];
+    self.openAppBtn.bordered = NO;
+    self.openAppBtn.wantsLayer = YES;
+    self.openAppBtn.layer.cornerRadius = 9.0;
+    self.openAppBtn.target = self;
+    self.openAppBtn.action = @selector(handleOpenApp:);
+    self.openAppBtn.hidden = YES;
+    [self.contentRoot addSubview:self.openAppBtn];
+
+    self.hangupBtn = [[NSButton alloc] initWithFrame:NSMakeRect(242, 92, 108, 32)];
+    self.hangupBtn.bordered = NO;
+    self.hangupBtn.wantsLayer = YES;
+    self.hangupBtn.layer.cornerRadius = 9.0;
+    self.hangupBtn.layer.backgroundColor =
+        [NSColor colorWithSRGBRed:0.89 green:0.22 blue:0.21 alpha:1.0].CGColor;
+    self.hangupBtn.attributedTitle = ctdozlite_centered_btn_title(@"Kết thúc", 12.5, [NSColor whiteColor]);
+    self.hangupBtn.target = self;
+    self.hangupBtn.action = @selector(handleHangup:);
+    self.hangupBtn.hidden = YES;
+    [self.contentRoot addSubview:self.hangupBtn];
+
     NSString *soundPath = @"/System/Library/Sounds/Glass.aiff";
     if (![[NSFileManager defaultManager] fileExistsAtPath:soundPath]) {
         soundPath = @"/System/Library/Sounds/Ping.aiff";
@@ -1170,7 +1214,22 @@ static NSAttributedString *ctdozlite_centered_btn_title(NSString *text, CGFloat 
     return self;
 }
 
+- (void)refreshActiveMuteButton {
+    if (self.activeMicMuted) {
+        self.muteBtn.layer.backgroundColor =
+            [NSColor colorWithSRGBRed:0.92 green:0.52 blue:0.12 alpha:1.0].CGColor;
+        self.muteBtn.attributedTitle = ctdozlite_centered_btn_title(@"Đã tắt mic", 12.0, [NSColor whiteColor]);
+    } else {
+        self.muteBtn.layer.backgroundColor = self.lastDarkMode
+            ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.14].CGColor
+            : [NSColor colorWithSRGBRed:0.06 green:0.09 blue:0.16 alpha:0.08].CGColor;
+        NSColor *fg = self.lastDarkMode ? [NSColor whiteColor] : [NSColor labelColor];
+        self.muteBtn.attributedTitle = ctdozlite_centered_btn_title(@"Tắt mic", 12.0, fg);
+    }
+}
+
 - (void)applyThemeDark:(BOOL)darkMode {
+    self.lastDarkMode = darkMode;
     NSAppearance *appearance = [NSAppearance appearanceNamed:(darkMode ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
     self.panel.appearance = appearance;
     self.effectView.appearance = appearance;
@@ -1181,12 +1240,22 @@ static NSAttributedString *ctdozlite_centered_btn_title(NSString *text, CGFloat 
     self.acceptCamOffBtn.layer.backgroundColor = darkMode
         ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.14].CGColor
         : [NSColor colorWithSRGBRed:0.06 green:0.09 blue:0.16 alpha:0.08].CGColor;
-    NSColor *camOffFg = darkMode ? [NSColor whiteColor] : [NSColor labelColor];
-    self.acceptCamOffBtn.attributedTitle = ctdozlite_centered_btn_title(@"Tắt cam", 12.0, camOffFg);
+    NSColor *neutralFg = darkMode ? [NSColor whiteColor] : [NSColor labelColor];
+    self.acceptCamOffBtn.attributedTitle = ctdozlite_centered_btn_title(@"Tắt cam", 12.0, neutralFg);
+    self.openAppBtn.layer.backgroundColor = darkMode
+        ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.14].CGColor
+        : [NSColor colorWithSRGBRed:0.06 green:0.09 blue:0.16 alpha:0.08].CGColor;
+    self.openAppBtn.attributedTitle = ctdozlite_centered_btn_title(@"Mở app", 12.0, neutralFg);
+    [self refreshActiveMuteButton];
 }
 
 - (void)layoutButtonsForVideo:(BOOL)isVideo {
     self.currentIsVideo = isVideo;
+    self.muteBtn.hidden = YES;
+    self.openAppBtn.hidden = YES;
+    self.hangupBtn.hidden = YES;
+    self.declineBtn.hidden = NO;
+    self.acceptBtn.hidden = NO;
     if (isVideo) {
         self.declineBtn.frame = NSMakeRect(14, 92, 104, 32);
         self.acceptCamOffBtn.frame = NSMakeRect(126, 92, 108, 32);
@@ -1198,6 +1267,31 @@ static NSAttributedString *ctdozlite_centered_btn_title(NSString *text, CGFloat 
         self.acceptCamOffBtn.hidden = YES;
         self.acceptBtn.frame = NSMakeRect(188, 92, 162, 32);
         self.acceptBtn.attributedTitle = ctdozlite_centered_btn_title(@"Nghe máy", 12.5, [NSColor whiteColor]);
+    }
+}
+
+- (void)layoutButtonsForActiveCall {
+    self.declineBtn.hidden = YES;
+    self.acceptCamOffBtn.hidden = YES;
+    self.acceptBtn.hidden = YES;
+    self.muteBtn.hidden = NO;
+    self.openAppBtn.hidden = NO;
+    self.hangupBtn.hidden = NO;
+    [self refreshActiveMuteButton];
+}
+
+- (void)updateActiveStatusLabel {
+    if (!self.inActiveCallMode) {
+        return;
+    }
+    NSString *prefix = self.activeStatusPrefix.length > 0 ? self.activeStatusPrefix : @"Đang trong cuộc gọi";
+    if (self.activeConnected && self.connectedSince != nil) {
+        NSInteger secs = (NSInteger)MAX(0.0, [[NSDate date] timeIntervalSinceDate:self.connectedSince]);
+        NSInteger mins = secs / 60;
+        NSInteger rem = secs % 60;
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"%@ · %02ld:%02ld", prefix, (long)mins, (long)rem];
+    } else {
+        self.statusLabel.stringValue = prefix;
     }
 }
 
@@ -1267,7 +1361,15 @@ static NSAttributedString *ctdozlite_centered_btn_title(NSString *text, CGFloat 
     if (callId != 0 && callId == self.dismissedCallId) {
         return;
     }
-    BOOL sameActiveCall = self.panel.isVisible && (callId == 0 || callId == self.currentCallId);
+    if (self.inActiveCallMode && (callId == 0 || callId == self.currentCallId)) {
+        return;
+    }
+    BOOL sameActiveCall = self.panel.isVisible && !self.inActiveCallMode && (callId == 0 || callId == self.currentCallId);
+    self.inActiveCallMode = NO;
+    self.currentIsGroup = isGroup;
+    [self.durationTimer invalidate];
+    self.durationTimer = nil;
+    self.connectedSince = nil;
     if (callId != 0) {
         self.currentCallId = callId;
     }
@@ -1347,15 +1449,124 @@ static NSAttributedString *ctdozlite_centered_btn_title(NSString *text, CGFloat 
     }
 }
 
+- (void)showActiveCallWithCaller:(NSString *)callerName
+                      avatarPath:(NSString *)avatarPath
+                         isVideo:(BOOL)isVideo
+                         isGroup:(BOOL)isGroup
+                      statusText:(NSString *)statusText
+                       connected:(BOOL)connected
+                        micMuted:(BOOL)micMuted
+                        darkMode:(BOOL)darkMode {
+    BOOL wasVisible = self.panel.isVisible;
+    BOOL wasConnected = self.inActiveCallMode && self.activeConnected;
+    self.inActiveCallMode = YES;
+    self.currentIsVideo = isVideo;
+    self.currentIsGroup = isGroup;
+    self.activeConnected = connected;
+    self.activeMicMuted = micMuted;
+    if (self.currentCallId != 0) {
+        self.dismissedCallId = self.currentCallId;
+    }
+
+    [self stopRingtone];
+    [self.autoDismissTimer invalidate];
+    self.autoDismissTimer = nil;
+
+    [self applyThemeDark:darkMode];
+    [self layoutButtonsForActiveCall];
+    if (!wasVisible) {
+        [self positionTopRight];
+    }
+
+    NSString *displayCaller = callerName.length > 0 ? callerName : self.callerLabel.stringValue;
+    if (displayCaller.length == 0) {
+        displayCaller = @"Người dùng Zalo";
+    }
+    self.callerLabel.stringValue = displayCaller;
+    if (isGroup) {
+        self.headerLabel.stringValue = @"ctdozlite · Cuộc gọi nhóm";
+    } else if (isVideo) {
+        self.headerLabel.stringValue = @"ctdozlite · Cuộc gọi video";
+    } else {
+        self.headerLabel.stringValue = @"ctdozlite · Cuộc gọi thoại";
+    }
+    self.activeStatusPrefix = statusText.length > 0 ? statusText : (connected ? @"Đang trong cuộc gọi" : @"Đang kết nối…");
+
+    if (connected) {
+        if (!wasConnected || self.connectedSince == nil) {
+            self.connectedSince = [NSDate date];
+        }
+        if (self.durationTimer == nil) {
+            __weak typeof(self) weakSelf = self;
+            self.durationTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                                 repeats:YES
+                                                                   block:^(__unused NSTimer *t) {
+                [weakSelf updateActiveStatusLabel];
+            }];
+        }
+    } else {
+        [self.durationTimer invalidate];
+        self.durationTimer = nil;
+        self.connectedSince = nil;
+    }
+    [self updateActiveStatusLabel];
+
+    NSImage *avImg = nil;
+    if (avatarPath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:avatarPath]) {
+        avImg = [[NSImage alloc] initWithContentsOfFile:avatarPath];
+    }
+    if (avImg != nil) {
+        self.avatarImageView.image = avImg;
+        self.avatarImageView.hidden = NO;
+        self.avatarFallbackView.hidden = YES;
+    } else if (!wasVisible || self.avatarImageView.hidden) {
+        self.avatarImageView.hidden = YES;
+        self.avatarFallbackView.hidden = NO;
+        self.avatarFallbackView.layer.backgroundColor = ctdozlite_avatar_color_for(displayCaller).CGColor;
+        NSString *initial = @"?";
+        if (displayCaller.length > 0) {
+            NSRange r = [displayCaller rangeOfComposedCharacterSequenceAtIndex:0];
+            initial = [[displayCaller substringWithRange:r] uppercaseString];
+        }
+        self.avatarInitialLabel.stringValue = initial;
+    }
+
+    self.avatarRingView.alphaValue = 0.9;
+    self.liveDot.alphaValue = 1.0;
+    if (self.pulseTimer == nil) {
+        self.pulsePhase = 0.0;
+        __weak typeof(self) weakSelf = self;
+        self.pulseTimer = [NSTimer scheduledTimerWithTimeInterval:0.12
+                                                          repeats:YES
+                                                            block:^(__unused NSTimer *t) {
+            if (weakSelf == nil || !weakSelf.panel.isVisible) {
+                return;
+            }
+            weakSelf.pulsePhase += 0.16;
+            CGFloat alpha = (CGFloat)(0.45 + 0.55 * (0.5 + 0.5 * sin(weakSelf.pulsePhase)));
+            weakSelf.liveDot.alphaValue = alpha;
+            weakSelf.avatarRingView.alphaValue = weakSelf.inActiveCallMode ? 0.85 : alpha;
+        }];
+    }
+
+    [self.panel orderFrontRegardless];
+}
+
 - (void)hidePanel {
     if (self.currentCallId != 0) {
         self.dismissedCallId = self.currentCallId;
     }
+    self.inActiveCallMode = NO;
+    self.activeConnected = NO;
+    self.activeMicMuted = NO;
+    self.connectedSince = nil;
     [self stopRingtone];
     [self.pulseTimer invalidate];
     self.pulseTimer = nil;
     [self.autoDismissTimer invalidate];
     self.autoDismissTimer = nil;
+    [self.durationTimer invalidate];
+    self.durationTimer = nil;
     [self.panel orderOut:nil];
 }
 
@@ -1366,23 +1577,35 @@ static NSAttributedString *ctdozlite_centered_btn_title(NSString *text, CGFloat 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     [app activateIgnoringOtherApps:YES];
 #pragma clang diagnostic pop
+    NSWindow *fallback = nil;
     for (NSWindow *win in [app windows]) {
-        if (win != self.panel && [win canBecomeMainWindow]) {
+        if (win == self.panel) {
+            continue;
+        }
+        NSString *title = [win title];
+        if (title != nil &&
+            ([title isEqualToString:@"ctdozlite"] ||
+             ([title hasPrefix:@"("] && [title hasSuffix:@") ctdozlite"]))) {
             if ([win isMiniaturized]) {
                 [win deminiaturize:nil];
             }
             [win makeKeyAndOrderFront:nil];
-            break;
+            return;
         }
+        if (fallback == nil && [win canBecomeMainWindow]) {
+            fallback = win;
+        }
+    }
+    if (fallback != nil) {
+        if ([fallback isMiniaturized]) {
+            [fallback deminiaturize:nil];
+        }
+        [fallback makeKeyAndOrderFront:nil];
     }
 }
 
-- (void)dispatchAction:(int)action activateApp:(BOOL)activateApp {
+- (void)notifyCallbackAction:(int)action {
     atomic_store(&g_incoming_call_pending_action, action);
-    [self hidePanel];
-    if (activateApp) {
-        [self bringMainWindowFront];
-    }
     if (g_incoming_call_cb != NULL) {
         g_incoming_call_cb(action);
     } else if (g_macos_theme_cb != NULL) {
@@ -1392,17 +1615,55 @@ static NSAttributedString *ctdozlite_centered_btn_title(NSString *text, CGFloat 
 
 - (void)handleAccept:(id)sender {
     (void)sender;
-    [self dispatchAction:1 activateApp:YES];
+    [self showActiveCallWithCaller:self.callerLabel.stringValue
+                        avatarPath:nil
+                           isVideo:self.currentIsVideo
+                           isGroup:self.currentIsGroup
+                        statusText:@"Đang kết nối cuộc gọi…"
+                         connected:NO
+                          micMuted:NO
+                          darkMode:self.lastDarkMode];
+    [self bringMainWindowFront];
+    [self notifyCallbackAction:1];
 }
 
 - (void)handleDecline:(id)sender {
     (void)sender;
-    [self dispatchAction:2 activateApp:NO];
+    [self hidePanel];
+    [self notifyCallbackAction:2];
 }
 
 - (void)handleAcceptCamOff:(id)sender {
     (void)sender;
-    [self dispatchAction:3 activateApp:YES];
+    [self showActiveCallWithCaller:self.callerLabel.stringValue
+                        avatarPath:nil
+                           isVideo:self.currentIsVideo
+                           isGroup:self.currentIsGroup
+                        statusText:@"Đang kết nối cuộc gọi…"
+                         connected:NO
+                          micMuted:NO
+                          darkMode:self.lastDarkMode];
+    [self bringMainWindowFront];
+    [self notifyCallbackAction:3];
+}
+
+- (void)handleHangup:(id)sender {
+    (void)sender;
+    [self hidePanel];
+    [self notifyCallbackAction:4];
+}
+
+- (void)handleToggleMute:(id)sender {
+    (void)sender;
+    self.activeMicMuted = !self.activeMicMuted;
+    [self refreshActiveMuteButton];
+    [self notifyCallbackAction:(self.activeMicMuted ? 5 : 6)];
+}
+
+- (void)handleOpenApp:(id)sender {
+    (void)sender;
+    [self bringMainWindowFront];
+    [self notifyCallbackAction:7];
 }
 
 @end
@@ -1438,6 +1699,45 @@ void ctdozlite_macos_show_incoming_call(
                                           isGroup:(is_group != 0)
                                         playSound:(play_sound != 0)
                                          darkMode:dark];
+        };
+        if ([NSThread isMainThread]) {
+            work();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), work);
+        }
+    }
+}
+
+void ctdozlite_macos_show_active_call_hud(
+    const char *caller_name_utf8,
+    const char *avatar_path_utf8,
+    int is_video,
+    int is_group,
+    const char *status_utf8,
+    int connected,
+    int mic_muted,
+    int dark_mode
+) {
+    if (NSApp == nil) {
+        return;
+    }
+    @autoreleasepool {
+        NSString *caller = caller_name_utf8 != NULL ? [NSString stringWithUTF8String:caller_name_utf8] : @"";
+        NSString *avatar = avatar_path_utf8 != NULL ? [NSString stringWithUTF8String:avatar_path_utf8] : @"";
+        NSString *status = status_utf8 != NULL ? [NSString stringWithUTF8String:status_utf8] : @"";
+        BOOL dark = (dark_mode < 0) ? (ctdozlite_macos_is_system_dark_mode() != 0) : (dark_mode != 0);
+        void (^work)(void) = ^{
+            if (g_incoming_call_panel == nil) {
+                g_incoming_call_panel = [[CtdozIncomingCallController alloc] init];
+            }
+            [g_incoming_call_panel showActiveCallWithCaller:caller
+                                                 avatarPath:avatar
+                                                    isVideo:(is_video != 0)
+                                                    isGroup:(is_group != 0)
+                                                 statusText:status
+                                                  connected:(connected != 0)
+                                                   micMuted:(mic_muted != 0)
+                                                   darkMode:dark];
         };
         if ([NSThread isMainThread]) {
             work();

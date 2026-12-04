@@ -164,9 +164,25 @@ extern "C" fn on_macos_incoming_call_action(action: i32) {
                 });
             }
             3 => {
+                crate::os_notify::set_native_call_cam_enabled(false);
                 let _ = tx.send(super::WorkerCmd::AnswerCall {
                     accept: true,
                     cam_start_off: true,
+                });
+            }
+            4 => {
+                let _ = tx.send(super::WorkerCmd::EndCall);
+            }
+            5 => {
+                let _ = tx.send(super::WorkerCmd::SetCallMediaState {
+                    is_on_mic: false,
+                    is_on_cam: crate::os_notify::native_call_cam_enabled(),
+                });
+            }
+            6 => {
+                let _ = tx.send(super::WorkerCmd::SetCallMediaState {
+                    is_on_mic: true,
+                    is_on_cam: crate::os_notify::native_call_cam_enabled(),
                 });
             }
             _ => {}

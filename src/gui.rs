@@ -4347,7 +4347,6 @@ impl ZaloGuiApp {
                         }
                     } else if let Some(ref mut call) = self.active_call {
                         if state == "incall" || state == "connected" || state == "connecting" {
-                            crate::os_notify::hide_incoming_call_alert();
                             call.is_incoming_ringing = false;
                         }
                         if call.error_reason.is_none() {
@@ -4360,6 +4359,37 @@ impl ZaloGuiApp {
                                 }
                                 _ => format!("Đang kết nối ({state})…"),
                             };
+                        }
+                        if state != "incoming_ringing" {
+                            let av_path = self
+                                .threads
+                                .iter()
+                                .find(|t| t.id == call.partner_id)
+                                .and_then(|t| t.avatar.as_deref())
+                                .and_then(|u| {
+                                    let key = format!("thumb_{}", crate::crypto::md5_hex(u));
+                                    let p = crate::account_manager::media_cache_dir()
+                                        .join(format!("{key}.png"));
+                                    p.exists().then(|| p.to_string_lossy().into_owned())
+                                });
+                            let connected = state == "incall" || state == "connected";
+                            let hud_status = match state.as_str() {
+                                "calling" | "ringing" => "Đang đổ chuông…",
+                                "connecting" => "Đang kết nối…",
+                                "incall" | "connected" => "Đang trong cuộc gọi",
+                                _ => "Đang kết nối…",
+                            };
+                            crate::os_notify::set_native_call_cam_enabled(call.cam_enabled);
+                            crate::os_notify::show_active_call_hud(
+                                &call.partner_name,
+                                av_path.as_deref(),
+                                call.is_video,
+                                call.is_group,
+                                hud_status,
+                                connected,
+                                call.mic_muted,
+                                Some(self.dark_mode),
+                            );
                         }
                     }
                 }
@@ -5318,6 +5348,31 @@ impl ZaloGuiApp {
                 }
                 crate::os_notify::IncomingCallAction::Decline => {
                     self.active_call = None;
+                }
+                crate::os_notify::IncomingCallAction::HangUp => {
+                    self.active_call = None;
+                    self.sticker_textures.remove("call_remote_video");
+                    self.sticker_textures.remove("call_remote_video_1");
+                    self.sticker_textures.remove("call_remote_video_2");
+                    self.sticker_textures.remove("call_remote_video_3");
+                    self.sticker_textures.remove("call_remote_video_4");
+                    self.sticker_textures.remove("call_remote_video_5");
+                    self.sticker_textures.remove("call_local_video");
+                }
+                crate::os_notify::IncomingCallAction::MuteMic => {
+                    if let Some(ref mut call) = self.active_call {
+                        call.mic_muted = true;
+                    }
+                }
+                crate::os_notify::IncomingCallAction::UnmuteMic => {
+                    if let Some(ref mut call) = self.active_call {
+                        call.mic_muted = false;
+                    }
+                }
+                crate::os_notify::IncomingCallAction::FocusWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
             }
         }

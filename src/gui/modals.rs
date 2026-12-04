@@ -5808,6 +5808,301 @@ impl ZaloGuiApp {
                 group_remotes.push((format!("Thành viên {n}"), None));
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) && has_err {
+                hangup_clicked = true;
+            }
+            let scr = ctx.screen_rect();
+            let win_w = if is_video_stage {
+                (scr.width() - 48.0).clamp(380.0_f32.min((scr.width() - 48.0).max(320.0)), 640.0_f32.max(380.0))
+            } else {
+                (scr.width() - 48.0).clamp(340.0_f32.min((scr.width() - 48.0).max(300.0)), 420.0_f32.max(340.0))
+            };
+            let _ = (default_w, default_h);
+            egui::Window::new(&win_title)
+                .id(Id::new("macos_in_window_active_call"))
+                .order(egui::Order::Foreground)
+                .collapsible(true)
+                .resizable(false)
+                .default_width(win_w)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(pal.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .rounding(Rounding::same(16.0))
+                        .inner_margin(Margin::same(18.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(win_w);
+                    ui.vertical_centered(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if call.is_group {
+                                    format!("👥 Cuộc gọi nhóm ({} thành viên)", group_remotes.len())
+                                } else if call.is_video {
+                                    "📹 Cuộc gọi video".to_string()
+                                } else {
+                                    "📞 Cuộc gọi thoại".to_string()
+                                })
+                                .size(12.5)
+                                .color(pal.text_secondary)
+                                .strong(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(&timer_str)
+                                        .size(13.0)
+                                        .color(if has_err { pal.danger } else { pal.accent_online })
+                                        .strong(),
+                                );
+                            });
+                        });
+                        ui.add_space(10.0);
+
+                        if is_video_stage {
+                            if let Some(tex) = self.sticker_textures.get("call_remote_video") {
+                                let sz = Vec2::new(win_w - 8.0, ((win_w - 8.0) * 0.65).min(360.0));
+                                ui.add(
+                                    egui::Image::new((tex.id(), sz))
+                                        .rounding(Rounding::same(12.0)),
+                                );
+                                ui.add_space(8.0);
+                            } else {
+                                let (av_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(88.0), Sense::hover());
+                                paint_user_avatar(
+                                    ui.painter(),
+                                    av_rect.center(),
+                                    38.0,
+                                    &call.partner_name,
+                                    call.is_group,
+                                    call_ava.as_deref(),
+                                    &self.sticker_textures,
+                                    &mut self.loading_stickers,
+                                );
+                                ui.add_space(6.0);
+                            }
+                        } else {
+                            let (av_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(96.0), Sense::hover());
+                            let center = av_rect.center();
+                            let ring_col = if has_err {
+                                pal.danger
+                            } else {
+                                pal.accent_online
+                            };
+                            let pulse = ((elapsed_f * 2.6).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                            ui.painter().circle_filled(
+                                center,
+                                42.0 + pulse * 5.0,
+                                ring_col.linear_multiply(0.12),
+                            );
+                            ui.painter().circle_stroke(
+                                center,
+                                41.0,
+                                Stroke::new(2.0_f32, ring_col.linear_multiply(0.8)),
+                            );
+                            paint_user_avatar(
+                                ui.painter(),
+                                center,
+                                36.0,
+                                &call.partner_name,
+                                call.is_group,
+                                call_ava.as_deref(),
+                                &self.sticker_textures,
+                                &mut self.loading_stickers,
+                            );
+                            ui.add_space(8.0);
+                        }
+
+                        ui.label(
+                            RichText::new(&call.partner_name)
+                                .size(17.5)
+                                .color(pal.text_primary)
+                                .strong(),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(&call.state_label)
+                                .size(12.5)
+                                .color(if has_err { pal.danger } else { pal.text_secondary }),
+                        );
+                        if let Some(ref reason) = call.error_reason {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(reason)
+                                    .size(12.0)
+                                    .color(pal.danger),
+                            );
+                        }
+
+                        if !has_err {
+                            ui.add_space(10.0);
+                            let lvl = (crate::media::mic_level_permille() as f32 / 1000.0)
+                                .clamp(0.0, 1.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(if call.mic_muted {
+                                        "Mic đã tắt"
+                                    } else {
+                                        "Tín hiệu mic:"
+                                    })
+                                    .size(11.5)
+                                    .color(pal.text_secondary),
+                                );
+                                let (m_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new((win_w - 110.0).max(120.0), 7.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(m_rect, Rounding::same(3.5), pal.bg_input);
+                                if !call.mic_muted && lvl > 0.005 {
+                                    let fw = (m_rect.width() * lvl).max(4.0);
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(m_rect.min, Vec2::new(fw, m_rect.height())),
+                                        Rounding::same(3.5),
+                                        pal.accent_online,
+                                    );
+                                }
+                            });
+                        }
+
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            let btn_h = 36.0_f32;
+                            let mut media_changed = false;
+                            if !has_err {
+                                let mic_label = if call.mic_muted {
+                                    format!("{} Bật mic", lucide::MIC_OFF)
+                                } else {
+                                    format!("{} Tắt mic", lucide::MIC)
+                                };
+                                let mic_btn = egui::Button::new(
+                                    RichText::new(mic_label)
+                                        .size(13.0)
+                                        .color(if call.mic_muted {
+                                            Color32::WHITE
+                                        } else {
+                                            pal.text_primary
+                                        })
+                                        .strong(),
+                                )
+                                .fill(if call.mic_muted { pal.warning } else { pal.bg_input })
+                                .rounding(Rounding::same(10.0))
+                                .min_size(Vec2::new(108.0, btn_h));
+                                if ui
+                                    .add(mic_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    call.mic_muted = !call.mic_muted;
+                                    media_changed = true;
+                                }
+
+                                if call.is_video {
+                                    let cam_label = if call.cam_enabled {
+                                        format!("{} Tắt cam", lucide::VIDEO)
+                                    } else {
+                                        format!("{} Bật cam", lucide::VIDEO_OFF)
+                                    };
+                                    let cam_btn = egui::Button::new(
+                                        RichText::new(cam_label)
+                                            .size(13.0)
+                                            .color(if call.cam_enabled {
+                                                pal.text_primary
+                                            } else {
+                                                Color32::WHITE
+                                            })
+                                            .strong(),
+                                    )
+                                    .fill(if call.cam_enabled {
+                                        pal.bg_input
+                                    } else {
+                                        pal.warning
+                                    })
+                                    .rounding(Rounding::same(10.0))
+                                    .min_size(Vec2::new(108.0, btn_h));
+                                    if ui
+                                        .add(cam_btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        call.cam_enabled = !call.cam_enabled;
+                                        media_changed = true;
+                                    }
+                                }
+                            } else {
+                                let retry_btn = egui::Button::new(
+                                    RichText::new(format!("{} Gọi lại", lucide::PHONE_CALL))
+                                        .size(13.0)
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(pal.accent_online)
+                                .rounding(Rounding::same(10.0))
+                                .min_size(Vec2::new(120.0, btn_h));
+                                if ui
+                                    .add(retry_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    retry_clicked = true;
+                                }
+                            }
+
+                            if media_changed {
+                                crate::os_notify::set_native_call_cam_enabled(call.cam_enabled);
+                                if let Some(tx) = WORKER_TX.get() {
+                                    let _ = tx.send(WorkerCmd::SetCallMediaState {
+                                        is_on_mic: !call.mic_muted,
+                                        is_on_cam: call.cam_enabled,
+                                    });
+                                }
+                                let is_conn = call.state_label.contains("Đang trong cuộc gọi");
+                                crate::os_notify::show_active_call_hud(
+                                    &call.partner_name,
+                                    None,
+                                    call.is_video,
+                                    call.is_group,
+                                    if is_conn {
+                                        "Đang trong cuộc gọi"
+                                    } else {
+                                        "Đang kết nối…"
+                                    },
+                                    is_conn,
+                                    call.mic_muted,
+                                    Some(self.dark_mode),
+                                );
+                            }
+
+                            let end_btn = egui::Button::new(
+                                RichText::new(if has_err {
+                                    "Đóng".to_string()
+                                } else {
+                                    format!("{} Kết thúc", lucide::PHONE_OFF)
+                                })
+                                .size(13.0)
+                                .color(Color32::WHITE)
+                                .strong(),
+                            )
+                            .fill(pal.danger)
+                            .rounding(Rounding::same(10.0))
+                            .min_size(Vec2::new(120.0, btn_h));
+                            if ui
+                                .add(end_btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                hangup_clicked = true;
+                            }
+                        });
+                    });
+                });
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
         let viewport_id = egui::ViewportId::from_hash_of("zalo_dedicated_call_window");
         let mut builder = egui::ViewportBuilder::default()
             .with_title(win_title)
@@ -7547,6 +7842,7 @@ impl ZaloGuiApp {
                     });
                 });
         });
+        }
 
         if retry_clicked {
             self.sticker_textures.remove("call_remote_video");
@@ -7574,6 +7870,7 @@ impl ZaloGuiApp {
             }
             self.active_call = Some(call);
         } else if hangup_clicked {
+            crate::os_notify::hide_incoming_call_alert();
             self.active_call = None;
             self.sticker_textures.remove("call_remote_video");
             self.sticker_textures.remove("call_remote_video_1");

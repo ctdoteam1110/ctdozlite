@@ -28,17 +28,45 @@ extern "C" {
         dark_mode: std::ffi::c_int,
     );
     #[cfg(not(test))]
+    fn ctdozlite_macos_show_active_call_hud(
+        caller_name_utf8: *const std::ffi::c_char,
+        avatar_path_utf8: *const std::ffi::c_char,
+        is_video: std::ffi::c_int,
+        is_group: std::ffi::c_int,
+        status_utf8: *const std::ffi::c_char,
+        connected: std::ffi::c_int,
+        mic_muted: std::ffi::c_int,
+        dark_mode: std::ffi::c_int,
+    );
+    #[cfg(not(test))]
     fn ctdozlite_macos_hide_incoming_call();
     #[cfg(not(test))]
     fn ctdozlite_macos_poll_incoming_call_action() -> std::ffi::c_int;
 }
 
-/// User actions emitted by the native OS incoming-call alert panel.
+/// User actions emitted by the native OS incoming/active call HUD panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IncomingCallAction {
     Accept,
     Decline,
     AcceptCamOff,
+    HangUp,
+    MuteMic,
+    UnmuteMic,
+    FocusWindow,
+}
+
+static LAST_CALL_CAM_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Remember current camera state so native HUD mute toggles preserve it even when egui is occluded.
+pub fn set_native_call_cam_enabled(enabled: bool) {
+    LAST_CALL_CAM_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Read the last remembered camera state for native HUD callbacks.
+pub fn native_call_cam_enabled() -> bool {
+    LAST_CALL_CAM_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Display or update the always-on-top native incoming call panel + ringtone (thread-safe).
@@ -52,6 +80,7 @@ pub fn show_incoming_call_alert(
     play_sound: bool,
     dark_mode: Option<bool>,
 ) {
+    set_native_call_cam_enabled(is_video);
     #[cfg(all(target_os = "macos", not(test)))]
     {
         let c_name = std::ffi::CString::new(caller_name.replace('\0', "")).unwrap_or_default();
@@ -76,7 +105,45 @@ pub fn show_incoming_call_alert(
     }
 }
 
-/// Immediately stop the ringtone and dismiss the native incoming call panel (thread-safe).
+/// Display or update the always-on-top native active-call floating HUD (thread-safe).
+#[allow(unused_variables)]
+pub fn show_active_call_hud(
+    caller_name: &str,
+    avatar_path: Option<&str>,
+    is_video: bool,
+    is_group: bool,
+    status_text: &str,
+    connected: bool,
+    mic_muted: bool,
+    dark_mode: Option<bool>,
+) {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let c_name = std::ffi::CString::new(caller_name.replace('\0', "")).unwrap_or_default();
+        let c_ava =
+            std::ffi::CString::new(avatar_path.unwrap_or("").replace('\0', "")).unwrap_or_default();
+        let c_status = std::ffi::CString::new(status_text.replace('\0', "")).unwrap_or_default();
+        let dark_arg = match dark_mode {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        };
+        unsafe {
+            ctdozlite_macos_show_active_call_hud(
+                c_name.as_ptr(),
+                c_ava.as_ptr(),
+                if is_video { 1 } else { 0 },
+                if is_group { 1 } else { 0 },
+                c_status.as_ptr(),
+                if connected { 1 } else { 0 },
+                if mic_muted { 1 } else { 0 },
+                dark_arg,
+            );
+        }
+    }
+}
+
+/// Immediately stop the ringtone and dismiss the native incoming/active call panel (thread-safe).
 pub fn hide_incoming_call_alert() {
     #[cfg(all(target_os = "macos", not(test)))]
     unsafe {
@@ -84,7 +151,7 @@ pub fn hide_incoming_call_alert() {
     }
 }
 
-/// Poll and consume any pending action clicked on the native incoming call panel.
+/// Poll and consume any pending action clicked on the native incoming/active call panel.
 pub fn poll_incoming_call_action() -> Option<IncomingCallAction> {
     #[cfg(all(target_os = "macos", not(test)))]
     {
@@ -93,6 +160,10 @@ pub fn poll_incoming_call_action() -> Option<IncomingCallAction> {
             1 => Some(IncomingCallAction::Accept),
             2 => Some(IncomingCallAction::Decline),
             3 => Some(IncomingCallAction::AcceptCamOff),
+            4 => Some(IncomingCallAction::HangUp),
+            5 => Some(IncomingCallAction::MuteMic),
+            6 => Some(IncomingCallAction::UnmuteMic),
+            7 => Some(IncomingCallAction::FocusWindow),
             _ => None,
         }
     }

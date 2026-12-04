@@ -2951,6 +2951,16 @@ impl CallBridge {
                                 invite_payload: Value::Null,
                                 ringing_sent: true,
                             });
+                            crate::os_notify::show_active_call_hud(
+                                &partner_name,
+                                None,
+                                is_video,
+                                is_group,
+                                "Đang đổ chuông…",
+                                false,
+                                false,
+                                None,
+                            );
                             let _ = gui_tx_clone.send(GuiEvent::CallStateChanged("calling".into()));
                             let status_txt = if n_ringing > 1 {
                                 format!(
@@ -3232,7 +3242,16 @@ impl CallBridge {
                                             }
                                         }
                                     }
-                                    crate::os_notify::hide_incoming_call_alert();
+                                    crate::os_notify::show_active_call_hud(
+                                        &st.partner_name,
+                                        None,
+                                        st.is_video,
+                                        st.is_group,
+                                        "Đang trong cuộc gọi",
+                                        true,
+                                        false,
+                                        None,
+                                    );
                                     let _ = gui_tx_clone
                                         .send(GuiEvent::CallStateChanged("connected".into()));
                                     let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
@@ -4161,6 +4180,18 @@ impl CallBridge {
                                             });
                                         }
                                     }
+                                    if let Some(st) = guard.as_ref() {
+                                        crate::os_notify::show_active_call_hud(
+                                            &st.partner_name,
+                                            None,
+                                            st.is_video,
+                                            st.is_group,
+                                            "Đang trong cuộc gọi",
+                                            true,
+                                            false,
+                                            None,
+                                        );
+                                    }
                                     let _ =
                                         gui_tx.send(GuiEvent::CallStateChanged("connected".into()));
                                     let _ = gui_tx.send(GuiEvent::StatusUpdate(
@@ -4217,6 +4248,7 @@ impl CallBridge {
                                         5 => "Kết nối thoại bị gián đoạn hoặc người nhận từ chối",
                                         _ => "Người nhận không trả lời cuộc gọi",
                                     };
+                                    crate::os_notify::hide_incoming_call_alert();
                                     let _ = gui_tx.send(GuiEvent::CallRejected {
                                         code: status,
                                         reason: reason.into(),
@@ -4281,6 +4313,16 @@ impl CallBridge {
                                 if call_state == 3 && st.is_caller && !st.is_connected {
                                     st.is_connected = true;
                                     st.started_at = std::time::Instant::now();
+                                    crate::os_notify::show_active_call_hud(
+                                        &st.partner_name,
+                                        None,
+                                        st.is_video,
+                                        st.is_group,
+                                        "Đang trong cuộc gọi nhóm",
+                                        true,
+                                        false,
+                                        None,
+                                    );
                                     let _ =
                                         gui_tx.send(GuiEvent::CallStateChanged("connected".into()));
                                     let _ = gui_tx.send(GuiEvent::StatusUpdate(format!(

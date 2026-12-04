@@ -6175,6 +6175,17 @@ impl ZaloGuiApp {
                                             invite_search_query: String::new(),
                                             quick_reply_popover_open: false,
                                         });
+                                        crate::os_notify::set_native_call_cam_enabled(can_cam);
+                                        crate::os_notify::show_active_call_hud(
+                                            &thread_name,
+                                            None,
+                                            true,
+                                            is_group,
+                                            "Đang kết nối cuộc gọi video…",
+                                            false,
+                                            false,
+                                            Some(self.dark_mode),
+                                        );
                                         if let Some(tx) = WORKER_TX.get() {
                                             let _ = tx.send(WorkerCmd::StartCall {
                                                 partner_id: thread_id.clone(),
@@ -6240,6 +6251,17 @@ impl ZaloGuiApp {
                                             invite_search_query: String::new(),
                                             quick_reply_popover_open: false,
                                         });
+                                        crate::os_notify::set_native_call_cam_enabled(false);
+                                        crate::os_notify::show_active_call_hud(
+                                            &thread_name,
+                                            None,
+                                            false,
+                                            is_group,
+                                            "Đang kết nối cuộc gọi thoại…",
+                                            false,
+                                            false,
+                                            Some(self.dark_mode),
+                                        );
                                         if let Some(tx) = WORKER_TX.get() {
                                             let _ = tx.send(WorkerCmd::StartCall {
                                                 partner_id: thread_id.clone(),
@@ -7853,6 +7875,21 @@ impl ZaloGuiApp {
                                         invite_search_query: String::new(),
                                         quick_reply_popover_open: false,
                                     });
+                                    crate::os_notify::set_native_call_cam_enabled(is_video);
+                                    crate::os_notify::show_active_call_hud(
+                                        &thread_name,
+                                        None,
+                                        is_video,
+                                        is_group,
+                                        if is_video {
+                                            "Đang kết nối cuộc gọi video…"
+                                        } else {
+                                            "Đang kết nối cuộc gọi thoại…"
+                                        },
+                                        false,
+                                        false,
+                                        Some(self.dark_mode),
+                                    );
                                     if let Some(tx) = WORKER_TX.get() {
                                         let _ = tx.send(WorkerCmd::StartCall {
                                             partner_id: thread_id.clone(),
