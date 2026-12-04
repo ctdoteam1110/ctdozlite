@@ -42,29 +42,46 @@ fn backspace() -> Event {
     }
 }
 
-fn commit(text: &str, starts_composition: bool) -> Vec<Event> {
-    let mut events = Vec::new();
-    if starts_composition {
-        events.push(Event::Ime(ImeEvent::Enabled));
-    }
-    events.push(Event::Ime(ImeEvent::Commit(text.to_string())));
-    events.push(Event::Ime(ImeEvent::Disabled));
-    events
-}
-
 #[test]
 fn commit_is_dropped_when_no_composition_started() {
     let mut frames = letters("th");
-    frames.push(commit("ư", false));
+    frames.push(vec![
+        Event::Ime(ImeEvent::Commit("ư".to_string())),
+        Event::Ime(ImeEvent::Disabled),
+    ]);
     assert_eq!(typed(frames), "th");
 }
 
-#[test]
-fn commit_is_inserted_when_enabled_comes_first() {
-    // `thwr` in Telex: the letters arrive as keys, then Backspace and a commit replace the vowel.
-    let mut frames = letters("th");
-    frames.push(commit("ư", true));
-    frames.push(vec![backspace()]);
-    frames.push(commit("ử", true));
-    assert_eq!(typed(frames), "thử");
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use egui_winit::winit::event::Ime;
+    use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle};
+
+    struct NoDisplay;
+
+    impl HasDisplayHandle for NoDisplay {
+        fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+            Err(HandleError::Unavailable)
+        }
+    }
+
+    /// The egui events the vendored egui-winit makes from one winit IME event.
+    fn translated(ime: Ime) -> Vec<Event> {
+        let ctx = egui::Context::default();
+        let mut state =
+            egui_winit::State::new(ctx, egui::ViewportId::ROOT, &NoDisplay, None, None, None);
+        state.on_ime(&ime);
+        std::mem::take(&mut state.egui_input_mut().events)
+    }
+
+    #[test]
+    fn commit_without_preedit_is_inserted() {
+        // `thwr` in Telex: the letters arrive as keys, then Backspace and a commit replace the vowel.
+        let mut frames = letters("th");
+        frames.push(translated(Ime::Commit("ư".to_string())));
+        frames.push(vec![backspace()]);
+        frames.push(translated(Ime::Commit("ử".to_string())));
+        assert_eq!(typed(frames), "thử");
+    }
 }

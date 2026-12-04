@@ -49,12 +49,15 @@ On Linux the `Commit` arm now calls `ime_event_enable()` first. It sends
 `Enabled` only when no composition has started, so a commit after a preedit is
 handled as before.
 
+The IME arm of `on_window_event` moved into `pub fn on_ime`, which needs no
+window, so `tests/ime_commit_integration.rs` can drive it.
+
 ```diff
-                     winit::event::Ime::Commit(text) => {
-+                        if cfg!(target_os = "linux") {
-+                            self.ime_event_enable();
-+                        }
-                         self.egui_input
+             winit::event::Ime::Commit(text) => {
++                if cfg!(target_os = "linux") {
++                    self.ime_event_enable();
++                }
+                 self.egui_input
 ```
 
 ## `src/lib.rs`: keep the paste key event when the clipboard has no text
