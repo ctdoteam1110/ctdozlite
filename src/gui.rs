@@ -24,6 +24,8 @@ use crate::session::Session;
 pub(crate) mod attachments;
 mod color_emoji;
 #[cfg(target_os = "macos")]
+mod glass_blur;
+#[cfg(target_os = "macos")]
 mod macos_glass;
 pub(crate) mod messages;
 mod modals;
@@ -5220,7 +5222,11 @@ impl eframe::App for ZaloGuiApp {
         self.color_emoji.paint(ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "macos")]
+        glass_blur::destroy_gl_resources(gl);
+        #[cfg(not(target_os = "macos"))]
+        let _ = gl;
         if !self.allow_quit {
             use std::io::Write;
             let ts = std::time::SystemTime::now()

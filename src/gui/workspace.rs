@@ -696,20 +696,23 @@ impl ZaloGuiApp {
             .frame(if cfg!(target_os = "macos") {
                 egui::Frame::none()
                     .fill(pal.glass_sidebar())
-                    .rounding(Rounding::same(14.0))
-                    .outer_margin(Margin {
-                        left: 2.0,
-                        right: 6.0,
-                        top: 8.0,
-                        bottom: 8.0,
-                    })
-                    .stroke(Stroke::new(1.0_f32, pal.glass_border()))
+                    .rounding(Rounding::ZERO)
+                    .outer_margin(Margin::ZERO)
+                    .stroke(Stroke::NONE)
             } else {
                 egui::Frame::none()
                     .fill(pal.glass_sidebar())
                     .stroke(Stroke::new(1.0_f32, pal.border))
             })
             .show(ctx, |ui| {
+                #[cfg(target_os = "macos")]
+                {
+                    let sr = ui.max_rect();
+                    ui.painter().line_segment(
+                        [sr.left_top(), sr.left_bottom()],
+                        Stroke::new(1.0_f32, pal.glass_border()),
+                    );
+                }
                 ui.set_min_width(ui.available_width());
                 egui::Frame::none()
                     .inner_margin(Margin {
@@ -5717,6 +5720,12 @@ impl ZaloGuiApp {
             }))
             .show(ctx, |ui| {
                 let central_rect = ui.max_rect();
+                #[cfg(target_os = "macos")]
+                let central_layer_id = ui.layer_id();
+                #[cfg(target_os = "macos")]
+                let top_glass_id = Id::new("macos_chat_glass_header");
+                #[cfg(target_os = "macos")]
+                let bottom_glass_id = Id::new("macos_chat_glass_composer");
                 ui.set_clip_rect(central_rect);
                 ui.set_max_width(central_rect.width());
                 let header_narrow = central_rect.width() < 460.0;
@@ -5764,26 +5773,26 @@ impl ZaloGuiApp {
                             .unwrap_or(crate::chat::FriendshipStatus::Unknown)
                     };
                     // 1. Clean Conversation Header Bar (No raw 19-digit ID, no bulky sync button)
+                    {
+                    let mut render_top_chrome = |ui: &mut egui::Ui| {
+                    #[cfg(target_os = "macos")]
+                    let header_glass_slot = ui.painter().add(egui::Shape::Noop);
                     let header_resp = egui::Frame::none()
-                        .fill(pal.glass_bar())
-                        .rounding(if cfg!(target_os = "macos") {
-                            Rounding::same(18.0)
+                        .fill(if cfg!(target_os = "macos") {
+                            Color32::TRANSPARENT
                         } else {
-                            Rounding::ZERO
+                            pal.glass_bar()
                         })
-                        .outer_margin(if cfg!(target_os = "macos") {
-                            Margin {
-                                left: 4.0,
-                                right: 10.0,
-                                top: 8.0,
-                                bottom: 10.0,
-                            }
+                        .rounding(Rounding::ZERO)
+                        .outer_margin(Margin::ZERO)
+                        .inner_margin(Margin::symmetric(if header_narrow { 10.0 } else { 16.0 }, 10.0))
+                        .stroke(if cfg!(target_os = "macos") {
+                            Stroke::NONE
                         } else {
-                            Margin::ZERO
+                            Stroke::new(1.0_f32, pal.glass_border())
                         })
-                        .inner_margin(Margin::symmetric(if header_narrow { 10.0 } else { 16.0 }, 9.0))
-                        .stroke(Stroke::new(1.0_f32, pal.glass_border()))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 // Header Avatar (40x40) with Cutout Online Dot
                                 let (av_rect, _) =
@@ -6458,6 +6467,16 @@ impl ZaloGuiApp {
                                 });
                             });
                         });
+                    #[cfg(target_os = "macos")]
+                    ui.painter().set(
+                        header_glass_slot,
+                        super::glass_blur::frosted_glass_bar_shape(
+                            header_resp.response.rect,
+                            0.0,
+                            super::glass_blur::GlassDivider::Bottom,
+                            pal.is_dark,
+                        ),
+                    );
                     let _ = header_resp;
                     // 1a. Stranger / Pending Friend Request Banner (matching Zalo PC's top relationship bar)
                     if !is_group
@@ -6993,6 +7012,29 @@ impl ZaloGuiApp {
                                 });
                             });
                     }
+                    };
+                    #[cfg(target_os = "macos")]
+                    {
+                        let top_area = egui::Area::new(top_glass_id)
+                            .order(egui::Order::Background)
+                            .fixed_pos(central_rect.min)
+                            .constrain(false)
+                            .show(ctx, |ui| {
+                                ui.set_clip_rect(central_rect);
+                                ui.set_width(central_rect.width());
+                                ui.set_max_width(central_rect.width());
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                render_top_chrome(ui);
+                            });
+                        ctx.set_sublayer(central_layer_id, top_area.response.layer_id);
+                        let top_h = top_area.response.rect.height().max(56.0);
+                        ctx.data_mut(|d| d.insert_temp(top_glass_id, top_h));
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        render_top_chrome(ui);
+                    }
+                    }
 
                     // 2. Scrollable Messages Area
                     let posting_restricted = self.threads.get(self.selected_thread_index)
@@ -7222,16 +7264,28 @@ impl ZaloGuiApp {
                         .clamp(1, 5);
                     let composer_extra_h = if posting_restricted { 0.0 } else { (composer_lines.saturating_sub(1) as f32) * 20.0 };
                     let base_composer_h = if posting_restricted {
-                        if cfg!(target_os = "macos") { 78.0 } else { 64.0 }
+                        64.0
                     } else if cfg!(target_os = "macos") {
-                        132.0
+                        116.0
                     } else {
                         108.0
                     };
-                    let msg_area_height = compute_chat_stream_height(
-                        ui.available_height(),
-                        base_composer_h + composer_extra_h + picker_reserve,
-                    );
+                    #[cfg(target_os = "macos")]
+                    let top_overlay_h = ctx
+                        .data(|d| d.get_temp::<f32>(top_glass_id))
+                        .unwrap_or(62.0);
+                    #[cfg(target_os = "macos")]
+                    let bottom_overlay_h = ctx
+                        .data(|d| d.get_temp::<f32>(bottom_glass_id))
+                        .unwrap_or(base_composer_h + composer_extra_h + picker_reserve);
+                    let msg_area_height = if cfg!(target_os = "macos") {
+                        compute_chat_stream_height(central_rect.height(), 0.0)
+                    } else {
+                        compute_chat_stream_height(
+                            ui.available_height(),
+                            base_composer_h + composer_extra_h + picker_reserve,
+                        )
+                    };
                     let was_forcing_bottom = self.force_scroll_to_bottom;
                     let chat_scroll_out = egui::ScrollArea::vertical()
                         .id_salt(Id::new(("chat_scroll", &thread_id)))
@@ -7243,6 +7297,8 @@ impl ZaloGuiApp {
                                 .inner_margin(Margin::symmetric(18.0, 12.0))
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 0.0;
+                                    #[cfg(target_os = "macos")]
+                                    ui.add_space(top_overlay_h);
                                     if let Some(thread) =
                                         self.threads.get(self.selected_thread_index)
                                     {
@@ -7599,6 +7655,8 @@ impl ZaloGuiApp {
                                                     jump_scrolled |= jump_scroll_pending;
                                                 }
                                             }
+                                            #[cfg(target_os = "macos")]
+                                            ui.add_space(bottom_overlay_h);
                                             let (bottom_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 1.0), Sense::hover());
                                             if self.force_scroll_to_bottom {
                                                 ui.scroll_to_rect(bottom_rect, Some(Align::BOTTOM));
@@ -7615,9 +7673,13 @@ impl ZaloGuiApp {
                         .max(0.0);
                     if !was_forcing_bottom && dist_from_bottom > 180.0 {
                         let btn_size = 36.0;
+                        #[cfg(target_os = "macos")]
+                        let btn_bottom_pad = bottom_overlay_h + 12.0;
+                        #[cfg(not(target_os = "macos"))]
+                        let btn_bottom_pad = 16.0_f32;
                         let btn_pos = Pos2::new(
                             chat_scroll_out.inner_rect.right() - btn_size - 22.0,
-                            chat_scroll_out.inner_rect.bottom() - btn_size - 16.0,
+                            chat_scroll_out.inner_rect.bottom() - btn_size - btn_bottom_pad,
                         );
                         egui::Area::new(Id::new(("auto_scroll_btn", &thread_id)))
                             .order(egui::Order::Middle)
@@ -8094,27 +8156,27 @@ impl ZaloGuiApp {
                         }
                     }
 
+                    {
+                    let mut render_bottom_chrome = |ui: &mut egui::Ui| {
                     if posting_restricted {
-                        egui::Frame::none()
-                            .fill(pal.glass_bar())
-                            .rounding(if cfg!(target_os = "macos") {
-                                Rounding::same(18.0)
+                        #[cfg(target_os = "macos")]
+                        let restricted_glass_slot = ui.painter().add(egui::Shape::Noop);
+                        let restricted_resp = egui::Frame::none()
+                            .fill(if cfg!(target_os = "macos") {
+                                Color32::TRANSPARENT
                             } else {
-                                Rounding::ZERO
+                                pal.glass_bar()
                             })
-                            .outer_margin(if cfg!(target_os = "macos") {
-                                Margin {
-                                    left: 4.0,
-                                    right: 10.0,
-                                    top: 4.0,
-                                    bottom: 8.0,
-                                }
-                            } else {
-                                Margin::ZERO
-                            })
+                            .rounding(Rounding::ZERO)
+                            .outer_margin(Margin::ZERO)
                             .inner_margin(Margin::symmetric(14.0, 16.0))
-                            .stroke(Stroke::new(1.0_f32, pal.glass_border()))
+                            .stroke(if cfg!(target_os = "macos") {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0_f32, pal.glass_border())
+                            })
                             .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
                                 ui.vertical_centered(|ui| {
                                     let notice = if self.settings.language == "English" {
                                         "Only group owners and deputies can send messages to this group"
@@ -8124,6 +8186,17 @@ impl ZaloGuiApp {
                                     ui.label(RichText::new(notice).color(pal.text_secondary).size(14.0));
                                 });
                             });
+                        #[cfg(target_os = "macos")]
+                        ui.painter().set(
+                            restricted_glass_slot,
+                            super::glass_blur::frosted_glass_bar_shape(
+                                restricted_resp.response.rect,
+                                0.0,
+                                super::glass_blur::GlassDivider::Top,
+                                pal.is_dark,
+                            ),
+                        );
+                        let _ = restricted_resp;
                     } else {
                     // 3. Optional Sticker Picker Drawer (animated height coordination)
                     if sticker_picker_t > 0.01 {
@@ -8544,26 +8617,23 @@ impl ZaloGuiApp {
 
                     // 4. Bottom Message Composer Bar — Zalo PC 2-row style (Toolbar strip + Full-width Input & Send)
                     let comp_outer_w = ui.available_width();
-                    let comp_outer_margin_x = if cfg!(target_os = "macos") { 14.0 } else { 0.0 };
+                    let comp_outer_margin_x = 0.0_f32;
+                    #[cfg(target_os = "macos")]
+                    let composer_glass_slot = ui.painter().add(egui::Shape::Noop);
                     let composer_frame = egui::Frame::none()
-                        .fill(pal.glass_bar())
-                        .rounding(if cfg!(target_os = "macos") {
-                            Rounding::same(18.0)
+                        .fill(if cfg!(target_os = "macos") {
+                            Color32::TRANSPARENT
                         } else {
-                            Rounding::ZERO
+                            pal.glass_bar()
                         })
-                        .outer_margin(if cfg!(target_os = "macos") {
-                            Margin {
-                                left: 4.0,
-                                right: 10.0,
-                                top: 4.0,
-                                bottom: 8.0,
-                            }
-                        } else {
-                            Margin::ZERO
-                        })
+                        .rounding(Rounding::ZERO)
+                        .outer_margin(Margin::ZERO)
                         .inner_margin(Margin::symmetric(14.0, 10.0))
-                        .stroke(Stroke::new(1.0_f32, pal.glass_border()))
+                        .stroke(if cfg!(target_os = "macos") {
+                            Stroke::NONE
+                        } else {
+                            Stroke::new(1.0_f32, pal.glass_border())
+                        })
                         .show(ui, |ui| {
                             let comp_inner_w = (comp_outer_w - 28.0 - comp_outer_margin_x).max(140.0);
                             ui.set_width(comp_inner_w);
@@ -9090,8 +9160,22 @@ impl ZaloGuiApp {
                             ui.add_space(6.0);
 
                             // Row 2: Full-width Input Box + Right-locked Send Button
+                            let mac_input_fill = if pal.is_dark {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                            } else {
+                                Color32::from_rgba_unmultiplied(15, 23, 42, 14)
+                            };
+                            let mac_input_stroke = if pal.is_dark {
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22))
+                            } else {
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(15, 23, 42, 18))
+                            };
                             egui::Frame::none()
-                                .fill(pal.glass_input())
+                                .fill(if cfg!(target_os = "macos") {
+                                    mac_input_fill
+                                } else {
+                                    pal.glass_input()
+                                })
                                 .rounding(Rounding::same(if cfg!(target_os = "macos") {
                                     14.0
                                 } else {
@@ -9100,7 +9184,7 @@ impl ZaloGuiApp {
                                 .stroke(if composer_has_focus {
                                     Stroke::new(1.2_f32, pal.primary)
                                 } else if cfg!(target_os = "macos") {
-                                    Stroke::NONE
+                                    mac_input_stroke
                                 } else {
                                     Stroke::new(1.0_f32, pal.glass_control_border())
                                 })
@@ -9557,6 +9641,16 @@ impl ZaloGuiApp {
                                     }
                                 });
                         });
+                    #[cfg(target_os = "macos")]
+                    ui.painter().set(
+                        composer_glass_slot,
+                        super::glass_blur::frosted_glass_bar_shape(
+                            composer_frame.response.rect,
+                            0.0,
+                            super::glass_blur::GlassDivider::Top,
+                            pal.is_dark,
+                        ),
+                    );
 
                     // 4a. Floating Mention Suggestion Popover (`egui::Area`, rendered AFTER composer bar)
                     let mut click_chosen_mention = None;
@@ -9615,6 +9709,30 @@ impl ZaloGuiApp {
                             self.dismissed_mention_suggest_for.clear();
                             self.composer_focus_pending = true;
                         }
+                    }
+                    }
+                    };
+                    #[cfg(target_os = "macos")]
+                    {
+                        let bottom_area = egui::Area::new(bottom_glass_id)
+                            .order(egui::Order::Background)
+                            .pivot(egui::Align2::LEFT_BOTTOM)
+                            .fixed_pos(Pos2::new(central_rect.left(), central_rect.bottom()))
+                            .constrain(false)
+                            .show(ctx, |ui| {
+                                ui.set_clip_rect(central_rect);
+                                ui.set_width(central_rect.width());
+                                ui.set_max_width(central_rect.width());
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                render_bottom_chrome(ui);
+                            });
+                        ctx.set_sublayer(central_layer_id, bottom_area.response.layer_id);
+                        let bot_h = bottom_area.response.rect.height().max(72.0);
+                        ctx.data_mut(|d| d.insert_temp(bottom_glass_id, bot_h));
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        render_bottom_chrome(ui);
                     }
                     }
                 } else {
