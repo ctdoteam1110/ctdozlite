@@ -789,6 +789,10 @@ pub enum GuiEvent {
         online: Option<(bool, String)>,
         is_oa: bool,
     },
+    /// A friendship check failed (network or API error); the GUI retries after the interval.
+    FriendStatusCheckFailed {
+        user_id: String,
+    },
     QuoteSent {
         client_message_id: String,
         thread_id: String,
@@ -5454,12 +5458,17 @@ impl ZaloGuiApp {
                             }
                         }
                         self.friend_status_map.remove(&user_id);
+                        self.mark_friend_status_checked(&user_id);
                     } else {
                         self.set_friend_status(&user_id, status);
                         if let Some(onl) = online {
                             self.user_online_map.insert(user_id.clone(), onl);
                         }
                     }
+                }
+                GuiEvent::FriendStatusCheckFailed { user_id } => {
+                    self.checking_friend_status.remove(&user_id);
+                    self.mark_friend_status_checked(&user_id);
                 }
                 GuiEvent::PhoneLookupSuccess(res) => {
                     self.phone_lookup_loading = false;
@@ -7881,13 +7890,18 @@ impl ZaloGuiApp {
     /// card and the re-check timestamp in step.
     fn set_friend_status(&mut self, user_id: &str, status: crate::chat::FriendshipStatus) {
         self.friend_status_map.insert(user_id.to_string(), status);
-        self.friend_status_checked_at
-            .insert(user_id.to_string(), std::time::Instant::now());
+        self.mark_friend_status_checked(user_id);
         if let Some(prof) = self.phone_lookup_result.as_mut() {
             if prof.user_id == user_id {
                 prof.friendship = status;
             }
         }
+    }
+
+    /// Records when the last friendship check for `user_id` ended (success, OA, or failure).
+    fn mark_friend_status_checked(&mut self, user_id: &str) {
+        self.friend_status_checked_at
+            .insert(user_id.to_string(), std::time::Instant::now());
     }
 
     /// Asks the worker for a fresh status unless a check for this user is already in flight.
