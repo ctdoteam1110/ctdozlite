@@ -6983,9 +6983,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                if let Ok((status, is_oa)) =
-                                    crate::chat::check_friendship_or_oa(&s, &user_id).await
-                                {
+                                let checked =
+                                    crate::chat::check_friendship_or_oa(&s, &user_id).await;
+                                if checked.is_err() {
+                                    let _ = gui_tx_clone
+                                        .send(GuiEvent::FriendStatusCheckFailed { user_id });
+                                    ctx_clone.request_repaint();
+                                } else if let Ok((status, is_oa)) = checked {
                                     let online_opt = if is_oa {
                                         None
                                     } else {
