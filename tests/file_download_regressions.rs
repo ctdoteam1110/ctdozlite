@@ -1,6 +1,6 @@
-//! Attachment download state and reuse of already-saved files.
+//! Attachment download state and reuse of byte-identical earlier downloads.
 use std::path::PathBuf;
-use zalo_rust::file_download::{find_existing_download, FileDownloadState};
+use zalo_rust::file_download::{find_identical_download, FileDownloadState};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ctdozlite-file-dl-{tag}-{}", std::process::id()));
@@ -10,38 +10,49 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn find_existing_download_reuses_file_when_name_and_size_match() {
-    let dir = temp_dir("exact");
-    std::fs::write(dir.join("hathanh.zip"), vec![0u8; 10]).unwrap();
-    let found = find_existing_download(&dir, "hathanh.zip", Some(10));
+fn reuses_earlier_copy_with_identical_content() {
+    let dir = temp_dir("identical");
+    std::fs::write(dir.join("hathanh.zip"), b"abc").unwrap();
+    std::fs::write(dir.join("hathanh (1).zip"), b"abc").unwrap();
+    let found = find_identical_download(&dir.join("hathanh (1).zip"), "hathanh.zip");
     assert_eq!(found, Some(dir.join("hathanh.zip")));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn find_existing_download_finds_collision_variant_with_same_size() {
-    let dir = temp_dir("variant");
-    std::fs::write(dir.join("hathanh.zip"), vec![0u8; 5]).unwrap();
-    std::fs::write(dir.join("hathanh (1).zip"), vec![0u8; 10]).unwrap();
-    let found = find_existing_download(&dir, "hathanh.zip", Some(10));
-    assert_eq!(found, Some(dir.join("hathanh (1).zip")));
+fn different_attachment_with_same_name_and_size_is_not_reused() {
+    let dir = temp_dir("collide");
+    std::fs::write(dir.join("report.txt"), b"abc").unwrap();
+    std::fs::write(dir.join("report (1).txt"), b"xyz").unwrap();
+    assert_eq!(
+        find_identical_download(&dir.join("report (1).txt"), "report.txt"),
+        None
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn find_existing_download_ignores_same_name_with_different_size() {
-    let dir = temp_dir("size");
-    std::fs::write(dir.join("hathanh.zip"), vec![0u8; 5]).unwrap();
-    assert_eq!(find_existing_download(&dir, "hathanh.zip", Some(10)), None);
+fn finds_variants_beyond_fifty() {
+    let dir = temp_dir("far");
+    std::fs::write(dir.join("report (51).txt"), b"same").unwrap();
+    std::fs::write(dir.join("report (52).txt"), b"same").unwrap();
+    assert_eq!(
+        find_identical_download(&dir.join("report (52).txt"), "report.txt"),
+        Some(dir.join("report (51).txt"))
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn find_existing_download_never_matches_when_size_unknown() {
-    let dir = temp_dir("unknown");
-    std::fs::write(dir.join("hathanh.zip"), vec![0u8; 5]).unwrap();
-    assert_eq!(find_existing_download(&dir, "hathanh.zip", None), None);
-    assert_eq!(find_existing_download(&dir, "hathanh.zip", Some(0)), None);
+fn unrelated_names_are_ignored() {
+    let dir = temp_dir("names");
+    std::fs::write(dir.join("report-old.txt"), b"same").unwrap();
+    std::fs::write(dir.join("report (x).txt"), b"same").unwrap();
+    std::fs::write(dir.join("report (1).txt"), b"same").unwrap();
+    assert_eq!(
+        find_identical_download(&dir.join("report (1).txt"), "report.txt"),
+        None
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -4732,7 +4732,13 @@ fn render_doc_card(
                 "Mở bằng ứng dụng mặc định / trình duyệt"
             });
         if open_resp.clicked() {
-            if let Some(path) = saved_path.as_deref().filter(|p| std::path::Path::new(p).exists()) {
+            let saved_exists = saved_path
+                .as_deref()
+                .is_some_and(|p| std::path::Path::new(p).exists());
+            if saved_path.is_some() && !saved_exists {
+                crate::gui::set_file_download_state(ui.ctx(), &msg.id, None);
+            }
+            if let Some(path) = saved_path.as_deref().filter(|_| saved_exists) {
                 let _ = open_external_url(path);
             } else if let Some(url) = remote_url.as_deref() {
                 if !url.to_ascii_lowercase().contains("/renewmedia") {
@@ -4779,7 +4785,11 @@ fn render_doc_card(
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(path);
                     if folder_resp.clicked() {
-                        crate::gui::reveal_in_file_manager(path);
+                        if std::path::Path::new(path).exists() {
+                            crate::gui::reveal_in_file_manager(path);
+                        } else {
+                            crate::gui::set_file_download_state(ui.ctx(), &msg.id, None);
+                        }
                     }
                 } else {
                     let failed = matches!(

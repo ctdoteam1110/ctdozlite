@@ -8400,7 +8400,8 @@ pub(crate) async fn stream_response_to_unique_file_with_progress(
 /// Download a Zalo file attachment (`share.file` / `chat.file` / `/renewMedia`) and save it
 /// directly inside the resolved user download directory using the sender's original filename
 /// instead of `renewMedia.doc` (#74), streaming directly to disk without buffering the whole
-/// file in RAM.
+/// file in RAM. Reports progress through `on_progress(received, total)`, and keeps an earlier
+/// download with identical content instead of adding a ` (N)` copy.
 async fn download_attachment_with_original_name(
     client: &reqwest::Client,
     url: &str,
@@ -8425,33 +8426,29 @@ async fn download_attachment_with_original_name(
         return Err(format!("Máy chủ trả về mã HTTP {}", resp.status()));
     }
 
-    // The response headers already tell us the size: when an earlier download of the same
-    // file is on disk, reuse it instead of creating `name (1).ext` (also across restarts).
     let total = resp.content_length();
-    {
-        let dir = target_dir.clone();
-        let name = clean_name.clone();
-        let existing = tokio::task::spawn_blocking(move || {
-            crate::file_download::find_existing_download(&dir, &name, total)
-        })
-        .await
-        .map_err(|e| format!("Lỗi tác vụ kiểm tra tập tin: {e}"))?;
-        if let Some(path) = existing {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or(clean_name);
-            return Ok((name, path.display().to_string()));
-        }
-    }
-
     let (final_name, dest_path) = stream_response_to_unique_file_with_progress(
         &mut resp,
         target_dir,
-        clean_name,
+        clean_name.clone(),
         |received| on_progress(received, total),
     )
     .await?;
+    let new_path = dest_path.clone();
+    let earlier = tokio::task::spawn_blocking(move || {
+        let found = crate::file_download::find_identical_download(&new_path, &clean_name)?;
+        std::fs::remove_file(&new_path).ok()?;
+        Some(found)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ kiểm tra tập tin: {e}"))?;
+    if let Some(path) = earlier {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(final_name);
+        return Ok((name, path.display().to_string()));
+    }
     Ok((final_name, dest_path.display().to_string()))
 }
 

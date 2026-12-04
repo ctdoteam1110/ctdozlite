@@ -5159,7 +5159,11 @@ impl ZaloGuiApp {
                                                         );
                                                 })
                                                 .on_hover_text(format!("Tải tập tin: {fname}"));
-                                                if row_resp.clicked() && !furl.is_empty() {
+                                                let drawer_in_flight = matches!(
+                                                    crate::gui::file_download_state(ctx, fmid),
+                                                    Some(crate::file_download::FileDownloadState::Downloading { .. })
+                                                );
+                                                if row_resp.clicked() && !furl.is_empty() && !drawer_in_flight {
                                                     self.show_toast(format!(
                                                         "⏳ Đang tải tập tin \"{fname}\"…"
                                                     ));

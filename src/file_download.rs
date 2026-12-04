@@ -1,13 +1,13 @@
 //! Per-attachment download state and detection of files that were already saved.
 //!
 //! The chat cards show progress, the saved path and an "open folder" action from
-//! [`FileDownloadState`]. Reusing a previous download is decided by [`find_existing_download`]
-//! (same file name, or its ` (N)` collision variants, with the same byte size), so repeated
-//! clicks and app restarts never create `name (1).zip` copies of an identical file.
+//! [`FileDownloadState`]. After a download finishes, [`find_identical_download`] looks for an
+//! earlier copy (same name or a ` (N)` collision variant) with byte-identical content, so
+//! repeated clicks and app restarts never keep `name (1).zip` copies of the same file. Name and
+//! size only narrow the candidates; reuse requires equal content, so two different attachments
+//! that share a name and size are never confused.
+use std::io::Read;
 use std::path::{Path, PathBuf};
-
-/// Largest ` (N)` collision suffix probed, in line with `create_unique_file_atomic` naming.
-const MAX_COLLISION_SUFFIX: u32 = 50;
 
 /// Lifecycle of one attachment download, keyed by message id in the GUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,39 +30,73 @@ impl FileDownloadState {
     }
 }
 
-/// Candidate on-disk names for `file_name`: itself, then `stem (1).ext`, `stem (2).ext`, ...
-fn candidate_names(file_name: &str) -> Vec<String> {
+/// True when `name` is `file_name` itself or a ` (N)` collision variant of it.
+fn is_name_variant(name: &str, file_name: &str) -> bool {
+    if name == file_name {
+        return true;
+    }
     let (stem, ext) = match file_name.rfind('.') {
         Some(dot) if dot > 0 && dot + 1 < file_name.len() => {
-            (&file_name[..dot], Some(&file_name[dot + 1..]))
+            (&file_name[..dot], Some(&file_name[dot..]))
         }
         _ => (file_name, None),
     };
-    let mut names = vec![file_name.to_string()];
-    for n in 1..=MAX_COLLISION_SUFFIX {
-        names.push(match ext {
-            Some(ext) => format!("{stem} ({n}).{ext}"),
-            None => format!("{stem} ({n})"),
-        });
-    }
-    names
+    let rest = match ext {
+        Some(ext) => match name.strip_suffix(ext) {
+            Some(rest) => rest,
+            None => return false,
+        },
+        None => name,
+    };
+    rest.strip_prefix(stem)
+        .and_then(|r| r.strip_prefix(" ("))
+        .and_then(|r| r.strip_suffix(')'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Returns a file in `dir` that is already a download of `file_name` with exactly
-/// `expected_size` bytes. An unknown or zero size never matches: without it we cannot tell a
-/// real earlier download from an unrelated file that happens to share the name.
-pub fn find_existing_download(
-    dir: &Path,
-    file_name: &str,
-    expected_size: Option<u64>,
-) -> Option<PathBuf> {
-    let expected = expected_size.filter(|size| *size > 0)?;
-    candidate_names(file_name)
-        .into_iter()
-        .map(|name| dir.join(name))
-        .find(|path| {
+/// Byte-for-byte comparison of two files of equal length.
+fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let mut fa = std::fs::File::open(a)?;
+    let mut fb = std::fs::File::open(b)?;
+    let mut ba = vec![0u8; 64 * 1024];
+    let mut bb = vec![0u8; 64 * 1024];
+    loop {
+        let na = fa.read(&mut ba)?;
+        if na == 0 {
+            return Ok(fb.read(&mut bb[..1])? == 0);
+        }
+        fb.read_exact(&mut bb[..na])?;
+        if ba[..na] != bb[..na] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Returns an earlier download in `new_file`'s folder whose name is `file_name` (or one of its
+/// ` (N)` variants) and whose content equals `new_file`. The caller then deletes `new_file`
+/// and keeps the earlier copy. Blocking file I/O: call it off the UI thread.
+pub fn find_identical_download(new_file: &Path, file_name: &str) -> Option<PathBuf> {
+    let dir = new_file.parent()?;
+    let new_len = std::fs::metadata(new_file).ok()?.len();
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| is_name_variant(name, file_name))
+        })
+        .map(|entry| entry.path())
+        .filter(|path| path != new_file)
+        .filter(|path| {
             std::fs::metadata(path)
-                .map(|meta| meta.is_file() && meta.len() == expected)
+                .map(|meta| meta.is_file() && meta.len() == new_len)
                 .unwrap_or(false)
         })
+        .collect();
+    candidates.sort();
+    candidates
+        .into_iter()
+        .find(|path| same_content(path, new_file).unwrap_or(false))
 }
