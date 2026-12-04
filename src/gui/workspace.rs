@@ -5076,7 +5076,7 @@ impl ZaloGuiApp {
                                             );
                                         } else {
                                             let limit = if show_all_files { 30 } else { 3 };
-                                            for (_fmid, fname, furl, badge, bcol, sub_lbl, ftime) in
+                                            for (fmid, fname, furl, badge, bcol, sub_lbl, ftime) in
                                                 shared_files.iter().take(limit)
                                             {
                                                 let row_resp = clickable_full_row(ui, pal, |ui| {
@@ -5163,6 +5163,14 @@ impl ZaloGuiApp {
                                                     self.show_toast(format!(
                                                         "⏳ Đang tải tập tin \"{fname}\"…"
                                                     ));
+                                                    crate::gui::set_file_download_state(
+                                                        ctx,
+                                                        fmid,
+                                                        Some(crate::file_download::FileDownloadState::Downloading {
+                                                            received: 0,
+                                                            total: None,
+                                                        }),
+                                                    );
                                                     if let Some(tx) = WORKER_TX.get() {
                                                         let _ = tx.send(WorkerCmd::DownloadFile {
                                                             url: furl.clone(),
@@ -5172,6 +5180,7 @@ impl ZaloGuiApp {
                                                                 .download_dir
                                                                 .clone(),
                                                             backup_scope: backup_media_scope(),
+                                                            msg_id: fmid.clone(),
                                                         });
                                                     }
                                                 }
@@ -8174,17 +8183,33 @@ impl ZaloGuiApp {
                                         });
                                     }
                                 }
-                                BubbleAction::DownloadFile { url, file_name } => {
-                                    self.show_toast(format!(
-                                        "⏳ Đang tải tập tin \"{file_name}\"…"
-                                    ));
-                                    if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::DownloadFile {
-                                            url,
-                                            file_name,
-                                            download_dir: self.settings.download_dir.clone(),
-                                            backup_scope: backup_media_scope(),
-                                        });
+                                BubbleAction::DownloadFile {
+                                    url,
+                                    file_name,
+                                    msg_id,
+                                } => {
+                                    let in_flight = matches!(
+                                        crate::gui::file_download_state(ctx, &msg_id),
+                                        Some(crate::file_download::FileDownloadState::Downloading { .. })
+                                    );
+                                    if !in_flight {
+                                        crate::gui::set_file_download_state(
+                                            ctx,
+                                            &msg_id,
+                                            Some(crate::file_download::FileDownloadState::Downloading {
+                                                received: 0,
+                                                total: None,
+                                            }),
+                                        );
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::DownloadFile {
+                                                url,
+                                                file_name,
+                                                download_dir: self.settings.download_dir.clone(),
+                                                msg_id,
+                                                backup_scope: backup_media_scope(),
+                                            });
+                                        }
                                     }
                                 }
                                 BubbleAction::SaveMedia { url, file_name } => {
