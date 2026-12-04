@@ -1,6 +1,8 @@
 pub mod account_manager;
 /// Application passcode lock config, PBKDF2-HMAC-SHA256 verification, and sleep/idle policy.
 pub mod app_lock;
+/// Start-with-Windows registration (one `Run` entry per data folder).
+pub mod autostart;
 pub mod audio;
 pub mod background_accounts;
 /// Compatibility helpers for Zalo Desktop backup files.
