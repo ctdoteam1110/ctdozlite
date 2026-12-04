@@ -789,6 +789,10 @@ pub enum GuiEvent {
         online: Option<(bool, String)>,
         is_oa: bool,
     },
+    /// A friendship check failed (network or API error); the GUI retries after the interval.
+    FriendStatusCheckFailed {
+        user_id: String,
+    },
     QuoteSent {
         client_message_id: String,
         thread_id: String,
@@ -947,7 +951,17 @@ pub enum GuiEvent {
         error: Option<String>,
     },
     ProxyUpdated(Result<Option<String>, String>),
-    FileDownloaded(Result<(String, String), String>),
+    FileDownloaded {
+        msg_id: String,
+        /// `(file_name, full_path)` on success.
+        result: Result<(String, String), String>,
+    },
+    /// Throttled byte counter for an in-flight attachment download.
+    FileDownloadProgress {
+        msg_id: String,
+        received: u64,
+        total: Option<u64>,
+    },
     /// Answer to `WorkerCmd::SaveMedia`; `result` is `(file_name, full_path)`.
     MediaSaved {
         url: String,
@@ -1999,6 +2013,12 @@ pub struct ZaloGuiApp {
     dismissed_link_preview_for: String,
     friend_status_map: HashMap<String, crate::chat::FriendshipStatus>,
     checking_friend_status: HashSet<String>,
+    /// When each `friend_status_map` entry was last confirmed (drives the re-check interval).
+    friend_status_checked_at: HashMap<String, std::time::Instant>,
+    /// Last `autostart_on_boot` value pushed to the registry (`None` = not synced yet).
+    autostart_synced: Option<bool>,
+    /// Friend-accept notice message ids that already triggered a status re-check.
+    friend_notice_handled: HashSet<String>,
     group_members_map: HashMap<String, Vec<crate::chat::SidebarMember>>,
     fetching_group_members: HashSet<String>,
     group_member_search: String,
@@ -2462,6 +2482,9 @@ impl ZaloGuiApp {
             dismissed_link_preview_for: String::new(),
             friend_status_map: HashMap::new(),
             checking_friend_status: HashSet::new(),
+            friend_status_checked_at: HashMap::new(),
+            autostart_synced: None,
+            friend_notice_handled: HashSet::new(),
             group_members_map: HashMap::new(),
             fetching_group_members: HashSet::new(),
             group_member_search: String::new(),
@@ -3994,7 +4017,11 @@ impl ZaloGuiApp {
                     self.finish_windows_quit(ctx);
                     break;
                 }
-                GuiEvent::ThreadsUpdated(updates) | GuiEvent::LiveThreadsUpdated(updates) => {
+                GuiEvent::ThreadsUpdated(mut updates) | GuiEvent::LiveThreadsUpdated(mut updates) => {
+                    for thread in &mut updates {
+                        crate::text_normalize::normalize_thread_text(thread);
+                    }
+                    self.recheck_friend_status_on_accept_notice(&updates);
                     let parked = self.is_parked_in_windows_tray();
                     let parked_live = parked && live_delivery;
                     if !parked {
@@ -5431,25 +5458,24 @@ impl ZaloGuiApp {
                             }
                         }
                         self.friend_status_map.remove(&user_id);
+                        self.mark_friend_status_checked(&user_id);
                     } else {
-                        self.friend_status_map.insert(user_id.clone(), status);
+                        self.set_friend_status(&user_id, status);
                         if let Some(onl) = online {
                             self.user_online_map.insert(user_id.clone(), onl);
                         }
-                        if let Some(ref mut prof) = self.phone_lookup_result {
-                            if prof.user_id == user_id {
-                                prof.friendship = status;
-                            }
-                        }
                     }
+                }
+                GuiEvent::FriendStatusCheckFailed { user_id } => {
+                    self.checking_friend_status.remove(&user_id);
+                    self.mark_friend_status_checked(&user_id);
                 }
                 GuiEvent::PhoneLookupSuccess(res) => {
                     self.phone_lookup_loading = false;
                     self.phone_lookup_error = None;
                     self.phone_modal_open = true;
                     self.show_toast(format!("Đã tìm thấy tài khoản: {}", res.display_name));
-                    self.friend_status_map
-                        .insert(res.user_id.clone(), res.friendship);
+                    self.set_friend_status(&res.user_id, res.friendship);
                     self.phone_lookup_result = Some(res);
                 }
                 GuiEvent::PhoneLookupFailed(err) => {
@@ -6070,8 +6096,29 @@ impl ZaloGuiApp {
                         self.show_toast(msg);
                     }
                 },
-                GuiEvent::FileDownloaded(res) => match res {
+                GuiEvent::FileDownloadProgress {
+                    msg_id,
+                    received,
+                    total,
+                } => {
+                    set_file_download_state(
+                        ctx,
+                        &msg_id,
+                        Some(crate::file_download::FileDownloadState::Downloading {
+                            received,
+                            total,
+                        }),
+                    );
+                }
+                GuiEvent::FileDownloaded { msg_id, result } => match result {
                     Ok((fname, path)) => {
+                        set_file_download_state(
+                            ctx,
+                            &msg_id,
+                            Some(crate::file_download::FileDownloadState::Done {
+                                path: path.clone(),
+                            }),
+                        );
                         // The toast's "Mở thư mục" button reveals the file on demand (#102)
                         // instead of popping the file manager up after every download.
                         self.show_toast_with_reveal(
@@ -6080,6 +6127,13 @@ impl ZaloGuiApp {
                         );
                     }
                     Err(e) => {
+                        set_file_download_state(
+                            ctx,
+                            &msg_id,
+                            Some(crate::file_download::FileDownloadState::Failed {
+                                error: e.clone(),
+                            }),
+                        );
                         let msg = format!("⚠️ Lỗi lưu tập tin: {e}");
                         self.status_msg = msg.clone();
                         self.show_toast(msg);
@@ -6206,9 +6260,36 @@ impl ZaloGuiApp {
     }
 }
 
+/// Egui memory slot holding one message's attachment download state. The card renderers read
+/// it directly, which keeps the many card signatures unchanged.
+fn file_download_state_id(msg_id: &str) -> egui::Id {
+    egui::Id::new(("attachment-download-state", msg_id))
+}
+
+/// Stores (or clears, with `None`) the download state shown on a message's file card.
+pub(crate) fn set_file_download_state(
+    ctx: &egui::Context,
+    msg_id: &str,
+    state: Option<crate::file_download::FileDownloadState>,
+) {
+    let id = file_download_state_id(msg_id);
+    ctx.data_mut(|data| match state {
+        Some(state) => data.insert_temp(id, state),
+        None => data.remove::<crate::file_download::FileDownloadState>(id),
+    });
+}
+
+/// Current download state of a message's file card, if a download was started this session.
+pub(crate) fn file_download_state(
+    ctx: &egui::Context,
+    msg_id: &str,
+) -> Option<crate::file_download::FileDownloadState> {
+    ctx.data(|data| data.get_temp(file_download_state_id(msg_id)))
+}
+
 /// Hiện file trong trình quản lý file của OS (Finder/Explorer/xdg-open cha).
 /// Fire-and-forget: lỗi mở bị bỏ qua, không bao giờ panic UI (#102).
-fn reveal_in_file_manager(path: &str) {
+pub(crate) fn reveal_in_file_manager(path: &str) {
     #[cfg(target_os = "macos")]
     {
         let _ = std::process::Command::new("open").args(["-R", path]).spawn();
@@ -6322,7 +6403,35 @@ impl eframe::App for ZaloGuiApp {
 }
 
 impl ZaloGuiApp {
+    /// Pushes `autostart_on_boot` to the Windows Run key at startup and whenever it changes.
+    /// The registry call runs on its own thread so the UI never waits on it.
+    fn sync_autostart_setting(&mut self) {
+        let enabled = self.settings.autostart_on_boot;
+        if self.autostart_synced == Some(enabled) {
+            return;
+        }
+        self.autostart_synced = Some(enabled);
+        if !cfg!(windows) {
+            return;
+        }
+        crate::autostart::LATEST.request(enabled);
+        let spawned = std::thread::Builder::new()
+            .name("autostart-sync".into())
+            .spawn(|| {
+                let data_dir = std::env::current_dir().unwrap_or_default();
+                let result = crate::autostart::LATEST
+                    .apply_latest(|latest| crate::autostart::sync_current(latest, &data_dir));
+                if let Some(Err(err)) = result {
+                    crate::logger::log_error("gui::autostart", &err);
+                }
+            });
+        if let Err(err) = spawned {
+            crate::logger::log_error("gui::autostart", &err.to_string());
+        }
+    }
+
     fn update_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_autostart_setting();
         #[cfg(windows)]
         self.update_windows_close(ctx);
         if !self.is_parked_in_windows_tray() {
@@ -7779,6 +7888,55 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Single writer for a user's friendship status: keeps the header map, the phone-lookup
+    /// card and the re-check timestamp in step.
+    fn set_friend_status(&mut self, user_id: &str, status: crate::chat::FriendshipStatus) {
+        self.friend_status_map.insert(user_id.to_string(), status);
+        self.mark_friend_status_checked(user_id);
+        if let Some(prof) = self.phone_lookup_result.as_mut() {
+            if prof.user_id == user_id {
+                prof.friendship = status;
+            }
+        }
+    }
+
+    /// Records when the last friendship check for `user_id` ended (success, OA, or failure).
+    fn mark_friend_status_checked(&mut self, user_id: &str) {
+        self.friend_status_checked_at
+            .insert(user_id.to_string(), std::time::Instant::now());
+    }
+
+    /// Asks the worker for a fresh status unless a check for this user is already in flight.
+    fn request_friend_status_check(&mut self, user_id: &str) {
+        if !self.checking_friend_status.insert(user_id.to_string()) {
+            return;
+        }
+        if let Some(tx) = WORKER_TX.get() {
+            let _ = tx.send(WorkerCmd::CheckFriendStatus {
+                user_id: user_id.to_string(),
+            });
+        }
+    }
+
+    /// Re-checks a direct conversation when an incoming batch carries a friend-accept notice.
+    fn recheck_friend_status_on_accept_notice(&mut self, updates: &[Thread]) {
+        let mut to_check: Vec<String> = Vec::new();
+        for thread in updates.iter().filter(|t| !t.is_group) {
+            for msg in &thread.messages {
+                if crate::friend_status::is_friend_accept_notice(&msg.text)
+                    && self.friend_notice_handled.insert(msg.id.clone())
+                    && self.friend_status_map.get(&thread.id)
+                        != Some(&crate::chat::FriendshipStatus::Friend)
+                {
+                    to_check.push(thread.id.clone());
+                }
+            }
+        }
+        for uid in to_check {
+            self.request_friend_status_check(&uid);
+        }
+    }
+
     fn show_toast(&mut self, msg: impl Into<String>) {
         let raw = msg.into();
         let mask = self.should_mask_notifications();
@@ -8166,6 +8324,29 @@ impl ZaloGuiApp {
             }
             _ => {}
         }
+        // Launched by the Run entry: start hidden instead of popping a window at login.
+        // A signed-out app keeps its window so the user can scan the QR code.
+        let start_hidden = START_MINIMIZED.swap(false, std::sync::atomic::Ordering::AcqRel)
+            && self.is_logged_in
+            && !self.allow_quit;
+        if start_hidden && self.windows_tray.is_none() {
+            if self.settings.close_to_tray {
+                let hwnd = self.resolve_windows_hwnd();
+                match windows_tray::Tray::new(ctx, hwnd) {
+                    Ok(tray) => {
+                        self.windows_tray = Some(tray);
+                        self.incoming_popup = None;
+                        self.try_trigger_lock(ctx);
+                    }
+                    Err(err) => {
+                        crate::logger::log_error("gui::windows_tray", &err.to_string());
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                }
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
         if crate::single_instance::take_show_request()
             && !self.allow_quit
             && action != Some(Action::Quit)
@@ -8297,6 +8478,9 @@ pub enum WindowsCloseAction {
     Minimize,
     Park,
 }
+
+/// Set by `--minimized` (the Run entry): the first frame hides the window to the tray.
+pub static START_MINIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(any(windows, test))]
 pub fn windows_close_action(quit: bool, close_to_tray: bool, active_call: bool) -> WindowsCloseAction {

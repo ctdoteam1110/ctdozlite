@@ -86,3 +86,43 @@ fn show_window_records_consumable_tray_wake_request_once() {
     assert!(take_show_request());
     assert!(!take_show_request());
 }
+
+#[test]
+fn notify_other_instances_reaches_every_recorded_folder_except_own() {
+    use std::cell::RefCell;
+    use zalo_rust::single_instance::{notify_other_instances_in, register_instance_in};
+    let root = std::env::temp_dir().join(format!("ctdz-wake-all-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let base = root.join("registry");
+    let dirs: Vec<_> = ["own", "acc-a", "acc-b"].iter().map(|n| root.join(n)).collect();
+    for dir in &dirs {
+        std::fs::create_dir_all(dir).unwrap();
+        register_instance_in(&base, dir).unwrap();
+    }
+    let seen = RefCell::new(Vec::new());
+    let reached = notify_other_instances_in(&base, &dirs[0], |dir| {
+        seen.borrow_mut().push(dir.file_name().unwrap().to_string_lossy().into_owned());
+        Ok(())
+    });
+    let mut seen = seen.into_inner();
+    seen.sort();
+    assert_eq!(reached, 2);
+    assert_eq!(seen, ["acc-a", "acc-b"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn notify_other_instances_drops_records_of_dead_instances() {
+    use zalo_rust::single_instance::{notify_other_instances_in, register_instance_in};
+    let root = std::env::temp_dir().join(format!("ctdz-wake-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let base = root.join("registry");
+    let (own, dead) = (root.join("own"), root.join("dead"));
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::create_dir_all(&dead).unwrap();
+    register_instance_in(&base, &dead).unwrap();
+    let failing = |_: &std::path::Path| Err(std::io::Error::other("no instance"));
+    assert_eq!(notify_other_instances_in(&base, &own, failing), 0);
+    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}

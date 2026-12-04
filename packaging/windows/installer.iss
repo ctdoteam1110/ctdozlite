@@ -56,5 +56,39 @@ Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--gui"; WorkingDir: "{app}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--gui"; WorkingDir: "{app}"; Tasks: desktopicon
 
+[Registry]
+; Remove the start-with-Windows entry the app writes (HKCU Run) when uninstalling.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "{#MyAppName}"; Flags: dontcreatekey uninsdeletevalue
+
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--gui"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+{ Secondary data folders (one per extra account) register "ctdozlite-<hash>" Run values.
+  On uninstall, delete every such value that launches this installation's executable. }
+procedure RemoveAccountRunEntries();
+var
+  Names: TArrayOfString;
+  Command, ExePath: String;
+  I: Integer;
+begin
+  if not RegGetValueNames(HKCU, RunKey, Names) then
+    Exit;
+  ExePath := Lowercase(ExpandConstant('{app}\{#MyAppExeName}'));
+  for I := 0 to GetArrayLength(Names) - 1 do
+  begin
+    if (Pos('{#MyAppName}-', Lowercase(Names[I])) = 1)
+      and RegQueryStringValue(HKCU, RunKey, Names[I], Command)
+      and (Pos(ExePath, Lowercase(Command)) > 0) then
+      RegDeleteValue(HKCU, RunKey, Names[I]);
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    RemoveAccountRunEntries();
+end;

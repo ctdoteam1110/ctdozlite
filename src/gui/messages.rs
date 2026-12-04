@@ -4241,6 +4241,23 @@ fn render_doc_card(
     let primary_btn_fill = pal.primary;
     let secondary_btn_stroke = Stroke::new(1.0_f32, pal.border);
 
+    let download_state = crate::gui::file_download_state(ui.ctx(), &msg.id);
+    let saved_path = match &download_state {
+        // No per-frame disk check on the UI thread: existence is verified on click.
+        Some(crate::file_download::FileDownloadState::Done { path }) => Some(path.clone()),
+        _ => None,
+    };
+    let remote_url = msg
+        .link_url
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .map(str::to_string);
+    let download_action = |url: &str| BubbleAction::DownloadFile {
+        url: url.to_string(),
+        file_name: file_name.to_string(),
+        msg_id: msg.id.clone(),
+    };
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
         let open_resp = ui
@@ -4257,39 +4274,99 @@ fn render_doc_card(
                 .min_size(Vec2::new(64.0, 28.0)),
             )
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Mở bằng ứng dụng mặc định / trình duyệt");
+            .on_hover_text(if saved_path.is_some() {
+                "Mở tập tin đã lưu trên máy"
+            } else {
+                "Mở bằng ứng dụng mặc định / trình duyệt"
+            });
         if open_resp.clicked() {
-            if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+            let saved_exists = saved_path
+                .as_deref()
+                .is_some_and(|p| std::path::Path::new(p).exists());
+            if saved_path.is_some() && !saved_exists {
+                crate::gui::set_file_download_state(ui.ctx(), &msg.id, None);
+            }
+            if let Some(path) = saved_path.as_deref().filter(|_| saved_exists) {
+                let _ = open_external_url(path);
+            } else if let Some(url) = remote_url.as_deref() {
                 if !url.to_ascii_lowercase().contains("/renewmedia") {
                     let _ = open_external_url(url);
                 } else {
-                    action = Some(BubbleAction::DownloadFile {
-                        url: url.to_string(),
-                        file_name: file_name.to_string(),
-                    });
+                    action = Some(download_action(url));
                 }
             }
         }
-        let save_resp = ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Lưu về máy")
-                        .size(12.0)
-                        .color(text_col),
-                )
-                .fill(secondary_btn_fill)
-                .stroke(secondary_btn_stroke)
-                .rounding(Rounding::same(6.0))
-                .min_size(Vec2::new(96.0, 28.0)),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Tải và lưu tập tin về máy tính");
-        if save_resp.clicked() {
-            if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
-                action = Some(BubbleAction::DownloadFile {
-                    url: url.to_string(),
-                    file_name: file_name.to_string(),
-                });
+        match &download_state {
+            Some(crate::file_download::FileDownloadState::Downloading { received, total }) => {
+                ui.add(egui::Spinner::new().size(14.0));
+                let label = match download_state.as_ref().and_then(|s| s.percent()) {
+                    Some(pct) => format!("Đang tải… {pct}%"),
+                    None if *received > 0 => {
+                        format!("Đang tải… {}", crate::chat::format_file_size(*received))
+                    }
+                    None => "Đang tải…".to_string(),
+                };
+                ui.label(RichText::new(label).size(12.0).color(text_col.linear_multiply(0.8)));
+                if let Some(total) = total.filter(|t| *t > 0) {
+                    let fraction = (*received as f32 / total as f32).clamp(0.0, 1.0);
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(80.0)
+                            .desired_height(6.0),
+                    );
+                }
+            }
+            _ => {
+                if let Some(path) = saved_path.as_deref() {
+                    let folder_resp = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Mở thư mục").size(12.0).color(text_col),
+                            )
+                            .fill(secondary_btn_fill)
+                            .stroke(secondary_btn_stroke)
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(96.0, 28.0)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(path);
+                    if folder_resp.clicked() {
+                        if std::path::Path::new(path).exists() {
+                            crate::gui::reveal_in_file_manager(path);
+                        } else {
+                            crate::gui::set_file_download_state(ui.ctx(), &msg.id, None);
+                        }
+                    }
+                } else {
+                    let failed = matches!(
+                        &download_state,
+                        Some(crate::file_download::FileDownloadState::Failed { .. })
+                    );
+                    let save_resp = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(if failed { "Thử lại" } else { "Lưu về máy" })
+                                    .size(12.0)
+                                    .color(text_col),
+                            )
+                            .fill(secondary_btn_fill)
+                            .stroke(secondary_btn_stroke)
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(96.0, 28.0)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(match &download_state {
+                            Some(crate::file_download::FileDownloadState::Failed { error }) => {
+                                error.as_str()
+                            }
+                            _ => "Tải và lưu tập tin về máy tính",
+                        });
+                    if save_resp.clicked() {
+                        if let Some(url) = remote_url.as_deref() {
+                            action = Some(download_action(url));
+                        }
+                    }
+                }
             }
         }
     });
@@ -5770,6 +5847,8 @@ pub(super) enum BubbleAction {
     DownloadFile {
         url: String,
         file_name: String,
+        /// Message whose card tracks this download.
+        msg_id: String,
     },
     /// Save a photo or video into the OS user's Downloads folder.
     SaveMedia {
@@ -6409,6 +6488,7 @@ pub(super) fn bubble_context_menu(
                                 action = Some(BubbleAction::DownloadFile {
                                     url: url.to_string(),
                                     file_name: resolved_name,
+                                    msg_id: msg.id.clone(),
                                 });
                                 close_menu = true;
                             }
