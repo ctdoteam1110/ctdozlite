@@ -6414,13 +6414,15 @@ impl ZaloGuiApp {
         if !cfg!(windows) {
             return;
         }
+        crate::autostart::LATEST.request(enabled);
         let spawned = std::thread::Builder::new()
             .name("autostart-sync".into())
-            .spawn(move || {
+            .spawn(|| {
                 let data_dir = std::env::current_dir().unwrap_or_default();
-                match crate::autostart::sync_current(enabled, &data_dir) {
-                    Ok(_) => {}
-                    Err(err) => crate::logger::log_error("gui::autostart", &err),
+                let result = crate::autostart::LATEST
+                    .apply_latest(|latest| crate::autostart::sync_current(latest, &data_dir));
+                if let Some(Err(err)) = result {
+                    crate::logger::log_error("gui::autostart", &err);
                 }
             });
         if let Err(err) = spawned {
