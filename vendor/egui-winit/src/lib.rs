@@ -360,6 +360,12 @@ impl State {
                             .push(egui::Event::Ime(egui::ImeEvent::Preedit(text.clone())));
                     }
                     winit::event::Ime::Commit(text) => {
+                        // PATCHED (see ../PATCHES.md): an input method may commit with no preedit
+                        // before it, and `TextEdit` inserts a commit only at the cursor it saw
+                        // when composition started.
+                        if cfg!(target_os = "linux") {
+                            self.ime_event_enable();
+                        }
                         self.egui_input
                             .events
                             .push(egui::Event::Ime(egui::ImeEvent::Commit(text.clone())));
