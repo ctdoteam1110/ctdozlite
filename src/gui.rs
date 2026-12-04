@@ -947,7 +947,17 @@ pub enum GuiEvent {
         error: Option<String>,
     },
     ProxyUpdated(Result<Option<String>, String>),
-    FileDownloaded(Result<(String, String), String>),
+    FileDownloaded {
+        msg_id: String,
+        /// `(file_name, full_path)` on success.
+        result: Result<(String, String), String>,
+    },
+    /// Throttled byte counter for an in-flight attachment download.
+    FileDownloadProgress {
+        msg_id: String,
+        received: u64,
+        total: Option<u64>,
+    },
     /// Answer to `WorkerCmd::SaveMedia`; `result` is `(file_name, full_path)`.
     MediaSaved {
         url: String,
@@ -6074,8 +6084,29 @@ impl ZaloGuiApp {
                         self.show_toast(msg);
                     }
                 },
-                GuiEvent::FileDownloaded(res) => match res {
+                GuiEvent::FileDownloadProgress {
+                    msg_id,
+                    received,
+                    total,
+                } => {
+                    set_file_download_state(
+                        ctx,
+                        &msg_id,
+                        Some(crate::file_download::FileDownloadState::Downloading {
+                            received,
+                            total,
+                        }),
+                    );
+                }
+                GuiEvent::FileDownloaded { msg_id, result } => match result {
                     Ok((fname, path)) => {
+                        set_file_download_state(
+                            ctx,
+                            &msg_id,
+                            Some(crate::file_download::FileDownloadState::Done {
+                                path: path.clone(),
+                            }),
+                        );
                         // The toast's "Mở thư mục" button reveals the file on demand (#102)
                         // instead of popping the file manager up after every download.
                         self.show_toast_with_reveal(
@@ -6084,6 +6115,13 @@ impl ZaloGuiApp {
                         );
                     }
                     Err(e) => {
+                        set_file_download_state(
+                            ctx,
+                            &msg_id,
+                            Some(crate::file_download::FileDownloadState::Failed {
+                                error: e.clone(),
+                            }),
+                        );
                         let msg = format!("⚠️ Lỗi lưu tập tin: {e}");
                         self.status_msg = msg.clone();
                         self.show_toast(msg);
@@ -6210,9 +6248,36 @@ impl ZaloGuiApp {
     }
 }
 
+/// Egui memory slot holding one message's attachment download state. The card renderers read
+/// it directly, which keeps the many card signatures unchanged.
+fn file_download_state_id(msg_id: &str) -> egui::Id {
+    egui::Id::new(("attachment-download-state", msg_id))
+}
+
+/// Stores (or clears, with `None`) the download state shown on a message's file card.
+pub(crate) fn set_file_download_state(
+    ctx: &egui::Context,
+    msg_id: &str,
+    state: Option<crate::file_download::FileDownloadState>,
+) {
+    let id = file_download_state_id(msg_id);
+    ctx.data_mut(|data| match state {
+        Some(state) => data.insert_temp(id, state),
+        None => data.remove::<crate::file_download::FileDownloadState>(id),
+    });
+}
+
+/// Current download state of a message's file card, if a download was started this session.
+pub(crate) fn file_download_state(
+    ctx: &egui::Context,
+    msg_id: &str,
+) -> Option<crate::file_download::FileDownloadState> {
+    ctx.data(|data| data.get_temp(file_download_state_id(msg_id)))
+}
+
 /// Hiện file trong trình quản lý file của OS (Finder/Explorer/xdg-open cha).
 /// Fire-and-forget: lỗi mở bị bỏ qua, không bao giờ panic UI (#102).
-fn reveal_in_file_manager(path: &str) {
+pub(crate) fn reveal_in_file_manager(path: &str) {
     #[cfg(target_os = "macos")]
     {
         let _ = std::process::Command::new("open").args(["-R", path]).spawn();

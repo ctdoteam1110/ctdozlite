@@ -10,6 +10,8 @@ pub mod crypto;
 pub mod doc_preview;
 pub mod endpoints;
 pub mod feed;
+/// Attachment download state and reuse of already-saved files.
+pub mod file_download;
 /// Refresh policy for the cached friendship status of a conversation.
 pub mod friend_status;
 pub mod gui;
