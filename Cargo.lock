@@ -1262,6 +1262,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "unicode-normalization",
  "wasmtime",
  "windows-sys 0.61.2",
  "zeroize",
