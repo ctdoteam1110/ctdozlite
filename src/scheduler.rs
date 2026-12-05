@@ -62,45 +62,60 @@ fn open_scheduler_db(db_path: &str) -> Result<Connection> {
 }
 
 pub fn init_scheduler_schema(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS scheduled_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            thread_id TEXT NOT NULL,
-            thread_name TEXT NOT NULL DEFAULT '',
-            is_group INTEGER NOT NULL DEFAULT 0,
-            text TEXT NOT NULL,
-            deliver_at INTEGER NOT NULL,
-            created_at INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending',
-            error_msg TEXT NOT NULL DEFAULT ''
-        );
-        CREATE INDEX IF NOT EXISTS idx_sched_status_deliver
-            ON scheduled_messages(status, deliver_at);",
-    )?;
-    let mut has_claim_owner = false;
-    let mut has_claim_at = false;
-    {
-        let mut stmt = conn.prepare("PRAGMA table_info(scheduled_messages)")?;
-        let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-        for col in cols.flatten() {
-            if col == "claim_owner" {
-                has_claim_owner = true;
-            } else if col == "claim_at" {
-                has_claim_at = true;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let res = (|| -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS scheduled_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id TEXT NOT NULL,
+                thread_name TEXT NOT NULL DEFAULT '',
+                is_group INTEGER NOT NULL DEFAULT 0,
+                text TEXT NOT NULL,
+                deliver_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                error_msg TEXT NOT NULL DEFAULT '',
+                claim_owner TEXT NOT NULL DEFAULT '',
+                claim_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_sched_status_deliver
+                ON scheduled_messages(status, deliver_at);",
+        )?;
+        let mut has_claim_owner = false;
+        let mut has_claim_at = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(scheduled_messages)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for col in cols.flatten() {
+                if col == "claim_owner" {
+                    has_claim_owner = true;
+                } else if col == "claim_at" {
+                    has_claim_at = true;
+                }
             }
         }
+        if !has_claim_owner {
+            conn.execute_batch(
+                "ALTER TABLE scheduled_messages ADD COLUMN claim_owner TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        if !has_claim_at {
+            conn.execute_batch(
+                "ALTER TABLE scheduled_messages ADD COLUMN claim_at INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
     }
-    if !has_claim_owner {
-        conn.execute_batch(
-            "ALTER TABLE scheduled_messages ADD COLUMN claim_owner TEXT NOT NULL DEFAULT '';",
-        )?;
-    }
-    if !has_claim_at {
-        conn.execute_batch(
-            "ALTER TABLE scheduled_messages ADD COLUMN claim_at INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
-    Ok(())
 }
 
 /// Compute a target Unix timestamp (seconds) from a quick preset relative to `now_ts`.
@@ -439,7 +454,7 @@ pub fn update_scheduled_message(
 /// Outcome of [`cancel_scheduled_message_scoped`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelScheduledOutcome {
-    Cancelled,
+    Cancelled(String),
     NotFound,
     Disallowed(String),
     AlreadyInFlightOrSent,
@@ -456,7 +471,7 @@ pub fn cancel_scheduled_message(db_path: &str, id: i64) -> Result<bool> {
 }
 
 /// Atomically cancel a pending or failed scheduled message only if `allow_thread(&thread_id)` passes
-/// and dispatch has not already started (`status != 'sending'` and `status != 'sent'`).
+/// and dispatch has not already started (`status != 'sending'`, `'sent'`, or `'delivered_pending_delete'`).
 ///
 /// # Errors
 /// Returns an error if opening or committing the scheduler SQLite transaction fails.
@@ -486,7 +501,10 @@ where
         if !allow_thread(&thread_id) {
             return Ok(CancelScheduledOutcome::Disallowed(thread_id));
         }
-        if matches!(status.as_str(), "sending" | "sent") {
+        if matches!(
+            status.as_str(),
+            "sending" | "sent" | "delivered_pending_delete"
+        ) {
             return Ok(CancelScheduledOutcome::AlreadyInFlightOrSent);
         }
         let changed = conn.execute(
@@ -494,7 +512,7 @@ where
             params![id],
         )?;
         if changed > 0 {
-            Ok(CancelScheduledOutcome::Cancelled)
+            Ok(CancelScheduledOutcome::Cancelled(thread_id))
         } else {
             Ok(CancelScheduledOutcome::AlreadyInFlightOrSent)
         }
@@ -641,17 +659,41 @@ pub fn mark_scheduled_failed(db_path: &str, id: i64, err: &str) -> Result<()> {
     Ok(())
 }
 
-/// Transition any stale `'sending'` rows left behind by an abrupt process exit to `'failed'`
-/// so they become visible and editable/retryable instead of being silently re-sent.
-pub fn recover_stale_sending_messages(db_path: &str) -> Result<usize> {
+/// Mark a confirmed remote delivery whose local DELETE transiently failed as `'delivered_pending_delete'`
+/// so scheduler retries remove it cleanly without re-sending or exposing it as `'failed'`.
+///
+/// # Errors
+/// Returns an error if updating SQLite fails.
+pub fn mark_scheduled_delivered_unreconciled(db_path: &str, id: i64, err: &str) -> Result<()> {
     let conn = open_scheduler_db(db_path)?;
-    let updated = conn.execute(
+    conn.execute(
         "UPDATE scheduled_messages
-         SET status = 'failed', error_msg = ?1, claim_owner = '', claim_at = 0
-         WHERE status = 'sending'",
-        params!["Ứng dụng đã đóng đột ngột khi đang gửi — vui lòng kiểm tra và thử lại"],
+         SET status = 'delivered_pending_delete', error_msg = ?1, claim_owner = '', claim_at = 0
+         WHERE id = ?2",
+        params![err, id],
     )?;
-    Ok(updated)
+    Ok(())
+}
+
+/// Remove any `'delivered_pending_delete'` rows left over from an earlier confirmed delivery whose
+/// local DELETE failed transiently.
+///
+/// # Errors
+/// Returns an error if deleting from SQLite fails.
+pub fn cleanup_delivered_pending_delete(db_path: &str) -> Result<usize> {
+    let conn = open_scheduler_db(db_path)?;
+    let deleted = conn.execute(
+        "DELETE FROM scheduled_messages WHERE status = 'delivered_pending_delete'",
+        [],
+    )?;
+    Ok(deleted)
+}
+
+/// Transition any stale `'sending'` rows left behind by an abrupt GUI process exit (or unowned /
+/// timed-out claims) to `'failed'`, while preserving active claims owned by live MCP workers.
+pub fn recover_stale_sending_messages(db_path: &str) -> Result<usize> {
+    let stale_before = crate::login::unix_now() - 300;
+    recover_stale_sending_messages_for_owner(db_path, "gui", stale_before, |_| true)
 }
 
 /// Recover interrupted `'sending'` rows owned by `owner`, unowned (`''`), or older than `stale_before_ts`

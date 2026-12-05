@@ -57,7 +57,6 @@ async fn persist_thread_snapshot(db_path: &str, snapshot: Thread) -> Result<usiz
 /// runs on the blocking pool; no connection is held across an await.
 /// Returns how many messages were new to the database.
 pub async fn sync_thread(s: &Session, t: &mut Thread) -> Result<usize> {
-    let id = t.id.clone();
     let uin = s
         .login
         .as_ref()
@@ -65,6 +64,16 @@ pub async fn sync_thread(s: &Session, t: &mut Thread) -> Result<usize> {
         .unwrap_or_default()
         .to_string();
     let db_path = store::db_path_for_account(&uin);
+    sync_thread_with_db(s, t, &db_path).await
+}
+
+/// Variant of [`sync_thread`] persisting all fetched pages directly into `db_path`.
+///
+/// # Errors
+/// Returns an error if hydrating/persisting SQLite or fetching cloud history fails.
+pub async fn sync_thread_with_db(s: &Session, t: &mut Thread, db_path: &str) -> Result<usize> {
+    let id = t.id.clone();
+    let db_path = db_path.to_string();
 
     let db_for_load = db_path.clone();
     let id_for_load = id.clone();

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use super::config::{constant_time_eq, normalize_thread_key};
 use super::events::McpEvent;
 use super::protocol::handle_mcp_message;
 use super::runtime::{
-    edit_autoreply_rules, load_account_threads, load_autoreply_rules_strict,
+    load_account_threads, load_autoreply_rules_strict, replace_autoreply_rules,
     validate_autoreply_rule, AutoReplyRule, McpRuntime,
 };
 use super::tools;
@@ -119,106 +119,112 @@ fn jsonrpc_contains_tool_call(raw: &Value) -> bool {
     }
 }
 
-fn extract_jsonrpc_request_ids(raw: &Value) -> Vec<Value> {
-    let mut ids = Vec::new();
-    match raw {
-        Value::Object(_) => {
-            if let Some(id) = raw.get("id") {
-                let is_notif = id.is_null()
-                    && raw
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .is_some_and(|m| m.starts_with("notifications/"));
-                if !is_notif {
-                    ids.push(id.clone());
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                if let Some(id) = item.get("id") {
-                    let is_notif = id.is_null()
-                        && item
-                            .get("method")
-                            .and_then(Value::as_str)
-                            .is_some_and(|m| m.starts_with("notifications/"));
-                    if !is_notif {
-                        ids.push(id.clone());
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    ids
+struct BatchMemberState {
+    id: Option<Value>,
+    mutating: bool,
+    started: bool,
+    completed: Option<Option<Value>>,
 }
 
-/// Run the MCP server over `stdin`/`stdout` (newline-delimited JSON-RPC 2.0) using dedicated OS
-/// reader and writer threads so neither async workers nor event notifications ever block.
+struct PendingStdioTask {
+    is_batch: bool,
+    members: Arc<std::sync::Mutex<Vec<BatchMemberState>>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+fn request_is_mutating(item: &Value) -> bool {
+    let Some(method) = item.get("method").and_then(Value::as_str) else {
+        return false;
+    };
+    if method != "tools/call" {
+        return false;
+    }
+    let params = item.get("params");
+    let tool_name = params
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let action = params
+        .and_then(|p| p.get("arguments"))
+        .and_then(|a| a.get("action"))
+        .and_then(Value::as_str);
+    match tool_name {
+        "zalo_status"
+        | "zalo_validate_session"
+        | "zalo_list_threads"
+        | "zalo_list_friends"
+        | "zalo_list_groups"
+        | "zalo_get_group_info"
+        | "zalo_find_user_by_phone"
+        | "zalo_get_user_status"
+        | "zalo_get_messages"
+        | "zalo_get_events"
+        | "zalo_wait_for_events"
+        | "zalo_search_stickers"
+        | "zalo_list_attachments"
+        | "zalo_search_messages"
+        | "zalo_call_status"
+        | "zalo_call_list_devices"
+        | "zalo_call_capture_frame" => false,
+        "zalo_accounts" | "zalo_manage_scheduled" | "zalo_configure_autoreply" => {
+            matches!(action, Some("list"))
+        }
+        "zalo_call_record_audio" => matches!(action, Some("status")),
+        "zalo_privacy" => matches!(action, None | Some("status")),
+        _ => true,
+    }
+}
+
+fn non_notification_id(item: &Value) -> Option<Value> {
+    let id = item.get("id")?;
+    let is_notif = id.is_null()
+        && item
+            .get("method")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.starts_with("notifications/"));
+    if is_notif {
+        None
+    } else {
+        Some(id.clone())
+    }
+}
+
+fn deadline_member_response(member: &BatchMemberState) -> Option<Value> {
+    if let Some(ref finished) = member.completed {
+        return finished.clone();
+    }
+    let id = member.id.clone()?;
+    let message = if member.started && member.mutating {
+        "Request outcome unknown: stdin closed before mutating tool execution completed"
+    } else {
+        "Request cancelled: stdin closed before tool execution completed"
+    };
+    Some(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32000,
+            "message": message,
+        }
+    }))
+}
+
+/// Drive the MCP JSON-RPC 2.0 event/request loop over injected line channels.
+///
+/// Exposed for integration testing of EOF drain timeouts, task abortion, and single-handoff
+/// batch response accounting without mutating process-wide stdin/stdout handles.
 ///
 /// # Errors
-/// Returns an error only on fatal internal channel/task failures.
-pub async fn run_mcp_stdio_server_with_runtime(runtime: Arc<McpRuntime>) -> Result<()> {
-    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<String>(128);
-    let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
-    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<String>(128);
-
-    std::thread::Builder::new()
-        .name("mcp-stdin-reader".into())
-        .spawn(move || {
-            let stdin = std::io::stdin();
-            let mut lock = stdin.lock();
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match lock.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        if in_tx.blocking_send(trimmed.to_string()).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        })?;
-
-    let writer_handle = std::thread::Builder::new()
-        .name("mcp-stdout-writer".into())
-        .spawn(move || {
-            let stdout = std::io::stdout();
-            let mut lock = stdout.lock();
-            while let Ok(payload) = out_rx.recv() {
-                if lock.write_all(payload.as_bytes()).is_err()
-                    || lock.write_all(b"\n").is_err()
-                    || lock.flush().is_err()
-                {
-                    break;
-                }
-            }
-        })?;
-
-    struct InFlightGuard {
-        task_id: u64,
-        pending: Arc<std::sync::Mutex<HashMap<u64, Vec<Value>>>>,
-        count: Arc<AtomicUsize>,
-    }
-    impl Drop for InFlightGuard {
-        fn drop(&mut self) {
-            if let Ok(mut map) = self.pending.lock() {
-                map.remove(&self.task_id);
-            }
-            self.count.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
+/// Returns an error only on fatal internal failures.
+pub async fn run_mcp_stdio_with_channels(
+    runtime: Arc<McpRuntime>,
+    mut in_rx: tokio::sync::mpsc::Receiver<String>,
+    out_tx: std::sync::mpsc::Sender<String>,
+    drain_timeout: Duration,
+) -> Result<()> {
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<(u64, Option<String>)>(128);
     let mut ev_rx = runtime.events.subscribe();
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let pending_ids: Arc<std::sync::Mutex<HashMap<u64, Vec<Value>>>> =
-        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut pending_tasks: HashMap<u64, PendingStdioTask> = HashMap::new();
     let mut next_task_id: u64 = 1;
     let mut stdin_open = true;
 
@@ -230,29 +236,108 @@ pub async fn run_mcp_stdio_server_with_runtime(runtime: Arc<McpRuntime>) -> Resu
                         match serde_json::from_str::<Value>(&line) {
                             Ok(raw) => {
                                 if jsonrpc_contains_tool_call(&raw) {
-                                    let rt_clone = Arc::clone(&runtime);
-                                    let rtx = resp_tx.clone();
-                                    let inflight_ref = Arc::clone(&in_flight);
-                                    let pending_ref = Arc::clone(&pending_ids);
                                     let task_id = next_task_id;
                                     next_task_id = next_task_id.wrapping_add(1);
-                                    let ids = extract_jsonrpc_request_ids(&raw);
-                                    if let Ok(mut map) = pending_ref.lock() {
-                                        map.insert(task_id, ids);
-                                    }
-                                    inflight_ref.fetch_add(1, Ordering::SeqCst);
-                                    tokio::spawn(async move {
-                                        let _guard = InFlightGuard {
-                                            task_id,
-                                            pending: pending_ref,
-                                            count: inflight_ref,
-                                        };
-                                        if let Some(resp) = handle_mcp_message(&rt_clone, &raw).await {
-                                            if let Ok(text) = serde_json::to_string(&resp) {
-                                                let _ = rtx.send(text).await;
-                                            }
+                                    let rt_clone = Arc::clone(&runtime);
+                                    let dtx = done_tx.clone();
+                                    match raw {
+                                        Value::Array(items) => {
+                                            let initial: Vec<BatchMemberState> = items
+                                                .iter()
+                                                .map(|item| BatchMemberState {
+                                                    id: non_notification_id(item),
+                                                    mutating: request_is_mutating(item),
+                                                    started: false,
+                                                    completed: None,
+                                                })
+                                                .collect();
+                                            let members =
+                                                Arc::new(std::sync::Mutex::new(initial));
+                                            let members_ref = Arc::clone(&members);
+                                            let handle = tokio::spawn(async move {
+                                                let mut responses = Vec::new();
+                                                for (idx, item) in items.iter().enumerate() {
+                                                    if let Ok(mut guard) = members_ref.lock() {
+                                                        if let Some(m) = guard.get_mut(idx) {
+                                                            m.started = true;
+                                                        }
+                                                    }
+                                                    let resp_opt = if !item.is_object() {
+                                                        Some(json!({
+                                                            "jsonrpc": "2.0",
+                                                            "id": Value::Null,
+                                                            "error": {
+                                                                "code": -32600,
+                                                                "message": "Invalid Request: batch element must be a JSON object",
+                                                            }
+                                                        }))
+                                                    } else {
+                                                        handle_mcp_message(&rt_clone, item).await
+                                                    };
+                                                    if let Ok(mut guard) = members_ref.lock() {
+                                                        if let Some(m) = guard.get_mut(idx) {
+                                                            m.completed = Some(resp_opt.clone());
+                                                        }
+                                                    }
+                                                    if let Some(r) = resp_opt {
+                                                        responses.push(r);
+                                                    }
+                                                }
+                                                let payload = if responses.is_empty() {
+                                                    None
+                                                } else {
+                                                    serde_json::to_string(&Value::Array(responses))
+                                                        .ok()
+                                                };
+                                                let _ = dtx.send((task_id, payload)).await;
+                                            });
+                                            pending_tasks.insert(
+                                                task_id,
+                                                PendingStdioTask {
+                                                    is_batch: true,
+                                                    members,
+                                                    handle,
+                                                },
+                                            );
                                         }
-                                    });
+                                        single => {
+                                            let initial = vec![BatchMemberState {
+                                                id: non_notification_id(&single),
+                                                mutating: request_is_mutating(&single),
+                                                started: false,
+                                                completed: None,
+                                            }];
+                                            let members =
+                                                Arc::new(std::sync::Mutex::new(initial));
+                                            let members_ref = Arc::clone(&members);
+                                            let handle = tokio::spawn(async move {
+                                                if let Ok(mut guard) = members_ref.lock() {
+                                                    if let Some(m) = guard.get_mut(0) {
+                                                        m.started = true;
+                                                    }
+                                                }
+                                                let resp_opt =
+                                                    handle_mcp_message(&rt_clone, &single).await;
+                                                if let Ok(mut guard) = members_ref.lock() {
+                                                    if let Some(m) = guard.get_mut(0) {
+                                                        m.completed = Some(resp_opt.clone());
+                                                    }
+                                                }
+                                                let payload = resp_opt.and_then(|resp| {
+                                                    serde_json::to_string(&resp).ok()
+                                                });
+                                                let _ = dtx.send((task_id, payload)).await;
+                                            });
+                                            pending_tasks.insert(
+                                                task_id,
+                                                PendingStdioTask {
+                                                    is_batch: false,
+                                                    members,
+                                                    handle,
+                                                },
+                                            );
+                                        }
+                                    }
                                 } else if let Some(resp) = handle_mcp_message(&runtime, &raw).await {
                                     if let Ok(text) = serde_json::to_string(&resp) {
                                         let _ = out_tx.send(text);
@@ -279,8 +364,11 @@ pub async fn run_mcp_stdio_server_with_runtime(runtime: Arc<McpRuntime>) -> Resu
                     }
                 }
             }
-            Some(async_resp) = resp_rx.recv() => {
-                let _ = out_tx.send(async_resp);
+            Some((task_id, maybe_payload)) = done_rx.recv() => {
+                pending_tasks.remove(&task_id);
+                if let Some(text) = maybe_payload {
+                    let _ = out_tx.send(text);
+                }
             }
             ev_res = ev_rx.recv() => {
                 if let Ok(ev) = ev_res {
@@ -322,31 +410,49 @@ pub async fn run_mcp_stdio_server_with_runtime(runtime: Arc<McpRuntime>) -> Resu
         }
     }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    let deadline = tokio::time::Instant::now() + drain_timeout;
     loop {
-        while let Ok(text) = resp_rx.try_recv() {
-            let _ = out_tx.send(text);
-        }
-        if in_flight.load(Ordering::SeqCst) == 0 {
-            while let Ok(text) = resp_rx.try_recv() {
+        while let Ok((task_id, maybe_payload)) = done_rx.try_recv() {
+            pending_tasks.remove(&task_id);
+            if let Some(text) = maybe_payload {
                 let _ = out_tx.send(text);
             }
+        }
+        if pending_tasks.is_empty() {
             break;
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            if let Ok(mut map) = pending_ids.lock() {
-                for (_, ids) in map.drain() {
-                    for id in ids {
-                        let cancel_resp = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {
-                                "code": -32000,
-                                "message": "Request cancelled: stdin closed before tool execution completed",
+            let mut timed_out = Vec::with_capacity(pending_tasks.len());
+            for (task_id, task) in pending_tasks.drain() {
+                task.handle.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(250), task.handle).await;
+                timed_out.push((task_id, task.is_batch, task.members));
+            }
+            let mut finished_ids = std::collections::HashSet::new();
+            while let Ok((task_id, maybe_payload)) = done_rx.try_recv() {
+                finished_ids.insert(task_id);
+                if let Some(text) = maybe_payload {
+                    let _ = out_tx.send(text);
+                }
+            }
+            for (task_id, is_batch, members_arc) in timed_out {
+                if finished_ids.contains(&task_id) {
+                    continue;
+                }
+                if let Ok(members) = members_arc.lock() {
+                    if is_batch {
+                        let batch_resps: Vec<Value> = members
+                            .iter()
+                            .filter_map(deadline_member_response)
+                            .collect();
+                        if !batch_resps.is_empty() {
+                            if let Ok(text) = serde_json::to_string(&Value::Array(batch_resps)) {
+                                let _ = out_tx.send(text);
                             }
-                        });
-                        if let Ok(text) = serde_json::to_string(&cancel_resp) {
+                        }
+                    } else if let Some(resp) = members.first().and_then(deadline_member_response) {
+                        if let Ok(text) = serde_json::to_string(&resp) {
                             let _ = out_tx.send(text);
                         }
                     }
@@ -355,15 +461,77 @@ pub async fn run_mcp_stdio_server_with_runtime(runtime: Arc<McpRuntime>) -> Resu
             break;
         }
         let step = (deadline - now).min(Duration::from_millis(50));
-        if let Ok(Some(text)) = tokio::time::timeout(step, resp_rx.recv()).await {
-            let _ = out_tx.send(text);
+        if let Ok(Some((task_id, maybe_payload))) = tokio::time::timeout(step, done_rx.recv()).await
+        {
+            pending_tasks.remove(&task_id);
+            if let Some(text) = maybe_payload {
+                let _ = out_tx.send(text);
+            }
         }
     }
+
+    Ok(())
+}
+
+/// Run the MCP server over `stdin`/`stdout` (newline-delimited JSON-RPC 2.0) using dedicated OS
+/// reader and writer threads so neither async workers nor event notifications ever block.
+///
+/// # Errors
+/// Returns an error only on fatal internal channel/task failures.
+pub async fn run_mcp_stdio_server_with_runtime(runtime: Arc<McpRuntime>) -> Result<()> {
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel::<String>(128);
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
+
+    std::thread::Builder::new()
+        .name("mcp-stdin-reader".into())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut lock = stdin.lock();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match lock.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if in_tx.blocking_send(trimmed.to_string()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })?;
+
+    let writer_handle = std::thread::Builder::new()
+        .name("mcp-stdout-writer".into())
+        .spawn(move || {
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            while let Ok(payload) = out_rx.recv() {
+                if lock.write_all(payload.as_bytes()).is_err()
+                    || lock.write_all(b"\n").is_err()
+                    || lock.flush().is_err()
+                {
+                    break;
+                }
+            }
+        })?;
+
+    let res = run_mcp_stdio_with_channels(
+        Arc::clone(&runtime),
+        in_rx,
+        out_tx.clone(),
+        Duration::from_secs(35),
+    )
+    .await;
 
     runtime.shutdown();
     drop(out_tx);
     let _ = writer_handle.join();
-    Ok(())
+    res
 }
 
 fn percent_decode(input: &str) -> String {
@@ -681,8 +849,11 @@ async fn handle_rest_request_inner(
                 };
                 let mut seen_ids = std::collections::HashSet::with_capacity(rules.len());
                 for rule in &rules {
-                    if rule.id.trim().is_empty() {
-                        return (400, json!({ "error": "AutoReplyRule thiếu id hợp lệ" }));
+                    if rule.id.trim().is_empty() || rule.id != rule.id.trim() {
+                        return (
+                            400,
+                            json!({ "error": "AutoReplyRule thiếu id hợp lệ (không được chứa khoảng trắng ở đầu/cuối)" }),
+                        );
                     }
                     if !seen_ids.insert(rule.id.clone()) {
                         return (
@@ -694,11 +865,9 @@ async fn handle_rest_request_inner(
                         return (400, json!({ "error": e }));
                     }
                 }
-                let res = tokio::task::spawn_blocking(move || {
-                    edit_autoreply_rules(|dst| {
-                        *dst = rules;
-                        Ok(dst.clone())
-                    })
+                let res = tokio::task::spawn_blocking(move || -> Result<Vec<AutoReplyRule>> {
+                    replace_autoreply_rules(&rules)?;
+                    Ok(rules)
                 })
                 .await;
                 match res {
@@ -764,16 +933,30 @@ async fn handle_rest_request_inner(
                     }
                 }
             };
-            let thread_id = query
-                .get("thread_id")
-                .cloned()
-                .or_else(|| {
-                    body_json
-                        .get("thread_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .unwrap_or_default();
+            let thread_id: Option<String> = if let Some(q_tid) = query.get("thread_id") {
+                let trimmed = q_tid.trim();
+                if trimmed.is_empty() {
+                    return (
+                        400,
+                        json!({ "error": "Tham số thread_id không được để trống" }),
+                    );
+                }
+                Some(trimmed.to_string())
+            } else if let Some(v) = body_json.get("thread_id") {
+                match v {
+                    Value::Null => None,
+                    Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    _ => {
+                        return (
+                            400,
+                            json!({ "error": "Tham số thread_id phải là chuỗi không rỗng" }),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            let thread_id = thread_id.unwrap_or_default();
             if thread_id.trim().is_empty() {
                 let (uin, effective_db) = runtime.resolve_session_context().await;
                 let (threads, scheduled) = match effective_db {

@@ -1607,9 +1607,12 @@ impl QuoteJump {
 /// Bubbles rendered per step in the chat view; "Tải thêm tin nhắn cũ" adds another step.
 const CHAT_RENDER_STEP: usize = 150;
 
-/// Coalesced per-stream decoded call video frames for headless MCP consumers.
+/// Coalesced per-stream decoded call video frames (`None` marks a cleared stream) for headless consumers.
 pub type HeadlessFrameMap =
-    std::sync::Arc<std::sync::Mutex<HashMap<String, (Option<i64>, egui::ColorImage)>>>;
+    std::sync::Arc<std::sync::Mutex<HashMap<String, (Option<i64>, Option<egui::ColorImage>)>>>;
+
+/// Headless control event tagged with its originating `(call_id, thread_id)`.
+pub type HeadlessCtrlTx = Sender<(GuiEvent, Option<i64>, Option<String>)>;
 
 /// Worker → GUI channel that wakes the UI on every send. The GUI no longer repaints on a
 /// 1.2 s timer, so an event sent without a repaint would sit unseen until the next mouse move.
@@ -1618,6 +1621,8 @@ pub struct GuiTx {
     tx: Sender<GuiEvent>,
     ctx: egui::Context,
     call_id: Option<i64>,
+    thread_id: Option<String>,
+    headless_ctrl_tx: Option<HeadlessCtrlTx>,
     headless_frames: Option<HeadlessFrameMap>,
     headless_frame_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
@@ -1628,6 +1633,8 @@ impl GuiTx {
             tx,
             ctx,
             call_id: None,
+            thread_id: None,
+            headless_ctrl_tx: None,
             headless_frames: None,
             headless_frame_notify: None,
         }
@@ -1639,8 +1646,29 @@ impl GuiTx {
             tx,
             ctx: egui::Context::default(),
             call_id: None,
+            thread_id: None,
+            headless_ctrl_tx: None,
             headless_frames: None,
             headless_frame_notify: None,
+        }
+    }
+
+    /// Create a headless `GuiTx` that coalesces decoded `call_*` video frames and invalidations
+    /// into `frames` while forwarding ordered control events with `(call_id, thread_id)` metadata.
+    pub fn headless_with_meta_and_frames(
+        ctrl_tx: HeadlessCtrlTx,
+        frames: HeadlessFrameMap,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        let (dummy_tx, _) = std::sync::mpsc::channel();
+        Self {
+            tx: dummy_tx,
+            ctx: egui::Context::default(),
+            call_id: None,
+            thread_id: None,
+            headless_ctrl_tx: Some(ctrl_tx),
+            headless_frames: Some(frames),
+            headless_frame_notify: Some(notify),
         }
     }
 
@@ -1655,6 +1683,8 @@ impl GuiTx {
             tx,
             ctx: egui::Context::default(),
             call_id: None,
+            thread_id: None,
+            headless_ctrl_tx: None,
             headless_frames: Some(frames),
             headless_frame_notify: Some(notify),
         }
@@ -1667,22 +1697,51 @@ impl GuiTx {
         cloned
     }
 
+    /// Attach explicit `(call_id, thread_id)` ownership tags to a cloned `GuiTx`.
+    pub fn with_call_meta(&self, call_id: Option<i64>, thread_id: Option<String>) -> Self {
+        let mut cloned = self.clone();
+        if let Some(cid) = call_id {
+            cloned.call_id = Some(cid);
+        }
+        if thread_id.is_some() {
+            cloned.thread_id = thread_id;
+        }
+        cloned
+    }
+
     /// Same contract as `Sender::send` (callers already `let _ =` it), plus the wake-up.
     #[allow(clippy::result_large_err)]
     pub fn send(&self, ev: GuiEvent) -> Result<(), std::sync::mpsc::SendError<GuiEvent>> {
         if let (Some(frames), Some(notify)) = (&self.headless_frames, &self.headless_frame_notify) {
-            if let GuiEvent::StickerImageReady { key, image } = ev {
-                if key.starts_with("call_") {
+            match ev {
+                GuiEvent::StickerImageReady { key, image } if key.starts_with("call_") => {
                     if let Ok(mut guard) = frames.lock() {
-                        guard.insert(key, (self.call_id, image));
+                        guard.insert(key, (self.call_id, Some(image)));
                     }
                     notify.notify_one();
                     return Ok(());
                 }
-                let res = self.tx.send(GuiEvent::StickerImageReady { key, image });
-                self.ctx.request_repaint();
-                return res;
+                GuiEvent::StickerImageFailed { key, .. } if key.starts_with("call_") => {
+                    if let Ok(mut guard) = frames.lock() {
+                        guard.insert(key, (self.call_id, None));
+                    }
+                    notify.notify_one();
+                    return Ok(());
+                }
+                other => {
+                    if let Some(ref ctrl_tx) = self.headless_ctrl_tx {
+                        let _ = ctrl_tx.send((other, self.call_id, self.thread_id.clone()));
+                        return Ok(());
+                    }
+                    let res = self.tx.send(other);
+                    self.ctx.request_repaint();
+                    return res;
+                }
             }
+        }
+        if let Some(ref ctrl_tx) = self.headless_ctrl_tx {
+            let _ = ctrl_tx.send((ev, self.call_id, self.thread_id.clone()));
+            return Ok(());
         }
         let res = self.tx.send(ev);
         self.ctx.request_repaint();

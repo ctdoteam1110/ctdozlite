@@ -417,8 +417,8 @@ async fn privacy_setting_persists_when_enabled_via_bound_mcp_request() {
 }
 
 #[tokio::test]
-async fn bound_mode_blocks_foreign_threads_global_search_autoreply_and_cross_thread_friends() {
-    let fixture = TempFixture::new("bound-scope");
+async fn bound_mode_allows_group_alias_with_group_prefix() {
+    let fixture = TempFixture::new("bound-group-alias");
     let db_path = fixture.0.join("bound.db").display().to_string();
     {
         let mut st = MessageStore::open(&db_path).unwrap();
@@ -452,6 +452,114 @@ async fn bound_mode_blocks_foreign_threads_global_search_autoreply_and_cross_thr
     .await
     .unwrap();
     assert_eq!(g_alias_ok["result"]["isError"], false);
+}
+
+#[tokio::test]
+async fn bound_group_rejects_bare_numeric_direct_and_allows_explicit_group() {
+    let fixture = TempFixture::new("bound-group-typed");
+    let db_path = fixture.0.join("bound.db").display().to_string();
+    let sess = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let bound = Some("g12345".to_string());
+
+    let bare_direct = handle_mcp_request_bound(
+        &sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "zalo_get_messages",
+                "arguments": { "thread_id": "12345" }
+            }
+        }),
+        &db_path,
+        &bound,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bare_direct["result"]["isError"], true);
+    assert!(bare_direct["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("wrong_thread:"));
+
+    let explicit_group = handle_mcp_request_bound(
+        &sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "zalo_get_messages",
+                "arguments": { "thread_id": "12345", "is_group": true }
+            }
+        }),
+        &db_path,
+        &bound,
+    )
+    .await
+    .unwrap();
+    assert_eq!(explicit_group["result"]["isError"], false);
+}
+
+#[tokio::test]
+async fn bound_direct_rejects_group_flag_and_group_alias() {
+    let fixture = TempFixture::new("bound-direct-typed");
+    let db_path = fixture.0.join("bound.db").display().to_string();
+    let sess = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let bound = Some("12345".to_string());
+
+    let group_flag = handle_mcp_request_bound(
+        &sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "zalo_get_messages",
+                "arguments": { "thread_id": "12345", "is_group": true }
+            }
+        }),
+        &db_path,
+        &bound,
+    )
+    .await
+    .unwrap();
+    assert_eq!(group_flag["result"]["isError"], true);
+    assert!(group_flag["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("wrong_thread:"));
+
+    let group_alias = handle_mcp_request_bound(
+        &sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "zalo_get_messages",
+                "arguments": { "thread_id": "g12345" }
+            }
+        }),
+        &db_path,
+        &bound,
+    )
+    .await
+    .unwrap();
+    assert_eq!(group_alias["result"]["isError"], true);
+    assert!(group_alias["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("wrong_thread:"));
+}
+
+#[tokio::test]
+async fn bound_mode_blocks_foreign_thread_messages() {
+    let fixture = TempFixture::new("bound-foreign-msg");
+    let db_path = fixture.0.join("bound.db").display().to_string();
+    let sess = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let bound = Some("group_12345".to_string());
 
     let wrong_tid = handle_mcp_request_bound(
         &sess,
@@ -474,6 +582,14 @@ async fn bound_mode_blocks_foreign_threads_global_search_autoreply_and_cross_thr
         .as_str()
         .unwrap()
         .contains("wrong_thread:"));
+}
+
+#[tokio::test]
+async fn bound_mode_blocks_global_search() {
+    let fixture = TempFixture::new("bound-search");
+    let db_path = fixture.0.join("bound.db").display().to_string();
+    let sess = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let bound = Some("group_12345".to_string());
 
     let blocked_search = handle_mcp_request_bound(
         &sess,
@@ -496,6 +612,14 @@ async fn bound_mode_blocks_foreign_threads_global_search_autoreply_and_cross_thr
         .as_str()
         .unwrap()
         .contains("wrong_thread:"));
+}
+
+#[tokio::test]
+async fn bound_mode_blocks_autoreply_resource() {
+    let fixture = TempFixture::new("bound-autoreply");
+    let db_path = fixture.0.join("bound.db").display().to_string();
+    let sess = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let bound = Some("group_12345".to_string());
 
     let blocked_autoreply_res = handle_mcp_request_bound(
         &sess,
@@ -515,6 +639,14 @@ async fn bound_mode_blocks_foreign_threads_global_search_autoreply_and_cross_thr
         .as_str()
         .unwrap()
         .contains("wrong_thread:"));
+}
+
+#[tokio::test]
+async fn bound_mode_blocks_cross_thread_friend_management() {
+    let fixture = TempFixture::new("bound-friends");
+    let db_path = fixture.0.join("bound.db").display().to_string();
+    let sess = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let bound = Some("group_12345".to_string());
 
     let blocked_friend = handle_mcp_request_bound(
         &sess,
@@ -537,6 +669,14 @@ async fn bound_mode_blocks_foreign_threads_global_search_autoreply_and_cross_thr
         .as_str()
         .unwrap()
         .contains("wrong_thread:"));
+}
+
+#[tokio::test]
+async fn bound_mode_blocks_phone_lookup() {
+    let fixture = TempFixture::new("bound-phone");
+    let db_path = fixture.0.join("bound.db").display().to_string();
+    let sess = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let bound = Some("group_12345".to_string());
 
     let blocked_phone = handle_mcp_request_bound(
         &sess,
@@ -585,6 +725,31 @@ async fn qr_login_rejects_when_invoked_on_single_request_wrapper() {
 }
 
 #[tokio::test]
+async fn call_start_rejects_when_invoked_on_single_request_wrapper() {
+    let sess = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let res = zalo_rust::api_mcp::handle_mcp_request(
+        &sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "zalo_call_start",
+                "arguments": { "partner_id": "12345" }
+            }
+        }),
+        "",
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["result"]["isError"], true);
+    assert!(res["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("single-request"));
+}
+
+#[tokio::test]
 async fn serve_http_on_listener_refuses_empty_api_token() {
     let fixture = TempFixture::new("http-notoken");
     let cfg = McpConfig {
@@ -599,10 +764,15 @@ async fn serve_http_on_listener_refuses_empty_api_token() {
         cfg,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let err = serve_http_on_listener(Arc::clone(&rt), listener)
-        .await
-        .unwrap_err();
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        serve_http_on_listener(Arc::clone(&rt), listener),
+    )
+    .await;
     rt.shutdown();
+    let err = res
+        .expect("serve_http_on_listener should reject empty token without hanging")
+        .unwrap_err();
     assert!(err.to_string().contains("CTDOZLITE_API_TOKEN"));
 }
 
@@ -723,25 +893,42 @@ async fn http_mcp_negotiates_protocol_and_returns_session_header() {
     h.shutdown().await;
 }
 
+fn seed_bulk_allow_messages(db_path: &str, count: usize) {
+    let mut st = MessageStore::open(db_path).unwrap();
+    for i in 0..count {
+        st.upsert_message(&StoredMessage {
+            msg_id: format!("bulk_{i}"),
+            thread_id: "u_allow".into(),
+            sender_id: "u_allow".into(),
+            sender_name: "VIP".into(),
+            text: format!("tin nhan thu {i}"),
+            msg_type: "chat.text".into(),
+            ts: 10_000 + i as i64,
+            is_outgoing: false,
+            raw_json: "{}".into(),
+        })
+        .unwrap();
+    }
+}
+
 #[tokio::test]
-async fn http_search_and_export_enforce_scope_validate_body_and_exceed_500_cap() {
-    let h = LoopbackHttpHarness::start("http-export", true).await;
+async fn http_search_excludes_newer_blocked_messages_under_scope() {
+    let h = LoopbackHttpHarness::start("http-search-scope", true).await;
+    seed_bulk_allow_messages(&h.rt.db_path, 600);
     {
         let mut st = MessageStore::open(&h.rt.db_path).unwrap();
-        for i in 0..600 {
-            st.upsert_message(&StoredMessage {
-                msg_id: format!("bulk_{i}"),
-                thread_id: "u_allow".into(),
-                sender_id: "u_allow".into(),
-                sender_name: "VIP".into(),
-                text: format!("tin nhan thu {i}"),
-                msg_type: "chat.text".into(),
-                ts: 10_000 + i,
-                is_outgoing: false,
-                raw_json: "{}".into(),
-            })
-            .unwrap();
-        }
+        st.upsert_message(&StoredMessage {
+            msg_id: "m_hide_newest".into(),
+            thread_id: "u_block".into(),
+            sender_id: "u_block".into(),
+            sender_name: "Riêng tư".into(),
+            text: "tin nhan moi nhat can an".into(),
+            msg_type: "chat.text".into(),
+            ts: 20_000,
+            is_outgoing: false,
+            raw_json: "{}".into(),
+        })
+        .unwrap();
     }
 
     let search_req = json!({
@@ -769,6 +956,14 @@ async fn http_search_and_export_enforce_scope_validate_body_and_exceed_500_cap()
     let text = search_rpc["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("u_allow"));
     assert!(!text.contains("u_block"));
+    assert!(!text.contains("m_hide_newest"));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_get_thread_messages_uses_default_limit_100() {
+    let h = LoopbackHttpHarness::start("http-default-limit", true).await;
+    seed_bulk_allow_messages(&h.rt.db_path, 150);
 
     let (st_def, _, body_def) = send_http(
         h.addr,
@@ -781,7 +976,12 @@ async fn http_search_and_export_enforce_scope_validate_body_and_exceed_500_cap()
     assert_eq!(st_def, 200);
     let def_json: Value = serde_json::from_str(&body_def).unwrap();
     assert_eq!(def_json["count"], 100);
+    h.shutdown().await;
+}
 
+#[tokio::test]
+async fn http_export_rejects_malformed_json_body_with_400() {
+    let h = LoopbackHttpHarness::start("http-export-badjson", true).await;
     let bad_body = "{not-valid-json";
     let (st_bad_exp, _, _) = send_http(
         h.addr,
@@ -794,6 +994,43 @@ async fn http_search_and_export_enforce_scope_validate_body_and_exceed_500_cap()
     )
     .await;
     assert_eq!(st_bad_exp, 400);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_export_rejects_non_string_and_whitespace_thread_id_with_400() {
+    let h = LoopbackHttpHarness::start("http-export-badtid", true).await;
+
+    for payload in [r#"{"thread_id":123}"#, r#"{"thread_id":"   "}"#] {
+        let (st, _, _) = send_http(
+            h.addr,
+            &format!(
+                "POST /api/v1/export HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok-e2e\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                h.addr.port(),
+                payload.len(),
+                payload
+            ),
+        )
+        .await;
+        assert_eq!(st, 400, "expected 400 for payload {payload}");
+    }
+
+    let (st_q, _, _) = send_http(
+        h.addr,
+        &format!(
+            "GET /api/v1/export?thread_id= HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok-e2e\r\n\r\n",
+            h.addr.port()
+        ),
+    )
+    .await;
+    assert_eq!(st_q, 400);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_export_single_thread_supports_limit_over_500() {
+    let h = LoopbackHttpHarness::start("http-export-600", true).await;
+    seed_bulk_allow_messages(&h.rt.db_path, 600);
 
     let exp_req = r#"{"thread_id":"u_allow","limit":600,"format":"json"}"#;
     let (st_exp, _, body_exp) = send_http(
@@ -809,6 +1046,93 @@ async fn http_search_and_export_enforce_scope_validate_body_and_exceed_500_cap()
     assert_eq!(st_exp, 200);
     let exp_json: Value = serde_json::from_str(&body_exp).unwrap();
     assert_eq!(exp_json["count"], 600);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_autoreply_rejects_whitespace_padded_ids_with_400() {
+    let h = LoopbackHttpHarness::start("http-autoreply-wsid", false).await;
+    let payload = json!({
+        "rules": [{
+            "id": " padded ",
+            "keyword": "hi",
+            "match_mode": "contains",
+            "reply_text": "hello",
+            "enabled": true,
+            "scope": "all"
+        }]
+    })
+    .to_string();
+    let (st, _, _) = send_http(
+        h.addr,
+        &format!(
+            "POST /api/v1/autoreply HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok-e2e\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            h.addr.port(),
+            payload.len(),
+            payload
+        ),
+    )
+    .await;
+    assert_eq!(st, 400);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn autoreply_clear_and_rest_replace_recover_corrupt_file() {
+    struct CwdRestore {
+        orig: PathBuf,
+    }
+    impl Drop for CwdRestore {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.orig);
+        }
+    }
+
+    let fixture = TempFixture::new("autoreply-corrupt");
+    let orig = std::env::current_dir().unwrap();
+    let _cwd_guard = CwdRestore { orig };
+    std::env::set_current_dir(&fixture.0).unwrap();
+
+    let h = LoopbackHttpHarness::start("http-autoreply-recover", false).await;
+    std::fs::write(zalo_rust::api_mcp::AUTOREPLY_FILE, "{corrupt-json").unwrap();
+
+    let payload = json!({
+        "rules": [{
+            "id": "r_rec",
+            "keyword": "ping",
+            "match_mode": "exact",
+            "reply_text": "pong",
+            "enabled": true,
+            "scope": "all"
+        }]
+    })
+    .to_string();
+    let (st_rep, _, body_rep) = send_http(
+        h.addr,
+        &format!(
+            "POST /api/v1/autoreply HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok-e2e\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            h.addr.port(),
+            payload.len(),
+            payload
+        ),
+    )
+    .await;
+    assert_eq!(st_rep, 200, "body={body_rep}");
+    let rep_json: Value = serde_json::from_str(&body_rep).unwrap();
+    assert_eq!(rep_json["rules"].as_array().unwrap().len(), 1);
+
+    std::fs::write(zalo_rust::api_mcp::AUTOREPLY_FILE, "{corrupt-again").unwrap();
+    let clr = zalo_rust::api_mcp::execute_tool(
+        &h.rt,
+        "zalo_configure_autoreply",
+        &json!({ "action": "clear" }),
+    )
+    .await;
+    assert!(!clr.is_error, "clear error: {}", clr.json_payload);
+    assert_eq!(clr.json_payload["rules"], json!([]));
+    assert!(zalo_rust::api_mcp::load_autoreply_rules_strict()
+        .unwrap()
+        .is_empty());
 
     h.shutdown().await;
 }
@@ -980,6 +1304,136 @@ async fn download_file_omits_inline_image_and_base64_when_privacy_consent_is_off
     assert_eq!(allowed.content.len(), 2);
     assert_eq!(allowed.content[1]["type"], "image");
     assert!(allowed.json_payload.get("base64").is_some());
+
+    rt.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), cdn_task).await;
+}
+
+#[tokio::test]
+async fn download_file_rejects_url_override_when_bound() {
+    let fixture = TempFixture::new("dl-override-bound");
+    let db_path = fixture.0.join("dl.db").display().to_string();
+    {
+        let mut st = MessageStore::open(&db_path).unwrap();
+        st.upsert_message(&StoredMessage {
+            msg_id: "img_1".into(),
+            thread_id: "u1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Hình ảnh]".into(),
+            msg_type: "chat.photo".into(),
+            ts: 1234,
+            is_outgoing: false,
+            raw_json: json!({
+                "photo_original_url": "http://127.0.0.1:9999/orig.png"
+            })
+            .to_string(),
+        })
+        .unwrap();
+    }
+
+    let sess = Session::new(false, false, false).unwrap();
+    let cfg = McpConfig {
+        bound_thread: Some("u1".into()),
+        download_dir: fixture.0.join("downloads"),
+        ..McpConfig::default()
+    };
+    let rt = McpRuntime::new(Arc::new(Mutex::new(sess)), db_path, cfg);
+
+    let rejected = zalo_rust::api_mcp::execute_tool(
+        &rt,
+        "zalo_download_file",
+        &json!({ "msg_id": "img_1", "url": "http://127.0.0.1:9999/override.png" }),
+    )
+    .await;
+    assert!(rejected.is_error);
+    assert!(rejected.json_payload["error"]
+        .as_str()
+        .unwrap()
+        .contains("wrong_thread:"));
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn download_file_strips_inline_consent_when_url_overridden_unbound() {
+    let fixture = TempFixture::new("dl-override-unbound");
+    let db_path = fixture.0.join("dl.db").display().to_string();
+
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_addr = cdn_listener.local_addr().unwrap();
+    let png_srv = png_bytes.clone();
+    let cdn_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = cdn_listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = s.read(&mut req_buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png_srv.len()
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(&png_srv).await;
+            let _ = s.flush().await;
+        }
+    });
+
+    {
+        let mut st = MessageStore::open(&db_path).unwrap();
+        st.upsert_message(&StoredMessage {
+            msg_id: "img_1".into(),
+            thread_id: "u1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Hình ảnh]".into(),
+            msg_type: "chat.photo".into(),
+            ts: 1234,
+            is_outgoing: false,
+            raw_json: json!({
+                "photo_original_url": format!("http://127.0.0.1:{}/orig.png", cdn_addr.port())
+            })
+            .to_string(),
+        })
+        .unwrap();
+    }
+
+    let sess = Session::new(false, false, false).unwrap();
+    let cfg = McpConfig {
+        download_dir: fixture.0.join("downloads"),
+        ..McpConfig::default()
+    };
+    let rt = McpRuntime::new(Arc::new(Mutex::new(sess)), db_path, cfg);
+
+    let priv_on = zalo_rust::api_mcp::execute_tool(
+        &rt,
+        "zalo_privacy",
+        &json!({ "action": "on", "thread_id": "u1" }),
+    )
+    .await;
+    assert!(!priv_on.is_error);
+
+    let overridden = zalo_rust::api_mcp::execute_tool(
+        &rt,
+        "zalo_download_file",
+        &json!({
+            "msg_id": "img_1",
+            "url": format!("http://127.0.0.1:{}/other.png", cdn_addr.port()),
+            "return_image": true,
+            "include_base64": true
+        }),
+    )
+    .await;
+    assert!(!overridden.is_error, "err={}", overridden.json_payload);
+    assert_eq!(overridden.content.len(), 1);
+    assert!(overridden.json_payload.get("base64").is_none());
+    assert!(
+        std::path::Path::new(overridden.json_payload["saved_path"].as_str().unwrap()).is_file()
+    );
 
     rt.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), cdn_task).await;

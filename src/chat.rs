@@ -7774,23 +7774,24 @@ pub async fn get_chat_from_polling(s: &Session, state: &mut PollState) -> Result
 
 /// Poll both `getChatFromPolling` (`lp_chat`) and `get-last-msgs` (`convers_api`),
 /// merge all incoming/outgoing/group messages into `threads`, resolve unknown names,
-/// and best-effort persist to account SQLite and `threads_cache.json`.
+/// and persist to account SQLite and `threads_cache.json`.
 pub async fn poll_new_messages(
     s: &Session,
     state: &mut PollState,
     threads: &mut Vec<Thread>,
 ) -> Result<()> {
-    poll_new_messages_fetch(s, state, threads).await?;
+    let _ = poll_new_messages_fetch_remote(s, state, threads).await?;
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let acc_db = crate::store::db_path_for_account(&uin);
     let snapshot = threads.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(mut store) = crate::store::MessageStore::open(&acc_db) {
-            let _ = crate::store::persist_threads(&mut store, &snapshot);
-        }
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut store = crate::store::MessageStore::open(&acc_db)?;
+        let _ = crate::store::persist_threads(&mut store, &snapshot)?;
         save_threads_cache_for(&uin, &snapshot);
+        Ok(())
     })
-    .await;
+    .await
+    .map_err(|e| anyhow::anyhow!("persist_threads task panicked: {e}"))??;
     Ok(())
 }
 
@@ -7811,6 +7812,7 @@ pub async fn poll_new_messages_with_db(
 
 /// Poll live/offline queues, conversation previews, Cloud, and groups, strictly persisting to `db_path`
 /// and returning `(thread_id, thread_name, is_group, StoredMessage)` for newly inserted messages.
+/// Only advances `state` and `threads` once persistence succeeds so failed writes never skip cursors.
 ///
 /// # Errors
 /// Returns an error when the session is unauthenticated or SQLite persistence fails.
@@ -7820,35 +7822,47 @@ pub async fn poll_new_messages_with_db_returning_new(
     threads: &mut Vec<Thread>,
     db_path: &str,
 ) -> Result<Vec<(String, String, bool, crate::store::StoredMessage)>> {
-    poll_new_messages_fetch(s, state, threads).await?;
+    let mut next_state = state.clone();
+    let mut next_threads = threads.clone();
+    let _ = poll_new_messages_fetch_remote(s, &mut next_state, &mut next_threads).await?;
     let db = db_path.to_string();
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
-    let snapshot = threads.clone();
+    let snapshot = next_threads.clone();
     let inserted = tokio::task::spawn_blocking(move || {
         let mut store = crate::store::MessageStore::open(&db)?;
-        let rows = crate::store::persist_threads_returning_new(&mut store, &snapshot)?;
+        let rows =
+            crate::store::persist_threads_returning_new_preserving_local(&mut store, &snapshot)?;
         save_threads_cache_for(&uin, &snapshot);
         Ok::<Vec<(String, String, bool, crate::store::StoredMessage)>, anyhow::Error>(rows)
     })
     .await
     .map_err(|e| anyhow::anyhow!("persist_threads task panicked: {e}"))??;
 
+    *state = next_state;
+    *threads = next_threads;
     Ok(inserted)
 }
 
-async fn poll_new_messages_fetch(
+/// Fetch new messages from `lp_chat`, conversation previews, Cloud, and group endpoints into `threads`.
+/// Returns `Ok(true)` only when at least one remote endpoint call succeeded.
+///
+/// # Errors
+/// Returns an error if the session is unauthenticated.
+pub async fn poll_new_messages_fetch_remote(
     s: &Session,
     state: &mut PollState,
     threads: &mut Vec<Thread>,
-) -> Result<()> {
+) -> Result<bool> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
+    let mut fetched_any_remote = false;
     // 1. Poll live/offline message queues via `getChatFromPolling` (follow `more == 1` / `resetLastActionId` up to 3 batches)
     for _ in 0..3 {
         let Ok(lp_resp) = get_chat_from_polling(s, state).await else {
             break;
         };
+        fetched_any_remote = true;
         merge_previews(threads, &lp_resp);
         let data_node = lp_resp.get("data").unwrap_or(&lp_resp);
         let more = data_node.get("more").and_then(Value::as_i64).unwrap_or(0);
@@ -7861,6 +7875,7 @@ async fn poll_new_messages_fetch(
     }
     // 2. Poll conversation previews via `get-last-msgs` (both empty map and populated known thread IDs)
     if let Ok(preview_resp) = get_last_msgs(s, &[]).await {
+        fetched_any_remote = true;
         merge_previews(threads, &preview_resp);
     }
     let known_ids: Vec<String> = threads
@@ -7876,6 +7891,7 @@ async fn poll_new_messages_fetch(
         .collect();
     for chunk in known_ids.chunks(25) {
         if let Ok(preview_resp) = get_last_msgs(s, chunk).await {
+            fetched_any_remote = true;
             merge_previews(threads, &preview_resp);
         }
     }
@@ -7887,6 +7903,7 @@ async fn poll_new_messages_fetch(
         .unwrap_or_default();
     if !send2me_id.is_empty() {
         if let Ok(cm_resp) = get_cloud_messages(s, &send2me_id, "0", false, 50).await {
+            fetched_any_remote = true;
             if let Some(t) = threads.iter_mut().find(|t| t.id == send2me_id) {
                 merge_group_history(t, &cm_resp);
             } else {
@@ -7901,6 +7918,7 @@ async fn poll_new_messages_fetch(
         .collect();
     for gid in group_ids {
         if let Ok(cm_resp) = get_cloud_messages(s, &gid, "0", false, 50).await {
+            fetched_any_remote = true;
             if let Some(t) = threads.iter_mut().find(|t| t.id == gid) {
                 merge_group_history(t, &cm_resp);
             }
@@ -7909,7 +7927,7 @@ async fn poll_new_messages_fetch(
     resolve_thread_names(s, threads).await;
     threads.retain(|t| !t.messages.is_empty() || !t.name.starts_with("Người dùng "));
     deduplicate_threads(threads, None);
-    Ok(())
+    Ok(fetched_any_remote)
 }
 
 fn extract_content_text(v: &Value) -> Option<String> {

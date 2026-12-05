@@ -149,6 +149,20 @@ where
     Ok(out)
 }
 
+/// Atomically overwrite `autoreply_rules.json` under the auto-reply lock without parsing
+/// existing disk contents, allowing corrupted files to be cleared or replaced cleanly.
+///
+/// # Errors
+/// Returns an error if JSON serialization or atomic file replacement fails.
+pub fn replace_autoreply_rules(rules: &[AutoReplyRule]) -> Result<()> {
+    let _guard = AUTOREPLY_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let text = serde_json::to_string_pretty(rules)?;
+    crate::data_dir::write_private_atomic(std::path::Path::new(AUTOREPLY_FILE), text.as_bytes())?;
+    Ok(())
+}
+
 /// Match an incoming message against active auto-reply rules.
 pub fn match_autoreply_rule(
     rules: &[AutoReplyRule],
@@ -212,6 +226,8 @@ pub struct CallRuntimeState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_dial_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partner_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partner_name: Option<String>,
@@ -233,6 +249,7 @@ impl Default for CallRuntimeState {
         Self {
             state: "free".into(),
             call_id: None,
+            pending_dial_id: None,
             partner_id: None,
             partner_name: None,
             is_video: false,
@@ -247,6 +264,21 @@ impl Default for CallRuntimeState {
     }
 }
 
+struct PendingPollBatch {
+    gen: u64,
+    db_path: String,
+    next_poll_state: PollState,
+    threads: Vec<Thread>,
+    fetched_remote: bool,
+}
+
+/// Outcome returned by [`McpRuntime::poll_sync_once`].
+pub struct PollSyncOutcome {
+    pub inserted: Vec<(String, String, bool, StoredMessage)>,
+    pub thread_count: usize,
+    pub fetched_remote: bool,
+}
+
 /// Shared headless runtime powering the MCP server and local REST API.
 pub struct McpRuntime {
     pub session: Arc<Mutex<Session>>,
@@ -256,12 +288,15 @@ pub struct McpRuntime {
     pub call_bridge: Arc<CallBridge>,
     pub call_state: Arc<RwLock<CallRuntimeState>>,
     pub video_frames: Arc<RwLock<HashMap<String, CapturedVideoFrame>>>,
-    pub poll_state: Arc<Mutex<PollState>>,
+    /// Generation-tagged `lp_chat` cursor `(session_gen, PollState)` reset atomically on account switches.
+    pub poll_state: Arc<Mutex<(u64, PollState)>>,
     pub poll_lock: Arc<Mutex<()>>,
     pub pending_qr: Arc<Mutex<Option<QrLogin>>>,
     pub subscriptions: Arc<std::sync::Mutex<HashSet<String>>>,
     pub log_level: Arc<std::sync::Mutex<String>>,
     session_gen: AtomicU64,
+    pending_poll_batch: Arc<Mutex<Option<PendingPollBatch>>>,
+    pending_sent_cleanup: Arc<Mutex<Vec<(String, i64, String)>>>,
     live_receipt_seen: Arc<std::sync::Mutex<(String, HashSet<String>)>>,
     scheduler_owner: String,
     workers_started: AtomicBool,
@@ -283,12 +318,14 @@ impl McpRuntime {
             call_bridge,
             call_state: Arc::new(RwLock::new(CallRuntimeState::default())),
             video_frames: Arc::new(RwLock::new(HashMap::new())),
-            poll_state: Arc::new(Mutex::new(PollState::default())),
+            poll_state: Arc::new(Mutex::new((1, PollState::default()))),
             poll_lock: Arc::new(Mutex::new(())),
             pending_qr: Arc::new(Mutex::new(None)),
             subscriptions: Arc::new(std::sync::Mutex::new(HashSet::new())),
             log_level: Arc::new(std::sync::Mutex::new("info".to_string())),
             session_gen: AtomicU64::new(1),
+            pending_poll_batch: Arc::new(Mutex::new(None)),
+            pending_sent_cleanup: Arc::new(Mutex::new(Vec::new())),
             live_receipt_seen: Arc::new(std::sync::Mutex::new((String::new(), HashSet::new()))),
             scheduler_owner: format!("mcp-{}", std::process::id()),
             workers_started: AtomicBool::new(false),
@@ -343,16 +380,177 @@ impl McpRuntime {
     }
 
     /// Atomically install a new logged-in or switched session, advancing `session_gen` and clearing
-    /// per-account polling caches.
+    /// per-account polling caches while holding the session lock.
     pub async fn replace_session(&self, new_session: Session) {
         let mut s = self.session.lock().await;
         *s = new_session;
-        self.session_gen.fetch_add(1, Ordering::SeqCst);
-        drop(s);
-        *self.poll_state.lock().await = PollState::default();
+        let new_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.poll_state.lock().await = (new_gen, PollState::default());
+        *self.pending_poll_batch.lock().await = None;
         if let Ok(mut seen) = self.live_receipt_seen.lock() {
             seen.0.clear();
             seen.1.clear();
+        }
+        drop(s);
+    }
+
+    /// Execute one serialized message-polling cycle under `poll_lock`, retaining fetched batches across
+    /// SQLite write failures and only committing the `PollState` cursor on persistence success.
+    ///
+    /// # Errors
+    /// Returns an error if the session is logged out, changed mid-sync, or SQLite/remote fetch fails.
+    pub async fn poll_sync_once(
+        &self,
+        is_baseline: bool,
+    ) -> Result<(SessionContext, PollSyncOutcome)> {
+        let _poll_guard = self.poll_lock.lock().await;
+        let ctx = self.snapshot_session_context().await;
+        if ctx.session.login.is_none() {
+            anyhow::bail!("Chưa đăng nhập phiên Zalo");
+        }
+        let Some(db) = ctx.db_path.clone() else {
+            anyhow::bail!("Chưa xác định được cơ sở dữ liệu tài khoản");
+        };
+
+        let pending_opt = {
+            let mut slot = self.pending_poll_batch.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|p| p.gen != ctx.gen || p.db_path != db)
+            {
+                *slot = None;
+            }
+            slot.take()
+        };
+
+        if let Some(pending) = pending_opt {
+            let db_save = db.clone();
+            let threads_to_save = pending.threads.clone();
+            let save_res = tokio::task::spawn_blocking(
+                move || -> Result<Vec<(String, String, bool, StoredMessage)>> {
+                    let mut store = MessageStore::open(&db_save)?;
+                    store::persist_threads_returning_new_preserving_local(
+                        &mut store,
+                        &threads_to_save,
+                    )
+                },
+            )
+            .await;
+            match save_res {
+                Ok(Ok(inserted)) => {
+                    let mut ps_guard = self.poll_state.lock().await;
+                    if ps_guard.0 != ctx.gen || self.current_session_gen() != ctx.gen {
+                        anyhow::bail!("Phiên Zalo vừa thay đổi trong khi đồng bộ");
+                    }
+                    *ps_guard = (ctx.gen, pending.next_poll_state);
+                    let thread_count = pending
+                        .threads
+                        .iter()
+                        .filter(|t| self.config.is_thread_allowed(&t.id))
+                        .count();
+                    return Ok((
+                        ctx,
+                        PollSyncOutcome {
+                            inserted,
+                            thread_count,
+                            fetched_remote: pending.fetched_remote,
+                        },
+                    ));
+                }
+                Ok(Err(e)) => {
+                    if self.current_session_gen() == ctx.gen {
+                        *self.pending_poll_batch.lock().await = Some(pending);
+                    }
+                    return Err(e);
+                }
+                Err(e) => {
+                    if self.current_session_gen() == ctx.gen {
+                        *self.pending_poll_batch.lock().await = Some(pending);
+                    }
+                    return Err(anyhow::anyhow!("Lỗi tác vụ SQLite: {e}"));
+                }
+            }
+        }
+
+        let db_read = db.clone();
+        let uin_read = ctx.uin.clone();
+        let mut threads =
+            tokio::task::spawn_blocking(move || load_account_threads(&uin_read, &db_read, 10))
+                .await
+                .unwrap_or_default();
+
+        let mut ps = {
+            let ps_guard = self.poll_state.lock().await;
+            if ps_guard.0 != ctx.gen || self.current_session_gen() != ctx.gen {
+                anyhow::bail!("Phiên Zalo vừa thay đổi trong khi đồng bộ");
+            }
+            if is_baseline {
+                PollState::default()
+            } else {
+                ps_guard.1.clone()
+            }
+        };
+
+        let fetched_remote =
+            chat::poll_new_messages_fetch_remote(&ctx.session, &mut ps, &mut threads).await?;
+        if self.current_session_gen() != ctx.gen {
+            anyhow::bail!("Phiên Zalo vừa thay đổi trong khi đồng bộ");
+        }
+
+        let db_save = db.clone();
+        let threads_to_save = threads.clone();
+        let save_res = tokio::task::spawn_blocking(
+            move || -> Result<Vec<(String, String, bool, StoredMessage)>> {
+                let mut store = MessageStore::open(&db_save)?;
+                store::persist_threads_returning_new_preserving_local(&mut store, &threads_to_save)
+            },
+        )
+        .await;
+
+        match save_res {
+            Ok(Ok(inserted)) => {
+                let mut ps_guard = self.poll_state.lock().await;
+                if ps_guard.0 != ctx.gen || self.current_session_gen() != ctx.gen {
+                    anyhow::bail!("Phiên Zalo vừa thay đổi trong khi đồng bộ");
+                }
+                *ps_guard = (ctx.gen, ps);
+                let thread_count = threads
+                    .iter()
+                    .filter(|t| self.config.is_thread_allowed(&t.id))
+                    .count();
+                Ok((
+                    ctx,
+                    PollSyncOutcome {
+                        inserted,
+                        thread_count,
+                        fetched_remote,
+                    },
+                ))
+            }
+            Ok(Err(e)) => {
+                if fetched_remote && self.current_session_gen() == ctx.gen {
+                    *self.pending_poll_batch.lock().await = Some(PendingPollBatch {
+                        gen: ctx.gen,
+                        db_path: db,
+                        next_poll_state: ps,
+                        threads,
+                        fetched_remote,
+                    });
+                }
+                Err(e)
+            }
+            Err(e) => {
+                if fetched_remote && self.current_session_gen() == ctx.gen {
+                    *self.pending_poll_batch.lock().await = Some(PendingPollBatch {
+                        gen: ctx.gen,
+                        db_path: db,
+                        next_poll_state: ps,
+                        threads,
+                        fetched_remote,
+                    });
+                }
+                Err(anyhow::anyhow!("Lỗi tác vụ SQLite: {e}"))
+            }
         }
     }
 
@@ -389,15 +587,34 @@ impl McpRuntime {
             return (redacted, None, Vec::new());
         }
 
-        let visible_cid = live.as_ref().map(|s| s.call_id).or(cs.call_id);
+        let mut visible_cids: Vec<i64> = Vec::new();
+        if let Some(ref snap) = live {
+            if !visible_cids.contains(&snap.call_id) {
+                visible_cids.push(snap.call_id);
+            }
+            for &leg_cid in &snap.leg_call_ids {
+                if !visible_cids.contains(&leg_cid) {
+                    visible_cids.push(leg_cid);
+                }
+            }
+        }
+        if let Some(cid) = cs.call_id {
+            if !visible_cids.contains(&cid) {
+                visible_cids.push(cid);
+            }
+        }
         let started_ms = cs.started_at_ms;
-        let frame_keys = visible_cid
-            .and_then(|cid| {
-                self.video_frames.read().ok().map(|frames| {
+        let frame_keys = if visible_cids.is_empty() {
+            Vec::new()
+        } else {
+            self.video_frames
+                .read()
+                .ok()
+                .map(|frames| {
                     let mut keys: Vec<String> = frames
                         .iter()
                         .filter(|(_, f)| {
-                            f.call_id == Some(cid)
+                            f.call_id.is_some_and(|cid| visible_cids.contains(&cid))
                                 && started_ms.is_none_or(|start| f.captured_at_ms >= start)
                         })
                         .map(|(k, _)| k.clone())
@@ -405,8 +622,8 @@ impl McpRuntime {
                     keys.sort();
                     keys
                 })
-            })
-            .unwrap_or_default();
+                .unwrap_or_default()
+        };
         (cs, live, frame_keys)
     }
 
@@ -433,11 +650,12 @@ impl McpRuntime {
                 is_group,
             } => {
                 if let Ok(mut frames) = self.video_frames.write() {
-                    frames.clear();
+                    frames.retain(|_, f| f.call_id == Some(call_id));
                 }
                 if let Ok(mut cs) = self.call_state.write() {
                     cs.state = "incoming".into();
                     cs.call_id = Some(call_id);
+                    cs.pending_dial_id = None;
                     cs.partner_id = Some(caller_id.clone());
                     cs.partner_name = Some(caller_name.clone());
                     cs.is_video = is_video;
@@ -466,41 +684,71 @@ impl McpRuntime {
                 call_id,
                 thread_id,
             } => {
-                let (eff_cid, partner_tid, tid_allowed) =
+                let (eff_cid, partner_tid, tid_allowed, owns_active) =
                     if let Ok(mut cs) = self.call_state.write() {
-                        let eff_cid = call_id.or(cs.call_id);
-                        let eff_tid = thread_id.clone().or_else(|| cs.partner_id.clone());
+                        let eff_cid = call_id;
+                        let owns_active = match (call_id, cs.call_id) {
+                            (Some(ev_cid), Some(cur_cid)) => ev_cid == cur_cid,
+                            (Some(_), None) => {
+                                thread_id.is_none()
+                                    || cs.partner_id.is_none()
+                                    || cs.partner_id == thread_id
+                            }
+                            (None, Some(_)) => false,
+                            (None, None) => {
+                                if thread_id.is_none() {
+                                    cs.pending_dial_id.is_none() && cs.partner_id.is_none()
+                                } else {
+                                    cs.partner_id.is_none() || cs.partner_id == thread_id
+                                }
+                            }
+                        };
+                        let eff_tid = thread_id.or_else(|| {
+                            if call_id.is_some() && owns_active {
+                                cs.partner_id.clone()
+                            } else {
+                                None
+                            }
+                        });
                         let allowed = eff_tid
                             .as_deref()
                             .is_none_or(|tid| self.config.is_thread_allowed(tid));
-                        if state == "free" {
-                            cs.state = "free".into();
-                            cs.call_id = None;
-                            cs.partner_id = None;
-                            cs.partner_name = None;
-                            cs.is_video = false;
-                            cs.is_group = false;
-                            cs.cam_on = false;
-                            cs.started_at_ms = None;
-                        } else {
-                            cs.state = state.clone();
-                            if call_id.is_some() {
-                                cs.call_id = call_id;
-                            }
-                            if thread_id.is_some() {
-                                cs.partner_id = thread_id;
-                            }
-                            if cs.started_at_ms.is_none() {
-                                cs.started_at_ms = Some(unix_now_ms());
+                        if owns_active {
+                            if state == "free" {
+                                cs.state = "free".into();
+                                cs.call_id = None;
+                                cs.pending_dial_id = None;
+                                cs.partner_id = None;
+                                cs.partner_name = None;
+                                cs.is_video = false;
+                                cs.is_group = false;
+                                cs.cam_on = false;
+                                cs.started_at_ms = None;
+                            } else {
+                                cs.state = state.clone();
+                                if let Some(ev_cid) = call_id {
+                                    cs.call_id = Some(ev_cid);
+                                    cs.pending_dial_id = None;
+                                }
+                                if eff_tid.is_some() && cs.partner_id.is_none() {
+                                    cs.partner_id = eff_tid.clone();
+                                }
+                                if cs.started_at_ms.is_none() {
+                                    cs.started_at_ms = Some(unix_now_ms());
+                                }
                             }
                         }
-                        (eff_cid, eff_tid, allowed)
+                        (eff_cid, eff_tid, allowed, owns_active)
                     } else {
-                        (call_id, thread_id, false)
+                        (call_id, thread_id, false, false)
                     };
                 if state == "free" {
                     if let Ok(mut frames) = self.video_frames.write() {
-                        frames.clear();
+                        if let Some(ev_cid) = call_id {
+                            frames.retain(|_, f| f.call_id != Some(ev_cid));
+                        } else if owns_active {
+                            frames.retain(|_, f| f.call_id.is_some());
+                        }
                     }
                 }
                 if tid_allowed {
@@ -517,31 +765,60 @@ impl McpRuntime {
                 call_id,
                 thread_id,
             } => {
-                let (eff_cid, partner_tid, tid_allowed) =
+                let (eff_cid, partner_tid, tid_allowed, owns_active) =
                     if let Ok(mut cs) = self.call_state.write() {
-                        let eff_cid = call_id.or(cs.call_id);
-                        let eff_tid = thread_id.or_else(|| cs.partner_id.clone());
+                        let eff_cid = call_id;
+                        let owns_active = match (call_id, cs.call_id) {
+                            (Some(ev_cid), Some(cur_cid)) => ev_cid == cur_cid,
+                            (Some(_), None) => {
+                                thread_id.is_none()
+                                    || cs.partner_id.is_none()
+                                    || cs.partner_id == thread_id
+                            }
+                            (None, Some(_)) => false,
+                            (None, None) => {
+                                if thread_id.is_none() {
+                                    cs.pending_dial_id.is_none() && cs.partner_id.is_none()
+                                } else {
+                                    cs.partner_id.is_none() || cs.partner_id == thread_id
+                                }
+                            }
+                        };
+                        let eff_tid = thread_id.or_else(|| {
+                            if call_id.is_some() && owns_active {
+                                cs.partner_id.clone()
+                            } else {
+                                None
+                            }
+                        });
                         let allowed = eff_tid
                             .as_deref()
                             .is_none_or(|tid| self.config.is_thread_allowed(tid));
-                        cs.state = "free".into();
-                        cs.call_id = None;
-                        cs.partner_id = None;
-                        cs.partner_name = None;
-                        cs.is_video = false;
-                        cs.is_group = false;
-                        cs.cam_on = false;
-                        cs.started_at_ms = None;
-                        if allowed {
-                            cs.last_reject_code = Some(code);
-                            cs.last_reject_reason = Some(reason.clone());
+                        if owns_active {
+                            cs.state = "free".into();
+                            cs.call_id = None;
+                            cs.pending_dial_id = None;
+                            cs.partner_id = None;
+                            cs.partner_name = None;
+                            cs.is_video = false;
+                            cs.is_group = false;
+                            cs.cam_on = false;
+                            cs.started_at_ms = None;
+                            if allowed {
+                                cs.last_reject_code = Some(code);
+                                cs.last_reject_reason = Some(reason.clone());
+                            }
                         }
-                        (eff_cid, eff_tid, allowed)
+                        (eff_cid, eff_tid, allowed, owns_active)
                     } else {
-                        (call_id, thread_id, false)
+                        (call_id, thread_id, false, false)
                     };
                 if let Ok(mut frames) = self.video_frames.write() {
-                    frames.clear();
+                    if let Some(ev_cid) = call_id {
+                        frames.retain(|_, f| f.call_id != Some(ev_cid));
+                    } else if owns_active {
+                        frames.retain(|_, f| f.call_id.is_some());
+                    }
                 }
                 if tid_allowed {
                     let mut data = json!({ "code": code, "reason": reason });
@@ -558,13 +835,11 @@ impl McpRuntime {
                 height,
                 rgba,
             } => {
-                let eff_cid =
-                    call_id.or_else(|| self.call_state.read().ok().and_then(|cs| cs.call_id));
                 if let Ok(mut frames) = self.video_frames.write() {
                     frames.insert(
                         key,
                         CapturedVideoFrame {
-                            call_id: eff_cid,
+                            call_id,
                             width,
                             height,
                             rgba,
@@ -574,21 +849,49 @@ impl McpRuntime {
                     );
                 }
             }
+            CallEvent::VideoFrameCleared { call_id, key } => {
+                if let Ok(mut frames) = self.video_frames.write() {
+                    if frames.get(&key).is_some_and(|f| f.call_id == call_id) {
+                        frames.remove(&key);
+                    }
+                }
+            }
             CallEvent::StatusUpdate {
                 message,
                 call_id,
                 thread_id,
             } => {
                 let (eff_cid, eff_tid, tid_allowed) = if let Ok(mut cs) = self.call_state.write() {
-                    let eff_tid = thread_id.or_else(|| cs.partner_id.clone());
-                    let eff_cid = call_id.or(cs.call_id);
+                    let owns_active = match (call_id, cs.call_id) {
+                        (Some(ev_cid), Some(cur_cid)) => ev_cid == cur_cid,
+                        (Some(_), None) => {
+                            thread_id.is_none()
+                                || cs.partner_id.is_none()
+                                || cs.partner_id == thread_id
+                        }
+                        (None, Some(_)) => false,
+                        (None, None) => {
+                            if thread_id.is_none() {
+                                cs.pending_dial_id.is_none() && cs.partner_id.is_none()
+                            } else {
+                                cs.partner_id.is_none() || cs.partner_id == thread_id
+                            }
+                        }
+                    };
+                    let eff_tid = thread_id.or_else(|| {
+                        if call_id.is_some() && owns_active {
+                            cs.partner_id.clone()
+                        } else {
+                            None
+                        }
+                    });
                     let allowed = eff_tid
                         .as_deref()
                         .is_none_or(|tid| self.config.is_thread_allowed(tid));
-                    if allowed {
+                    if allowed && owns_active {
                         cs.last_status = message.clone();
                     }
-                    (eff_cid, eff_tid, allowed)
+                    (call_id, eff_tid, allowed)
                 } else {
                     (call_id, thread_id, false)
                 };
@@ -777,60 +1080,32 @@ impl McpRuntime {
                         _ = shut.changed() => break,
                         _ = tick.tick() => {}
                     }
-                    let _poll_guard = rt.poll_lock.lock().await;
-                    let ctx = rt.snapshot_session_context().await;
-                    if ctx.session.login.is_none() {
+                    let ctx_peek = rt.snapshot_session_context().await;
+                    if ctx_peek.session.login.is_none() || ctx_peek.db_path.is_none() {
                         continue;
                     }
-                    let Some(db) = ctx.db_path.clone() else {
-                        continue;
-                    };
-                    let db_read = db.clone();
-                    let uin_read = ctx.uin.clone();
-                    let mut threads = tokio::task::spawn_blocking(move || {
-                        load_account_threads(&uin_read, &db_read, 10)
-                    })
-                    .await
-                    .unwrap_or_default();
-
-                    let is_baseline = baseline_gen != ctx.gen || baseline_uin != ctx.uin;
-                    let mut ps = if is_baseline {
-                        PollState::default()
-                    } else {
-                        rt.poll_state.lock().await.clone()
-                    };
-
-                    if let Ok(inserted) = chat::poll_new_messages_with_db_returning_new(
-                        &ctx.session,
-                        &mut ps,
-                        &mut threads,
-                        &db,
-                    )
-                    .await
-                    {
+                    let is_baseline = baseline_gen != ctx_peek.gen || baseline_uin != ctx_peek.uin;
+                    if let Ok((ctx, outcome)) = rt.poll_sync_once(is_baseline).await {
                         if rt.current_session_gen() != ctx.gen {
                             continue;
                         }
-                        *rt.poll_state.lock().await = ps;
-                        baseline_gen = ctx.gen;
-                        baseline_uin = ctx.uin.clone();
-
-                        let allowed_added = inserted
+                        if outcome.fetched_remote {
+                            baseline_gen = ctx.gen;
+                            baseline_uin = ctx.uin.clone();
+                        }
+                        let allowed_added = outcome
+                            .inserted
                             .iter()
                             .filter(|(tid, ..)| rt.config.is_thread_allowed(tid))
                             .count();
-                        if !is_baseline && !inserted.is_empty() {
-                            emit_live_messages(&rt, &ctx, inserted, true).await;
+                        if !is_baseline && !outcome.inserted.is_empty() {
+                            emit_live_messages(&rt, &ctx, outcome.inserted, true).await;
                         }
                         if allowed_added > 0 {
-                            let allowed_threads = threads
-                                .iter()
-                                .filter(|t| rt.config.is_thread_allowed(&t.id))
-                                .count();
                             rt.events.publish(
                                 "messages_synced",
                                 None,
-                                json!({ "added": allowed_added, "thread_count": allowed_threads }),
+                                json!({ "added": allowed_added, "thread_count": outcome.thread_count }),
                             );
                         }
                     }
@@ -857,6 +1132,42 @@ impl McpRuntime {
                     let Some(db) = ctx.db_path.clone() else {
                         continue;
                     };
+
+                    let pending_cleanup = {
+                        let mut guard = rt.pending_sent_cleanup.lock().await;
+                        std::mem::take(&mut *guard)
+                    };
+                    if !pending_cleanup.is_empty() {
+                        let mut remaining = Vec::new();
+                        for (item_db, item_id, item_tid) in pending_cleanup {
+                            let db_ret = item_db.clone();
+                            let ok = tokio::task::spawn_blocking(move || {
+                                scheduler::mark_scheduled_sent(&db_ret, item_id).is_ok()
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if ok {
+                                rt.events.publish(
+                                    "scheduled_updated",
+                                    Some(item_tid),
+                                    json!({ "id": item_id, "status": "sent" }),
+                                );
+                            } else {
+                                remaining.push((item_db, item_id, item_tid));
+                            }
+                        }
+                        if !remaining.is_empty() {
+                            let mut guard = rt.pending_sent_cleanup.lock().await;
+                            remaining.extend(std::mem::take(&mut *guard));
+                            *guard = remaining;
+                        }
+                    }
+                    let db_clean = db.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = scheduler::cleanup_delivered_pending_delete(&db_clean);
+                    })
+                    .await;
+
                     let now_ts = crate::login::unix_now();
 
                     let should_recover = last_recovered_key
@@ -911,7 +1222,7 @@ impl McpRuntime {
                             break;
                         };
 
-                        if rt.current_session_gen() != ctx.gen {
+                        if *shut.borrow() || rt.current_session_gen() != ctx.gen {
                             let db_rel = db.clone();
                             let owner_rel = rt.scheduler_owner.clone();
                             let _ = tokio::task::spawn_blocking(move || {
@@ -971,38 +1282,54 @@ impl McpRuntime {
                                             _ => None,
                                         })
                                         .unwrap_or_default();
-                                    let mark_res = tokio::task::spawn_blocking(move || {
+                                    rt.events.publish(
+                                        "message_sent",
+                                        Some(item.thread_id.clone()),
+                                        json!({
+                                            "msg_id": msg_id,
+                                            "thread_id": item.thread_id,
+                                            "text": item.text,
+                                            "scheduled": true,
+                                        }),
+                                    );
+                                    let mark_ok = tokio::task::spawn_blocking(move || {
                                         if let Err(e) =
                                             scheduler::mark_scheduled_sent(&db_upd, item.id)
                                         {
-                                            let _ = scheduler::mark_scheduled_failed(
-                                                &db_upd,
-                                                item.id,
-                                                &format!("Đã gửi nhưng lỗi cập nhật DB: {e}"),
-                                            );
+                                            let _ =
+                                                scheduler::mark_scheduled_delivered_unreconciled(
+                                                    &db_upd,
+                                                    item.id,
+                                                    &format!("Đã gửi nhưng lỗi xóa lịch hẹn: {e}"),
+                                                );
                                             return false;
                                         }
                                         true
                                     })
                                     .await
                                     .unwrap_or(false);
-                                    if mark_res {
+                                    if mark_ok {
                                         rt.events.publish(
-                                            "message_sent",
+                                            "scheduled_updated",
+                                            Some(item.thread_id.clone()),
+                                            json!({ "id": item.id, "status": "sent" }),
+                                        );
+                                    } else {
+                                        rt.pending_sent_cleanup.lock().await.push((
+                                            db.clone(),
+                                            item.id,
+                                            item.thread_id.clone(),
+                                        ));
+                                        rt.events.publish(
+                                            "scheduled_updated",
                                             Some(item.thread_id.clone()),
                                             json!({
-                                                "msg_id": msg_id,
-                                                "thread_id": item.thread_id,
-                                                "text": item.text,
-                                                "scheduled": true,
+                                                "id": item.id,
+                                                "status": "sent",
+                                                "reconcile_pending": true,
                                             }),
                                         );
                                     }
-                                    rt.events.publish(
-                                        "scheduled_updated",
-                                        Some(item.thread_id.clone()),
-                                        json!({ "id": item.id, "status": if mark_res { "sent" } else { "failed" } }),
-                                    );
                                 }
                             }
                             Err(e) => {
@@ -1039,7 +1366,8 @@ async fn persist_and_emit_threads(
         let Ok(mut store) = MessageStore::open(&db) else {
             return Vec::new();
         };
-        store::persist_threads_returning_new(&mut store, &threads).unwrap_or_default()
+        store::persist_threads_returning_new_preserving_local(&mut store, &threads)
+            .unwrap_or_default()
     })
     .await
     .unwrap_or_default();

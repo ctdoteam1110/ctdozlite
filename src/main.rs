@@ -477,9 +477,14 @@ fn main() -> Result<()> {
     run_async(async move {
     if let Some(port) = api_port {
         let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s.clone()));
+        let tui_api_db = if offline_mode && cli_uin.is_empty() {
+            store::db_path_for_account("")
+        } else {
+            String::new()
+        };
         println!("🌐 REST API & MCP HTTP server đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status");
         tokio::spawn(async move {
-            let _ = api_mcp::run_local_http_server(shared, port, String::new()).await;
+            let _ = api_mcp::run_local_http_server(shared, port, tui_api_db).await;
         });
     }
     // 1. Initial server info check for TUI mode (skipped offline).

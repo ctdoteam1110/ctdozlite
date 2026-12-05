@@ -91,6 +91,21 @@ pub fn normalize_thread_key(tid: &str) -> String {
     trimmed.to_string()
 }
 
+/// Return `true` when `raw` carries an explicit group-thread alias prefix (`group_...`, `g<digits>`, `G<digits>`).
+pub fn is_group_thread_alias(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("group_") {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix('g')
+        .or_else(|| trimmed.strip_prefix('G'))
+    {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
 /// Constant-time byte-slice equality check for Bearer token verification.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let max_len = a.len().max(b.len());
@@ -265,6 +280,38 @@ impl McpConfig {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// Type-aware variant of [`Self::check_thread_bound`] ensuring direct-vs-group conversation
+    /// type matches when `bound_thread` is configured.
+    ///
+    /// # Errors
+    /// Returns a `wrong_thread:` error when the thread key or direct/group conversation type
+    /// conflicts with `bound_thread`.
+    pub fn check_thread_bound_typed(
+        &self,
+        tool: &str,
+        got: Option<&str>,
+        is_group: bool,
+    ) -> Result<(), String> {
+        self.check_thread_bound(tool, got)?;
+        if let (Some(want), Some(got_tid)) = (
+            &self.bound_thread,
+            got.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            let want_is_group = is_group_thread_alias(want);
+            if want_is_group && !is_group {
+                return Err(format!(
+                    "wrong_thread: tool '{tool}' locked to group thread '{want}' (is_group=true required)"
+                ));
+            }
+            if !want_is_group && (is_group || is_group_thread_alias(got_tid)) {
+                return Err(format!(
+                    "wrong_thread: tool '{tool}' locked to direct thread '{want}'"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Verify `thread_id` against `bound_thread` and `allowed_threads` when configured.
