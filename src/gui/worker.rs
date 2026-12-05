@@ -975,11 +975,13 @@ struct ArchivedThreadMutationCmd {
 }
 
 fn reset_archived_chat_version() {
-    ARCHIVED_CHAT_VERSION.store(0, std::sync::atomic::Ordering::SeqCst);
     ARCHIVED_STATUS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     ARCHIVED_LIST_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut ctrl) = ARCHIVED_RESYNC_CTRL.lock() {
+        ARCHIVED_CHAT_VERSION.store(0, std::sync::atomic::Ordering::SeqCst);
         ctrl.reset_for_activation(crate::account_manager::account_epoch());
+    } else {
+        ARCHIVED_CHAT_VERSION.store(0, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1059,34 +1061,35 @@ async fn sync_archived_chat_list_for_session(
     .await;
     match res {
         Ok(Ok(snap)) => {
-            if !session_matches_activation(s, &uin, activation_gen)
-                || ARCHIVED_LIST_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != start_epoch
-            {
-                return;
-            }
             let has_items = snap.items.is_some();
             let should_emit = {
                 let Ok(mut ctrl) = ARCHIVED_RESYNC_CTRL.lock() else {
                     return;
                 };
-                let cur_ver = ARCHIVED_CHAT_VERSION.load(std::sync::atomic::Ordering::SeqCst);
-                let pending_ver = ctrl.state.pending_version(activation_gen);
-                if !crate::chat::should_emit_archived_list_sync(
-                    cur_ver,
-                    pending_ver,
-                    snap.version,
-                    has_items,
-                ) {
+                if !session_matches_activation(s, &uin, activation_gen)
+                    || ARCHIVED_LIST_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != start_epoch
+                {
                     false
                 } else {
-                    ARCHIVED_CHAT_VERSION.fetch_max(
-                        snap.version.max(0),
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
-                    if has_items {
-                        ctrl.complete_external_snapshot(activation_gen, snap.version);
+                    let cur_ver = ARCHIVED_CHAT_VERSION.load(std::sync::atomic::Ordering::SeqCst);
+                    let pending_ver = ctrl.state.pending_version(activation_gen);
+                    if !crate::chat::should_emit_archived_list_sync(
+                        cur_ver,
+                        pending_ver,
+                        snap.version,
+                        has_items,
+                    ) {
+                        false
+                    } else {
+                        ARCHIVED_CHAT_VERSION.fetch_max(
+                            snap.version.max(0),
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                        if has_items {
+                            ctrl.complete_external_snapshot(activation_gen, snap.version);
+                        }
+                        true
                     }
-                    true
                 }
             };
             if !should_emit {
@@ -1117,10 +1120,12 @@ fn schedule_archived_resync_retry(
     gui_tx: &GuiTx,
     ctx: &egui::Context,
 ) {
-    let retry_id = ARCHIVED_RESYNC_CTRL
-        .lock()
-        .ok()
-        .and_then(|mut ctrl| ctrl.state.mark_pending(required_version, activation_gen));
+    let retry_id = ARCHIVED_RESYNC_CTRL.lock().ok().and_then(|mut ctrl| {
+        if !session_matches_activation(s, uin, activation_gen) {
+            return None;
+        }
+        ctrl.state.mark_pending(required_version, activation_gen)
+    });
     let Some(retry_id) = retry_id else {
         return;
     };
@@ -1135,56 +1140,92 @@ fn schedule_archived_resync_retry(
             if !session_matches_activation(&s_clone, &uin_clone, activation_gen) {
                 break;
             }
-            let pending_req = ARCHIVED_RESYNC_CTRL
+            let still_pending = ARCHIVED_RESYNC_CTRL
                 .lock()
                 .ok()
-                .and_then(|ctrl| ctrl.state.pending_version(activation_gen));
-            let Some(req_ver) = pending_req else {
+                .and_then(|ctrl| ctrl.state.pending_version(activation_gen))
+                .is_some();
+            if !still_pending {
                 break;
-            };
+            }
             let start_epoch = ARCHIVED_LIST_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
             let res = tokio::time::timeout(
                 Duration::from_secs(15),
                 crate::chat::get_archived_chat_list(&s_clone, 0),
             )
             .await;
-            if !session_matches_activation(&s_clone, &uin_clone, activation_gen) {
-                break;
-            }
-            if ARCHIVED_LIST_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != start_epoch {
-                continue;
-            }
             if let Ok(Ok(snap)) = res {
-                let min_ver = req_ver.max(
-                    ARCHIVED_CHAT_VERSION.load(std::sync::atomic::Ordering::SeqCst),
-                );
-                if let crate::chat::ArchivedResyncEval::Apply {
-                    items,
-                    snapshot_version,
-                } = crate::chat::evaluate_archived_resync_snapshot(min_ver, snap)
-                {
-                    ARCHIVED_CHAT_VERSION.fetch_max(
-                        snapshot_version.max(0),
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
-                    let completed = ARCHIVED_RESYNC_CTRL
-                        .lock()
-                        .map(|mut ctrl| {
-                            ctrl.state
-                                .complete_with_snapshot(activation_gen, snapshot_version, true)
-                        })
-                        .unwrap_or(false);
-                    let _ = gui_tx_clone.send(GuiEvent::ArchivedChatListSynced {
-                        uin: uin_clone.clone(),
-                        activation_gen,
-                        items: Some(items),
-                        version: snapshot_version,
-                    });
-                    ctx_clone.request_repaint();
-                    if completed {
+                enum RetryOutcome {
+                    Break,
+                    Continue,
+                    Emit {
+                        items: Vec<crate::chat::ArchivedChatItem>,
+                        snapshot_version: i64,
+                        completed: bool,
+                    },
+                }
+                let outcome = {
+                    let Ok(mut ctrl) = ARCHIVED_RESYNC_CTRL.lock() else {
                         break;
+                    };
+                    if !session_matches_activation(&s_clone, &uin_clone, activation_gen) {
+                        RetryOutcome::Break
+                    } else if ARCHIVED_LIST_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+                        != start_epoch
+                    {
+                        RetryOutcome::Continue
+                    } else if let Some(cur_pending) = ctrl.state.pending_version(activation_gen) {
+                        let min_ver = cur_pending.max(
+                            ARCHIVED_CHAT_VERSION.load(std::sync::atomic::Ordering::SeqCst),
+                        );
+                        match crate::chat::evaluate_archived_resync_snapshot(min_ver, snap) {
+                            crate::chat::ArchivedResyncEval::Apply {
+                                items,
+                                snapshot_version,
+                            } => {
+                                ARCHIVED_CHAT_VERSION.fetch_max(
+                                    snapshot_version.max(0),
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
+                                let completed = ctrl.state.complete_with_snapshot(
+                                    activation_gen,
+                                    snapshot_version,
+                                    true,
+                                );
+                                RetryOutcome::Emit {
+                                    items,
+                                    snapshot_version,
+                                    completed,
+                                }
+                            }
+                            crate::chat::ArchivedResyncEval::StillPending => RetryOutcome::Continue,
+                        }
+                    } else {
+                        RetryOutcome::Break
+                    }
+                };
+                match outcome {
+                    RetryOutcome::Break => break,
+                    RetryOutcome::Continue => continue,
+                    RetryOutcome::Emit {
+                        items,
+                        snapshot_version,
+                        completed,
+                    } => {
+                        let _ = gui_tx_clone.send(GuiEvent::ArchivedChatListSynced {
+                            uin: uin_clone.clone(),
+                            activation_gen,
+                            items: Some(items),
+                            version: snapshot_version,
+                        });
+                        ctx_clone.request_repaint();
+                        if completed {
+                            break;
+                        }
                     }
                 }
+            } else if !session_matches_activation(&s_clone, &uin_clone, activation_gen) {
+                break;
             }
         }
         if let Ok(mut ctrl) = ARCHIVED_RESYNC_CTRL.lock() {
@@ -1747,17 +1788,27 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 match res {
                                     Ok(upd) => {
                                         let ack_ver = upd.version.max(req_ver);
-                                        if upd.need_sync {
-                                            if let Ok(mut ctrl) = ARCHIVED_RESYNC_CTRL.lock() {
+                                        {
+                                            let Ok(mut ctrl) = ARCHIVED_RESYNC_CTRL.lock() else {
+                                                return;
+                                            };
+                                            if !session_matches_activation(
+                                                &s,
+                                                &cmd.uin,
+                                                cmd.activation_gen,
+                                            ) {
+                                                return;
+                                            }
+                                            if upd.need_sync {
                                                 ctrl.state
                                                     .record_pending(ack_ver, cmd.activation_gen);
                                             }
-                                        }
-                                        if ack_ver > 0 {
-                                            ARCHIVED_CHAT_VERSION.fetch_max(
-                                                ack_ver,
-                                                std::sync::atomic::Ordering::SeqCst,
-                                            );
+                                            if ack_ver > 0 {
+                                                ARCHIVED_CHAT_VERSION.fetch_max(
+                                                    ack_ver,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                );
+                                            }
                                         }
                                         let mut synced_snapshot = None;
                                         let mut needs_retry = false;
@@ -1767,59 +1818,99 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 crate::chat::get_archived_chat_list(&s, 0),
                                             )
                                             .await;
-                                            if !session_matches_activation(
-                                                &s,
-                                                &cmd.uin,
-                                                cmd.activation_gen,
-                                            ) {
-                                                return;
-                                            }
                                             match follow_res {
                                                 Ok(Ok(snap)) => {
-                                                    match crate::chat::evaluate_archived_resync_snapshot(
-                                                        ack_ver, snap,
+                                                    let Ok(mut ctrl) = ARCHIVED_RESYNC_CTRL.lock()
+                                                    else {
+                                                        return;
+                                                    };
+                                                    if !session_matches_activation(
+                                                        &s,
+                                                        &cmd.uin,
+                                                        cmd.activation_gen,
                                                     ) {
-                                                        crate::chat::ArchivedResyncEval::Apply {
-                                                            items,
-                                                            snapshot_version,
-                                                        } => {
-                                                            ARCHIVED_CHAT_VERSION.fetch_max(
-                                                                snapshot_version.max(0),
+                                                        return;
+                                                    }
+                                                    if let Some(pending_ver) = ctrl
+                                                        .state
+                                                        .pending_version(cmd.activation_gen)
+                                                    {
+                                                        let min_ver = ack_ver.max(pending_ver).max(
+                                                            ARCHIVED_CHAT_VERSION.load(
                                                                 std::sync::atomic::Ordering::SeqCst,
-                                                            );
-                                                            let completed = ARCHIVED_RESYNC_CTRL
-                                                                .lock()
-                                                                .map(|mut ctrl| {
-                                                                    ctrl.complete_external_snapshot(
+                                                            ),
+                                                        );
+                                                        match crate::chat::evaluate_archived_resync_snapshot(
+                                                            min_ver, snap,
+                                                        ) {
+                                                            crate::chat::ArchivedResyncEval::Apply {
+                                                                items,
+                                                                snapshot_version,
+                                                            } => {
+                                                                ARCHIVED_CHAT_VERSION.fetch_max(
+                                                                    snapshot_version.max(0),
+                                                                    std::sync::atomic::Ordering::SeqCst,
+                                                                );
+                                                                let completed = ctrl
+                                                                    .complete_external_snapshot(
                                                                         cmd.activation_gen,
                                                                         snapshot_version,
-                                                                    )
-                                                                })
-                                                                .unwrap_or(false);
-                                                            if !completed {
+                                                                    );
+                                                                if !completed {
+                                                                    needs_retry = true;
+                                                                }
+                                                                synced_snapshot = Some((
+                                                                    items,
+                                                                    snapshot_version,
+                                                                ));
+                                                            }
+                                                            crate::chat::ArchivedResyncEval::StillPending => {
                                                                 needs_retry = true;
                                                             }
-                                                            synced_snapshot =
-                                                                Some((items, snapshot_version));
-                                                        }
-                                                        crate::chat::ArchivedResyncEval::StillPending => {
-                                                            needs_retry = true;
                                                         }
                                                     }
                                                 }
                                                 Ok(Err(err)) => {
+                                                    if !session_matches_activation(
+                                                        &s,
+                                                        &cmd.uin,
+                                                        cmd.activation_gen,
+                                                    ) {
+                                                        return;
+                                                    }
                                                     crate::logger::log_error(
                                                         "gui::archived_thread_resync",
                                                         &err.to_string(),
                                                     );
-                                                    needs_retry = true;
+                                                    needs_retry = ARCHIVED_RESYNC_CTRL
+                                                        .lock()
+                                                        .ok()
+                                                        .and_then(|ctrl| {
+                                                            ctrl.state
+                                                                .pending_version(cmd.activation_gen)
+                                                        })
+                                                        .is_some();
                                                 }
                                                 Err(_) => {
+                                                    if !session_matches_activation(
+                                                        &s,
+                                                        &cmd.uin,
+                                                        cmd.activation_gen,
+                                                    ) {
+                                                        return;
+                                                    }
                                                     crate::logger::log_error(
                                                         "gui::archived_thread_resync",
                                                         "request timed out",
                                                     );
-                                                    needs_retry = true;
+                                                    needs_retry = ARCHIVED_RESYNC_CTRL
+                                                        .lock()
+                                                        .ok()
+                                                        .and_then(|ctrl| {
+                                                            ctrl.state
+                                                                .pending_version(cmd.activation_gen)
+                                                        })
+                                                        .is_some();
                                                 }
                                             }
                                         }
