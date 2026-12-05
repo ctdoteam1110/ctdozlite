@@ -20,9 +20,9 @@ use zalo_rust::chat::{
     parse_archived_chat_status_setting, parse_archived_chat_status_update,
     parse_archived_chat_update, process_fifo_channel, raw_archived_item_id,
     resolve_split_priority_inbox_for_uin, should_apply_archived_list_snapshot,
-    thread_matches_inbox_filter, ArchivedChatItem, ArchivedChatListSnapshot,
-    ArchivedMembershipState, ArchivedResyncEval, ArchivedResyncState, InboxTabFilter,
-    SplitPriorityOptimisticState, SplitPriorityUpdateEffect, Thread,
+    should_emit_archived_list_sync, thread_matches_inbox_filter, ArchivedChatItem,
+    ArchivedChatListSnapshot, ArchivedMembershipState, ArchivedResyncEval, ArchivedResyncState,
+    InboxTabFilter, SplitPriorityOptimisticState, SplitPriorityUpdateEffect, Thread,
 };
 use zalo_rust::endpoints;
 use zalo_rust::session::{is_valid_label_host, Domains, Session};
@@ -1117,6 +1117,42 @@ fn rejects_stale_synced_snapshot_in_thread_update_when_ack_version_is_newer() {
     assert_eq!(state.version, 12);
     assert!(state.is_archived("10001", false));
     assert!(!state.is_archived("99999", false));
+}
+
+#[test]
+fn suppresses_itemless_list_sync_when_resync_is_pending() {
+    assert!(!should_emit_archived_list_sync(10, Some(10), 15, false));
+    assert!(!should_emit_archived_list_sync(10, Some(10), 10, false));
+    assert!(!should_emit_archived_list_sync(10, Some(10), 9, false));
+    assert!(!should_emit_archived_list_sync(0, Some(0), 5, false));
+
+    let mut gui_state = ArchivedMembershipState::default();
+    assert!(gui_state.apply_synced_list(Some(vec![item("10001", 0)]), 10));
+    if should_emit_archived_list_sync(10, Some(10), 15, false) {
+        gui_state.apply_synced_list(None, 15);
+    }
+    assert_eq!(gui_state.version, 10);
+    assert!(gui_state.apply_synced_list(Some(vec![item("10002", 0)]), 12));
+    assert_eq!(gui_state.version, 12);
+    assert!(gui_state.is_archived("10002", false));
+    assert!(!gui_state.is_archived("10001", false));
+}
+
+#[test]
+fn allows_itemless_list_sync_when_no_resync_is_pending_and_version_is_fresh() {
+    assert!(should_emit_archived_list_sync(10, None, 15, false));
+    assert!(should_emit_archived_list_sync(10, None, 10, false));
+    assert!(!should_emit_archived_list_sync(10, None, 9, false));
+    assert!(should_emit_archived_list_sync(0, None, 0, false));
+}
+
+#[test]
+fn allows_item_bearing_list_sync_when_version_satisfies_current_and_pending_resync() {
+    assert!(!should_emit_archived_list_sync(10, Some(12), 11, true));
+    assert!(should_emit_archived_list_sync(10, Some(12), 12, true));
+    assert!(should_emit_archived_list_sync(10, Some(12), 15, true));
+    assert!(!should_emit_archived_list_sync(14, Some(12), 13, true));
+    assert!(should_emit_archived_list_sync(14, Some(12), 14, true));
 }
 
 // ---------------------------------------------------------------------------

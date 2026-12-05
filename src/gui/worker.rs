@@ -1064,28 +1064,33 @@ async fn sync_archived_chat_list_for_session(
             {
                 return;
             }
-            let cur_ver = ARCHIVED_CHAT_VERSION.load(std::sync::atomic::Ordering::SeqCst);
-            let pending_ver = ARCHIVED_RESYNC_CTRL
-                .lock()
-                .ok()
-                .and_then(|ctrl| ctrl.state.pending_version(activation_gen));
-            let min_ver = cur_ver.max(pending_ver.unwrap_or(0));
-            if !crate::chat::should_apply_archived_list_snapshot(min_ver, snap.version) {
-                return;
-            }
-            if snap.items.is_some() {
-                ARCHIVED_CHAT_VERSION.fetch_max(
-                    snap.version.max(0),
-                    std::sync::atomic::Ordering::SeqCst,
-                );
-                if let Ok(mut ctrl) = ARCHIVED_RESYNC_CTRL.lock() {
-                    ctrl.complete_external_snapshot(activation_gen, snap.version);
+            let has_items = snap.items.is_some();
+            let should_emit = {
+                let Ok(mut ctrl) = ARCHIVED_RESYNC_CTRL.lock() else {
+                    return;
+                };
+                let cur_ver = ARCHIVED_CHAT_VERSION.load(std::sync::atomic::Ordering::SeqCst);
+                let pending_ver = ctrl.state.pending_version(activation_gen);
+                if !crate::chat::should_emit_archived_list_sync(
+                    cur_ver,
+                    pending_ver,
+                    snap.version,
+                    has_items,
+                ) {
+                    false
+                } else {
+                    ARCHIVED_CHAT_VERSION.fetch_max(
+                        snap.version.max(0),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    if has_items {
+                        ctrl.complete_external_snapshot(activation_gen, snap.version);
+                    }
+                    true
                 }
-            } else if pending_ver.is_none() {
-                ARCHIVED_CHAT_VERSION.fetch_max(
-                    snap.version.max(0),
-                    std::sync::atomic::Ordering::SeqCst,
-                );
+            };
+            if !should_emit {
+                return;
             }
             let _ = gui_tx.send(GuiEvent::ArchivedChatListSynced {
                 uin,
