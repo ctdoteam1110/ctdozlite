@@ -1120,7 +1120,7 @@ impl ZaloGuiApp {
                                     crate::chat::count_other_inbox_unread(
                                         &self.threads,
                                         &self.unread_counts,
-                                        &self.archived_threads,
+                                        &self.archived_state.archived_threads,
                                         |t| self.is_thread_hidden(&t.id, t.presentation.hidden),
                                     )
                                 } else {
@@ -1480,8 +1480,8 @@ impl ZaloGuiApp {
                     self.unlocked_hidden_threads.len().hash(&mut h);
                     self.settings.has_hidden_chat_pin().hash(&mut h);
                     self.settings.split_priority_inbox.hash(&mut h);
-                    self.archived_threads.len().hash(&mut h);
-                    self.archived_chat_version.hash(&mut h);
+                    self.archived_state.archived_threads.len().hash(&mut h);
+                    self.archived_state.version.hash(&mut h);
                     self.archived_ui_rev.hash(&mut h);
                     h.finish()
                 };
@@ -2705,11 +2705,13 @@ impl ZaloGuiApp {
                             }
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::UpdateArchivedThread {
+                                    uin: self.user_uin.clone(),
+                                    activation_gen: crate::account_manager::account_epoch(),
                                     thread_id: tid,
                                     is_group,
                                     archive,
                                     previous_archived,
-                                    version: self.archived_chat_version,
+                                    version: self.archived_state.version,
                                     op_seq,
                                 });
                             }
@@ -9938,6 +9940,8 @@ impl ZaloGuiApp {
                 }
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::LeaveGroup {
+                        uin: self.user_uin.clone(),
+                        activation_gen: crate::account_manager::account_epoch(),
                         group_id: del_tid.clone(),
                         silent,
                     });

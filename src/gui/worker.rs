@@ -683,12 +683,16 @@ pub enum WorkerCmd {
     },
     /// Toggle `archivedChatStatus` (`split_priority_inbox`) via `/api/setting/update`.
     SetSplitPriorityInbox {
+        uin: String,
+        activation_gen: u64,
         enabled: bool,
         previous: bool,
         op_seq: u64,
     },
     /// Move a conversation between "Ưu tiên" and "Khác" via `/api/archivedchat/update`.
     UpdateArchivedThread {
+        uin: String,
+        activation_gen: u64,
         thread_id: String,
         is_group: bool,
         archive: bool,
@@ -708,6 +712,8 @@ pub enum WorkerCmd {
     },
     /// Rời nhóm Zalo (endpoint `/api/group/leave`, cmd 11189)
     LeaveGroup {
+        uin: String,
+        activation_gen: u64,
         group_id: String,
         silent: bool,
     },
@@ -912,11 +918,35 @@ static ARCHIVED_STATUS_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static ARCHIVED_LIST_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static ARCHIVED_RESYNC_STATE: std::sync::Mutex<crate::chat::ArchivedResyncState> =
+    std::sync::Mutex::new(crate::chat::ArchivedResyncState::new());
+
+struct ArchivedStatusMutationCmd {
+    uin: String,
+    activation_gen: u64,
+    enabled: bool,
+    previous: bool,
+    op_seq: u64,
+}
+
+struct ArchivedThreadMutationCmd {
+    uin: String,
+    activation_gen: u64,
+    thread_id: String,
+    is_group: bool,
+    archive: bool,
+    previous_archived: bool,
+    version: i64,
+    op_seq: u64,
+}
 
 fn reset_archived_chat_version() {
     ARCHIVED_CHAT_VERSION.store(0, std::sync::atomic::Ordering::SeqCst);
     ARCHIVED_STATUS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     ARCHIVED_LIST_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut st) = ARCHIVED_RESYNC_STATE.lock() {
+        st.reset_for_activation(crate::account_manager::account_epoch());
+    }
 }
 
 fn active_session_uin(s: &Session) -> String {
@@ -926,11 +956,27 @@ fn active_session_uin(s: &Session) -> String {
         .unwrap_or_default()
 }
 
+fn session_matches_activation(s: &Session, expected_uin: &str, expected_gen: u64) -> bool {
+    let session_uin = active_session_uin(s);
+    session_uin == expected_uin
+        && crate::chat::matches_account_activation(
+            expected_uin,
+            expected_gen,
+            &crate::account_manager::active_uin(),
+            crate::account_manager::account_epoch(),
+        )
+}
+
 async fn sync_archived_chat_status_for_session(
     s: &Session,
     gui_tx: &GuiTx,
     ctx: &egui::Context,
 ) {
+    let uin = active_session_uin(s);
+    let activation_gen = crate::account_manager::account_epoch();
+    if !session_matches_activation(s, &uin, activation_gen) {
+        return;
+    }
     let start_epoch = ARCHIVED_STATUS_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
     let status_res = tokio::time::timeout(
         Duration::from_secs(15),
@@ -939,11 +985,13 @@ async fn sync_archived_chat_status_for_session(
     .await;
     match status_res {
         Ok(Ok(Some(enabled))) => {
-            if session_matches_active(s)
-                && ARCHIVED_STATUS_EPOCH.load(std::sync::atomic::Ordering::SeqCst) == start_epoch
+            let current_epoch = ARCHIVED_STATUS_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+            if session_matches_activation(s, &uin, activation_gen)
+                && crate::chat::is_archived_status_epoch_current(start_epoch, current_epoch)
             {
                 let _ = gui_tx.send(GuiEvent::ArchivedChatStatusSynced {
-                    uin: active_session_uin(s),
+                    uin,
+                    activation_gen,
                     enabled,
                 });
                 ctx.request_repaint();
@@ -964,6 +1012,11 @@ async fn sync_archived_chat_list_for_session(
     gui_tx: &GuiTx,
     ctx: &egui::Context,
 ) {
+    let uin = active_session_uin(s);
+    let activation_gen = crate::account_manager::account_epoch();
+    if !session_matches_activation(s, &uin, activation_gen) {
+        return;
+    }
     let start_epoch = ARCHIVED_LIST_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
     let res = tokio::time::timeout(
         Duration::from_secs(15),
@@ -972,7 +1025,7 @@ async fn sync_archived_chat_list_for_session(
     .await;
     match res {
         Ok(Ok(snap)) => {
-            if !session_matches_active(s)
+            if !session_matches_activation(s, &uin, activation_gen)
                 || ARCHIVED_LIST_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != start_epoch
             {
                 return;
@@ -985,8 +1038,14 @@ async fn sync_archived_chat_list_for_session(
                 snap.version.max(0),
                 std::sync::atomic::Ordering::SeqCst,
             );
+            if snap.items.is_some() {
+                if let Ok(mut st) = ARCHIVED_RESYNC_STATE.lock() {
+                    st.complete_with_snapshot(activation_gen, snap.version, true);
+                }
+            }
             let _ = gui_tx.send(GuiEvent::ArchivedChatListSynced {
-                uin: active_session_uin(s),
+                uin,
+                activation_gen,
                 items: snap.items,
                 version: snap.version,
             });
@@ -999,6 +1058,84 @@ async fn sync_archived_chat_list_for_session(
             crate::logger::log_error("gui::archived_list_sync", "request timed out");
         }
     }
+}
+
+fn schedule_archived_resync_retry(
+    s: &Session,
+    uin: &str,
+    activation_gen: u64,
+    required_version: i64,
+    gui_tx: &GuiTx,
+    ctx: &egui::Context,
+) {
+    let should_spawn = ARCHIVED_RESYNC_STATE
+        .lock()
+        .map(|mut st| st.mark_pending(required_version, activation_gen))
+        .unwrap_or(false);
+    if !should_spawn {
+        return;
+    }
+    let s_clone = s.clone();
+    let uin_clone = uin.to_string();
+    let gui_tx_clone = gui_tx.clone();
+    let ctx_clone = ctx.clone();
+    tokio::spawn(async move {
+        let delays = [1u64, 2, 4, 8, 15];
+        for delay_secs in delays {
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            if !session_matches_activation(&s_clone, &uin_clone, activation_gen) {
+                break;
+            }
+            let pending_req = ARCHIVED_RESYNC_STATE
+                .lock()
+                .ok()
+                .and_then(|st| st.pending_version(activation_gen));
+            let Some(req_ver) = pending_req else {
+                break;
+            };
+            let start_epoch = ARCHIVED_LIST_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+            let res = tokio::time::timeout(
+                Duration::from_secs(15),
+                crate::chat::get_archived_chat_list(&s_clone, 0),
+            )
+            .await;
+            if !session_matches_activation(&s_clone, &uin_clone, activation_gen) {
+                break;
+            }
+            if ARCHIVED_LIST_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != start_epoch {
+                continue;
+            }
+            if let Ok(Ok(snap)) = res {
+                let min_ver = req_ver.max(
+                    ARCHIVED_CHAT_VERSION.load(std::sync::atomic::Ordering::SeqCst),
+                );
+                if let crate::chat::ArchivedResyncEval::Apply {
+                    items,
+                    snapshot_version,
+                } = crate::chat::evaluate_archived_resync_snapshot(min_ver, snap)
+                {
+                    ARCHIVED_CHAT_VERSION.fetch_max(
+                        snapshot_version.max(0),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    if let Ok(mut st) = ARCHIVED_RESYNC_STATE.lock() {
+                        st.complete_with_snapshot(activation_gen, snapshot_version, true);
+                    }
+                    let _ = gui_tx_clone.send(GuiEvent::ArchivedChatListSynced {
+                        uin: uin_clone.clone(),
+                        activation_gen,
+                        items: Some(items),
+                        version: snapshot_version,
+                    });
+                    ctx_clone.request_repaint();
+                    break;
+                }
+            }
+        }
+        if let Ok(mut st) = ARCHIVED_RESYNC_STATE.lock() {
+            st.finish_retry_loop(activation_gen);
+        }
+    });
 }
 
 fn spawn_archived_chat_sync_for_session(s: &Session, gui_tx: &GuiTx, ctx: &egui::Context) {
@@ -1020,14 +1157,17 @@ fn dispatch_archived_control_events(
     gui_tx: &GuiTx,
     ctx: &egui::Context,
 ) {
-    if !session_matches_active(s_snap) {
+    let uin = active_session_uin(s_snap);
+    let activation_gen = crate::account_manager::account_epoch();
+    if !session_matches_activation(s_snap, &uin, activation_gen) {
         return;
     }
     let mut needs_list_sync = false;
     if let Some(last_status) = status_evs.last() {
         ARCHIVED_STATUS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = gui_tx.send(GuiEvent::ArchivedChatStatusSynced {
-            uin: active_session_uin(s_snap),
+            uin,
+            activation_gen,
             enabled: last_status.enabled,
         });
         ctx.request_repaint();
@@ -1038,7 +1178,12 @@ fn dispatch_archived_control_events(
     if !archived_evs.is_empty() {
         let max_ver = archived_evs.iter().map(|e| e.version).max().unwrap_or(0);
         let local_ver = ARCHIVED_CHAT_VERSION.load(std::sync::atomic::Ordering::SeqCst);
-        if max_ver > local_ver || local_ver == 0 || max_ver == 0 {
+        let resync_pending = ARCHIVED_RESYNC_STATE
+            .lock()
+            .ok()
+            .and_then(|st| st.pending_version(activation_gen))
+            .is_some();
+        if max_ver > local_ver || local_ver == 0 || max_ver == 0 || resync_pending {
             needs_list_sync = true;
         }
     }
@@ -1406,8 +1551,6 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
     let ctrl_poll_state = std::sync::Arc::new(tokio::sync::Mutex::new(
         crate::call::CtrlPollState::default(),
     ));
-    let archived_status_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-    let archived_update_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
 
     let gui_tx_spawn_err = gui_tx.clone();
     if let Err(err) = std::thread::Builder::new()
@@ -1428,6 +1571,239 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
             };
 
             rt.block_on(async move {
+                let (archived_status_tx, archived_status_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<ArchivedStatusMutationCmd>();
+                let (archived_update_tx, archived_update_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<ArchivedThreadMutationCmd>();
+                {
+                    let session_status = session.clone();
+                    let gui_tx_status = gui_tx.clone();
+                    let ctx_status = egui_ctx.clone();
+                    tokio::spawn(crate::chat::process_fifo_channel(
+                        archived_status_rx,
+                        move |cmd| {
+                            let session_clone = session_status.clone();
+                            let gui_tx_clone = gui_tx_status.clone();
+                            let ctx_clone = ctx_status.clone();
+                            async move {
+                                let s = session_clone.lock().await.clone();
+                                if !session_matches_activation(&s, &cmd.uin, cmd.activation_gen) {
+                                    return;
+                                }
+                                let res = tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    crate::chat::update_archived_chat_status(&s, cmd.enabled),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")));
+                                if !session_matches_activation(&s, &cmd.uin, cmd.activation_gen) {
+                                    return;
+                                }
+                                match res {
+                                    Ok(()) => {
+                                        ARCHIVED_STATUS_EPOCH
+                                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        let _ = gui_tx_clone.send(
+                                            GuiEvent::ArchivedChatStatusUpdated {
+                                                uin: cmd.uin,
+                                                activation_gen: cmd.activation_gen,
+                                                enabled: cmd.enabled,
+                                                previous: cmd.previous,
+                                                op_seq: cmd.op_seq,
+                                                error: None,
+                                            },
+                                        );
+                                        ctx_clone.request_repaint();
+                                        if cmd.enabled {
+                                            tokio::spawn(async move {
+                                                sync_archived_chat_list_for_session(
+                                                    &s,
+                                                    &gui_tx_clone,
+                                                    &ctx_clone,
+                                                )
+                                                .await;
+                                            });
+                                        }
+                                    }
+                                    Err(err) => {
+                                        crate::logger::log_error(
+                                            "gui::archived_status_update",
+                                            &err.to_string(),
+                                        );
+                                        let _ = gui_tx_clone.send(
+                                            GuiEvent::ArchivedChatStatusUpdated {
+                                                uin: cmd.uin,
+                                                activation_gen: cmd.activation_gen,
+                                                enabled: cmd.enabled,
+                                                previous: cmd.previous,
+                                                op_seq: cmd.op_seq,
+                                                error: Some(err.to_string()),
+                                            },
+                                        );
+                                        ctx_clone.request_repaint();
+                                    }
+                                }
+                            }
+                        },
+                    ));
+                }
+                {
+                    let session_upd = session.clone();
+                    let gui_tx_upd = gui_tx.clone();
+                    let ctx_upd = egui_ctx.clone();
+                    tokio::spawn(crate::chat::process_fifo_channel(
+                        archived_update_rx,
+                        move |cmd| {
+                            let session_clone = session_upd.clone();
+                            let gui_tx_clone = gui_tx_upd.clone();
+                            let ctx_clone = ctx_upd.clone();
+                            async move {
+                                let s = session_clone.lock().await.clone();
+                                if !session_matches_activation(&s, &cmd.uin, cmd.activation_gen) {
+                                    return;
+                                }
+                                let req_ver = ARCHIVED_CHAT_VERSION
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                    .max(cmd.version);
+                                let res = tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    crate::chat::update_archived_chat_list(
+                                        &s,
+                                        &cmd.thread_id,
+                                        cmd.is_group,
+                                        cmd.archive,
+                                        req_ver,
+                                    ),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")));
+                                if !session_matches_activation(&s, &cmd.uin, cmd.activation_gen) {
+                                    return;
+                                }
+                                match res {
+                                    Ok(upd) => {
+                                        let ack_ver = upd.version.max(req_ver);
+                                        if ack_ver > 0 {
+                                            ARCHIVED_CHAT_VERSION.fetch_max(
+                                                ack_ver,
+                                                std::sync::atomic::Ordering::SeqCst,
+                                            );
+                                        }
+                                        let mut synced_snapshot = None;
+                                        let mut needs_retry = false;
+                                        if upd.need_sync {
+                                            let follow_res = tokio::time::timeout(
+                                                Duration::from_secs(15),
+                                                crate::chat::get_archived_chat_list(&s, 0),
+                                            )
+                                            .await;
+                                            if !session_matches_activation(
+                                                &s,
+                                                &cmd.uin,
+                                                cmd.activation_gen,
+                                            ) {
+                                                return;
+                                            }
+                                            match follow_res {
+                                                Ok(Ok(snap)) => {
+                                                    match crate::chat::evaluate_archived_resync_snapshot(
+                                                        ack_ver, snap,
+                                                    ) {
+                                                        crate::chat::ArchivedResyncEval::Apply {
+                                                            items,
+                                                            snapshot_version,
+                                                        } => {
+                                                            ARCHIVED_CHAT_VERSION.fetch_max(
+                                                                snapshot_version.max(0),
+                                                                std::sync::atomic::Ordering::SeqCst,
+                                                            );
+                                                            if let Ok(mut st) =
+                                                                ARCHIVED_RESYNC_STATE.lock()
+                                                            {
+                                                                st.complete_with_snapshot(
+                                                                    cmd.activation_gen,
+                                                                    snapshot_version,
+                                                                    true,
+                                                                );
+                                                            }
+                                                            synced_snapshot =
+                                                                Some((items, snapshot_version));
+                                                        }
+                                                        crate::chat::ArchivedResyncEval::StillPending => {
+                                                            needs_retry = true;
+                                                        }
+                                                    }
+                                                }
+                                                Ok(Err(err)) => {
+                                                    crate::logger::log_error(
+                                                        "gui::archived_thread_resync",
+                                                        &err.to_string(),
+                                                    );
+                                                    needs_retry = true;
+                                                }
+                                                Err(_) => {
+                                                    crate::logger::log_error(
+                                                        "gui::archived_thread_resync",
+                                                        "request timed out",
+                                                    );
+                                                    needs_retry = true;
+                                                }
+                                            }
+                                        }
+                                        ARCHIVED_LIST_EPOCH
+                                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        let _ = gui_tx_clone.send(
+                                            GuiEvent::ArchivedThreadUpdated {
+                                                uin: cmd.uin.clone(),
+                                                activation_gen: cmd.activation_gen,
+                                                thread_id: cmd.thread_id,
+                                                is_group: cmd.is_group,
+                                                archived: cmd.archive,
+                                                previous_archived: cmd.previous_archived,
+                                                op_seq: cmd.op_seq,
+                                                version: ack_ver,
+                                                synced_snapshot,
+                                                error: None,
+                                            },
+                                        );
+                                        ctx_clone.request_repaint();
+                                        if needs_retry {
+                                            schedule_archived_resync_retry(
+                                                &s,
+                                                &cmd.uin,
+                                                cmd.activation_gen,
+                                                ack_ver,
+                                                &gui_tx_clone,
+                                                &ctx_clone,
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        crate::logger::log_error(
+                                            "gui::archived_thread_update",
+                                            &err.to_string(),
+                                        );
+                                        let _ = gui_tx_clone.send(
+                                            GuiEvent::ArchivedThreadUpdated {
+                                                uin: cmd.uin,
+                                                activation_gen: cmd.activation_gen,
+                                                thread_id: cmd.thread_id,
+                                                is_group: cmd.is_group,
+                                                archived: cmd.archive,
+                                                previous_archived: cmd.previous_archived,
+                                                op_seq: cmd.op_seq,
+                                                version: req_ver,
+                                                synced_snapshot: None,
+                                                error: Some(err.to_string()),
+                                            },
+                                        );
+                                        ctx_clone.request_repaint();
+                                    }
+                                }
+                            }
+                        },
+                    ));
+                }
                 {
                     let s = session.lock().await.clone();
                     if let Some(li) = s.login.as_ref() {
@@ -2114,6 +2490,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             &ctx_ctrl,
                                         );
                                     }
+                                    if batch.archived_status_needs_resync
+                                        && session_matches_active(&s_snap)
+                                    {
+                                        let s_status = s_snap.clone();
+                                        let gui_tx_status = gui_tx_ctrl.clone();
+                                        let ctx_status = ctx_ctrl.clone();
+                                        tokio::spawn(async move {
+                                            sync_archived_chat_status_for_session(
+                                                &s_status,
+                                                &gui_tx_status,
+                                                &ctx_status,
+                                            )
+                                            .await;
+                                        });
+                                    }
                                     if !batch.sync.is_empty() && session_matches_active(&s_snap) {
                                         let s_sync = s_snap.clone();
                                         let gui_tx_sync = gui_tx_ctrl.clone();
@@ -2342,6 +2733,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_default();
                                     let ava = s.login.as_ref().and_then(|l| if l.avatar.is_empty() { None } else { Some(l.avatar.clone()) });
                                     crate::account_manager::set_active_uin(&uin);
+                                    reset_archived_chat_version();
                                     let mut threads = crate::chat::load_threads_cache_for(&uin);
                                     let db_path = crate::store::db_path_for_account(&uin);
                                     if let Ok(store) = crate::store::MessageStore::open(&db_path) {
@@ -2653,70 +3045,25 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::SetSplitPriorityInbox {
+                            uin,
+                            activation_gen,
                             enabled,
                             previous,
                             op_seq,
                         } => {
                             ARCHIVED_STATUS_EPOCH
                                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            let session_clone = session.clone();
-                            let gui_tx_clone = gui_tx.clone();
-                            let ctx_clone = egui_ctx.clone();
-                            let status_lock = archived_status_lock.clone();
-                            tokio::spawn(async move {
-                                let _guard = status_lock.lock().await;
-                                let s = session_clone.lock().await.clone();
-                                let uin = active_session_uin(&s);
-                                let res = tokio::time::timeout(
-                                    Duration::from_secs(20),
-                                    crate::chat::update_archived_chat_status(&s, enabled),
-                                )
-                                .await
-                                .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")));
-                                if !session_matches_active(&s) {
-                                    return;
-                                }
-                                match res {
-                                    Ok(()) => {
-                                        let _ = gui_tx_clone.send(
-                                            GuiEvent::ArchivedChatStatusUpdated {
-                                                uin,
-                                                enabled,
-                                                previous,
-                                                op_seq,
-                                                error: None,
-                                            },
-                                        );
-                                        ctx_clone.request_repaint();
-                                        if enabled {
-                                            sync_archived_chat_list_for_session(
-                                                &s,
-                                                &gui_tx_clone,
-                                                &ctx_clone,
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        crate::logger::log_error(
-                                            "gui::archived_status_update",
-                                            &err.to_string(),
-                                        );
-                                        let _ = gui_tx_clone.send(
-                                            GuiEvent::ArchivedChatStatusUpdated {
-                                                uin,
-                                                enabled,
-                                                previous,
-                                                op_seq,
-                                                error: Some(err.to_string()),
-                                            },
-                                        );
-                                        ctx_clone.request_repaint();
-                                    }
-                                }
+                            let _ = archived_status_tx.send(ArchivedStatusMutationCmd {
+                                uin,
+                                activation_gen,
+                                enabled,
+                                previous,
+                                op_seq,
                             });
                         }
                         WorkerCmd::UpdateArchivedThread {
+                            uin,
+                            activation_gen,
                             thread_id,
                             is_group,
                             archive,
@@ -2725,97 +3072,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             op_seq,
                         } => {
                             ARCHIVED_LIST_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            let session_clone = session.clone();
-                            let gui_tx_clone = gui_tx.clone();
-                            let ctx_clone = egui_ctx.clone();
-                            let update_lock = archived_update_lock.clone();
-                            tokio::spawn(async move {
-                                let _guard = update_lock.lock().await;
-                                let s = session_clone.lock().await.clone();
-                                let uin = active_session_uin(&s);
-                                let req_ver = ARCHIVED_CHAT_VERSION
-                                    .load(std::sync::atomic::Ordering::SeqCst)
-                                    .max(version);
-                                let res = tokio::time::timeout(
-                                    Duration::from_secs(20),
-                                    crate::chat::update_archived_chat_list(
-                                        &s,
-                                        &thread_id,
-                                        is_group,
-                                        archive,
-                                        req_ver,
-                                    ),
-                                )
-                                .await
-                                .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")));
-                                if !session_matches_active(&s) {
-                                    return;
-                                }
-                                match res {
-                                    Ok(upd) => {
-                                        let mut final_ver = upd.version.max(req_ver);
-                                        if final_ver > 0 {
-                                            ARCHIVED_CHAT_VERSION.fetch_max(
-                                                final_ver,
-                                                std::sync::atomic::Ordering::SeqCst,
-                                            );
-                                        }
-                                        let mut synced_items = None;
-                                        if upd.need_sync {
-                                            if let Ok(Ok(snap)) = tokio::time::timeout(
-                                                Duration::from_secs(15),
-                                                crate::chat::get_archived_chat_list(&s, 0),
-                                            )
-                                            .await
-                                            {
-                                                if session_matches_active(&s) {
-                                                    final_ver = snap.version.max(final_ver);
-                                                    ARCHIVED_CHAT_VERSION.fetch_max(
-                                                        final_ver.max(0),
-                                                        std::sync::atomic::Ordering::SeqCst,
-                                                    );
-                                                    synced_items = snap.items;
-                                                }
-                                            }
-                                        }
-                                        if session_matches_active(&s) {
-                                            let _ = gui_tx_clone.send(
-                                                GuiEvent::ArchivedThreadUpdated {
-                                                    uin,
-                                                    thread_id,
-                                                    is_group,
-                                                    archived: archive,
-                                                    previous_archived,
-                                                    op_seq,
-                                                    version: final_ver,
-                                                    synced_items,
-                                                    error: None,
-                                                },
-                                            );
-                                            ctx_clone.request_repaint();
-                                        }
-                                    }
-                                    Err(err) => {
-                                        crate::logger::log_error(
-                                            "gui::archived_thread_update",
-                                            &err.to_string(),
-                                        );
-                                        let _ = gui_tx_clone.send(
-                                            GuiEvent::ArchivedThreadUpdated {
-                                                uin,
-                                                thread_id,
-                                                is_group,
-                                                archived: archive,
-                                                previous_archived,
-                                                op_seq,
-                                                version: req_ver,
-                                                synced_items: None,
-                                                error: Some(err.to_string()),
-                                            },
-                                        );
-                                        ctx_clone.request_repaint();
-                                    }
-                                }
+                            let _ = archived_update_tx.send(ArchivedThreadMutationCmd {
+                                uin,
+                                activation_gen,
+                                thread_id,
+                                is_group,
+                                archive,
+                                previous_archived,
+                                version,
+                                op_seq,
                             });
                         }
                         WorkerCmd::SetThreadVanish {
@@ -2882,17 +3147,31 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 .await;
                             });
                         }
-                        WorkerCmd::LeaveGroup { group_id, silent } => {
+                        WorkerCmd::LeaveGroup {
+                            uin,
+                            activation_gen,
+                            group_id,
+                            silent,
+                        } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let egui_ctx_clone = egui_ctx.clone();
                             let gid = group_id.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                match crate::chat::leave_group(&s, &gid, silent).await {
+                                if !session_matches_activation(&s, &uin, activation_gen) {
+                                    return;
+                                }
+                                let res = crate::chat::leave_group(&s, &gid, silent).await;
+                                if !session_matches_activation(&s, &uin, activation_gen) {
+                                    return;
+                                }
+                                match res {
                                     Ok(_) => {
                                         let _ = gui_tx_clone.send(GuiEvent::GroupLeft {
-                                            group_id: gid.clone(),
+                                            uin,
+                                            activation_gen,
+                                            group_id: gid,
                                             success: true,
                                             error: None,
                                         });
@@ -2900,7 +3179,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                     Err(e) => {
                                         let _ = gui_tx_clone.send(GuiEvent::GroupLeft {
-                                            group_id: gid.clone(),
+                                            uin,
+                                            activation_gen,
+                                            group_id: gid,
                                             success: false,
                                             error: Some(e.to_string()),
                                         });
