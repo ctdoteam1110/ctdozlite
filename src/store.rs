@@ -1549,6 +1549,23 @@ impl MessageStore {
         Ok(())
     }
 
+    /// Delete a single persisted message matching both `thread_id` and `msg_id` exactly.
+    ///
+    /// # Errors
+    /// Returns an error if `thread_id`/`msg_id` is empty or the SQLite delete fails.
+    pub fn delete_message_exact(&mut self, thread_id: &str, msg_id: &str) -> Result<usize> {
+        let tid = thread_id.trim();
+        let mid = msg_id.trim();
+        if tid.is_empty() || mid.is_empty() {
+            anyhow::bail!("Thiếu thread_id hoặc msg_id khi xóa tin nhắn cục bộ");
+        }
+        let changed = self.conn.execute(
+            "DELETE FROM messages WHERE thread_id = ?1 AND msg_id = ?2",
+            params![tid, mid],
+        )?;
+        Ok(changed)
+    }
+
     pub fn mark_outgoing_recalled(&mut self, thread_id: &str, msg_id: &str, ts: i64) -> Result<()> {
         if !msg_id.is_empty() {
             let _ = self.conn.execute(
@@ -1831,7 +1848,26 @@ impl MessageStore {
         after_ts: Option<i64>,
         limit: usize,
     ) -> Result<Vec<StoredMessage>> {
-        let clamped_limit = limit.clamp(1, 500) as i64;
+        self.messages_for_window_with_cap(thread_id, before_ts, after_ts, limit, 500)
+    }
+
+    /// Retrieve up to `limit` (bounded to `5000`) messages for a thread for export endpoints.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn messages_for_export(&self, thread_id: &str, limit: usize) -> Result<Vec<StoredMessage>> {
+        self.messages_for_window_with_cap(thread_id, None, None, limit, 5000)
+    }
+
+    fn messages_for_window_with_cap(
+        &self,
+        thread_id: &str,
+        before_ts: Option<i64>,
+        after_ts: Option<i64>,
+        limit: usize,
+        max_limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
+        let clamped_limit = limit.clamp(1, max_limit.max(1)) as i64;
         let mut sql = String::from(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
              FROM (
@@ -1873,38 +1909,51 @@ impl MessageStore {
     /// # Errors
     /// Returns an error if any SQLite query fails.
     pub fn search_messages_filtered(&self, filter: &SearchFilter) -> Result<Vec<SearchHit>> {
-        let mut sql = String::from(
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
-             FROM messages
-             WHERE 1 = 1",
-        );
-        let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+        self.search_messages_filtered_scoped(filter, |_| true)
+    }
+
+    /// Search messages while applying `allow_thread` before `offset` and `limit` pagination
+    /// across deterministic keyset batches.
+    ///
+    /// # Errors
+    /// Returns an error if any SQLite query fails.
+    pub fn search_messages_filtered_scoped<F>(
+        &self,
+        filter: &SearchFilter,
+        mut allow_thread: F,
+    ) -> Result<Vec<SearchHit>>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        const SCAN_BATCH: i64 = 1000;
+
+        let mut where_clause = String::new();
+        let mut base_params: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(tid) = filter
             .thread_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            sql_params.push(rusqlite::types::Value::Text(tid.to_string()));
-            sql.push_str(&format!(" AND thread_id = ?{}", sql_params.len()));
+            base_params.push(rusqlite::types::Value::Text(tid.to_string()));
+            where_clause.push_str(&format!(" AND thread_id = ?{}", base_params.len()));
         }
         if let Some(from_ts) = filter.from_ts {
-            sql_params.push(rusqlite::types::Value::Integer(from_ts));
-            sql.push_str(&format!(" AND ts >= ?{}", sql_params.len()));
+            base_params.push(rusqlite::types::Value::Integer(from_ts));
+            where_clause.push_str(&format!(" AND ts >= ?{}", base_params.len()));
         }
         if let Some(to_ts) = filter.to_ts {
-            sql_params.push(rusqlite::types::Value::Integer(to_ts));
-            sql.push_str(&format!(" AND ts <= ?{}", sql_params.len()));
+            base_params.push(rusqlite::types::Value::Integer(to_ts));
+            where_clause.push_str(&format!(" AND ts <= ?{}", base_params.len()));
         }
         if let Some(out_flag) = filter.is_outgoing {
-            sql_params.push(rusqlite::types::Value::Integer(if out_flag {
+            base_params.push(rusqlite::types::Value::Integer(if out_flag {
                 1
             } else {
                 0
             }));
-            sql.push_str(&format!(" AND is_outgoing = ?{}", sql_params.len()));
+            where_clause.push_str(&format!(" AND is_outgoing = ?{}", base_params.len()));
         }
-        sql.push_str(" ORDER BY ts DESC LIMIT 50000");
 
         let query_norm = normalize_search_text(&filter.query, filter.diacritic_insensitive);
         let sender_norm = filter
@@ -1925,56 +1974,99 @@ impl MessageStore {
         let ctx_before = filter.context_before.min(10);
         let ctx_after = filter.context_after.min(10);
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            rusqlite::params_from_iter(sql_params.iter()),
-            map_stored_message_row,
-        )?;
-
         let mut matched: Vec<(StoredMessage, Option<AttachmentInfo>)> = Vec::new();
         let mut skipped = 0usize;
-        for row_res in rows {
-            let msg = row_res?;
-            if let Some(expected_kind) = kind_filter {
-                if message_logical_kind(&msg) != expected_kind {
+        let mut cursor: Option<(i64, i64)> = None;
+
+        loop {
+            let mut batch_sql = format!(
+                "SELECT rowid, msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+                 FROM messages
+                 WHERE 1 = 1{where_clause}"
+            );
+            let mut sql_params = base_params.clone();
+            if let Some((cur_ts, cur_rowid)) = cursor {
+                sql_params.push(rusqlite::types::Value::Integer(cur_ts));
+                let p_ts = sql_params.len();
+                sql_params.push(rusqlite::types::Value::Integer(cur_rowid));
+                let p_rid = sql_params.len();
+                batch_sql.push_str(&format!(
+                    " AND (ts < ?{p_ts} OR (ts = ?{p_ts} AND rowid < ?{p_rid}))"
+                ));
+            }
+            sql_params.push(rusqlite::types::Value::Integer(SCAN_BATCH));
+            batch_sql.push_str(&format!(
+                " ORDER BY ts DESC, rowid DESC LIMIT ?{}",
+                sql_params.len()
+            ));
+
+            let mut stmt = self.conn.prepare(&batch_sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(sql_params.iter()),
+                map_stored_message_with_rowid,
+            )?;
+            let mut batch_rows = Vec::new();
+            for r in rows {
+                batch_rows.push(r?);
+            }
+            let batch_len = batch_rows.len();
+            if batch_len == 0 {
+                break;
+            }
+            cursor = batch_rows.last().map(|(rid, msg)| (msg.ts, *rid));
+
+            for (_, msg) in batch_rows {
+                if !allow_thread(&msg.thread_id) {
                     continue;
                 }
-            }
-            if let Some(ref s_q) = sender_norm {
-                let s_name_n =
-                    normalize_search_text(&msg.sender_name, filter.diacritic_insensitive);
-                let s_id_n = normalize_search_text(&msg.sender_id, filter.diacritic_insensitive);
-                if !s_name_n.contains(s_q) && !s_id_n.contains(s_q) {
+                if let Some(expected_kind) = kind_filter {
+                    if message_logical_kind(&msg) != expected_kind {
+                        continue;
+                    }
+                }
+                if let Some(ref s_q) = sender_norm {
+                    let s_name_n =
+                        normalize_search_text(&msg.sender_name, filter.diacritic_insensitive);
+                    let s_id_n =
+                        normalize_search_text(&msg.sender_id, filter.diacritic_insensitive);
+                    if !s_name_n.contains(s_q) && !s_id_n.contains(s_q) {
+                        continue;
+                    }
+                }
+                let att = extract_attachment_info(&msg);
+                if !query_norm.is_empty() {
+                    let text_n = normalize_search_text(&msg.text, filter.diacritic_insensitive);
+                    let sender_n =
+                        normalize_search_text(&msg.sender_name, filter.diacritic_insensitive);
+                    let att_hit = att.as_ref().is_some_and(|a| {
+                        let fn_n =
+                            normalize_search_text(&a.file_name, filter.diacritic_insensitive);
+                        let cap_n = a
+                            .caption
+                            .as_deref()
+                            .map(|c| normalize_search_text(c, filter.diacritic_insensitive))
+                            .unwrap_or_default();
+                        let url_low = a.url.to_ascii_lowercase();
+                        fn_n.contains(&query_norm)
+                            || cap_n.contains(&query_norm)
+                            || url_low.contains(&filter.query.trim().to_ascii_lowercase())
+                    });
+                    if !text_n.contains(&query_norm) && !sender_n.contains(&query_norm) && !att_hit
+                    {
+                        continue;
+                    }
+                }
+                if skipped < offset {
+                    skipped += 1;
                     continue;
                 }
-            }
-            let att = extract_attachment_info(&msg);
-            if !query_norm.is_empty() {
-                let text_n = normalize_search_text(&msg.text, filter.diacritic_insensitive);
-                let sender_n =
-                    normalize_search_text(&msg.sender_name, filter.diacritic_insensitive);
-                let att_hit = att.as_ref().is_some_and(|a| {
-                    let fn_n = normalize_search_text(&a.file_name, filter.diacritic_insensitive);
-                    let cap_n = a
-                        .caption
-                        .as_deref()
-                        .map(|c| normalize_search_text(c, filter.diacritic_insensitive))
-                        .unwrap_or_default();
-                    let url_low = a.url.to_ascii_lowercase();
-                    fn_n.contains(&query_norm)
-                        || cap_n.contains(&query_norm)
-                        || url_low.contains(&filter.query.trim().to_ascii_lowercase())
-                });
-                if !text_n.contains(&query_norm) && !sender_n.contains(&query_norm) && !att_hit {
-                    continue;
+                matched.push((msg, att));
+                if matched.len() >= limit {
+                    break;
                 }
             }
-            if skipped < offset {
-                skipped += 1;
-                continue;
-            }
-            matched.push((msg, att));
-            if matched.len() >= limit {
+
+            if matched.len() >= limit || batch_len < SCAN_BATCH as usize {
                 break;
             }
         }
@@ -2028,17 +2120,33 @@ impl MessageStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<AttachmentRecord>> {
-        let mut sql = String::from(
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
-             FROM messages
-             WHERE 1 = 1",
-        );
-        let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+        self.list_attachments_scoped(thread_id, kind, limit, offset, |_| true)
+    }
+
+    /// List attachments across bounded keyset batches while enforcing `allow_thread` before
+    /// `offset` and `limit` pagination.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn list_attachments_scoped<F>(
+        &self,
+        thread_id: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+        offset: usize,
+        mut allow_thread: F,
+    ) -> Result<Vec<AttachmentRecord>>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        const SCAN_BATCH: i64 = 1000;
+
+        let mut where_clause = String::new();
+        let mut base_params: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
-            sql_params.push(rusqlite::types::Value::Text(tid.to_string()));
-            sql.push_str(&format!(" AND thread_id = ?{}", sql_params.len()));
+            base_params.push(rusqlite::types::Value::Text(tid.to_string()));
+            where_clause.push_str(&format!(" AND thread_id = ?{}", base_params.len()));
         }
-        sql.push_str(" ORDER BY ts DESC LIMIT 50000");
 
         let kind_filter = kind
             .map(str::trim)
@@ -2046,39 +2154,79 @@ impl MessageStore {
             .map(normalize_msg_kind_token);
         let clamped_limit = limit.clamp(1, 200);
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            rusqlite::params_from_iter(sql_params.iter()),
-            map_stored_message_row,
-        )?;
-
         let mut out = Vec::new();
         let mut skipped = 0usize;
-        for row_res in rows {
-            let msg = row_res?;
-            let Some(att) = extract_attachment_info(&msg) else {
-                continue;
-            };
-            if let Some(expected_kind) = kind_filter {
-                if att.kind != expected_kind {
+        let mut cursor: Option<(i64, i64)> = None;
+
+        loop {
+            let mut batch_sql = format!(
+                "SELECT rowid, msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+                 FROM messages
+                 WHERE 1 = 1{where_clause}"
+            );
+            let mut sql_params = base_params.clone();
+            if let Some((cur_ts, cur_rowid)) = cursor {
+                sql_params.push(rusqlite::types::Value::Integer(cur_ts));
+                let p_ts = sql_params.len();
+                sql_params.push(rusqlite::types::Value::Integer(cur_rowid));
+                let p_rid = sql_params.len();
+                batch_sql.push_str(&format!(
+                    " AND (ts < ?{p_ts} OR (ts = ?{p_ts} AND rowid < ?{p_rid}))"
+                ));
+            }
+            sql_params.push(rusqlite::types::Value::Integer(SCAN_BATCH));
+            batch_sql.push_str(&format!(
+                " ORDER BY ts DESC, rowid DESC LIMIT ?{}",
+                sql_params.len()
+            ));
+
+            let mut stmt = self.conn.prepare(&batch_sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(sql_params.iter()),
+                map_stored_message_with_rowid,
+            )?;
+            let mut batch_rows = Vec::new();
+            for r in rows {
+                batch_rows.push(r?);
+            }
+            let batch_len = batch_rows.len();
+            if batch_len == 0 {
+                break;
+            }
+            cursor = batch_rows.last().map(|(rid, msg)| (msg.ts, *rid));
+
+            for (_, msg) in batch_rows {
+                if !allow_thread(&msg.thread_id) {
                     continue;
                 }
+                let Some(att) = extract_attachment_info(&msg) else {
+                    continue;
+                };
+                if let Some(expected_kind) = kind_filter {
+                    if att.kind != expected_kind {
+                        continue;
+                    }
+                }
+                if skipped < offset {
+                    skipped += 1;
+                    continue;
+                }
+                out.push(AttachmentRecord {
+                    msg_id: msg.msg_id,
+                    thread_id: msg.thread_id,
+                    sender_id: msg.sender_id,
+                    sender_name: msg.sender_name,
+                    ts: msg.ts,
+                    is_outgoing: msg.is_outgoing,
+                    text: msg.text,
+                    attachment: att,
+                });
+                if out.len() >= clamped_limit {
+                    break;
+                }
             }
-            if skipped < offset {
-                skipped += 1;
-                continue;
-            }
-            out.push(AttachmentRecord {
-                msg_id: msg.msg_id,
-                thread_id: msg.thread_id,
-                sender_id: msg.sender_id,
-                sender_name: msg.sender_name,
-                ts: msg.ts,
-                is_outgoing: msg.is_outgoing,
-                text: msg.text,
-                attachment: att,
-            });
-            if out.len() >= clamped_limit {
+
+            if out.len() >= clamped_limit || batch_len < SCAN_BATCH as usize {
                 break;
             }
         }
@@ -2913,13 +3061,14 @@ pub fn extract_attachment_info(msg: &StoredMessage) -> Option<AttachmentInfo> {
 
     if !msg.raw_json.trim().is_empty() {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg.raw_json) {
-            url = val
-                .get("link_url")
-                .or_else(|| val.get("href"))
-                .or_else(|| val.get("url"))
-                .or_else(|| val.get("fileUrl"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
+            url = ["link_url", "href", "url", "fileUrl", "photo_original_url"]
+                .iter()
+                .find_map(|key| {
+                    val.get(*key)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or_default()
                 .to_string();
             title = val
@@ -2963,6 +3112,7 @@ pub fn extract_attachment_info(msg: &StoredMessage) -> Option<AttachmentInfo> {
         || source.as_deref() == Some("Video Zalo")
         || msg.text.starts_with("[Video]");
     let is_voice = matches!(mt_low.as_str(), "chat.voice" | "voice" | "3")
+        || source.as_deref() == Some("Thoại Zalo")
         || msg.text.starts_with("[Tin nhắn thoại]");
     let is_file = matches!(mt_low.as_str(), "chat.file" | "file" | "19" | "share.file")
         || source.as_deref() == Some("Tập tin Zalo")
@@ -3007,6 +3157,164 @@ fn map_stored_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMes
         is_outgoing: is_outgoing_num != 0,
         raw_json: row.get(8).unwrap_or_default(),
     })
+}
+
+fn map_stored_message_with_rowid(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(i64, StoredMessage)> {
+    let rowid: i64 = row.get(0)?;
+    let is_outgoing_num: i64 = row.get(8)?;
+    Ok((
+        rowid,
+        StoredMessage {
+            msg_id: row.get(1)?,
+            thread_id: row.get(2)?,
+            sender_id: row.get(3).unwrap_or_default(),
+            sender_name: row.get(4).unwrap_or_default(),
+            text: row.get(5).unwrap_or_default(),
+            msg_type: row.get(6).unwrap_or_default(),
+            ts: row.get(7)?,
+            is_outgoing: is_outgoing_num != 0,
+            raw_json: row.get(9).unwrap_or_default(),
+        },
+    ))
+}
+
+/// Reconstruct a [`ChatMessage`] from a persisted [`StoredMessage`], restoring sticker,
+/// link, photo, voice, and reply metadata encoded in `raw_json`.
+pub fn stored_message_to_chat_message(sm: &StoredMessage) -> ChatMessage {
+    let mt_low = sm.msg_type.trim().to_ascii_lowercase();
+    let is_sticker_msg = mt_low.contains("sticker") || mt_low == "5" || sm.text == "[Nhãn dán]";
+
+    let mut sticker_id = None;
+    let mut sticker_cate_id = None;
+    let mut sticker_type = None;
+    let mut reply_to_id = None;
+    let mut reply_to_sender = None;
+    let mut reply_to_text = None;
+    let mut reply_to_thumb = None;
+    let mut link_url = None;
+    let mut link_title = None;
+    let mut link_desc = None;
+    let mut link_thumb = None;
+    let mut photo_original_url = None;
+    let mut link_src = None;
+
+    if !sm.raw_json.trim().is_empty() {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&sm.raw_json) {
+            sticker_id = val.get("stickerId").and_then(|v| v.as_u64()).or_else(|| {
+                if is_sticker_msg {
+                    val.get("id").and_then(|v| v.as_u64())
+                } else {
+                    None
+                }
+            });
+            if sticker_id.is_some() || is_sticker_msg {
+                sticker_cate_id = val
+                    .get("cateId")
+                    .or_else(|| val.get("catId"))
+                    .and_then(|v| v.as_u64());
+                sticker_type = val.get("type").and_then(|v| v.as_u64()).map(|n| n as u32);
+            }
+            reply_to_id = val
+                .get("reply_to_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            reply_to_sender = val
+                .get("reply_to_sender")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            reply_to_text = val
+                .get("reply_to_text")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            reply_to_thumb = val
+                .get("reply_to_thumb")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            link_url = ["link_url", "href", "url", "fileUrl"].iter().find_map(|k| {
+                val.get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+            link_title = ["link_title", "fileName", "name", "title"]
+                .iter()
+                .find_map(|k| {
+                    val.get(*k)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            link_desc = ["link_desc", "description", "caption"]
+                .iter()
+                .find_map(|k| {
+                    val.get(*k)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            link_thumb = val
+                .get("link_thumb")
+                .or_else(|| val.get("thumb"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            photo_original_url = val
+                .get("photo_original_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            link_src = val
+                .get("link_src")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+
+    let parsed_kind = crate::message_model::MessageKind::from_wire_name(&sm.msg_type);
+    let kind = if sticker_id.is_some() || is_sticker_msg {
+        crate::message_model::MessageKind::Sticker
+    } else if parsed_kind != crate::message_model::MessageKind::Unknown {
+        parsed_kind
+    } else {
+        crate::message_model::MessageKind::Text
+    };
+
+    ChatMessage {
+        id: sm.msg_id.clone(),
+        sender: if !sm.sender_name.is_empty() {
+            sm.sender_name.clone()
+        } else {
+            sm.sender_id.clone()
+        },
+        text: sm.text.clone(),
+        time: crate::clock::message_time(sm.ts),
+        is_outgoing: sm.is_outgoing,
+        ts: sm.ts,
+        kind,
+        sticker_id,
+        sticker_cate_id,
+        sticker_type,
+        reply_to_id,
+        reply_to_sender,
+        reply_to_text,
+        reply_to_thumb,
+        link_url,
+        link_title,
+        link_desc,
+        link_thumb,
+        photo_original_url,
+        link_src,
+        ..Default::default()
+    }
 }
 
 fn normalize_search_text(input: &str, diacritic_insensitive: bool) -> String {
@@ -3065,6 +3373,12 @@ impl From<&ChatMessage> for StoredMessage {
             match m.kind {
                 crate::message_model::MessageKind::Action => "chat.list.action".to_string(),
                 crate::message_model::MessageKind::WebContent => "chat.webcontent".to_string(),
+                crate::message_model::MessageKind::Voice => "chat.voice".to_string(),
+                _ if m.link_src.as_deref() == Some("Thoại Zalo")
+                    || m.text.starts_with("[Tin nhắn thoại]") =>
+                {
+                    "chat.voice".to_string()
+                }
                 _ if m.photo_original_url.is_some()
                     || m.link_src.as_deref() == Some("Hình ảnh Zalo")
                     || m.text.starts_with("[Hình ảnh]") =>
@@ -3081,7 +3395,6 @@ impl From<&ChatMessage> for StoredMessage {
                 {
                     "chat.video".to_string()
                 }
-                _ if m.text.starts_with("[Tin nhắn thoại]") => "chat.voice".to_string(),
                 _ if m.link_url.is_some() => "chat.link".to_string(),
                 _ => "chat.text".to_string(),
             }
@@ -3225,7 +3538,21 @@ pub fn merge_stored_read_point(unread: &mut crate::unread::UnreadState, stored: 
 
 /// Persist threads and their messages to SQLite store, returning the count of newly inserted messages.
 pub fn persist_threads(store: &mut MessageStore, threads: &[Thread]) -> Result<usize> {
-    persist_threads_in_transaction(store, threads, true)
+    persist_threads_in_transaction(store, threads, true, None)
+}
+
+/// Persist threads and their messages, returning `(thread_id, thread_name, is_group, StoredMessage)`
+/// for every message newly inserted into SQLite.
+///
+/// # Errors
+/// Returns an error when the transaction or any row write fails.
+pub fn persist_threads_returning_new(
+    store: &mut MessageStore,
+    threads: &[Thread],
+) -> Result<Vec<(String, String, bool, StoredMessage)>> {
+    let mut inserted = Vec::new();
+    let _ = persist_threads_in_transaction(store, threads, true, Some(&mut inserted))?;
+    Ok(inserted)
 }
 
 /// Persist received messages without touching per-thread user state.
@@ -3237,17 +3564,18 @@ pub fn persist_threads(store: &mut MessageStore, threads: &[Thread]) -> Result<u
 /// # Errors
 /// Returns an error when the transaction or any row write fails.
 pub fn persist_received_messages(store: &mut MessageStore, threads: &[Thread]) -> Result<usize> {
-    persist_threads_in_transaction(store, threads, false)
+    persist_threads_in_transaction(store, threads, false, None)
 }
 
 fn persist_threads_in_transaction(
     store: &mut MessageStore,
     threads: &[Thread],
     with_user_state: bool,
+    inserted: Option<&mut Vec<(String, String, bool, StoredMessage)>>,
 ) -> Result<usize> {
     // One transaction for the whole snapshot: in autocommit every row was its own fsync.
     store.conn.execute_batch("BEGIN")?;
-    let res = persist_threads_inner(store, threads, with_user_state);
+    let res = persist_threads_inner(store, threads, with_user_state, inserted);
     store
         .conn
         .execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
@@ -3257,6 +3585,7 @@ fn persist_threads_inner(
     store: &mut MessageStore,
     threads: &[Thread],
     with_user_state: bool,
+    mut inserted: Option<&mut Vec<(String, String, bool, StoredMessage)>>,
 ) -> Result<usize> {
     let mut new_count = 0;
     for t in threads {
@@ -3286,6 +3615,9 @@ fn persist_threads_inner(
             }
             if store.upsert_message(&sm)? {
                 new_count += 1;
+                if let Some(ref mut out) = inserted {
+                    out.push((t.id.clone(), t.name.clone(), t.is_group, sm));
+                }
             }
         }
     }

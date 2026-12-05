@@ -1,7 +1,6 @@
 //! Bounded monotonic event ring buffer and async wakeup bus for MCP clients.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -23,10 +22,14 @@ pub struct McpEvent {
     pub data: Value,
 }
 
+struct EventBusState {
+    latest_cursor: u64,
+    ring: VecDeque<McpEvent>,
+}
+
 /// Thread-safe event bus combining a bounded replay ring with broadcast wakeups.
 pub struct McpEventBus {
-    next_cursor: AtomicU64,
-    ring: Mutex<VecDeque<McpEvent>>,
+    state: Mutex<EventBusState>,
     tx: broadcast::Sender<McpEvent>,
 }
 
@@ -37,44 +40,85 @@ impl Default for McpEventBus {
 }
 
 impl McpEventBus {
-    /// Create an empty event bus starting at cursor `1`.
+    /// Create an empty event bus starting with latest committed cursor `0`.
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(256);
         Self {
-            next_cursor: AtomicU64::new(1),
-            ring: Mutex::new(VecDeque::with_capacity(MAX_EVENT_RING)),
+            state: Mutex::new(EventBusState {
+                latest_cursor: 0,
+                ring: VecDeque::with_capacity(MAX_EVENT_RING),
+            }),
             tx,
         }
     }
 
-    /// Append a new event to the ring buffer and notify live subscribers.
+    /// Append a new event to the ring buffer and notify live subscribers in one serialized step.
     pub fn publish(&self, kind: &str, thread_id: Option<String>, data: Value) -> McpEvent {
-        let cursor = self.next_cursor.fetch_add(1, Ordering::SeqCst);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.latest_cursor += 1;
         let ev = McpEvent {
-            cursor,
+            cursor: guard.latest_cursor,
             ts: crate::login::unix_now(),
             kind: kind.to_string(),
             thread_id,
             data,
         };
-        if let Ok(mut guard) = self.ring.lock() {
-            if guard.len() >= MAX_EVENT_RING {
-                guard.pop_front();
-            }
-            guard.push_back(ev.clone());
+        if guard.ring.len() >= MAX_EVENT_RING {
+            guard.ring.pop_front();
         }
+        guard.ring.push_back(ev.clone());
         let _ = self.tx.send(ev.clone());
         ev
     }
 
-    /// Return the cursor of the most recently published event, or `0` if none yet.
+    /// Return the cursor of the most recently committed event, or `0` if none yet.
     pub fn latest_cursor(&self) -> u64 {
-        self.next_cursor.load(Ordering::SeqCst).saturating_sub(1)
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .latest_cursor
     }
 
     /// Subscribe to newly published events.
     pub fn subscribe(&self) -> broadcast::Receiver<McpEvent> {
         self.tx.subscribe()
+    }
+
+    /// Query buffered events strictly newer than `since_cursor` that satisfy `allow_thread`,
+    /// applying scope filtering before pagination and returning `(events, latest_cursor)`.
+    pub fn events_since_scoped<F>(
+        &self,
+        since_cursor: u64,
+        kinds: Option<&[String]>,
+        thread_id: Option<&str>,
+        limit: usize,
+        mut allow_thread: F,
+    ) -> (Vec<McpEvent>, u64)
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let clamped_limit = limit.clamp(1, 200);
+        let target_tid = thread_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_thread_key);
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let events = guard
+            .ring
+            .iter()
+            .filter(|ev| ev.cursor > since_cursor)
+            .filter(|ev| event_matches(ev, kinds, target_tid.as_deref()))
+            .filter(|ev| ev.thread_id.as_deref().is_none_or(&mut allow_thread))
+            .take(clamped_limit)
+            .cloned()
+            .collect();
+        (events, guard.latest_cursor)
     }
 
     /// Query buffered events strictly newer than `since_cursor`.
@@ -85,36 +129,28 @@ impl McpEventBus {
         thread_id: Option<&str>,
         limit: usize,
     ) -> Vec<McpEvent> {
-        let clamped_limit = limit.clamp(1, 200);
-        let target_tid = thread_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(normalize_thread_key);
-        let Ok(guard) = self.ring.lock() else {
-            return Vec::new();
-        };
-        guard
-            .iter()
-            .filter(|ev| ev.cursor > since_cursor)
-            .filter(|ev| event_matches(ev, kinds, target_tid.as_deref()))
-            .take(clamped_limit)
-            .cloned()
-            .collect()
+        self.events_since_scoped(since_cursor, kinds, thread_id, limit, |_| true)
+            .0
     }
 
     /// Wait up to `timeout_ms` (clamped to 30 seconds) until at least one matching event newer
-    /// than `since_cursor` is available, subscribing before inspecting the buffer to avoid missed wakeups.
-    pub async fn wait_for_events(
+    /// than `since_cursor` and permitted by `allow_thread` is available, returning `(events, latest_cursor)`.
+    pub async fn wait_for_events_scoped<F>(
         &self,
         since_cursor: u64,
         kinds: Option<&[String]>,
         thread_id: Option<&str>,
         limit: usize,
         timeout_ms: u64,
-    ) -> Vec<McpEvent> {
+        mut allow_thread: F,
+    ) -> (Vec<McpEvent>, u64)
+    where
+        F: FnMut(&str) -> bool,
+    {
         let mut rx = self.tx.subscribe();
-        let immediate = self.events_since(since_cursor, kinds, thread_id, limit);
-        if !immediate.is_empty() || timeout_ms == 0 {
+        let immediate =
+            self.events_since_scoped(since_cursor, kinds, thread_id, limit, &mut allow_thread);
+        if !immediate.0.is_empty() || timeout_ms == 0 {
             return immediate;
         }
 
@@ -128,27 +164,68 @@ impl McpEventBus {
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return self.events_since(since_cursor, kinds, thread_id, limit);
+                return self.events_since_scoped(
+                    since_cursor,
+                    kinds,
+                    thread_id,
+                    limit,
+                    &mut allow_thread,
+                );
             }
             let remaining = deadline - now;
             match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Ok(ev)) => {
-                    if ev.cursor > since_cursor && event_matches(&ev, kinds, target_tid.as_deref())
+                    if ev.cursor > since_cursor
+                        && event_matches(&ev, kinds, target_tid.as_deref())
+                        && ev.thread_id.as_deref().is_none_or(&mut allow_thread)
                     {
-                        return self.events_since(since_cursor, kinds, thread_id, limit);
+                        return self.events_since_scoped(
+                            since_cursor,
+                            kinds,
+                            thread_id,
+                            limit,
+                            &mut allow_thread,
+                        );
                     }
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                    let hit = self.events_since(since_cursor, kinds, thread_id, limit);
-                    if !hit.is_empty() {
+                    let hit = self.events_since_scoped(
+                        since_cursor,
+                        kinds,
+                        thread_id,
+                        limit,
+                        &mut allow_thread,
+                    );
+                    if !hit.0.is_empty() {
                         return hit;
                     }
                 }
                 Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => {
-                    return self.events_since(since_cursor, kinds, thread_id, limit);
+                    return self.events_since_scoped(
+                        since_cursor,
+                        kinds,
+                        thread_id,
+                        limit,
+                        &mut allow_thread,
+                    );
                 }
             }
         }
+    }
+
+    /// Wait up to `timeout_ms` (clamped to 30 seconds) until at least one matching event newer
+    /// than `since_cursor` is available.
+    pub async fn wait_for_events(
+        &self,
+        since_cursor: u64,
+        kinds: Option<&[String]>,
+        thread_id: Option<&str>,
+        limit: usize,
+        timeout_ms: u64,
+    ) -> Vec<McpEvent> {
+        self.wait_for_events_scoped(since_cursor, kinds, thread_id, limit, timeout_ms, |_| true)
+            .await
+            .0
     }
 }
 

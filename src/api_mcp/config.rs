@@ -28,6 +28,8 @@ pub struct McpConfig {
     pub api_token: Option<String>,
     /// Whether headless WebSocket/polling/scheduler background loops should run inside `McpRuntime`.
     pub enable_background_sync: bool,
+    /// When `true`, rejects multi-request stateful flows such as two-step QR login.
+    pub single_request: bool,
 }
 
 impl Default for McpConfig {
@@ -42,6 +44,7 @@ impl Default for McpConfig {
             max_upload_bytes: 100 * 1024 * 1024,
             api_token: None,
             enable_background_sync: false,
+            single_request: false,
         }
     }
 }
@@ -109,14 +112,21 @@ fn parse_bool_env(name: &str) -> Option<bool> {
     })
 }
 
-fn cli_value(args: &[String], flag: &str) -> Option<String> {
+fn cli_flag_value(args: &[String], flag: &str) -> Result<Option<String>, String> {
     let prefix = format!("{flag}=");
     if let Some(v) = args.iter().find_map(|a| a.strip_prefix(&prefix)) {
-        return Some(v.to_string());
+        return Ok(Some(v.to_string()));
     }
-    args.iter()
-        .position(|a| a == flag)
-        .and_then(|i| args.get(i + 1).cloned())
+    if let Some(idx) = args.iter().position(|a| a == flag) {
+        let Some(val) = args.get(idx + 1) else {
+            return Err(format!("Cờ '{flag}' yêu cầu một giá trị hợp lệ"));
+        };
+        if val.starts_with("--") {
+            return Err(format!("Cờ '{flag}' yêu cầu một giá trị hợp lệ"));
+        }
+        return Ok(Some(val.clone()));
+    }
+    Ok(None)
 }
 
 fn parse_csv_set(raw: &str) -> Option<HashSet<String>> {
@@ -149,8 +159,19 @@ fn parse_upload_roots(raw: &str) -> Option<Vec<PathBuf>> {
 }
 
 impl McpConfig {
-    /// Construct configuration from CLI flags and `CTDOZLITE_*` environment variables.
-    pub fn from_cli_and_env(args: &[String]) -> Self {
+    /// Return `true` when background sync workers are explicitly disabled via CLI or env.
+    pub fn background_sync_disabled(args: &[String]) -> bool {
+        args.iter().any(|a| a == "--mcp-no-bg-sync")
+            || parse_bool_env("CTDOZLITE_MCP_NO_BG_SYNC") == Some(true)
+    }
+
+    /// Construct configuration from CLI flags and `CTDOZLITE_*` environment variables,
+    /// failing closed when a security-relevant flag is provided with an empty value.
+    ///
+    /// # Errors
+    /// Returns an error when a flag such as `--mcp-allow-threads`, `--mcp-upload-dir`,
+    /// `--mcp-download-dir`, or `--thread` is explicitly supplied with an empty value.
+    pub fn from_cli_and_env(args: &[String]) -> Result<Self, String> {
         let mut cfg = Self::default();
 
         if args.iter().any(|a| a == "--mcp-read-only")
@@ -159,32 +180,45 @@ impl McpConfig {
             cfg.read_only = true;
         }
 
-        if let Some(raw) = cli_value(args, "--mcp-allow-threads")
+        if let Some(raw) = cli_flag_value(args, "--mcp-allow-threads")?
             .or_else(|| std::env::var("CTDOZLITE_MCP_ALLOW_THREADS").ok())
         {
-            cfg.allowed_threads = parse_csv_set(&raw);
+            let parsed = parse_csv_set(&raw).ok_or_else(|| {
+                "Giá trị '--mcp-allow-threads' / CTDOZLITE_MCP_ALLOW_THREADS không được để trống"
+                    .to_string()
+            })?;
+            cfg.allowed_threads = Some(parsed);
         }
 
-        if let Some(raw) = cli_value(args, "--mcp-download-dir")
+        if let Some(raw) = cli_flag_value(args, "--mcp-download-dir")?
             .or_else(|| std::env::var("CTDOZLITE_MCP_DOWNLOAD_DIR").ok())
         {
             let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                cfg.download_dir = PathBuf::from(trimmed);
+            if trimmed.is_empty() {
+                return Err(
+                    "Giá trị '--mcp-download-dir' / CTDOZLITE_MCP_DOWNLOAD_DIR không được để trống"
+                        .to_string(),
+                );
             }
+            cfg.download_dir = PathBuf::from(trimmed);
         }
 
-        if let Some(raw) = cli_value(args, "--mcp-upload-dir")
+        if let Some(raw) = cli_flag_value(args, "--mcp-upload-dir")?
             .or_else(|| std::env::var("CTDOZLITE_MCP_UPLOAD_DIRS").ok())
         {
-            cfg.upload_roots = parse_upload_roots(&raw);
+            let parsed = parse_upload_roots(&raw).ok_or_else(|| {
+                "Giá trị '--mcp-upload-dir' / CTDOZLITE_MCP_UPLOAD_DIRS không được để trống"
+                    .to_string()
+            })?;
+            cfg.upload_roots = Some(parsed);
         }
 
-        if let Some(raw) = cli_value(args, "--thread") {
+        if let Some(raw) = cli_flag_value(args, "--thread")? {
             let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                cfg.bound_thread = Some(trimmed.to_string());
+            if trimmed.is_empty() {
+                return Err("Giá trị '--thread' không được để trống".to_string());
             }
+            cfg.bound_thread = Some(trimmed.to_string());
         }
 
         cfg.api_token = std::env::var("CTDOZLITE_API_TOKEN")
@@ -192,7 +226,7 @@ impl McpConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        cfg
+        Ok(cfg)
     }
 
     /// Reject mutating or outbound actions when `read_only` mode is enabled.
@@ -217,9 +251,15 @@ impl McpConfig {
             &self.bound_thread,
             got.map(str::trim).filter(|s| !s.is_empty()),
         ) {
-            (Some(want), Some(got_tid)) if got_tid != want => Err(format!(
-                "wrong_thread: tool '{tool}' locked to thread '{want}'"
-            )),
+            (Some(want), Some(got_tid)) => {
+                if got_tid != want && normalize_thread_key(got_tid) != normalize_thread_key(want) {
+                    Err(format!(
+                        "wrong_thread: tool '{tool}' locked to thread '{want}'"
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
             (Some(want), None) => Err(format!(
                 "wrong_thread: tool '{tool}' requires thread '{want}'"
             )),
@@ -258,11 +298,10 @@ impl McpConfig {
         self.check_thread_allowed(thread_id).is_ok()
     }
 
-    /// Sanitize `filename` and allocate a collision-free path strictly inside `self.download_dir`.
-    ///
-    /// # Errors
-    /// Returns an error if the directory cannot be prepared or the resolved path escapes `download_dir`.
-    pub fn resolve_safe_download_path(&self, filename: &str) -> Result<PathBuf, String> {
+    fn prepare_download_dir_and_name(
+        &self,
+        filename: &str,
+    ) -> Result<(PathBuf, String, Option<String>, String), String> {
         std::fs::create_dir_all(&self.download_dir)
             .map_err(|e| format!("Không tạo được thư mục tải xuống: {e}"))?;
         let canon_dir = self
@@ -296,16 +335,82 @@ impl McpConfig {
         };
 
         let (stem, ext) = match clean_name.rfind('.') {
-            Some(dot_idx) if dot_idx > 0 && dot_idx + 1 < clean_name.len() => {
-                (&clean_name[..dot_idx], Some(&clean_name[dot_idx + 1..]))
-            }
-            _ => (clean_name.as_str(), None),
+            Some(dot_idx) if dot_idx > 0 && dot_idx + 1 < clean_name.len() => (
+                clean_name[..dot_idx].to_string(),
+                Some(clean_name[dot_idx + 1..].to_string()),
+            ),
+            _ => (clean_name.clone(), None),
         };
+        Ok((canon_dir, stem, ext, clean_name))
+    }
 
+    /// Atomically reserve and open a collision-free file exclusively inside `self.download_dir` (`O_CREAT|O_EXCL`).
+    ///
+    /// # Errors
+    /// Returns an error if creating the directory fails or no unique file can be created exclusively.
+    pub fn create_unique_download_file(
+        &self,
+        filename: &str,
+    ) -> Result<(PathBuf, std::fs::File), String> {
+        let (canon_dir, stem, ext, clean_name) = self.prepare_download_dir_and_name(filename)?;
+        for idx in 0_u32..10_000 {
+            let next_name = if idx == 0 {
+                clean_name.clone()
+            } else {
+                match ext.as_deref() {
+                    Some(e) => format!("{stem} ({idx}).{e}"),
+                    None => format!("{stem} ({idx})"),
+                }
+            };
+            let candidate = canon_dir.join(next_name);
+            if candidate.parent() != Some(canon_dir.as_path()) {
+                return Err("Đường dẫn tệp tải xuống không hợp lệ".into());
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(file) => return Ok((candidate, file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Không tạo được tệp tải xuống: {e}")),
+            }
+        }
+        Err("Không tìm được tên tệp tải xuống khả dụng".into())
+    }
+
+    /// Atomically allocate a unique file in `self.download_dir`, write `bytes`, and remove on error.
+    ///
+    /// # Errors
+    /// Returns an error if reserving or writing the destination file fails.
+    pub fn write_unique_download_bytes(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf, String> {
+        use std::io::Write;
+        let (path, mut file) = self.create_unique_download_file(filename)?;
+        if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("Không ghi được tệp: {e}"));
+        }
+        Ok(path)
+    }
+
+    /// Sanitize `filename` and allocate a collision-free path strictly inside `self.download_dir`.
+    ///
+    /// # Errors
+    /// Returns an error if the directory cannot be prepared or the resolved path escapes `download_dir`.
+    pub fn resolve_safe_download_path(&self, filename: &str) -> Result<PathBuf, String> {
+        let (canon_dir, stem, ext, clean_name) = self.prepare_download_dir_and_name(filename)?;
         let mut candidate = canon_dir.join(&clean_name);
         let mut idx = 1_u32;
         while candidate.exists() {
-            let next_name = match ext {
+            let next_name = match ext.as_deref() {
                 Some(e) => format!("{stem} ({idx}).{e}"),
                 None => format!("{stem} ({idx})"),
             };

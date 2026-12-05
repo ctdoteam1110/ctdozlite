@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::scheduler;
 use crate::store::{self, MessageStore, SearchFilter};
 
-use super::runtime::{load_account_threads, load_autoreply_rules, McpRuntime};
+use super::runtime::{load_account_threads, load_autoreply_rules_strict, McpRuntime};
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -371,6 +371,12 @@ fn query_param_usize(query: Option<&str>, key: &str) -> Option<usize> {
 }
 
 fn validate_subscription_uri(runtime: &McpRuntime, uri: &str) -> Result<(), String> {
+    if uri == "zalo://autoreply" {
+        if runtime.config.bound_thread.is_some() {
+            return Err("wrong_thread: autoreply is global-only (run unbound --mcp)".into());
+        }
+        return Ok(());
+    }
     if matches!(
         uri,
         "zalo://status"
@@ -378,7 +384,6 @@ fn validate_subscription_uri(runtime: &McpRuntime, uri: &str) -> Result<(), Stri
             | "zalo://inbox/events"
             | "zalo://calls/active"
             | "zalo://scheduled"
-            | "zalo://autoreply"
     ) {
         return Ok(());
     }
@@ -416,14 +421,13 @@ async fn read_resource(runtime: &Arc<McpRuntime>, uri: &str) -> Result<Value, St
             Ok(json!(filtered))
         }
         "zalo://inbox/events" => {
-            let mut events = runtime.events.events_since(0, None, None, 100);
-            events.retain(|ev| {
-                ev.thread_id
-                    .as_deref()
-                    .is_none_or(|tid| runtime.config.is_thread_allowed(tid))
-            });
+            let cfg = Arc::clone(&runtime.config);
+            let (events, latest_cursor) =
+                runtime
+                    .events
+                    .events_since_scoped(0, None, None, 100, |tid| cfg.is_thread_allowed(tid));
             Ok(json!({
-                "latest_cursor": runtime.events.latest_cursor(),
+                "latest_cursor": latest_cursor,
                 "count": events.len(),
                 "events": events,
             }))
@@ -456,9 +460,13 @@ async fn read_resource(runtime: &Arc<McpRuntime>, uri: &str) -> Result<Value, St
             }))
         }
         "zalo://autoreply" => {
-            let rules = tokio::task::spawn_blocking(load_autoreply_rules)
+            if runtime.config.bound_thread.is_some() {
+                return Err("wrong_thread: autoreply is global-only (run unbound --mcp)".into());
+            }
+            let rules = tokio::task::spawn_blocking(load_autoreply_rules_strict)
                 .await
-                .map_err(|e| format!("Lỗi đọc quy tắc tự động trả lời: {e}"))?;
+                .map_err(|e| format!("Lỗi đọc quy tắc tự động trả lời: {e}"))?
+                .map_err(|e| format!("Lỗi đọc autoreply_rules.json: {e}"))?;
             Ok(json!({
                 "count": rules.len(),
                 "rules": rules,
@@ -750,16 +758,20 @@ async fn get_prompt(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> Resu
                 limit: 20,
                 ..Default::default()
             };
-            let mut hits = match effective_db {
+            let cfg = Arc::clone(&runtime.config);
+            let hits = match effective_db {
                 Some(db) => tokio::task::spawn_blocking(move || {
-                    MessageStore::open(&db).and_then(|st| st.search_messages_filtered(&filter))
+                    MessageStore::open(&db).and_then(|st| {
+                        st.search_messages_filtered_scoped(&filter, |tid| {
+                            cfg.is_thread_allowed(tid)
+                        })
+                    })
                 })
                 .await
                 .map_err(|e| format!("Lỗi tác vụ SQLite: {e}"))?
                 .unwrap_or_default(),
                 None => Vec::new(),
             };
-            hits.retain(|h| runtime.config.is_thread_allowed(&h.message.thread_id));
 
             let context_json = serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".into());
             let prompt_text = format!(

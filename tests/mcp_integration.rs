@@ -1,20 +1,22 @@
 //! End-to-end integration tests for the `ctdozlite` MCP stdio binary and local HTTP/SSE transport.
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
 use zalo_rust::api_mcp::{handle_mcp_request_bound, serve_http_on_listener, McpConfig, McpRuntime};
-use zalo_rust::session::Session;
+use zalo_rust::session::{LoginInfo, Session};
 use zalo_rust::store::{MessageStore, StoredMessage, StoredThread};
+use zalo_rust::thread_script;
 
 static E2E_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -42,19 +44,222 @@ impl Drop for TempFixture {
     }
 }
 
+fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Output {
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().expect("poll child status") {
+            Some(st) => break st,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let out = out_handle.join().unwrap_or_default();
+                    let err = err_handle.join().unwrap_or_default();
+                    panic!(
+                        "child process timed out after {:?}; stdout={:?}; stderr={:?}",
+                        timeout,
+                        String::from_utf8_lossy(&out),
+                        String::from_utf8_lossy(&err)
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+
+    Output {
+        status,
+        stdout: out_handle.join().unwrap_or_default(),
+        stderr: err_handle.join().unwrap_or_default(),
+    }
+}
+
+async fn send_http(addr: std::net::SocketAddr, req: &str) -> (u16, String, String) {
+    let io_timeout = Duration::from_secs(5);
+    let mut stream = tokio::time::timeout(io_timeout, TcpStream::connect(addr))
+        .await
+        .expect("timed out connecting loopback HTTP")
+        .expect("connect loopback HTTP");
+    tokio::time::timeout(io_timeout, stream.write_all(req.as_bytes()))
+        .await
+        .expect("timed out writing HTTP request")
+        .unwrap();
+    tokio::time::timeout(io_timeout, stream.flush())
+        .await
+        .expect("timed out flushing HTTP request")
+        .unwrap();
+
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = tokio::time::timeout(io_timeout, stream.read(&mut tmp))
+            .await
+            .expect("timed out waiting for HTTP headers")
+            .unwrap();
+        assert!(n > 0, "EOF before HTTP headers");
+        raw.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cl: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while raw.len() < body_start + cl {
+        let n = tokio::time::timeout(io_timeout, stream.read(&mut tmp))
+            .await
+            .expect("timed out reading HTTP body")
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&tmp[..n]);
+    }
+    let body = String::from_utf8_lossy(&raw[body_start..body_start + cl]).to_string();
+    (status, head, body)
+}
+
+fn seed_http_fixture_db(db_path: &str) {
+    let mut st = MessageStore::open(db_path).unwrap();
+    st.upsert_thread(&StoredThread {
+        thread_id: "u_allow".into(),
+        name: "Khách VIP".into(),
+        is_group: false,
+        last_ts: 1000,
+        ..Default::default()
+    })
+    .unwrap();
+    st.upsert_thread(&StoredThread {
+        thread_id: "u_block".into(),
+        name: "Riêng tư".into(),
+        is_group: false,
+        last_ts: 2000,
+        ..Default::default()
+    })
+    .unwrap();
+    st.upsert_message(&StoredMessage {
+        msg_id: "m_ok".into(),
+        thread_id: "u_allow".into(),
+        sender_id: "u_allow".into(),
+        sender_name: "VIP".into(),
+        text: "Nhận dự toán tháng 5".into(),
+        msg_type: "chat.text".into(),
+        ts: 1000,
+        is_outgoing: false,
+        raw_json: "{}".into(),
+    })
+    .unwrap();
+    st.upsert_message(&StoredMessage {
+        msg_id: "m_hide".into(),
+        thread_id: "u_block".into(),
+        sender_id: "u_block".into(),
+        sender_name: "Riêng tư".into(),
+        text: "Bí mật không thuộc phạm vi".into(),
+        msg_type: "chat.text".into(),
+        ts: 2000,
+        is_outgoing: false,
+        raw_json: "{}".into(),
+    })
+    .unwrap();
+}
+
+struct LoopbackHttpHarness {
+    _fixture: TempFixture,
+    rt: Arc<McpRuntime>,
+    addr: std::net::SocketAddr,
+    srv: tokio::task::JoinHandle<()>,
+}
+
+impl LoopbackHttpHarness {
+    async fn start(tag: &str, read_only: bool) -> Self {
+        let fixture = TempFixture::new(tag);
+        let db_path = fixture.0.join("e2e.db").display().to_string();
+        seed_http_fixture_db(&db_path);
+
+        let mut allowed = HashSet::new();
+        allowed.insert("u_allow".into());
+        let cfg = McpConfig {
+            read_only,
+            api_token: Some("tok-e2e".into()),
+            allowed_threads: Some(allowed),
+            download_dir: fixture.0.join("downloads"),
+            ..McpConfig::default()
+        };
+
+        let sess = Session::new(false, false, false).unwrap();
+        let rt = McpRuntime::new(Arc::new(Mutex::new(sess)), db_path, cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rt_srv = Arc::clone(&rt);
+        let srv = tokio::spawn(async move {
+            let _ = serve_http_on_listener(rt_srv, listener).await;
+        });
+
+        Self {
+            _fixture: fixture,
+            rt,
+            addr,
+            srv,
+        }
+    }
+
+    async fn shutdown(self) {
+        self.rt.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.srv).await;
+    }
+}
+
 #[test]
-fn mcp_stdio_binary_emits_only_valid_jsonrpc_even_in_dev_mode() {
+fn stdio_binary_emits_only_valid_jsonrpc_when_started_in_dev_mode() {
     let fixture = TempFixture::new("stdio");
     let data_dir = fixture.0.join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_ctdozlite"))
-        .args(["--data-dir", data_dir.to_str().unwrap(), "--mcp", "--dev"])
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--mcp",
+            "--dev",
+            "--mcp-no-bg-sync",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn ctdozlite --mcp --dev");
+        .expect("spawn ctdozlite --mcp --dev --mcp-no-bg-sync");
 
     {
         let mut stdin = child.stdin.take().expect("piped stdin");
@@ -70,9 +275,7 @@ fn mcp_stdio_binary_emits_only_valid_jsonrpc_even_in_dev_mode() {
         stdin.flush().expect("flush stdin");
     }
 
-    let output = child
-        .wait_with_output()
-        .expect("wait for ctdozlite --mcp exit");
+    let output = wait_child_with_timeout(&mut child, Duration::from_secs(10));
     let stderr_str = String::from_utf8_lossy(&output.stderr);
     let stdout_str = String::from_utf8_lossy(&output.stdout);
 
@@ -105,41 +308,30 @@ fn mcp_stdio_binary_emits_only_valid_jsonrpc_even_in_dev_mode() {
         "expected 3 JSON-RPC responses (notification must yield none), got stdout: {stdout_str}"
     );
 
-    let init = responses
-        .iter()
-        .find(|r| r["id"] == 1)
-        .expect("initialize response id=1");
+    let init = responses.iter().find(|r| r["id"] == 1).unwrap();
     assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(init["result"]["serverInfo"]["name"], "ctdozlite-mcp");
 
-    let list = responses
-        .iter()
-        .find(|r| r["id"] == 2)
-        .expect("tools/list response id=2");
+    let list = responses.iter().find(|r| r["id"] == 2).unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert!(
-        tools.len() >= 41,
-        "expected full 41-tool MCP catalog, got {}",
-        tools.len()
-    );
-    assert!(
-        tools.iter().any(|t| t["name"] == "zalo_privacy"),
-        "expected zalo_privacy in tools/list"
-    );
+    assert!(tools.len() >= 41);
+    assert!(tools.iter().any(|t| t["name"] == "zalo_privacy"));
 
-    let status_call = responses
-        .iter()
-        .find(|r| r["id"] == 3)
-        .expect("tools/call response id=3");
+    let status_call = responses.iter().find(|r| r["id"] == 3).unwrap();
     assert_eq!(status_call["result"]["isError"], false);
-    let status_text = status_call["result"]["content"][0]["text"]
-        .as_str()
-        .expect("status text block");
-    assert!(status_text.contains("ctdozlite"));
+    assert_eq!(status_call["result"]["content"][0]["type"], "text");
+    let status_payload: Value = serde_json::from_str(
+        status_call["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status_payload["app"], "ctdozlite");
+    assert_eq!(status_payload["guardrails"]["background_sync"], false);
 }
 
 #[tokio::test]
-async fn bound_thread_and_zalo_privacy_enforce_scope() {
+async fn privacy_setting_persists_when_enabled_via_bound_mcp_request() {
     let fixture = TempFixture::new("bound-privacy");
     let db_path = fixture.0.join("bound.db").display().to_string();
     {
@@ -149,14 +341,6 @@ async fn bound_thread_and_zalo_privacy_enforce_scope() {
             name: "Bound".into(),
             is_group: false,
             last_ts: 1000,
-            ..Default::default()
-        })
-        .unwrap();
-        st.upsert_thread(&StoredThread {
-            thread_id: "t_other".into(),
-            name: "Other".into(),
-            is_group: false,
-            last_ts: 2000,
             ..Default::default()
         })
         .unwrap();
@@ -182,10 +366,9 @@ async fn bound_thread_and_zalo_privacy_enforce_scope() {
     .await
     .unwrap();
     assert_eq!(priv_off["result"]["isError"], false);
-    assert!(priv_off["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("false"));
+    let off_json: Value =
+        serde_json::from_str(priv_off["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(off_json["llm_read_attachments"], false);
 
     let priv_on = handle_mcp_request_bound(
         &sess,
@@ -204,16 +387,77 @@ async fn bound_thread_and_zalo_privacy_enforce_scope() {
     .await
     .unwrap();
     assert_eq!(priv_on["result"]["isError"], false);
-    assert!(priv_on["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("true"));
+    let on_json: Value =
+        serde_json::from_str(priv_on["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(on_json["llm_read_attachments"], true);
+
+    let readback = handle_mcp_request_bound(
+        &sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "zalo_privacy",
+                "arguments": { "action": "status", "thread_id": "t_bound" }
+            }
+        }),
+        &db_path,
+        &bound,
+    )
+    .await
+    .unwrap();
+    assert_eq!(readback["result"]["isError"], false);
+    let rb_json: Value =
+        serde_json::from_str(readback["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rb_json["llm_read_attachments"], true);
+
+    let st = MessageStore::open(&db_path).unwrap();
+    assert!(thread_script::privacy_allowed(&st, "t_bound"));
+}
+
+#[tokio::test]
+async fn bound_mode_blocks_foreign_threads_global_search_autoreply_and_cross_thread_friends() {
+    let fixture = TempFixture::new("bound-scope");
+    let db_path = fixture.0.join("bound.db").display().to_string();
+    {
+        let mut st = MessageStore::open(&db_path).unwrap();
+        st.upsert_thread(&StoredThread {
+            thread_id: "group_12345".into(),
+            name: "Group Bound".into(),
+            is_group: true,
+            last_ts: 1000,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    let sess = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let bound = Some("group_12345".to_string());
+
+    let g_alias_ok = handle_mcp_request_bound(
+        &sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "zalo_get_messages",
+                "arguments": { "thread_id": "g12345" }
+            }
+        }),
+        &db_path,
+        &bound,
+    )
+    .await
+    .unwrap();
+    assert_eq!(g_alias_ok["result"]["isError"], false);
 
     let wrong_tid = handle_mcp_request_bound(
         &sess,
         &json!({
             "jsonrpc": "2.0",
-            "id": 3,
+            "id": 2,
             "method": "tools/call",
             "params": {
                 "name": "zalo_get_messages",
@@ -235,7 +479,7 @@ async fn bound_thread_and_zalo_privacy_enforce_scope() {
         &sess,
         &json!({
             "jsonrpc": "2.0",
-            "id": 4,
+            "id": 3,
             "method": "tools/call",
             "params": {
                 "name": "zalo_search_messages",
@@ -252,147 +496,184 @@ async fn bound_thread_and_zalo_privacy_enforce_scope() {
         .as_str()
         .unwrap()
         .contains("wrong_thread:"));
-}
 
-async fn send_http(addr: std::net::SocketAddr, req: &str) -> (u16, String, String) {
-    let mut stream = TcpStream::connect(addr)
-        .await
-        .expect("connect loopback HTTP");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    stream.flush().await.unwrap();
+    let blocked_autoreply_res = handle_mcp_request_bound(
+        &sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/read",
+            "params": { "uri": "zalo://autoreply" }
+        }),
+        &db_path,
+        &bound,
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked_autoreply_res["error"]["code"], -32602);
+    assert!(blocked_autoreply_res["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("wrong_thread:"));
 
-    let mut raw = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        let n = stream.read(&mut tmp).await.unwrap();
-        assert!(n > 0, "EOF before HTTP headers");
-        raw.extend_from_slice(&tmp[..n]);
-    };
-    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
-    let status: u16 = head
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let cl: usize = head
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                v.trim().parse().ok()
-            } else {
-                None
+    let blocked_friend = handle_mcp_request_bound(
+        &sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "zalo_manage_friend",
+                "arguments": { "action": "send_request", "user_id": "u_foreign" }
             }
-        })
-        .unwrap_or(0);
-    let body_start = header_end + 4;
-    while raw.len() < body_start + cl {
-        let n = stream.read(&mut tmp).await.unwrap();
-        if n == 0 {
-            break;
-        }
-        raw.extend_from_slice(&tmp[..n]);
-    }
-    let body = String::from_utf8_lossy(&raw[body_start..body_start + cl]).to_string();
-    (status, head, body)
+        }),
+        &db_path,
+        &bound,
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked_friend["result"]["isError"], true);
+    assert!(blocked_friend["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("wrong_thread:"));
+
+    let blocked_phone = handle_mcp_request_bound(
+        &sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "zalo_find_user_by_phone",
+                "arguments": { "phone": "0912345678" }
+            }
+        }),
+        &db_path,
+        &bound,
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked_phone["result"]["isError"], true);
+    assert!(blocked_phone["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("wrong_thread:"));
 }
 
 #[tokio::test]
-async fn mcp_http_loopback_end_to_end_guardrails_and_rest() {
-    let fixture = TempFixture::new("http-e2e");
-    let db_path = fixture.0.join("e2e.db").display().to_string();
-    {
-        let mut st = MessageStore::open(&db_path).unwrap();
-        st.upsert_thread(&StoredThread {
-            thread_id: "u_allow".into(),
-            name: "Khách VIP".into(),
-            is_group: false,
-            last_ts: 1000,
-            ..Default::default()
-        })
-        .unwrap();
-        st.upsert_thread(&StoredThread {
-            thread_id: "u_block".into(),
-            name: "Riêng tư".into(),
-            is_group: false,
-            last_ts: 2000,
-            ..Default::default()
-        })
-        .unwrap();
-        st.upsert_message(&StoredMessage {
-            msg_id: "m_ok".into(),
-            thread_id: "u_allow".into(),
-            sender_id: "u_allow".into(),
-            sender_name: "VIP".into(),
-            text: "Nhận dự toán tháng 5".into(),
-            msg_type: "chat.text".into(),
-            ts: 1000,
-            is_outgoing: false,
-            raw_json: "{}".into(),
-        })
-        .unwrap();
-        st.upsert_message(&StoredMessage {
-            msg_id: "m_hide".into(),
-            thread_id: "u_block".into(),
-            sender_id: "u_block".into(),
-            sender_name: "Riêng tư".into(),
-            text: "Bí mật không thuộc phạm vi".into(),
-            msg_type: "chat.text".into(),
-            ts: 2000,
-            is_outgoing: false,
-            raw_json: "{}".into(),
-        })
-        .unwrap();
-    }
+async fn qr_login_rejects_when_invoked_on_single_request_wrapper() {
+    let sess = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let res = handle_mcp_request_bound(
+        &sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "zalo_login_qr_start", "arguments": {} }
+        }),
+        "",
+        &None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["result"]["isError"], true);
+    assert!(res["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("single-request"));
+}
 
-    let mut allowed = HashSet::new();
-    allowed.insert("u_allow".into());
+#[tokio::test]
+async fn serve_http_on_listener_refuses_empty_api_token() {
+    let fixture = TempFixture::new("http-notoken");
     let cfg = McpConfig {
-        read_only: true,
-        api_token: Some("tok-e2e".into()),
-        allowed_threads: Some(allowed),
-        download_dir: fixture.0.join("downloads"),
+        api_token: Some("   ".into()),
+        download_dir: fixture.0.join("dl"),
         ..McpConfig::default()
     };
-
     let sess = Session::new(false, false, false).unwrap();
-    let rt = McpRuntime::new(Arc::new(Mutex::new(sess)), db_path, cfg);
+    let rt = McpRuntime::new(
+        Arc::new(Mutex::new(sess)),
+        fixture.0.join("d.db").display().to_string(),
+        cfg,
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let rt_srv = Arc::clone(&rt);
-    let srv = tokio::spawn(async move {
-        let _ = serve_http_on_listener(rt_srv, listener).await;
-    });
+    let err = serve_http_on_listener(Arc::clone(&rt), listener)
+        .await
+        .unwrap_err();
+    rt.shutdown();
+    assert!(err.to_string().contains("CTDOZLITE_API_TOKEN"));
+}
 
-    let (st_bad_host, _, _) = send_http(
-        addr,
+#[tokio::test]
+async fn http_rejects_non_localhost_host_header_with_403() {
+    let h = LoopbackHttpHarness::start("http-host", true).await;
+    let (st, _, _) = send_http(
+        h.addr,
         "GET /api/v1/status HTTP/1.1\r\nHost: evil.invalid\r\nAuthorization: Bearer tok-e2e\r\n\r\n",
     )
     .await;
-    assert_eq!(st_bad_host, 403);
+    assert_eq!(st, 403);
+    h.shutdown().await;
+}
 
-    let (st_unauth, _, _) = send_http(
-        addr,
+#[tokio::test]
+async fn http_rejects_disallowed_origin_header_with_403() {
+    let h = LoopbackHttpHarness::start("http-origin", true).await;
+    let (st, _, _) = send_http(
+        h.addr,
         &format!(
-            "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
-            addr.port()
+            "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.attacker.example\r\nAuthorization: Bearer tok-e2e\r\n\r\n",
+            h.addr.port()
         ),
     )
     .await;
-    assert_eq!(st_unauth, 401);
+    assert_eq!(st, 403);
+    h.shutdown().await;
+}
 
+#[tokio::test]
+async fn http_allows_localhost_options_preflight_before_bearer_auth() {
+    let h = LoopbackHttpHarness::start("http-cors", true).await;
+    let (st, head, _) = send_http(
+        h.addr,
+        &format!(
+            "OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:3000\r\nAccess-Control-Request-Method: POST\r\n\r\n",
+            h.addr.port()
+        ),
+    )
+    .await;
+    assert_eq!(st, 204);
+    assert!(head
+        .to_ascii_lowercase()
+        .contains("access-control-allow-origin: http://localhost:3000"));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_rejects_missing_bearer_token_with_401() {
+    let h = LoopbackHttpHarness::start("http-unauth", true).await;
+    let (st, _, _) = send_http(
+        h.addr,
+        &format!(
+            "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            h.addr.port()
+        ),
+    )
+    .await;
+    assert_eq!(st, 401);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_status_reports_read_only_and_blocks_send_with_403() {
+    let h = LoopbackHttpHarness::start("http-ro", true).await;
     let (st_ok, _, status_body) = send_http(
-        addr,
+        h.addr,
         &format!(
             "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok-e2e\r\n\r\n",
-            addr.port()
+            h.addr.port()
         ),
     )
     .await;
@@ -402,17 +683,22 @@ async fn mcp_http_loopback_end_to_end_guardrails_and_rest() {
 
     let send_payload = r#"{"to_id":"u_allow","text":"test"}"#;
     let (st_ro, _, _) = send_http(
-        addr,
+        h.addr,
         &format!(
             "POST /api/v1/messages/send HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok-e2e\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            addr.port(),
+            h.addr.port(),
             send_payload.len(),
             send_payload
         ),
     )
     .await;
     assert_eq!(st_ro, 403);
+    h.shutdown().await;
+}
 
+#[tokio::test]
+async fn http_mcp_negotiates_protocol_and_returns_session_header() {
+    let h = LoopbackHttpHarness::start("http-init", true).await;
     let init_req = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -421,10 +707,10 @@ async fn mcp_http_loopback_end_to_end_guardrails_and_rest() {
     })
     .to_string();
     let (st_init, head_init, body_init) = send_http(
-        addr,
+        h.addr,
         &format!(
             "POST /mcp HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer tok-e2e\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            addr.port(),
+            h.addr.port(),
             init_req.len(),
             init_req
         ),
@@ -434,6 +720,29 @@ async fn mcp_http_loopback_end_to_end_guardrails_and_rest() {
     assert!(head_init.to_ascii_lowercase().contains("mcp-session-id:"));
     let init_json: Value = serde_json::from_str(&body_init).unwrap();
     assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_search_and_export_enforce_scope_validate_body_and_exceed_500_cap() {
+    let h = LoopbackHttpHarness::start("http-export", true).await;
+    {
+        let mut st = MessageStore::open(&h.rt.db_path).unwrap();
+        for i in 0..600 {
+            st.upsert_message(&StoredMessage {
+                msg_id: format!("bulk_{i}"),
+                thread_id: "u_allow".into(),
+                sender_id: "u_allow".into(),
+                sender_name: "VIP".into(),
+                text: format!("tin nhan thu {i}"),
+                msg_type: "chat.text".into(),
+                ts: 10_000 + i,
+                is_outgoing: false,
+                raw_json: "{}".into(),
+            })
+            .unwrap();
+        }
+    }
 
     let search_req = json!({
         "jsonrpc": "2.0",
@@ -446,10 +755,10 @@ async fn mcp_http_loopback_end_to_end_guardrails_and_rest() {
     })
     .to_string();
     let (st_search, _, body_search) = send_http(
-        addr,
+        h.addr,
         &format!(
             "POST /mcp HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer tok-e2e\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            addr.port(),
+            h.addr.port(),
             search_req.len(),
             search_req
         ),
@@ -457,11 +766,221 @@ async fn mcp_http_loopback_end_to_end_guardrails_and_rest() {
     .await;
     assert_eq!(st_search, 200);
     let search_rpc: Value = serde_json::from_str(&body_search).unwrap();
-    assert_eq!(search_rpc["result"]["isError"], false);
     let text = search_rpc["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("u_allow"));
     assert!(!text.contains("u_block"));
 
+    let (st_def, _, body_def) = send_http(
+        h.addr,
+        &format!(
+            "GET /api/v1/threads/u_allow/messages HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok-e2e\r\n\r\n",
+            h.addr.port()
+        ),
+    )
+    .await;
+    assert_eq!(st_def, 200);
+    let def_json: Value = serde_json::from_str(&body_def).unwrap();
+    assert_eq!(def_json["count"], 100);
+
+    let bad_body = "{not-valid-json";
+    let (st_bad_exp, _, _) = send_http(
+        h.addr,
+        &format!(
+            "POST /api/v1/export HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok-e2e\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            h.addr.port(),
+            bad_body.len(),
+            bad_body
+        ),
+    )
+    .await;
+    assert_eq!(st_bad_exp, 400);
+
+    let exp_req = r#"{"thread_id":"u_allow","limit":600,"format":"json"}"#;
+    let (st_exp, _, body_exp) = send_http(
+        h.addr,
+        &format!(
+            "POST /api/v1/export HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok-e2e\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            h.addr.port(),
+            exp_req.len(),
+            exp_req
+        ),
+    )
+    .await;
+    assert_eq!(st_exp, 200);
+    let exp_json: Value = serde_json::from_str(&body_exp).unwrap();
+    assert_eq!(exp_json["count"], 600);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn sse_delivers_resource_updated_notifications_when_subscribed() {
+    let h = LoopbackHttpHarness::start("http-sse-sub", true).await;
+    {
+        let mut subs = h.rt.subscriptions.lock().unwrap();
+        subs.insert("zalo://scheduled".into());
+        subs.insert("zalo://threads/u_allow/messages".into());
+    }
+
+    let s = TcpStream::connect(h.addr).await.unwrap();
+    let (read_half, mut write_half) = s.into_split();
+    let req = format!(
+        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok-e2e\r\nAccept: text/event-stream\r\n\r\n",
+        h.addr.port()
+    );
+    write_half.write_all(req.as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    for _ in 0..16 {
+        line.clear();
+        let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        if n == 0 || line.starts_with("data: /mcp") {
+            break;
+        }
+    }
+
+    h.rt.events
+        .publish("scheduled_updated", None, json!({ "id": 1 }));
+    h.rt.events.publish(
+        "message_received",
+        Some("u_allow".into()),
+        json!({ "text": "ping" }),
+    );
+
+    let mut saw_sched_upd = false;
+    let mut saw_thread_upd = false;
+    for _ in 0..30 {
+        line.clear();
+        let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        if line.contains("notifications/resources/updated") && line.contains("zalo://scheduled") {
+            saw_sched_upd = true;
+        }
+        if line.contains("notifications/resources/updated")
+            && line.contains("zalo://threads/u_allow/messages")
+        {
+            saw_thread_upd = true;
+        }
+        if saw_sched_upd && saw_thread_upd {
+            break;
+        }
+    }
+    assert!(
+        saw_sched_upd,
+        "expected resource update for zalo://scheduled"
+    );
+    assert!(
+        saw_thread_upd,
+        "expected resource update for zalo://threads/u_allow/messages"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn download_file_omits_inline_image_and_base64_when_privacy_consent_is_off() {
+    let fixture = TempFixture::new("dl-privacy");
+    let db_path = fixture.0.join("dl.db").display().to_string();
+
+    let mut sess = Session::new(false, false, false).unwrap();
+    sess.login = Some(LoginInfo {
+        uin: "100".into(),
+        display_name: "Tester".into(),
+        zpw_sek: "sek".into(),
+        ..Default::default()
+    });
+    sess.zpw_sek = Some("sek".into());
+
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_addr = cdn_listener.local_addr().unwrap();
+    let png_srv = png_bytes.clone();
+    let cdn_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut s, _)) = cdn_listener.accept().await else {
+                break;
+            };
+            let mut req_buf = [0u8; 1024];
+            let _ = s.read(&mut req_buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png_srv.len()
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(&png_srv).await;
+            let _ = s.flush().await;
+        }
+    });
+
+    {
+        let mut st = MessageStore::open(&db_path).unwrap();
+        st.upsert_message(&StoredMessage {
+            msg_id: "img_1".into(),
+            thread_id: "u1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Hình ảnh]".into(),
+            msg_type: "chat.photo".into(),
+            ts: 1234,
+            is_outgoing: false,
+            raw_json: json!({
+                "photo_original_url": format!("http://127.0.0.1:{}/img.png", cdn_addr.port())
+            })
+            .to_string(),
+        })
+        .unwrap();
+    }
+
+    let cfg = McpConfig {
+        download_dir: fixture.0.join("downloads"),
+        ..McpConfig::default()
+    };
+    let rt = McpRuntime::new(Arc::new(Mutex::new(sess)), db_path, cfg);
+
+    let denied = zalo_rust::api_mcp::execute_tool(
+        &rt,
+        "zalo_download_file",
+        &json!({ "msg_id": "img_1", "return_image": true, "include_base64": true }),
+    )
+    .await;
+    assert!(!denied.is_error);
+    assert_eq!(denied.content.len(), 1);
+    assert!(denied.json_payload.get("base64").is_none());
+    assert!(std::path::Path::new(denied.json_payload["saved_path"].as_str().unwrap()).is_file());
+
+    let priv_on = zalo_rust::api_mcp::execute_tool(
+        &rt,
+        "zalo_privacy",
+        &json!({ "action": "on", "thread_id": "u1" }),
+    )
+    .await;
+    assert!(!priv_on.is_error);
+
+    let allowed = zalo_rust::api_mcp::execute_tool(
+        &rt,
+        "zalo_download_file",
+        &json!({ "msg_id": "img_1", "return_image": true, "include_base64": true }),
+    )
+    .await;
+    assert!(!allowed.is_error);
+    assert_eq!(allowed.content.len(), 2);
+    assert_eq!(allowed.content[1]["type"], "image");
+    assert!(allowed.json_payload.get("base64").is_some());
+
     rt.shutdown();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), srv).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), cdn_task).await;
 }

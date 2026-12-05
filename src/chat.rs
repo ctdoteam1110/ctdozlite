@@ -7774,20 +7774,27 @@ pub async fn get_chat_from_polling(s: &Session, state: &mut PollState) -> Result
 
 /// Poll both `getChatFromPolling` (`lp_chat`) and `get-last-msgs` (`convers_api`),
 /// merge all incoming/outgoing/group messages into `threads`, resolve unknown names,
-/// and persist to `zalo_history.db` and `threads_cache.json`.
+/// and best-effort persist to account SQLite and `threads_cache.json`.
 pub async fn poll_new_messages(
     s: &Session,
     state: &mut PollState,
     threads: &mut Vec<Thread>,
 ) -> Result<()> {
-    let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
-    let acc_db = crate::store::db_path_for_account(uin);
-    poll_new_messages_with_db(s, state, threads, &acc_db)
-        .await
-        .map(|_| ())
+    poll_new_messages_fetch(s, state, threads).await?;
+    let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+    let acc_db = crate::store::db_path_for_account(&uin);
+    let snapshot = threads.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(mut store) = crate::store::MessageStore::open(&acc_db) {
+            let _ = crate::store::persist_threads(&mut store, &snapshot);
+        }
+        save_threads_cache_for(&uin, &snapshot);
+    })
+    .await;
+    Ok(())
 }
 
-/// Poll live/offline queues, conversation previews, Cloud, and groups, persisting to `db_path`.
+/// Poll live/offline queues, conversation previews, Cloud, and groups, strictly persisting to `db_path`.
 /// Returns the number of newly persisted messages.
 ///
 /// # Errors
@@ -7798,6 +7805,42 @@ pub async fn poll_new_messages_with_db(
     threads: &mut Vec<Thread>,
     db_path: &str,
 ) -> Result<usize> {
+    let inserted = poll_new_messages_with_db_returning_new(s, state, threads, db_path).await?;
+    Ok(inserted.len())
+}
+
+/// Poll live/offline queues, conversation previews, Cloud, and groups, strictly persisting to `db_path`
+/// and returning `(thread_id, thread_name, is_group, StoredMessage)` for newly inserted messages.
+///
+/// # Errors
+/// Returns an error when the session is unauthenticated or SQLite persistence fails.
+pub async fn poll_new_messages_with_db_returning_new(
+    s: &Session,
+    state: &mut PollState,
+    threads: &mut Vec<Thread>,
+    db_path: &str,
+) -> Result<Vec<(String, String, bool, crate::store::StoredMessage)>> {
+    poll_new_messages_fetch(s, state, threads).await?;
+    let db = db_path.to_string();
+    let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+    let snapshot = threads.clone();
+    let inserted = tokio::task::spawn_blocking(move || {
+        let mut store = crate::store::MessageStore::open(&db)?;
+        let rows = crate::store::persist_threads_returning_new(&mut store, &snapshot)?;
+        save_threads_cache_for(&uin, &snapshot);
+        Ok::<Vec<(String, String, bool, crate::store::StoredMessage)>, anyhow::Error>(rows)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("persist_threads task panicked: {e}"))??;
+
+    Ok(inserted)
+}
+
+async fn poll_new_messages_fetch(
+    s: &Session,
+    state: &mut PollState,
+    threads: &mut Vec<Thread>,
+) -> Result<()> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -7866,24 +7909,7 @@ pub async fn poll_new_messages_with_db(
     resolve_thread_names(s, threads).await;
     threads.retain(|t| !t.messages.is_empty() || !t.name.starts_with("Người dùng "));
     deduplicate_threads(threads, None);
-
-    let db = db_path.to_string();
-    let uin = s
-        .login
-        .as_ref()
-        .map(|l| l.uin.clone())
-        .unwrap_or_default();
-    let snapshot = threads.clone();
-    let added = tokio::task::spawn_blocking(move || {
-        let mut store = crate::store::MessageStore::open(&db)?;
-        let count = crate::store::persist_threads(&mut store, &snapshot)?;
-        save_threads_cache_for(&uin, &snapshot);
-        Ok::<usize, anyhow::Error>(count)
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("persist_threads task panicked: {e}"))??;
-
-    Ok(added)
+    Ok(())
 }
 
 fn extract_content_text(v: &Value) -> Option<String> {

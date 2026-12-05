@@ -1607,17 +1607,30 @@ impl QuoteJump {
 /// Bubbles rendered per step in the chat view; "Tải thêm tin nhắn cũ" adds another step.
 const CHAT_RENDER_STEP: usize = 150;
 
+/// Coalesced per-stream decoded call video frames for headless MCP consumers.
+pub type HeadlessFrameMap =
+    std::sync::Arc<std::sync::Mutex<HashMap<String, (Option<i64>, egui::ColorImage)>>>;
+
 /// Worker → GUI channel that wakes the UI on every send. The GUI no longer repaints on a
 /// 1.2 s timer, so an event sent without a repaint would sit unseen until the next mouse move.
 #[derive(Clone)]
 pub struct GuiTx {
     tx: Sender<GuiEvent>,
     ctx: egui::Context,
+    call_id: Option<i64>,
+    headless_frames: Option<HeadlessFrameMap>,
+    headless_frame_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 impl GuiTx {
     pub fn new(tx: Sender<GuiEvent>, ctx: egui::Context) -> Self {
-        Self { tx, ctx }
+        Self {
+            tx,
+            ctx,
+            call_id: None,
+            headless_frames: None,
+            headless_frame_notify: None,
+        }
     }
 
     /// Create a headless `GuiTx` backed by a detached egui context for background/MCP workers.
@@ -1625,12 +1638,52 @@ impl GuiTx {
         Self {
             tx,
             ctx: egui::Context::default(),
+            call_id: None,
+            headless_frames: None,
+            headless_frame_notify: None,
         }
+    }
+
+    /// Create a headless `GuiTx` that coalesces decoded `call_*` video frames into `frames`
+    /// rather than enqueueing them onto `tx`.
+    pub fn headless_with_frames(
+        tx: Sender<GuiEvent>,
+        frames: HeadlessFrameMap,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            tx,
+            ctx: egui::Context::default(),
+            call_id: None,
+            headless_frames: Some(frames),
+            headless_frame_notify: Some(notify),
+        }
+    }
+
+    /// Attach a `call_id` tag to forwarded events/frames on a cloned `GuiTx`.
+    pub fn with_call_id(&self, call_id: i64) -> Self {
+        let mut cloned = self.clone();
+        cloned.call_id = Some(call_id);
+        cloned
     }
 
     /// Same contract as `Sender::send` (callers already `let _ =` it), plus the wake-up.
     #[allow(clippy::result_large_err)]
     pub fn send(&self, ev: GuiEvent) -> Result<(), std::sync::mpsc::SendError<GuiEvent>> {
+        if let (Some(frames), Some(notify)) = (&self.headless_frames, &self.headless_frame_notify) {
+            if let GuiEvent::StickerImageReady { key, image } = ev {
+                if key.starts_with("call_") {
+                    if let Ok(mut guard) = frames.lock() {
+                        guard.insert(key, (self.call_id, image));
+                    }
+                    notify.notify_one();
+                    return Ok(());
+                }
+                let res = self.tx.send(GuiEvent::StickerImageReady { key, image });
+                self.ctx.request_repaint();
+                return res;
+            }
+        }
         let res = self.tx.send(ev);
         self.ctx.request_repaint();
         res
@@ -2701,10 +2754,7 @@ impl ZaloGuiApp {
         }
 
         app.publish_known_threads();
-        let gui_tx = GuiTx {
-            tx,
-            ctx: cc.egui_ctx.clone(),
-        };
+        let gui_tx = GuiTx::new(tx, cc.egui_ctx.clone());
         #[cfg(windows)]
         worker::start_settings_writer(&gui_tx);
         spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());

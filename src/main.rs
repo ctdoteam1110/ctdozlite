@@ -342,22 +342,17 @@ fn main() -> Result<()> {
         .map(|l| l.uin.as_str())
         .unwrap_or("")
         .to_string();
-    let cli_db = store::db_path_for_account(&cli_uin);
-    let runtime_db = if cli_uin.is_empty() {
-        String::new()
-    } else {
-        cli_db.clone()
-    };
     if force_mcp {
         account_manager::set_active_uin(&cli_uin);
         let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s));
-        let mut cfg = api_mcp::McpConfig::from_cli_and_env(&args);
-        cfg.enable_background_sync = true;
+        let mut cfg =
+            api_mcp::McpConfig::from_cli_and_env(&args).map_err(|e| anyhow::anyhow!("{e}"))?;
+        cfg.enable_background_sync = !api_mcp::McpConfig::background_sync_disabled(&args);
         if cfg.bound_thread.is_none() {
             cfg.bound_thread = thread_arg;
         }
         return run_async(async move {
-            let runtime = api_mcp::McpRuntime::new(shared, runtime_db, cfg);
+            let runtime = api_mcp::McpRuntime::new(shared, String::new(), cfg);
             runtime.start_background_workers();
             api_mcp::run_mcp_stdio_server_with_runtime(runtime).await
         });
@@ -369,8 +364,9 @@ fn main() -> Result<()> {
     if let Some(port) = api_port {
         account_manager::set_active_uin(&cli_uin);
         if args.iter().any(|a| a == "--api-only") {
-            let mut cfg = api_mcp::McpConfig::from_cli_and_env(&args);
-            cfg.enable_background_sync = true;
+            let mut cfg =
+                api_mcp::McpConfig::from_cli_and_env(&args).map_err(|e| anyhow::anyhow!("{e}"))?;
+            cfg.enable_background_sync = !api_mcp::McpConfig::background_sync_disabled(&args);
             if cfg
                 .api_token
                 .as_deref()
@@ -385,7 +381,7 @@ fn main() -> Result<()> {
                 "🌐 REST API & MCP HTTP server đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status"
             );
             return run_async(async move {
-                let runtime = api_mcp::McpRuntime::new(shared, runtime_db, cfg);
+                let runtime = api_mcp::McpRuntime::new(shared, String::new(), cfg);
                 runtime.start_background_workers();
                 api_mcp::run_local_http_server_with_runtime(runtime, port).await
             });
@@ -482,9 +478,8 @@ fn main() -> Result<()> {
     if let Some(port) = api_port {
         let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s.clone()));
         println!("🌐 REST API & MCP HTTP server đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status");
-        let api_db = cli_db.clone();
         tokio::spawn(async move {
-            let _ = api_mcp::run_local_http_server(shared, port, api_db).await;
+            let _ = api_mcp::run_local_http_server(shared, port, String::new()).await;
         });
     }
     // 1. Initial server info check for TUI mode (skipped offline).

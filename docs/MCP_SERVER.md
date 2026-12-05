@@ -73,19 +73,21 @@
 claude mcp add ctdozlite -- /duong/dan/toi/ctdozlite --data-dir ~/.local/share/ctdozlite --mcp
 ```
 
-Để giới hạn một agent chỉ thao tác đúng một hội thoại duy nhất:
+Để giới hạn phạm vi hội thoại của phiên MCP vào một `thread_id` duy nhất:
 
 ```bash
 ctdozlite --data-dir ~/.local/share/ctdozlite --mcp --thread <THREAD_ID>
 ```
 
-> **Lưu ý đăng nhập ban đầu:** Nếu chưa có `session.json` trong `--data-dir`, AI Agent có thể gọi trực tiếp công cụ `zalo_login_qr_start` (trả về ảnh QR chuẩn MCP để quét trên điện thoại) rồi gọi `zalo_login_qr_complete`, hoặc người dùng đăng nhập trước một lần bằng `ctdozlite --data-dir <DIR> --tui --qr`.
+> **Lưu ý về `--thread <THREAD_ID>`:** Cờ này khóa toàn bộ tool/resource/prompt nhắm tới hội thoại, cuộc gọi, kết bạn (`zalo_manage_friend`, `zalo_get_user_status`), tải tệp theo tin nhắn, tìm kiếm toàn cục (`zalo_search_messages`, `zalo_find_user_by_phone`) và auto-reply vào đúng hội thoại đó (chuẩn hóa cả `g<ID>` và `group_<ID>`). Các công cụ cấp hệ thống/phiên (`zalo_status`, `zalo_accounts`, danh sách thiết bị, tìm sticker) vẫn khả dụng trừ khi bật thêm `--mcp-read-only`.
+
+> **Lưu ý đăng nhập ban đầu:** Nếu chưa có `session.json` trong `--data-dir`, AI Agent có thể gọi trực tiếp công cụ `zalo_login_qr_start` (trả về ảnh QR chuẩn MCP để quét trên điện thoại) rồi gọi `zalo_login_qr_complete`, hoặc người dùng đăng nhập trước một lần bằng `ctdozlite --data-dir <DIR> --tui --qr`. Khi bật `--mcp-read-only`, cả hai công cụ đăng nhập QR đều bị chặn — hãy đăng nhập trước khi bật chế độ chỉ đọc.
 
 ---
 
 ## 3. Chế độ HTTP, Streamable HTTP (`/mcp`) & SSE
 
-Chạy máy chủ headless độc lập trên `127.0.0.1` (**bắt buộc đặt `CTDOZLITE_API_TOKEN`** trước khi khởi chạy, nếu thiếu server sẽ từ chối bind cổng HTTP):
+Chạy máy chủ headless độc lập trên `127.0.0.1` (**bắt buộc đặt `--api-port <PORT>` hoặc `CTDOZLITE_API_PORT` cùng `CTDOZLITE_API_TOKEN`** trước khi khởi chạy, nếu thiếu server sẽ từ chối khởi động):
 
 ```bash
 export CTDOZLITE_API_TOKEN="mat-khau-api-cua-ban"
@@ -93,19 +95,19 @@ ctdozlite --data-dir ~/.local/share/ctdozlite --api-port 17890 --api-only
 ```
 
 - **Streamable HTTP (`POST /mcp`, `POST /api/v1/mcp`):** Nhận request JSON-RPC 2.0 (đơn lẻ hoặc batch), trả về header `Mcp-Session-Id`; notification trả mã `202 Accepted`.
-- **SSE (`GET /mcp`, `GET /api/v1/mcp/events`):** Đẩy sự kiện thời gian thực (`message_received`, `message_sent`, `call_incoming`, `call_state_changed`, `call_rejected`, `messages_synced`, `session_expired`) và heartbeat `: keepalive` mỗi 15 giây.
-- **Bảo vệ DNS rebinding:** Mọi HTTP request đều bị từ chối với `403 Forbidden` nếu header `Host` không thuộc `127.0.0.1`, `localhost`, hoặc `[::1]`.
+- **SSE (`GET /mcp`, `GET /api/v1/mcp/events`):** Đẩy sự kiện thời gian thực (`notifications/zalo/event` kèm `notifications/resources/updated` cho các URI đã `resources/subscribe`) và heartbeat `: keepalive` mỗi 15 giây.
+- **Bảo vệ DNS rebinding & `Origin` (MCP 2025-03-26):** Mọi HTTP request đều bị từ chối với `403 Forbidden` nếu header `Host` không thuộc `127.0.0.1`, `localhost`, hoặc `[::1]`, hoặc nếu header `Origin` có mặt nhưng không phải origin localhost. Request CORS preflight `OPTIONS` từ localhost hợp lệ được xử lý trước bước kiểm tra Bearer (`204 No Content`).
 - **Xác thực Bearer Token:** Bắt buộc qua biến môi trường `CTDOZLITE_API_TOKEN`; mọi endpoint HTTP (trừ preflight `OPTIONS`) yêu cầu `Authorization: Bearer <token>` và kiểm tra bằng so sánh constant-time (`401 Unauthorized` nếu sai/thiếu).
 - **Local REST API (`/api/v1/*`):**
   - `GET /health`, `GET /api/v1/status`, `GET /api/v1/health`
-  - `GET /api/v1/threads`, `GET /api/v1/threads/{id}/messages`
+  - `GET /api/v1/threads`, `GET /api/v1/threads/{id}/messages` *(mặc định `limit=100` nếu bỏ trống)*
   - `GET /api/v1/search?q=...`
   - `POST /api/v1/messages/send` (hoặc `/api/v1/send`)
   - `POST /api/v1/files/send`, `GET /api/v1/attachments`, `POST /api/v1/files/download`
-  - `GET /api/v1/events` (hỗ trợ `?since_cursor=...&timeout_ms=...`)
+  - `GET /api/v1/events` *(hỗ trợ `?since_cursor=...&timeout_ms=...`; trả về `next_cursor` an toàn để phân trang)*
   - `GET /api/v1/calls/status`, `POST /api/v1/calls/start`, `POST /api/v1/calls/answer`, `POST /api/v1/calls/end`
   - `POST /api/v1/messages/schedule`, `GET /api/v1/scheduled`, `DELETE /api/v1/scheduled/{id}`
-  - `GET/POST/DELETE /api/v1/autoreply`, `GET/POST /api/v1/export` *(bỏ trống `thread_id` để xuất toàn bộ tài khoản, hoặc truyền `thread_id` + `format=json|md` để xuất từng hội thoại)*
+  - `GET/POST/DELETE /api/v1/autoreply`, `GET/POST /api/v1/export` *(truyền `thread_id` + `format=json|md` + `limit` tối đa `5000` tin nhắn để xuất toàn bộ lịch sử một hội thoại; khi bỏ trống `thread_id`, endpoint chỉ xuất bản tóm tắt tối đa 50 hội thoại gần nhất kèm lịch hẹn chờ và auto-reply — không gồm toàn bộ lịch sử tin nhắn)*
 
 ---
 
@@ -116,13 +118,14 @@ Mặc định cả đọc và ghi đều được bật để agent thao tác đ
 | Cờ CLI | Biến môi trường | Mặc định | Tác dụng |
 |---|---|---|---|
 | `--mcp` | — | Tắt | Chạy MCP JSON-RPC 2.0 qua `stdin`/`stdout` (toàn bộ log đẩy sang `stderr`) |
-| `--thread <ID>` | — | Không giới hạn | Khóa phiên `--mcp` vào đúng một `thread_id` (chặn tool ngoài luồng và tắt tìm kiếm toàn cục/auto-reply) |
+| `--thread <ID>` | — | Không giới hạn | Giới hạn phạm vi `--mcp` vào một `thread_id` (tắt tìm kiếm toàn cục, tra cứu SĐT, auto-reply) |
+| `--mcp-no-bg-sync` | `CTDOZLITE_MCP_NO_BG_SYNC` | `false` | Tắt vòng đồng bộ nền WebSocket/VoIP/polling/scheduler khi chạy headless (`--mcp` / `--api-only`) |
 | `--api-port <PORT>` | `CTDOZLITE_API_PORT` | Tắt | Mở HTTP REST + Streamable HTTP (`/mcp`) + SSE tại `127.0.0.1:<PORT>` |
 | `--api-only` | — | Tắt | Chạy chế độ daemon headless không mở GUI/TUI, kích hoạt đồng bộ nền WebSocket/VoIP/Scheduler |
 | `--mcp-read-only` | `CTDOZLITE_MCP_READ_ONLY` | `false` | Chặn toàn bộ thao tác gửi tin, gửi tệp, gọi điện, hẹn giờ, sửa auto-reply, đổi quyền riêng tư, xóa/thu hồi |
-| `--mcp-allow-threads <CSV>` | `CTDOZLITE_MCP_ALLOW_THREADS` | Không giới hạn | Giới hạn danh sách `thread_id` được phép đọc/ghi/gọi/tìm kiếm (chuẩn hóa `g123` / `group_123`) |
-| `--mcp-download-dir <PATH>` | `CTDOZLITE_MCP_DOWNLOAD_DIR` | `~/Downloads/Zalo Received Files` | Thư mục sandbox bắt buộc cho tải tệp, ảnh chụp video call và file ghi âm WAV (chống path traversal) |
-| `--mcp-upload-dir <PATHS>` | `CTDOZLITE_MCP_UPLOAD_DIRS` | Không giới hạn | Danh sách thư mục gốc được phép đọc tệp tải lên hoặc phát âm thanh/video ảo |
+| `--mcp-allow-threads <CSV>` | `CTDOZLITE_MCP_ALLOW_THREADS` | Không giới hạn | Giới hạn danh sách `thread_id` được phép đọc/ghi/gọi/tìm kiếm (chuẩn hóa `g123` / `group_123`; từ chối chuỗi rỗng) |
+| `--mcp-download-dir <PATH>` | `CTDOZLITE_MCP_DOWNLOAD_DIR` | `~/Downloads/Zalo Received Files` | Thư mục sandbox bắt buộc cho tải tệp, ảnh chụp video call và file ghi âm WAV (cấp phát tên tệp nguyên tử) |
+| `--mcp-upload-dir <PATHS>` | `CTDOZLITE_MCP_UPLOAD_DIRS` | Không giới hạn | Danh sách thư mục gốc được phép đọc tệp tải lên hoặc phát âm thanh/video ảo (từ chối chuỗi rỗng) |
 | — | `CTDOZLITE_API_TOKEN` | Bắt buộc cho HTTP | Token Bearer bắt buộc trên máy chủ HTTP REST/MCP/SSE |
 
 ---
@@ -154,7 +157,7 @@ Mặc định cả đọc và ghi đều được bật để agent thao tác đ
 |---|---|
 | `zalo_get_messages` | Đọc cửa sổ tin nhắn theo `before_ts`/`after_ts`, tùy chọn đồng bộ `sync_remote` và đính kèm metadata tệp |
 | `zalo_sync_messages` | Kéo tin nhắn mới toàn cục hoặc đồng bộ lịch sử sâu hơn cho một hội thoại cụ thể |
-| `zalo_get_events` | Đọc các sự kiện mới từ bộ đệm vòng theo con trỏ `since_cursor` |
+| `zalo_get_events` | Đọc các sự kiện mới từ bộ đệm vòng theo con trỏ `since_cursor` (kèm `next_cursor`) |
 | `zalo_wait_for_events` | Long-poll không bận chờ tới khi có tin nhắn mới / cuộc gọi đến / sự kiện mới (tối đa 30 giây) |
 | `zalo_manage_thread` | Ghim, tắt thông báo, ẩn, đánh dấu đã xem/chưa đọc, gửi trạng thái đang gõ hoặc xóa hội thoại |
 
@@ -174,7 +177,7 @@ Mặc định cả đọc và ghi đều được bật để agent thao tác đ
 |---|---|
 | `zalo_send_file` | Gửi ảnh, video hoặc tập tin bất kỳ từ `file_path` cục bộ hoặc `content_base64` |
 | `zalo_list_attachments` | Liệt kê ảnh, tài liệu, video, tin nhắn thoại và liên kết đã nhận/gửi trong SQLite |
-| `zalo_download_file` | Tải tệp/ảnh vào thư mục sandbox (giữ nguyên tên gốc); tùy chọn trả khối `image` PNG/JPEG/WEBP cho AI Vision |
+| `zalo_download_file` | Tải tệp/ảnh vào thư mục sandbox (giữ nguyên tên gốc); chỉ trả nội dung `base64` hoặc khối `image` cho AI Vision khi hội thoại đã bật `zalo_privacy` |
 
 ### Tìm Kiếm Nâng Cao (1 tool)
 | Tool | Mô tả |
@@ -212,9 +215,9 @@ Mặc định cả đọc và ghi đều được bật để agent thao tác đ
 - `zalo://inbox/events` — Bộ đệm sự kiện gần nhất
 - `zalo://calls/active` — Trạng thái cuộc gọi và hàng đợi âm thanh/hình ảnh AI
 - `zalo://scheduled` — Tin nhắn hẹn giờ đang chờ
-- `zalo://autoreply` — Quy tắc tự động trả lời
+- `zalo://autoreply` — Quy tắc tự động trả lời *(không khả dụng khi bật `--thread <ID>`)*
 
-Hỗ trợ `resources/subscribe` và `resources/unsubscribe`; server sẽ phát `notifications/resources/updated` qua stdio/SSE khi có biến động phù hợp.
+Hỗ trợ `resources/subscribe` và `resources/unsubscribe` cho cả **stdio** lẫn **SSE (`GET /mcp`)**; server sẽ phát `notifications/resources/updated` khi nhận sự kiện tương ứng (`zalo://status`, `zalo://threads`, `zalo://threads/{id}/*`, `zalo://inbox/events`, `zalo://calls/active`, `zalo://scheduled` và `zalo://autoreply`).
 
 ### Resource Templates (`resources/templates/list`)
 - `zalo://threads/{thread_id}/messages` — Đọc lịch sử tin nhắn hội thoại `thread_id`

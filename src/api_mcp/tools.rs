@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -24,8 +25,11 @@ use crate::store::{self, MessageStore, SearchFilter, StoredMessage, StoredThread
 
 use super::config::normalize_thread_key;
 use super::runtime::{
-    load_account_threads, load_autoreply_rules, save_autoreply_rules, AutoReplyRule, McpRuntime,
+    edit_autoreply_rules, load_account_threads, load_autoreply_rules_strict,
+    validate_autoreply_rule, AutoReplyRule, McpRuntime,
 };
+
+static AUTOREPLY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Result returned by [`execute_tool`], supporting mixed MCP `text` and `image` blocks.
 #[derive(Debug, Clone)]
@@ -697,25 +701,35 @@ fn infer_mime_type(filename: &str, bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn stored_msg_to_chat_msg(sm: &StoredMessage) -> ChatMessage {
-    ChatMessage {
-        id: sm.msg_id.clone(),
-        sender: if !sm.sender_name.is_empty() {
-            sm.sender_name.clone()
-        } else {
-            sm.sender_id.clone()
-        },
-        text: sm.text.clone(),
-        time: crate::clock::message_time(sm.ts),
-        is_outgoing: sm.is_outgoing,
-        ts: sm.ts,
-        ..Default::default()
-    }
-}
-
 async fn require_db(runtime: &Arc<McpRuntime>) -> Result<String, ToolResult> {
     let (_, effective_db) = runtime.resolve_session_context().await;
     effective_db.ok_or_else(|| ToolResult::err("Chưa đăng nhập phiên Zalo"))
+}
+
+async fn authorize_active_call(
+    runtime: &Arc<McpRuntime>,
+    tool: &str,
+) -> Result<Option<i64>, String> {
+    if let Some(snap) = runtime.call_bridge.snapshot().await {
+        let tid = if snap.thread_id.is_empty() {
+            snap.partner_id.as_str()
+        } else {
+            snap.thread_id.as_str()
+        };
+        runtime.config.check_thread_bound(tool, Some(tid))?;
+        runtime.config.check_thread_allowed(tid)?;
+        return Ok(Some(snap.call_id));
+    }
+    let cs_snap = runtime
+        .call_state
+        .read()
+        .map(|cs| (cs.call_id, cs.partner_id.clone()))
+        .unwrap_or((None, None));
+    if let Some(ref pid) = cs_snap.1 {
+        runtime.config.check_thread_bound(tool, Some(pid))?;
+        runtime.config.check_thread_allowed(pid)?;
+    }
+    Ok(cs_snap.0)
 }
 
 async fn persist_outgoing_message(
@@ -814,28 +828,35 @@ pub async fn execute_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -
 async fn exec_session_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> ToolResult {
     match name {
         "zalo_status" => {
-            let (logged_in, uin, display_name, has_session_key, proxy_configured) = {
-                let s = runtime.session.lock().await;
-                (
-                    s.login.is_some() && s.zpw_sek.is_some(),
-                    s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default(),
-                    s.login
-                        .as_ref()
-                        .map(|l| l.display_name.clone())
-                        .unwrap_or_default(),
-                    s.session_key.is_some() || s.secret_key.is_some(),
-                    s.proxy_url.is_some(),
-                )
-            };
-            let (_, effective_db) = runtime.resolve_session_context().await;
-            let (thread_count, scheduled_count) = match effective_db {
+            let ctx = runtime.snapshot_session_context().await;
+            let logged_in = ctx.session.login.is_some() && ctx.session.zpw_sek.is_some();
+            let display_name = ctx
+                .session
+                .login
+                .as_ref()
+                .map(|l| l.display_name.clone())
+                .unwrap_or_default();
+            let has_session_key =
+                ctx.session.session_key.is_some() || ctx.session.secret_key.is_some();
+            let proxy_configured = ctx.session.proxy_url.is_some();
+
+            let cfg_allow = Arc::clone(&runtime.config);
+            let (thread_count, scheduled_count) = match ctx.db_path {
                 Some(db) => tokio::task::spawn_blocking(move || {
                     let threads = MessageStore::open(&db)
                         .and_then(|st| st.all_threads())
-                        .map(|v| v.len())
+                        .map(|v| {
+                            v.into_iter()
+                                .filter(|t| cfg_allow.is_thread_allowed(&t.thread_id))
+                                .count()
+                        })
                         .unwrap_or(0);
                     let sched = scheduler::list_pending_scheduled(&db, None)
-                        .map(|v| v.len())
+                        .map(|v| {
+                            v.into_iter()
+                                .filter(|s| cfg_allow.is_thread_allowed(&s.thread_id))
+                                .count()
+                        })
                         .unwrap_or(0);
                     (threads, sched)
                 })
@@ -844,12 +865,8 @@ async fn exec_session_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) 
                 None => (0, 0),
             };
 
-            let call_state = runtime
-                .call_state
-                .read()
-                .map(|c| c.clone())
-                .unwrap_or_default();
             let live_snap = runtime.call_bridge.snapshot().await;
+            let (call_state, live_snap, _) = runtime.filtered_call_view(live_snap);
             let allowed_threads_count = runtime.config.allowed_threads.as_ref().map(HashSet::len);
 
             ToolResult::ok_json(json!({
@@ -857,7 +874,7 @@ async fn exec_session_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) 
                 "app": "ctdozlite",
                 "version": env!("CARGO_PKG_VERSION"),
                 "logged_in": logged_in,
-                "uin": uin,
+                "uin": ctx.uin,
                 "display_name": display_name,
                 "has_session_key": has_session_key,
                 "proxy_configured": proxy_configured,
@@ -878,14 +895,18 @@ async fn exec_session_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) 
             }))
         }
         "zalo_validate_session" => {
-            let mut s = runtime.session.lock().await.clone();
+            let ctx = runtime.snapshot_session_context().await;
+            let mut s = ctx.session;
             let status = s.session_status().await;
             let status_str = match status {
                 SessionStatus::Valid => {
                     if let Ok(resp) = login::get_server_info(&s).await {
                         if let Some(d) = resp.get("data") {
                             s.apply_server_info(d);
-                            runtime.session.lock().await.domains = s.domains;
+                            let mut lock = runtime.session.lock().await;
+                            if runtime.current_session_gen() == ctx.gen {
+                                lock.domains = s.domains;
+                            }
                         }
                     }
                     "valid"
@@ -899,6 +920,11 @@ async fn exec_session_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) 
             }))
         }
         "zalo_login_qr_start" => {
+            if runtime.config.single_request {
+                return ToolResult::err(
+                    "Đăng nhập QR 2 bước không khả dụng ở chế độ single-request; hãy dùng MCP server/REST liên tục hoặc đăng nhập trước qua TUI",
+                );
+            }
             if let Err(e) = runtime.config.check_write_allowed("zalo_login_qr_start") {
                 return ToolResult::err(e);
             }
@@ -935,6 +961,11 @@ async fn exec_session_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) 
             }
         }
         "zalo_login_qr_complete" => {
+            if runtime.config.single_request {
+                return ToolResult::err(
+                    "Đăng nhập QR 2 bước không khả dụng ở chế độ single-request; hãy dùng MCP server/REST liên tục hoặc đăng nhập trước qua TUI",
+                );
+            }
             if let Err(e) = runtime.config.check_write_allowed("zalo_login_qr_complete") {
                 return ToolResult::err(e);
             }
@@ -992,7 +1023,7 @@ async fn exec_session_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) 
                 .and_then(Value::as_str)
                 .unwrap_or(&display_name)
                 .to_string();
-            *runtime.session.lock().await = s;
+            runtime.replace_session(s).await;
             *runtime.pending_qr.lock().await = None;
             runtime.events.publish(
                 "session_logged_in",
@@ -1059,8 +1090,7 @@ async fn exec_session_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) 
                                 .as_ref()
                                 .map(|l| l.display_name.clone())
                                 .unwrap_or_default();
-                            *runtime.session.lock().await = fresh;
-                            *runtime.poll_state.lock().await = chat::PollState::default();
+                            runtime.replace_session(fresh).await;
                             runtime.events.publish(
                                 "account_switched",
                                 None,
@@ -1296,6 +1326,11 @@ async fn exec_thread_contact_tool(
             }
         }
         "zalo_find_user_by_phone" => {
+            if runtime.config.bound_thread.is_some() {
+                return ToolResult::err(
+                    "wrong_thread: zalo_find_user_by_phone disabled in bound mode",
+                );
+            }
             let Some(phone) = str_arg(args, "phone") else {
                 return ToolResult::err("Thiếu tham số bắt buộc: phone");
             };
@@ -1306,9 +1341,18 @@ async fn exec_thread_contact_tool(
             }
         }
         "zalo_get_user_status" => {
+            if let Err(e) = runtime
+                .config
+                .check_thread_bound("zalo_get_user_status", str_arg(args, "user_id"))
+            {
+                return ToolResult::err(e);
+            }
             let Some(uid) = str_arg(args, "user_id") else {
                 return ToolResult::err("Thiếu tham số bắt buộc: user_id");
             };
+            if let Err(e) = runtime.config.check_thread_allowed(uid) {
+                return ToolResult::err(e);
+            }
             let s = runtime.session.lock().await.clone();
             let friendship = chat::check_friendship_status(&s, uid)
                 .await
@@ -1326,12 +1370,21 @@ async fn exec_thread_contact_tool(
             if let Err(e) = runtime.config.check_write_allowed("zalo_manage_friend") {
                 return ToolResult::err(e);
             }
+            if let Err(e) = runtime
+                .config
+                .check_thread_bound("zalo_manage_friend", str_arg(args, "user_id"))
+            {
+                return ToolResult::err(e);
+            }
             let Some(action) = str_arg(args, "action") else {
                 return ToolResult::err("Thiếu tham số bắt buộc: action");
             };
             let Some(uid) = str_arg(args, "user_id") else {
                 return ToolResult::err("Thiếu tham số bắt buộc: user_id");
             };
+            if let Err(e) = runtime.config.check_thread_allowed(uid) {
+                return ToolResult::err(e);
+            }
             let msg = str_arg(args, "message").unwrap_or("Xin chào, kết bạn với mình nhé!");
             let s = runtime.session.lock().await.clone();
             let res = match action {
@@ -1377,50 +1430,58 @@ async fn exec_read_events_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Val
             let after_ts = i64_arg(args, "after_ts");
             let sync_remote = bool_arg(args, "sync_remote", false);
             let is_group = bool_arg(args, "is_group", false);
-            let (_, effective_db) = runtime.resolve_session_context().await;
+            let ctx = runtime.snapshot_session_context().await;
 
-            if sync_remote {
-                let s = runtime.session.lock().await.clone();
-                if s.login.is_some() {
-                    let is_cloud = s
-                        .login
-                        .as_ref()
-                        .is_some_and(|l| !l.send2me_id.is_empty() && l.send2me_id == tid);
-                    let mut thread = Thread {
-                        id: tid.to_string(),
-                        name: tid.to_string(),
-                        is_group,
-                        ..Default::default()
-                    };
-                    if is_group || is_cloud {
+            if sync_remote && ctx.session.login.is_some() {
+                let is_cloud = ctx
+                    .session
+                    .login
+                    .as_ref()
+                    .is_some_and(|l| !l.send2me_id.is_empty() && l.send2me_id == tid);
+                let mut thread = Thread {
+                    id: tid.to_string(),
+                    name: tid.to_string(),
+                    is_group,
+                    ..Default::default()
+                };
+                if is_group || is_cloud {
+                    if let Ok(resp) = chat::get_cloud_messages(
+                        &ctx.session,
+                        tid,
+                        "0",
+                        false,
+                        limit.min(100) as u32,
+                    )
+                    .await
+                    {
+                        chat::merge_group_history(&mut thread, &resp);
+                    }
+                    if is_group && thread.messages.is_empty() {
                         if let Ok(resp) =
-                            chat::get_cloud_messages(&s, tid, "0", false, limit.min(100) as u32)
-                                .await
+                            chat::get_group_history(&ctx.session, tid, limit.min(100) as u32).await
                         {
                             chat::merge_group_history(&mut thread, &resp);
                         }
-                        if is_group && thread.messages.is_empty() {
-                            if let Ok(resp) =
-                                chat::get_group_history(&s, tid, limit.min(100) as u32).await
-                            {
-                                chat::merge_group_history(&mut thread, &resp);
-                            }
-                        }
                     }
-                    if !thread.messages.is_empty() {
-                        if let Some(db) = effective_db.clone() {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                if let Ok(mut store) = MessageStore::open(&db) {
-                                    let _ = store::persist_threads(&mut store, &[thread]);
-                                }
-                            })
-                            .await;
+                }
+                if !thread.messages.is_empty() {
+                    if let Some(db) = ctx.db_path.clone() {
+                        let persist_res = tokio::task::spawn_blocking(move || {
+                            let mut store = MessageStore::open(&db)?;
+                            store::persist_threads(&mut store, &[thread])
+                        })
+                        .await;
+                        if let Ok(Err(e)) = persist_res {
+                            return ToolResult::err(format!("Lỗi lưu lịch sử đồng bộ: {e}"));
+                        }
+                        if let Err(e) = persist_res {
+                            return ToolResult::err(format!("Lỗi tác vụ SQLite: {e}"));
                         }
                     }
                 }
             }
 
-            let Some(db) = effective_db else {
+            let Some(db) = ctx.db_path else {
                 return ToolResult::ok_json(json!({
                     "thread_id": tid,
                     "count": 0,
@@ -1472,15 +1533,17 @@ async fn exec_read_events_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Val
                     return ToolResult::err(e);
                 }
             }
-            let s = runtime.session.lock().await.clone();
-            if s.login.is_none() {
-                return ToolResult::err("Chưa đăng nhập phiên Zalo");
-            }
-            let (uin, effective_db) = runtime.resolve_session_context().await;
             if let Some(tid) = str_arg(args, "thread_id") {
                 if let Err(e) = runtime.config.check_thread_allowed(tid) {
                     return ToolResult::err(e);
                 }
+                let ctx = runtime.snapshot_session_context().await;
+                if ctx.session.login.is_none() {
+                    return ToolResult::err("Chưa đăng nhập phiên Zalo");
+                }
+                let Some(db) = ctx.db_path else {
+                    return ToolResult::err("Chưa xác định được cơ sở dữ liệu tài khoản");
+                };
                 let is_group = bool_arg(args, "is_group", false);
                 let mut t = Thread {
                     id: tid.to_string(),
@@ -1488,44 +1551,60 @@ async fn exec_read_events_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Val
                     is_group,
                     ..Default::default()
                 };
-                match history_sync::sync_thread(&s, &mut t).await {
-                    Ok(added) => {
-                        if let Some(db) = effective_db {
-                            let t_clone = t.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                if let Ok(mut store) = MessageStore::open(&db) {
-                                    let _ = store::persist_threads(&mut store, &[t_clone]);
-                                }
-                            })
-                            .await;
+                match history_sync::sync_thread(&ctx.session, &mut t).await {
+                    Ok(_) => {
+                        let t_clone = t.clone();
+                        let persist_res = tokio::task::spawn_blocking(move || {
+                            let mut store = MessageStore::open(&db)?;
+                            store::persist_threads_returning_new(&mut store, &[t_clone])
+                        })
+                        .await;
+                        match persist_res {
+                            Ok(Ok(persisted)) => ToolResult::ok_json(json!({
+                                "ok": true,
+                                "thread_id": tid,
+                                "added": persisted.len(),
+                            })),
+                            Ok(Err(e)) => {
+                                ToolResult::err(format!("Lỗi lưu lịch sử hội thoại {tid}: {e}"))
+                            }
+                            Err(e) => ToolResult::err(format!("Lỗi tác vụ SQLite: {e}")),
                         }
-                        ToolResult::ok_json(json!({
-                            "ok": true,
-                            "thread_id": tid,
-                            "added": added,
-                        }))
                     }
                     Err(e) => ToolResult::err(format!("Lỗi đồng bộ hội thoại {tid}: {e}")),
                 }
             } else {
-                let Some(db) = effective_db else {
+                let _poll_guard = runtime.poll_lock.lock().await;
+                let ctx = runtime.snapshot_session_context().await;
+                if ctx.session.login.is_none() {
+                    return ToolResult::err("Chưa đăng nhập phiên Zalo");
+                }
+                let Some(db) = ctx.db_path else {
                     return ToolResult::err("Chưa đăng nhập phiên Zalo");
                 };
                 let db_read = db.clone();
-                let uin_read = uin.clone();
+                let uin_read = ctx.uin.clone();
                 let mut threads = tokio::task::spawn_blocking(move || {
                     load_account_threads(&uin_read, &db_read, 10)
                 })
                 .await
                 .unwrap_or_default();
                 let mut ps = runtime.poll_state.lock().await.clone();
-                match chat::poll_new_messages_with_db(&s, &mut ps, &mut threads, &db).await {
+                match chat::poll_new_messages_with_db(&ctx.session, &mut ps, &mut threads, &db)
+                    .await
+                {
                     Ok(added) => {
-                        *runtime.poll_state.lock().await = ps;
+                        if runtime.current_session_gen() == ctx.gen {
+                            *runtime.poll_state.lock().await = ps;
+                        }
+                        let allowed_threads = threads
+                            .iter()
+                            .filter(|t| runtime.config.is_thread_allowed(&t.id))
+                            .count();
                         ToolResult::ok_json(json!({
                             "ok": true,
                             "added": added,
-                            "threads_count": threads.len(),
+                            "threads_count": allowed_threads,
                         }))
                     }
                     Err(e) => ToolResult::err(format!("Lỗi đồng bộ tin nhắn: {e}")),
@@ -1548,18 +1627,22 @@ async fn exec_read_events_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Val
                         .map(str::to_string)
                         .collect()
                 });
-            let mut events =
-                runtime
-                    .events
-                    .events_since(since_cursor, kinds.as_deref(), thread_id, limit);
-            events.retain(|ev| {
-                ev.thread_id
-                    .as_deref()
-                    .is_none_or(|tid| runtime.config.is_thread_allowed(tid))
-            });
+            let cfg = Arc::clone(&runtime.config);
+            let (events, latest_cursor) = runtime.events.events_since_scoped(
+                since_cursor,
+                kinds.as_deref(),
+                thread_id,
+                limit,
+                |tid| cfg.is_thread_allowed(tid),
+            );
+            let next_cursor = events
+                .last()
+                .map(|ev| ev.cursor)
+                .unwrap_or_else(|| since_cursor.max(latest_cursor));
             ToolResult::ok_json(json!({
                 "ok": true,
-                "latest_cursor": runtime.events.latest_cursor(),
+                "latest_cursor": latest_cursor,
+                "next_cursor": next_cursor,
                 "events": events,
             }))
         }
@@ -1580,18 +1663,26 @@ async fn exec_read_events_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Val
                         .map(str::to_string)
                         .collect()
                 });
-            let mut events = runtime
+            let cfg = Arc::clone(&runtime.config);
+            let (events, latest_cursor) = runtime
                 .events
-                .wait_for_events(since_cursor, kinds.as_deref(), thread_id, limit, timeout_ms)
+                .wait_for_events_scoped(
+                    since_cursor,
+                    kinds.as_deref(),
+                    thread_id,
+                    limit,
+                    timeout_ms,
+                    |tid| cfg.is_thread_allowed(tid),
+                )
                 .await;
-            events.retain(|ev| {
-                ev.thread_id
-                    .as_deref()
-                    .is_none_or(|tid| runtime.config.is_thread_allowed(tid))
-            });
+            let next_cursor = events
+                .last()
+                .map(|ev| ev.cursor)
+                .unwrap_or_else(|| since_cursor.max(latest_cursor));
             ToolResult::ok_json(json!({
                 "ok": true,
-                "latest_cursor": runtime.events.latest_cursor(),
+                "latest_cursor": latest_cursor,
+                "next_cursor": next_cursor,
                 "timed_out": events.is_empty(),
                 "events": events,
             }))
@@ -1616,30 +1707,34 @@ async fn exec_read_events_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Val
                 return ToolResult::err("Thiếu tham số bắt buộc: action");
             };
             let is_group = bool_arg(args, "is_group", false);
-            let s = runtime.session.lock().await.clone();
+            let ctx = runtime.snapshot_session_context().await;
             let res = match action {
-                "pin" => chat::update_pinned_conversation(&s, tid, is_group, true).await,
-                "unpin" => chat::update_pinned_conversation(&s, tid, is_group, false).await,
+                "pin" => chat::update_pinned_conversation(&ctx.session, tid, is_group, true).await,
+                "unpin" => {
+                    chat::update_pinned_conversation(&ctx.session, tid, is_group, false).await
+                }
                 "mute" => {
                     let dur = i64_arg(args, "duration_sec").unwrap_or(-1);
-                    chat::set_mute_conversation(&s, tid, is_group, dur, true).await
+                    chat::set_mute_conversation(&ctx.session, tid, is_group, dur, true).await
                 }
-                "unmute" => chat::set_mute_conversation(&s, tid, is_group, 0, false).await,
-                "hide" => chat::set_hidden_conversation(&s, tid, is_group, true).await,
-                "unhide" => chat::set_hidden_conversation(&s, tid, is_group, false).await,
-                "unread" => chat::set_unread_mark(&s, tid, is_group, true).await,
-                "read" => chat::set_unread_mark(&s, tid, is_group, false).await,
+                "unmute" => {
+                    chat::set_mute_conversation(&ctx.session, tid, is_group, 0, false).await
+                }
+                "hide" => chat::set_hidden_conversation(&ctx.session, tid, is_group, true).await,
+                "unhide" => chat::set_hidden_conversation(&ctx.session, tid, is_group, false).await,
+                "unread" => chat::set_unread_mark(&ctx.session, tid, is_group, true).await,
+                "read" => chat::set_unread_mark(&ctx.session, tid, is_group, false).await,
                 "seen" => {
                     let last_id = str_arg(args, "last_msg_id").unwrap_or("");
-                    chat::send_seen_v2(&s, tid, is_group, last_id).await
+                    chat::send_seen_v2(&ctx.session, tid, is_group, last_id).await
                 }
-                "typing" => chat::send_typing_indicator(&s, tid, is_group).await,
+                "typing" => chat::send_typing_indicator(&ctx.session, tid, is_group).await,
                 "delete" => {
                     let last_id = str_arg(args, "last_msg_id").unwrap_or("");
-                    let del_res = chat::delete_conversation(&s, tid, is_group, last_id).await;
+                    let del_res =
+                        chat::delete_conversation(&ctx.session, tid, is_group, last_id).await;
                     if del_res.is_ok() {
-                        let (_, effective_db) = runtime.resolve_session_context().await;
-                        if let Some(db) = effective_db {
+                        if let Some(db) = ctx.db_path {
                             let tid_owned = tid.to_string();
                             let _ = tokio::task::spawn_blocking(move || {
                                 if let Ok(mut store) = MessageStore::open(&db) {
@@ -1697,14 +1792,13 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             let reply_to_id = str_arg(args, "reply_to_msg_id");
             let link_url = str_arg(args, "link_url");
 
-            let s = runtime.session.lock().await.clone();
+            let ctx = runtime.snapshot_session_context().await;
             let mut msg_type = "chat.text";
             let mut raw_json = String::new();
 
             let res = if let Some(qid) = reply_to_id {
-                let db = match require_db(runtime).await {
-                    Ok(db) => db,
-                    Err(err) => return err,
+                let Some(db) = ctx.db_path.clone() else {
+                    return ToolResult::err("Chưa đăng nhập phiên Zalo");
                 };
                 let qid_owned = qid.to_string();
                 let quoted_opt = tokio::task::spawn_blocking(move || {
@@ -1720,20 +1814,32 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
                         "Không tìm thấy tin nhắn gốc để trích dẫn: {qid}"
                     ));
                 };
-                let quoted_cm = stored_msg_to_chat_msg(&quoted_sm);
+                if let Err(e) = runtime
+                    .config
+                    .check_thread_bound("zalo_send_message", Some(&quoted_sm.thread_id))
+                {
+                    return ToolResult::err(e);
+                }
+                if let Err(e) = runtime.config.check_thread_allowed(&quoted_sm.thread_id) {
+                    return ToolResult::err(e);
+                }
+                if normalize_thread_key(&quoted_sm.thread_id) != normalize_thread_key(to_id) {
+                    return ToolResult::err("Tin nhắn trích dẫn không thuộc hội thoại đích");
+                }
+                let quoted_cm = store::stored_message_to_chat_message(&quoted_sm);
                 raw_json = json!({
                     "reply_to_id": quoted_sm.msg_id,
                     "reply_to_sender": quoted_sm.sender_name,
                     "reply_to_text": quoted_sm.text,
                 })
                 .to_string();
-                chat::send_quote_message(&s, to_id, text, &quoted_cm, is_group).await
+                chat::send_quote_message(&ctx.session, to_id, text, &quoted_cm, is_group).await
             } else if let Some(url) = link_url {
                 if !is_valid_http_url(url) {
                     return ToolResult::err("link_url phải bắt đầu bằng http:// hoặc https://");
                 }
                 msg_type = "chat.link";
-                let meta = match chat::parse_link_metadata(&s, url).await {
+                let meta = match chat::parse_link_metadata(&ctx.session, url).await {
                     Ok(m) => m,
                     Err(_) => chat::LinkMetadata {
                         url: url.to_string(),
@@ -1749,19 +1855,18 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
                     "link_src": meta.src,
                 })
                 .to_string();
-                chat::send_link_message(&s, to_id, text, &meta, is_group).await
+                chat::send_link_message(&ctx.session, to_id, text, &meta, is_group).await
             } else if is_group {
-                chat::send_group_message(&s, to_id, text).await
+                chat::send_group_message(&ctx.session, to_id, text).await
             } else {
-                chat::send_message(&s, to_id, text).await
+                chat::send_message(&ctx.session, to_id, text).await
             };
 
             match res {
                 Ok(resp) => {
                     let msg_id = extract_resp_msg_id(&resp);
-                    let (_, effective_db) = runtime.resolve_session_context().await;
                     persist_outgoing_message(
-                        effective_db.as_deref(),
+                        ctx.db_path.as_deref(),
                         to_id,
                         is_group,
                         msg_id.clone(),
@@ -1810,9 +1915,9 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
                 return ToolResult::err(e);
             }
             let target_is_group = bool_arg(args, "target_is_group", false);
-            let db = match require_db(runtime).await {
-                Ok(db) => db,
-                Err(err) => return err,
+            let ctx = runtime.snapshot_session_context().await;
+            let Some(db) = ctx.db_path.clone() else {
+                return ToolResult::err("Chưa đăng nhập phiên Zalo");
             };
             let mid = msg_id.to_string();
             let sm_opt = tokio::task::spawn_blocking(move || {
@@ -1835,14 +1940,12 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             if let Err(e) = runtime.config.check_thread_allowed(&sm.thread_id) {
                 return ToolResult::err(e);
             }
-            let cm = stored_msg_to_chat_msg(&sm);
-            let s = runtime.session.lock().await.clone();
-            match chat::forward_message(&s, target_id, target_is_group, &cm).await {
+            let cm = store::stored_message_to_chat_message(&sm);
+            match chat::forward_message(&ctx.session, target_id, target_is_group, &cm).await {
                 Ok(resp) => {
                     let new_id = extract_resp_msg_id(&resp);
-                    let (_, effective_db) = runtime.resolve_session_context().await;
                     persist_outgoing_message(
-                        effective_db.as_deref(),
+                        ctx.db_path.as_deref(),
                         target_id,
                         target_is_group,
                         new_id.clone(),
@@ -1884,8 +1987,8 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
                 return ToolResult::err("Thiếu tham số bắt buộc: reaction");
             };
             let is_group = bool_arg(args, "is_group", false);
-            let (_, effective_db) = runtime.resolve_session_context().await;
-            let sm_opt = match effective_db {
+            let ctx = runtime.snapshot_session_context().await;
+            let sm_opt = match ctx.db_path {
                 Some(db) => {
                     let mid = msg_id.to_string();
                     tokio::task::spawn_blocking(move || {
@@ -1901,13 +2004,12 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             };
             let cm = sm_opt
                 .as_ref()
-                .map(stored_msg_to_chat_msg)
+                .map(store::stored_message_to_chat_message)
                 .unwrap_or_else(|| ChatMessage {
                     id: msg_id.to_string(),
                     ..Default::default()
                 });
-            let s = runtime.session.lock().await.clone();
-            match chat::send_reaction(&s, tid, is_group, &cm, reaction).await {
+            match chat::send_reaction(&ctx.session, tid, is_group, &cm, reaction).await {
                 Ok(resp) => ToolResult::ok_json(json!({
                     "ok": true,
                     "thread_id": tid,
@@ -1938,8 +2040,8 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
                 return ToolResult::err("Thiếu tham số bắt buộc: msg_id");
             };
             let is_group = bool_arg(args, "is_group", false);
-            let (_, effective_db) = runtime.resolve_session_context().await;
-            let sm_opt = match effective_db.clone() {
+            let ctx = runtime.snapshot_session_context().await;
+            let sm_opt = match ctx.db_path.clone() {
                 Some(db) => {
                     let mid = msg_id.to_string();
                     tokio::task::spawn_blocking(move || {
@@ -1955,16 +2057,15 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             };
             let cm = sm_opt
                 .as_ref()
-                .map(stored_msg_to_chat_msg)
+                .map(store::stored_message_to_chat_message)
                 .unwrap_or_else(|| ChatMessage {
                     id: msg_id.to_string(),
                     is_outgoing: true,
                     ..Default::default()
                 });
-            let s = runtime.session.lock().await.clone();
-            match chat::recall_message(&s, tid, is_group, &cm).await {
+            match chat::recall_message(&ctx.session, tid, is_group, &cm).await {
                 Ok(resp) => {
-                    if let (Some(mut sm), Some(db_upd)) = (sm_opt, effective_db) {
+                    if let (Some(mut sm), Some(db_upd)) = (sm_opt, ctx.db_path) {
                         sm.text = "[Tin nhắn đã thu hồi]".into();
                         sm.msg_type = "chat.undo".into();
                         sm.raw_json = "{\"recalled\":true}".into();
@@ -2007,8 +2108,11 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             let is_group = bool_arg(args, "is_group", false);
             let local_only = bool_arg(args, "local_only", false);
 
-            let (_, effective_db) = runtime.resolve_session_context().await;
-            let sm_opt = match effective_db.clone() {
+            let ctx = runtime.snapshot_session_context().await;
+            if local_only && ctx.db_path.is_none() {
+                return ToolResult::err("Chưa có cơ sở dữ liệu cục bộ để xóa tin nhắn");
+            }
+            let sm_opt = match ctx.db_path.clone() {
                 Some(db) => {
                     let mid = msg_id.to_string();
                     tokio::task::spawn_blocking(move || {
@@ -2019,6 +2123,7 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
                     .await
                     .ok()
                     .flatten()
+                    .filter(|sm| normalize_thread_key(&sm.thread_id) == normalize_thread_key(tid))
                 }
                 None => None,
             };
@@ -2027,28 +2132,43 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             if !local_only {
                 let cm = sm_opt
                     .as_ref()
-                    .map(stored_msg_to_chat_msg)
+                    .map(store::stored_message_to_chat_message)
                     .unwrap_or_else(|| ChatMessage {
                         id: msg_id.to_string(),
                         ..Default::default()
                     });
-                let s = runtime.session.lock().await.clone();
-                match chat::delete_message_for_me(&s, tid, is_group, &cm).await {
+                match chat::delete_message_for_me(&ctx.session, tid, is_group, &cm).await {
                     Ok(resp) => server_resp = resp,
                     Err(e) => return ToolResult::err(e.to_string()),
                 }
             }
 
-            if let Some(db_del) = effective_db {
-                let ts_val = sm_opt.as_ref().map(|m| m.ts).unwrap_or(0);
+            let mut local_deleted = 0usize;
+            if let Some(db_del) = ctx.db_path {
                 let tid_owned = tid.to_string();
                 let mid_owned = msg_id.to_string();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(mut store) = MessageStore::open(&db_del) {
-                        let _ = store.delete_message(&tid_owned, &mid_owned, ts_val);
-                    }
+                let del_res = tokio::task::spawn_blocking(move || {
+                    let mut store = MessageStore::open(&db_del)?;
+                    store.delete_message_exact(&tid_owned, &mid_owned)
                 })
                 .await;
+                match del_res {
+                    Ok(Ok(n)) => local_deleted = n,
+                    Ok(Err(e)) => {
+                        return ToolResult::err(if local_only {
+                            format!("Lỗi xóa tin nhắn trong SQLite cục bộ: {e}")
+                        } else {
+                            format!("Đã xóa trên máy chủ nhưng lỗi xóa SQLite cục bộ: {e}")
+                        });
+                    }
+                    Err(e) => {
+                        return ToolResult::err(if local_only {
+                            format!("Lỗi tác vụ xóa SQLite: {e}")
+                        } else {
+                            format!("Đã xóa trên máy chủ nhưng lỗi tác vụ xóa SQLite: {e}")
+                        });
+                    }
+                }
             }
 
             ToolResult::ok_json(json!({
@@ -2056,6 +2176,7 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
                 "thread_id": tid,
                 "msg_id": msg_id,
                 "local_only": local_only,
+                "local_deleted": local_deleted,
                 "response": server_resp,
             }))
         }
@@ -2097,13 +2218,21 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             };
             let sticker_type = u64_arg(args, "sticker_type", 7) as u32;
             let is_group = bool_arg(args, "is_group", false);
-            let s = runtime.session.lock().await.clone();
-            match chat::send_sticker(&s, to_id, sticker_id, cate_id, sticker_type, is_group).await {
+            let ctx = runtime.snapshot_session_context().await;
+            match chat::send_sticker(
+                &ctx.session,
+                to_id,
+                sticker_id,
+                cate_id,
+                sticker_type,
+                is_group,
+            )
+            .await
+            {
                 Ok(resp) => {
                     let msg_id = extract_resp_msg_id(&resp);
-                    let (_, effective_db) = runtime.resolve_session_context().await;
                     persist_outgoing_message(
-                        effective_db.as_deref(),
+                        ctx.db_path.as_deref(),
                         to_id,
                         is_group,
                         msg_id.clone(),
@@ -2200,8 +2329,9 @@ async fn exec_file_media_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                 return ToolResult::err("Cần cung cấp file_path hoặc content_base64");
             };
 
-            let s = runtime.session.lock().await.clone();
-            let send_res = chat::send_attachment(&s, to_id, is_group, &target_path, caption).await;
+            let ctx = runtime.snapshot_session_context().await;
+            let send_res =
+                chat::send_attachment(&ctx.session, to_id, is_group, &target_path, caption).await;
             if let Some(ref tmp) = temp_dir_guard {
                 let _ = std::fs::remove_dir_all(tmp);
             }
@@ -2210,8 +2340,7 @@ async fn exec_file_media_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                 Ok((resp, cm)) => {
                     let mut sm = StoredMessage::from(&cm);
                     sm.thread_id = to_id.to_string();
-                    let (_, effective_db) = runtime.resolve_session_context().await;
-                    if let Some(db) = effective_db {
+                    if let Some(db) = ctx.db_path {
                         let sm_clone = sm.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             if let Ok(mut store) = MessageStore::open(&db) {
@@ -2279,20 +2408,24 @@ async fn exec_file_media_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                 }));
             };
             let tid_owned = thread_id.map(str::to_string);
+            let cfg = Arc::clone(&runtime.config);
             let res = tokio::task::spawn_blocking(move || {
                 let store = MessageStore::open(&db)?;
-                store.list_attachments(tid_owned.as_deref(), kind.as_deref(), limit, offset)
+                store.list_attachments_scoped(
+                    tid_owned.as_deref(),
+                    kind.as_deref(),
+                    limit,
+                    offset,
+                    |tid| cfg.is_thread_allowed(tid),
+                )
             })
             .await;
             match res {
-                Ok(Ok(mut list)) => {
-                    list.retain(|rec| runtime.config.is_thread_allowed(&rec.thread_id));
-                    ToolResult::ok_json(json!({
-                        "ok": true,
-                        "count": list.len(),
-                        "attachments": list,
-                    }))
-                }
+                Ok(Ok(list)) => ToolResult::ok_json(json!({
+                    "ok": true,
+                    "count": list.len(),
+                    "attachments": list,
+                })),
                 Ok(Err(e)) => ToolResult::err(e.to_string()),
                 Err(e) => ToolResult::err(format!("Lỗi truy vấn tệp đính kèm: {e}")),
             }
@@ -2303,6 +2436,7 @@ async fn exec_file_media_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
             let mut suggested_name = str_arg(args, "file_name").map(str::to_string);
             let return_image = bool_arg(args, "return_image", false);
             let include_base64 = bool_arg(args, "include_base64", false);
+            let inline_consent: bool;
 
             if let Some(mid) = msg_id {
                 let (_, effective_db) = runtime.resolve_session_context().await;
@@ -2310,15 +2444,16 @@ async fn exec_file_media_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                     return ToolResult::err("Chưa đăng nhập phiên Zalo");
                 };
                 let mid_owned = mid.to_string();
-                let sm_opt = tokio::task::spawn_blocking(move || {
-                    MessageStore::open(&db)
-                        .ok()
-                        .and_then(|st| st.get_message_by_id(&mid_owned).ok().flatten())
+                let loaded = tokio::task::spawn_blocking(move || {
+                    let st = MessageStore::open(&db).ok()?;
+                    let sm = st.get_message_by_id(&mid_owned).ok().flatten()?;
+                    let allowed_read = crate::thread_script::privacy_allowed(&st, &sm.thread_id);
+                    Some((sm, allowed_read))
                 })
                 .await
                 .ok()
                 .flatten();
-                let Some(sm) = sm_opt else {
+                let Some((sm, allowed_read)) = loaded else {
                     return ToolResult::err(format!("Không tìm thấy tin nhắn {mid} trong lịch sử"));
                 };
                 if let Err(e) = runtime
@@ -2330,6 +2465,7 @@ async fn exec_file_media_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                 if let Err(e) = runtime.config.check_thread_allowed(&sm.thread_id) {
                     return ToolResult::err(e);
                 }
+                inline_consent = allowed_read;
                 if let Some(att) = store::extract_attachment_info(&sm) {
                     if target_url.is_none() && !att.url.is_empty() {
                         target_url = Some(att.url);
@@ -2342,6 +2478,8 @@ async fn exec_file_media_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                 return ToolResult::err(
                     "wrong_thread: zalo_download_file requires msg_id in bound mode",
                 );
+            } else {
+                inline_consent = false;
             }
 
             let Some(url) = target_url.filter(|u| !u.is_empty()) else {
@@ -2380,11 +2518,8 @@ async fn exec_file_media_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
             let cfg = Arc::clone(&runtime.config);
             let fname_clone = file_name.clone();
             let bytes_clone = bytes.clone();
-            let save_res = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-                let dest = cfg.resolve_safe_download_path(&fname_clone)?;
-                data_dir::write_private_atomic(&dest, &bytes_clone)
-                    .map_err(|e| format!("Không ghi được tệp: {e}"))?;
-                Ok(dest)
+            let save_res = tokio::task::spawn_blocking(move || {
+                cfg.write_unique_download_bytes(&fname_clone, &bytes_clone)
             })
             .await;
 
@@ -2401,12 +2536,18 @@ async fn exec_file_media_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                 "saved_path": dest_path.display().to_string(),
                 "bytes": bytes.len(),
                 "mime_type": mime_opt,
+                "llm_read_attachments": inline_consent,
             });
+            if !inline_consent && (include_base64 || return_image) {
+                payload["inline_omitted_reason"] = json!(
+                    "Quyền riêng tư (llm_read_attachments) đang tắt hoặc không có ngữ cảnh hội thoại; tệp chỉ được lưu vào đĩa"
+                );
+            }
             const MAX_INLINE_BYTES: usize = 4 * 1024 * 1024;
-            if include_base64 && bytes.len() <= MAX_INLINE_BYTES {
+            if inline_consent && include_base64 && bytes.len() <= MAX_INLINE_BYTES {
                 payload["base64"] = json!(B64.encode(&bytes));
             }
-            if return_image && bytes.len() <= MAX_INLINE_BYTES {
+            if inline_consent && return_image && bytes.len() <= MAX_INLINE_BYTES {
                 if let Some(mime) = mime_opt {
                     return ToolResult::ok_with_image(payload, B64.encode(&bytes), mime);
                 }
@@ -2454,20 +2595,18 @@ async fn exec_search_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -
                     "results": [],
                 }));
             };
+            let cfg = Arc::clone(&runtime.config);
             let res = tokio::task::spawn_blocking(move || {
                 let store = MessageStore::open(&db)?;
-                store.search_messages_filtered(&filter)
+                store.search_messages_filtered_scoped(&filter, |tid| cfg.is_thread_allowed(tid))
             })
             .await;
             match res {
-                Ok(Ok(mut hits)) => {
-                    hits.retain(|h| runtime.config.is_thread_allowed(&h.message.thread_id));
-                    ToolResult::ok_json(json!({
-                        "query": q_echo,
-                        "count": hits.len(),
-                        "results": hits,
-                    }))
-                }
+                Ok(Ok(hits)) => ToolResult::ok_json(json!({
+                    "query": q_echo,
+                    "count": hits.len(),
+                    "results": hits,
+                })),
                 Ok(Err(e)) => ToolResult::err(e.to_string()),
                 Err(e) => ToolResult::err(format!("Lỗi tìm kiếm SQLite: {e}")),
             }
@@ -2506,14 +2645,19 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
             if !call::call_target_allowed(partner_id, partner_name, is_group) {
                 return ToolResult::err("Đối tượng cuộc gọi không hợp lệ");
             }
+            if let Ok(mut frames) = runtime.video_frames.write() {
+                frames.clear();
+            }
             if let Ok(mut cs) = runtime.call_state.write() {
                 cs.state = "calling".into();
+                cs.call_id = None;
                 cs.partner_id = Some(partner_id.to_string());
                 cs.partner_name = Some(partner_name.to_string());
                 cs.is_video = is_video;
                 cs.is_group = is_group;
                 cs.mic_on = true;
                 cs.cam_on = is_video;
+                cs.started_at_ms = Some(super::runtime::unix_now_ms());
                 cs.last_reject_code = None;
                 cs.last_reject_reason = None;
             }
@@ -2534,6 +2678,11 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
             if let Err(e) = runtime.config.check_write_allowed("zalo_call_answer") {
                 return ToolResult::err(e);
             }
+            let call_id = match authorize_active_call(runtime, "zalo_call_answer").await {
+                Ok(Some(cid)) => cid,
+                Ok(None) => return ToolResult::err("Không có cuộc gọi đến nào đang chờ trả lời"),
+                Err(e) => return ToolResult::err(e),
+            };
             let Some(accept) = args.get("accept").and_then(Value::as_bool) else {
                 return ToolResult::err("Thiếu tham số bắt buộc: accept");
             };
@@ -2541,9 +2690,12 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
             if let Some(va) = args.get("virtual_audio_only").and_then(Value::as_bool) {
                 media::set_virtual_audio_only(va);
             }
-            runtime.call_bridge.answer_call(accept, cam_start_off);
+            runtime
+                .call_bridge
+                .answer_call_for(call_id, accept, cam_start_off);
             ToolResult::ok_json(json!({
                 "ok": true,
+                "call_id": call_id,
                 "accepted": accept,
                 "cam_start_off": cam_start_off,
                 "virtual_audio_only": media::is_virtual_audio_only(),
@@ -2553,7 +2705,18 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
             if let Err(e) = runtime.config.check_write_allowed("zalo_call_end") {
                 return ToolResult::err(e);
             }
-            runtime.call_bridge.end_call();
+            let call_id_opt = match authorize_active_call(runtime, "zalo_call_end").await {
+                Ok(cid_opt) => cid_opt,
+                Err(e) => return ToolResult::err(e),
+            };
+            if let Some(cid) = call_id_opt {
+                runtime.call_bridge.end_call_for(cid);
+            } else {
+                media::reset_call_audio_buffers();
+            }
+            if let Ok(mut frames) = runtime.video_frames.write() {
+                frames.clear();
+            }
             if let Ok(mut cs) = runtime.call_state.write() {
                 cs.state = "free".into();
                 cs.call_id = None;
@@ -2562,22 +2725,14 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
                 cs.is_video = false;
                 cs.is_group = false;
                 cs.cam_on = false;
+                cs.started_at_ms = None;
             }
             ToolResult::ok_json(json!({ "ok": true, "state": "free" }))
         }
         "zalo_call_status" => {
             let live = runtime.call_bridge.snapshot().await;
-            let state = runtime
-                .call_state
-                .read()
-                .map(|c| c.clone())
-                .unwrap_or_default();
+            let (state, live, frame_keys) = runtime.filtered_call_view(live);
             let (rec_active, rec_ms) = media::call_audio_recording_status();
-            let frame_keys: Vec<String> = runtime
-                .video_frames
-                .read()
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default();
             ToolResult::ok_json(json!({
                 "ok": true,
                 "call_state": state,
@@ -2600,6 +2755,9 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
         }
         "zalo_call_set_media" => {
             if let Err(e) = runtime.config.check_write_allowed("zalo_call_set_media") {
+                return ToolResult::err(e);
+            }
+            if let Err(e) = authorize_active_call(runtime, "zalo_call_set_media").await {
                 return ToolResult::err(e);
             }
             if let Some(gain) = args.get("mic_gain_percent").and_then(Value::as_u64) {
@@ -2628,26 +2786,27 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
                     }
                 }
             }
-            let (cur_mic, cur_cam) = runtime
-                .call_state
-                .read()
-                .map(|c| (c.mic_on, c.cam_on))
-                .unwrap_or((true, false));
-            let is_on_mic = args
-                .get("is_on_mic")
-                .and_then(Value::as_bool)
-                .unwrap_or(cur_mic);
-            let is_on_cam = args
-                .get("is_on_cam")
-                .and_then(Value::as_bool)
-                .unwrap_or(cur_cam);
-            if args.get("is_on_mic").is_some() || args.get("is_on_cam").is_some() {
-                if let Ok(mut cs) = runtime.call_state.write() {
-                    cs.mic_on = is_on_mic;
-                    cs.cam_on = is_on_cam;
+            let has_media_toggle =
+                args.get("is_on_mic").is_some() || args.get("is_on_cam").is_some();
+            let (is_on_mic, is_on_cam) = match runtime.call_state.write() {
+                Ok(mut cs) => {
+                    let next_mic = args
+                        .get("is_on_mic")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(cs.mic_on);
+                    let next_cam = args
+                        .get("is_on_cam")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(cs.cam_on);
+                    if has_media_toggle {
+                        cs.mic_on = next_mic;
+                        cs.cam_on = next_cam;
+                        runtime.call_bridge.set_media_state(next_mic, next_cam);
+                    }
+                    (next_mic, next_cam)
                 }
-                runtime.call_bridge.set_media_state(is_on_mic, is_on_cam);
-            }
+                Err(_) => return ToolResult::err("Lỗi đồng bộ trạng thái media"),
+            };
             ToolResult::ok_json(json!({
                 "ok": true,
                 "is_on_mic": is_on_mic,
@@ -2682,6 +2841,9 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
         }
         "zalo_call_send_audio" => {
             if let Err(e) = runtime.config.check_write_allowed("zalo_call_send_audio") {
+                return ToolResult::err(e);
+            }
+            if let Err(e) = authorize_active_call(runtime, "zalo_call_send_audio").await {
                 return ToolResult::err(e);
             }
             let Some(action) = str_arg(args, "action") else {
@@ -2768,6 +2930,9 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
             }
         }
         "zalo_call_record_audio" => {
+            if let Err(e) = authorize_active_call(runtime, "zalo_call_record_audio").await {
+                return ToolResult::err(e);
+            }
             let Some(action) = str_arg(args, "action") else {
                 return ToolResult::err("Thiếu tham số bắt buộc: action");
             };
@@ -2812,13 +2977,17 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
 
                     let res = tokio::task::spawn_blocking(
                         move || -> Result<(media::RecordedAudioInfo, Option<String>), String> {
-                            let dest = cfg.resolve_safe_download_path(&fname)?;
-                            let info = if is_stop {
-                                media::stop_call_audio_recording_to_wav(&dest)
-                            } else {
-                                media::snapshot_call_audio_to_wav(&dest, clear)
-                            }
-                            .map_err(|e| e.to_string())?;
+                            let (dest, mut file) = cfg.create_unique_download_file(&fname)?;
+                            let info = match media::write_call_audio_recording_to_file(
+                                &mut file, &dest, clear, is_stop,
+                            ) {
+                                Ok(info) => info,
+                                Err(e) => {
+                                    drop(file);
+                                    let _ = std::fs::remove_file(&dest);
+                                    return Err(e.to_string());
+                                }
+                            };
                             let b64 = if include_b64 && info.bytes <= 4 * 1024 * 1024 {
                                 std::fs::read(&dest).ok().map(|b| B64.encode(b))
                             } else {
@@ -2850,6 +3019,16 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
             }
         }
         "zalo_call_capture_frame" => {
+            let expected_cid = match authorize_active_call(runtime, "zalo_call_capture_frame").await
+            {
+                Ok(Some(cid)) => cid,
+                Ok(None) => {
+                    return ToolResult::err(
+                        "Không có cuộc gọi nào đang hoạt động để chụp khung hình",
+                    )
+                }
+                Err(e) => return ToolResult::err(e),
+            };
             let source = str_arg(args, "source").unwrap_or("remote");
             let frame_key = match source {
                 "remote" => "call_remote_video",
@@ -2857,11 +3036,20 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
                 "local" => "call_local_video",
                 other => return ToolResult::err(format!("Nguồn video không hợp lệ: {other}")),
             };
+            let started_ms = runtime
+                .call_state
+                .read()
+                .ok()
+                .and_then(|cs| cs.started_at_ms);
             let frame_opt = runtime
                 .video_frames
                 .read()
                 .ok()
-                .and_then(|m| m.get(frame_key).cloned());
+                .and_then(|m| m.get(frame_key).cloned())
+                .filter(|f| {
+                    f.call_id == Some(expected_cid)
+                        && started_ms.is_none_or(|start| f.captured_at_ms >= start)
+                });
             let Some(frame) = frame_opt else {
                 return ToolResult::err(format!(
                     "Chưa có khung hình video nào cho '{source}' (ffmpeg_available={})",
@@ -2891,9 +3079,7 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
                         )
                         .map_err(|e| format!("Lỗi nén PNG: {e}"))?;
                     let saved = if save_to_disk {
-                        let dest = cfg.resolve_safe_download_path(&fname)?;
-                        data_dir::write_private_atomic(&dest, &png_bytes)
-                            .map_err(|e| format!("Không ghi được ảnh PNG: {e}"))?;
+                        let dest = cfg.write_unique_download_bytes(&fname, &png_bytes)?;
                         Some(dest.display().to_string())
                     } else {
                         None
@@ -2908,6 +3094,7 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
                 Ok(Ok((b64, saved_path, bytes_len))) => ToolResult::ok_with_image(
                     json!({
                         "ok": true,
+                        "call_id": expected_cid,
                         "source": source,
                         "width": width,
                         "height": height,
@@ -2979,7 +3166,14 @@ async fn exec_automation_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
             })
             .await;
             match res {
-                Ok(Ok(item)) => ToolResult::ok_json(json!({ "ok": true, "scheduled": item })),
+                Ok(Ok(item)) => {
+                    runtime.events.publish(
+                        "scheduled_updated",
+                        Some(to_id.to_string()),
+                        json!({ "id": item.id, "status": "pending" }),
+                    );
+                    ToolResult::ok_json(json!({ "ok": true, "scheduled": item }))
+                }
                 Ok(Err(e)) => ToolResult::err(e.to_string()),
                 Err(e) => ToolResult::err(format!("Lỗi đặt lịch gửi tin: {e}")),
             }
@@ -3033,40 +3227,49 @@ async fn exec_automation_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                         Ok(db) => db,
                         Err(err) => return err,
                     };
-                    if let Some(ref bound_tid) = runtime.config.bound_thread {
-                        let bound_tid = bound_tid.clone();
-                        let db_chk = db.clone();
-                        let allowed = tokio::task::spawn_blocking(move || {
-                            scheduler::list_pending_scheduled(&db_chk, None)
-                                .map(|items| {
-                                    items.into_iter().find(|item| item.id == id).is_some_and(
-                                        |item| {
-                                            normalize_thread_key(&item.thread_id)
-                                                == normalize_thread_key(&bound_tid)
-                                                || item.thread_id == bound_tid
-                                        },
-                                    )
-                                })
-                                .unwrap_or(false)
-                        })
-                        .await
-                        .unwrap_or(false);
-                        if !allowed {
-                            return ToolResult::err(format!(
-                                "wrong_thread: scheduled item {id} is outside bound scope"
-                            ));
-                        }
-                    }
+                    let cfg = Arc::clone(&runtime.config);
                     let res = tokio::task::spawn_blocking(move || {
-                        scheduler::cancel_scheduled_message(&db, id)
+                        scheduler::cancel_scheduled_message_scoped(&db, id, |tid| {
+                            cfg.is_thread_allowed(tid)
+                        })
                     })
                     .await;
                     match res {
-                        Ok(Ok(cancelled)) => ToolResult::ok_json(json!({
-                            "ok": true,
-                            "id": id,
-                            "cancelled": cancelled,
-                        })),
+                        Ok(Ok(scheduler::CancelScheduledOutcome::Cancelled)) => {
+                            runtime.events.publish(
+                                "scheduled_updated",
+                                None,
+                                json!({ "id": id, "status": "cancelled" }),
+                            );
+                            ToolResult::ok_json(json!({
+                                "ok": true,
+                                "id": id,
+                                "cancelled": true,
+                            }))
+                        }
+                        Ok(Ok(scheduler::CancelScheduledOutcome::NotFound)) => {
+                            ToolResult::ok_json(json!({
+                                "ok": true,
+                                "id": id,
+                                "cancelled": false,
+                            }))
+                        }
+                        Ok(Ok(scheduler::CancelScheduledOutcome::Disallowed(tid))) => {
+                            if runtime.config.bound_thread.is_some() {
+                                ToolResult::err(format!(
+                                    "wrong_thread: scheduled item {id} in thread '{tid}' is outside bound scope"
+                                ))
+                            } else {
+                                ToolResult::err(format!(
+                                    "Hội thoại '{tid}' không nằm trong danh sách cho phép (--mcp-allow-threads)"
+                                ))
+                            }
+                        }
+                        Ok(Ok(scheduler::CancelScheduledOutcome::AlreadyInFlightOrSent)) => {
+                            ToolResult::err(format!(
+                                "Lịch hẹn {id} đang được gửi hoặc đã hoàn tất, không thể hủy"
+                            ))
+                        }
                         Ok(Err(e)) => ToolResult::err(e.to_string()),
                         Err(e) => ToolResult::err(format!("Lỗi hủy lịch hẹn: {e}")),
                     }
@@ -3141,12 +3344,11 @@ async fn exec_automation_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
             }
             let action = str_arg(args, "action").unwrap_or("list");
             match action {
-                "list" => {
-                    let rules = tokio::task::spawn_blocking(load_autoreply_rules)
-                        .await
-                        .unwrap_or_default();
-                    ToolResult::ok_json(json!({ "rules": rules }))
-                }
+                "list" => match tokio::task::spawn_blocking(load_autoreply_rules_strict).await {
+                    Ok(Ok(rules)) => ToolResult::ok_json(json!({ "rules": rules })),
+                    Ok(Err(e)) => ToolResult::err(format!("Lỗi đọc quy tắc auto-reply: {e}")),
+                    Err(e) => ToolResult::err(format!("Lỗi tác vụ đọc auto-reply: {e}")),
+                },
                 "clear" => {
                     if let Err(e) = runtime
                         .config
@@ -3154,9 +3356,22 @@ async fn exec_automation_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                     {
                         return ToolResult::err(e);
                     }
-                    let res = tokio::task::spawn_blocking(|| save_autoreply_rules(&[])).await;
+                    let res = tokio::task::spawn_blocking(|| {
+                        edit_autoreply_rules(|rules| {
+                            rules.clear();
+                            Ok(())
+                        })
+                    })
+                    .await;
                     match res {
-                        Ok(Ok(())) => ToolResult::ok_json(json!({ "ok": true, "rules": [] })),
+                        Ok(Ok(())) => {
+                            runtime.events.publish(
+                                "autoreply_updated",
+                                None,
+                                json!({ "action": "clear", "count": 0 }),
+                            );
+                            ToolResult::ok_json(json!({ "ok": true, "rules": [] }))
+                        }
                         Ok(Err(e)) => ToolResult::err(e.to_string()),
                         Err(e) => ToolResult::err(format!("Lỗi xóa quy tắc auto-reply: {e}")),
                     }
@@ -3173,21 +3388,29 @@ async fn exec_automation_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                     };
                     let res = tokio::task::spawn_blocking(
                         move || -> anyhow::Result<(bool, Vec<AutoReplyRule>)> {
-                            let mut rules = load_autoreply_rules();
-                            let before = rules.len();
-                            rules.retain(|r| r.id != target_id);
-                            let removed = rules.len() != before;
-                            save_autoreply_rules(&rules)?;
-                            Ok((removed, rules))
+                            edit_autoreply_rules(|rules| {
+                                let before = rules.len();
+                                rules.retain(|r| r.id != target_id);
+                                Ok((rules.len() != before, rules.clone()))
+                            })
                         },
                     )
                     .await;
                     match res {
-                        Ok(Ok((removed, rules))) => ToolResult::ok_json(json!({
-                            "ok": true,
-                            "removed": removed,
-                            "rules": rules,
-                        })),
+                        Ok(Ok((removed, rules))) => {
+                            if removed {
+                                runtime.events.publish(
+                                    "autoreply_updated",
+                                    None,
+                                    json!({ "action": "remove", "count": rules.len() }),
+                                );
+                            }
+                            ToolResult::ok_json(json!({
+                                "ok": true,
+                                "removed": removed,
+                                "rules": rules,
+                            }))
+                        }
                         Ok(Err(e)) => ToolResult::err(e.to_string()),
                         Err(e) => ToolResult::err(format!("Lỗi xóa quy tắc auto-reply: {e}")),
                     }
@@ -3201,35 +3424,58 @@ async fn exec_automation_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                     }
                     let kw = str_arg(args, "keyword").unwrap_or("").to_string();
                     let reply = str_arg(args, "reply_text").unwrap_or("").to_string();
-                    if kw.is_empty() || reply.is_empty() {
-                        return ToolResult::err("Cần cung cấp cả keyword và reply_text");
-                    }
                     let match_mode = str_arg(args, "match_mode")
                         .unwrap_or("contains")
                         .to_string();
                     let scope = str_arg(args, "scope").unwrap_or("all").to_string();
                     let enabled = bool_arg(args, "enabled", true);
                     let custom_id = str_arg(args, "id").map(str::to_string);
+                    let candidate = AutoReplyRule {
+                        id: custom_id.clone().unwrap_or_else(|| "probe".into()),
+                        keyword: kw,
+                        match_mode,
+                        reply_text: reply,
+                        enabled,
+                        scope,
+                    };
+                    if let Err(e) = validate_autoreply_rule(&candidate) {
+                        return ToolResult::err(e);
+                    }
                     let res = tokio::task::spawn_blocking(
                         move || -> anyhow::Result<Vec<AutoReplyRule>> {
-                            let mut rules = load_autoreply_rules();
-                            let id =
-                                custom_id.unwrap_or_else(|| format!("rule_{}", login::unix_now()));
-                            rules.push(AutoReplyRule {
-                                id,
-                                keyword: kw,
-                                match_mode,
-                                reply_text: reply,
-                                enabled,
-                                scope,
-                            });
-                            save_autoreply_rules(&rules)?;
-                            Ok(rules)
+                            edit_autoreply_rules(|rules| {
+                                let id = if let Some(cid) = custom_id {
+                                    if rules.iter().any(|r| r.id == cid) {
+                                        anyhow::bail!("ID quy tắc auto-reply '{cid}' đã tồn tại");
+                                    }
+                                    cid
+                                } else {
+                                    let ts = login::unix_now();
+                                    loop {
+                                        let seq = AUTOREPLY_SEQ.fetch_add(1, Ordering::Relaxed);
+                                        let gen_id = format!("rule_{ts}_{seq}");
+                                        if !rules.iter().any(|r| r.id == gen_id) {
+                                            break gen_id;
+                                        }
+                                    }
+                                };
+                                let mut rule = candidate;
+                                rule.id = id;
+                                rules.push(rule);
+                                Ok(rules.clone())
+                            })
                         },
                     )
                     .await;
                     match res {
-                        Ok(Ok(rules)) => ToolResult::ok_json(json!({ "ok": true, "rules": rules })),
+                        Ok(Ok(rules)) => {
+                            runtime.events.publish(
+                                "autoreply_updated",
+                                None,
+                                json!({ "action": "add", "count": rules.len() }),
+                            );
+                            ToolResult::ok_json(json!({ "ok": true, "rules": rules }))
+                        }
                         Ok(Err(e)) => ToolResult::err(e.to_string()),
                         Err(e) => ToolResult::err(format!("Lỗi lưu quy tắc auto-reply: {e}")),
                     }

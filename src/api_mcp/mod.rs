@@ -21,14 +21,24 @@ pub use config::{
 pub use events::{McpEvent, McpEventBus};
 pub use protocol::handle_mcp_message;
 pub use runtime::{
-    load_autoreply_rules, match_autoreply_rule, save_autoreply_rules, AutoReplyRule,
-    CallRuntimeState, CapturedVideoFrame, McpRuntime, AUTOREPLY_FILE, DEFAULT_API_PORT,
+    edit_autoreply_rules, load_account_threads, load_autoreply_rules, load_autoreply_rules_strict,
+    match_autoreply_rule, save_autoreply_rules, validate_autoreply_rule, AutoReplyRule,
+    CallRuntimeState, CapturedVideoFrame, McpRuntime, SessionContext, AUTOREPLY_FILE,
+    DEFAULT_API_PORT,
 };
 pub use tools::{execute_tool, list_tool_definitions, ToolResult};
 pub use transport::{
     handle_rest_request_with_runtime, run_local_http_server_with_runtime,
     run_mcp_stdio_server_with_runtime, serve_http_on_listener,
 };
+
+struct RuntimeShutdownGuard(Arc<McpRuntime>);
+
+impl Drop for RuntimeShutdownGuard {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
 
 /// Backwards-compatible wrapper dispatching a single MCP JSON-RPC 2.0 request without persistent
 /// background sync tasks.
@@ -50,12 +60,12 @@ pub async fn handle_mcp_request_bound(
 ) -> Option<Value> {
     let cfg = McpConfig {
         bound_thread: bound.clone(),
+        single_request: true,
         ..McpConfig::default()
     };
     let runtime = McpRuntime::new(Arc::clone(session), db_path.to_string(), cfg);
-    let resp = protocol::handle_mcp_message(&runtime, req).await;
-    runtime.shutdown();
-    resp
+    let _guard = RuntimeShutdownGuard(Arc::clone(&runtime));
+    protocol::handle_mcp_message(&runtime, req).await
 }
 
 /// Backwards-compatible wrapper dispatching a single local HTTP REST or MCP request.
@@ -66,21 +76,19 @@ pub async fn handle_rest_request(
     body: &str,
     db_path: &str,
 ) -> (u16, Value) {
-    let runtime = McpRuntime::new(
-        Arc::clone(session),
-        db_path.to_string(),
-        McpConfig::default(),
-    );
-    let resp =
-        transport::handle_rest_request_with_runtime(&runtime, method, path_and_query, body).await;
-    runtime.shutdown();
-    resp
+    let cfg = McpConfig {
+        single_request: true,
+        ..McpConfig::default()
+    };
+    let runtime = McpRuntime::new(Arc::clone(session), db_path.to_string(), cfg);
+    let _guard = RuntimeShutdownGuard(Arc::clone(&runtime));
+    transport::handle_rest_request_with_runtime(&runtime, method, path_and_query, body).await
 }
 
 /// Backwards-compatible entry point running the MCP stdio server with background sync enabled.
 ///
 /// # Errors
-/// Returns an error if the stdio transport exits unexpectedly.
+/// Returns an error if CLI/env config is invalid or the stdio transport exits unexpectedly.
 pub async fn run_mcp_stdio_server(session: Arc<Mutex<Session>>, db_path: &str) -> Result<()> {
     run_mcp_stdio_server_bound(session, db_path, None).await
 }
@@ -88,15 +96,15 @@ pub async fn run_mcp_stdio_server(session: Arc<Mutex<Session>>, db_path: &str) -
 /// Bound variant of [`run_mcp_stdio_server`] for `--mcp --thread <id>` per-thread agent sessions.
 ///
 /// # Errors
-/// Returns an error if the stdio transport exits unexpectedly.
+/// Returns an error if CLI/env config is invalid or the stdio transport exits unexpectedly.
 pub async fn run_mcp_stdio_server_bound(
     session: Arc<Mutex<Session>>,
     db_path: &str,
     bound: BoundThread,
 ) -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let mut cfg = McpConfig::from_cli_and_env(&args);
-    cfg.enable_background_sync = true;
+    let mut cfg = McpConfig::from_cli_and_env(&args).map_err(|e| anyhow::anyhow!("{e}"))?;
+    cfg.enable_background_sync = !McpConfig::background_sync_disabled(&args);
     if bound.is_some() {
         cfg.bound_thread = bound;
     }
@@ -107,18 +115,20 @@ pub async fn run_mcp_stdio_server_bound(
 
 /// Backwards-compatible entry point starting the local HTTP REST & MCP server on `127.0.0.1:<port>`.
 ///
-/// Background sync remains controlled by explicit CLI/env configuration so GUI/TUI hosts that
-/// already own WebSocket and polling loops do not duplicate work.
+/// Background sync stays disabled so GUI/TUI hosts that already own WebSocket and polling loops do
+/// not duplicate work; call [`McpRuntime::start_background_workers`] with
+/// [`run_local_http_server_with_runtime`] to run standalone background sync.
 ///
 /// # Errors
-/// Returns an error if binding `127.0.0.1:<port>` fails.
+/// Returns an error if CLI/env config is invalid, `CTDOZLITE_API_TOKEN` is missing, or binding
+/// `127.0.0.1:<port>` fails.
 pub async fn run_local_http_server(
     session: Arc<Mutex<Session>>,
     port: u16,
     db_path: String,
 ) -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let cfg = McpConfig::from_cli_and_env(&args);
+    let cfg = McpConfig::from_cli_and_env(&args).map_err(|e| anyhow::anyhow!("{e}"))?;
     let runtime = McpRuntime::new(session, db_path, cfg);
     transport::run_local_http_server_with_runtime(runtime, port).await
 }
@@ -126,6 +136,7 @@ pub async fn run_local_http_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -136,7 +147,8 @@ mod tests {
 
     use crate::call::CallEvent;
     use crate::media;
-    use crate::store::{MessageStore, StoredMessage, StoredThread};
+    use crate::scheduler;
+    use crate::store::{MessageStore, SearchFilter, StoredMessage, StoredThread};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -531,7 +543,6 @@ mod tests {
 
         let rt = make_test_runtime(cfg, db);
 
-        // Read-only blocks mutations
         let send_res = execute_tool(
             &rt,
             "zalo_send_message",
@@ -539,10 +550,17 @@ mod tests {
         )
         .await;
         assert!(send_res.is_error);
+        assert!(send_res.json_payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("--mcp-read-only"));
         let call_res = execute_tool(&rt, "zalo_call_start", &json!({ "partner_id": "u1" })).await;
         assert!(call_res.is_error);
+        assert!(call_res.json_payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("--mcp-read-only"));
 
-        // Allow-list permits u1 and blocks u2 on tools & resources
         let u1_res = execute_tool(&rt, "zalo_get_messages", &json!({ "thread_id": "u1" })).await;
         assert!(!u1_res.is_error);
         let u2_res = execute_tool(&rt, "zalo_get_messages", &json!({ "thread_id": "u2" })).await;
@@ -561,7 +579,6 @@ mod tests {
         .unwrap();
         assert!(u2_resource.get("error").is_some());
 
-        // Global search filters out disallowed thread u2
         let global_search =
             execute_tool(&rt, "zalo_search_messages", &json!({ "query": "" })).await;
         let results = global_search.json_payload["results"].as_array().unwrap();
@@ -611,6 +628,7 @@ mod tests {
             is_group: false,
         });
         rt.ingest_call_event(CallEvent::VideoFrame {
+            call_id: Some(4242),
             key: "call_remote_video".into(),
             width: 2,
             height: 2,
@@ -646,7 +664,6 @@ mod tests {
             std::path::Path::new(frame_res.json_payload["saved_path"].as_str().unwrap()).is_file()
         );
 
-        // Test headless TTS WAV queue injection + recording lifecycle
         media::clear_call_audio_queue();
         let wav_bytes = media::encode_pcm_16k_to_wav(&[0.25f32; 320]);
         let send_audio = execute_tool(
@@ -763,7 +780,6 @@ mod tests {
             let _ = serve_http_on_listener(rt_srv, listener).await;
         });
 
-        // 1. Non-localhost Host rejected with 403 (DNS rebinding check)
         {
             let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
             let req = "GET /api/v1/status HTTP/1.1\r\nHost: evil.attacker.example\r\nAuthorization: Bearer secret-token-xyz\r\n\r\n";
@@ -772,7 +788,6 @@ mod tests {
             assert_eq!(status, 403);
         }
 
-        // 2. Wrong Bearer token rejected with 401
         {
             let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
             let req = format!(
@@ -784,7 +799,6 @@ mod tests {
             assert_eq!(status, 401);
         }
 
-        // 3. Fragmented TCP write on POST /mcp works + returns Mcp-Session-Id
         {
             let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
             let payload = r#"{"jsonrpc":"2.0","id":77,"method":"ping"}"#;
@@ -808,7 +822,6 @@ mod tests {
             assert_eq!(parsed["result"], json!({}));
         }
 
-        // 4. GET /mcp SSE stream delivers endpoint handshake & live McpEvent
         {
             let s = tokio::net::TcpStream::connect(addr).await.unwrap();
             let (read_half, mut write_half) = s.into_split();
@@ -870,5 +883,252 @@ mod tests {
 
         rt.shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), srv_task).await;
+    }
+
+    #[test]
+    fn autoreply_scope_rejects_unrecognized_values_and_validates() {
+        let invalid = vec![AutoReplyRule {
+            id: "r_bad".into(),
+            keyword: "hello".into(),
+            match_mode: "contains".into(),
+            reply_text: "world".into(),
+            enabled: true,
+            scope: "custom_invalid_scope".into(),
+        }];
+        assert!(match_autoreply_rule(&invalid, "hello", false).is_none());
+        assert!(match_autoreply_rule(&invalid, "hello", true).is_none());
+        assert!(validate_autoreply_rule(&invalid[0]).is_err());
+    }
+
+    #[test]
+    fn config_rejects_empty_flags_and_normalizes_bound_group_ids() {
+        assert!(McpConfig::from_cli_and_env(&["z".into(), "--mcp-allow-threads=".into()]).is_err());
+        assert!(McpConfig::from_cli_and_env(&[
+            "z".into(),
+            "--mcp-allow-threads".into(),
+            "".into()
+        ])
+        .is_err());
+        assert!(McpConfig::from_cli_and_env(&["z".into(), "--mcp-upload-dir=".into()]).is_err());
+        assert!(McpConfig::from_cli_and_env(&["z".into(), "--thread=".into()]).is_err());
+
+        let cfg = McpConfig {
+            bound_thread: Some("group_12345".into()),
+            ..McpConfig::default()
+        };
+        assert!(cfg
+            .check_thread_bound("zalo_get_messages", Some("g12345"))
+            .is_ok());
+        assert!(cfg
+            .check_thread_bound("zalo_get_messages", Some("12345"))
+            .is_ok());
+        assert!(cfg
+            .check_thread_bound("zalo_get_messages", Some("99999"))
+            .is_err());
+    }
+
+    #[test]
+    fn concurrent_download_file_allocation_never_overwrites() {
+        let ws = TempWorkspace::new("concurrent_dl");
+        let cfg = Arc::new(McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        });
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let c = Arc::clone(&cfg);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                c.write_unique_download_bytes("report.txt", format!("payload-{i}").as_bytes())
+                    .expect("unique write")
+            }));
+        }
+        let mut paths = HashSet::new();
+        for h in handles {
+            let p = h.join().unwrap();
+            assert!(paths.insert(p));
+        }
+        assert_eq!(paths.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn capture_frame_rejects_wrong_call_id_and_status_redacts_excluded_call() {
+        let ws = TempWorkspace::new("call_isolation");
+        let mut allowed = HashSet::new();
+        allowed.insert("u1".into());
+        let cfg = McpConfig {
+            allowed_threads: Some(allowed),
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        };
+        let rt = make_test_runtime(cfg, ws.db_path());
+
+        rt.ingest_call_event(CallEvent::IncomingCall {
+            call_id: 1001,
+            caller_id: "u1".into(),
+            caller_name: "Allowed".into(),
+            is_video: true,
+            is_group: false,
+        });
+        rt.ingest_call_event(CallEvent::VideoFrame {
+            call_id: Some(999),
+            key: "call_remote_video".into(),
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 255],
+        });
+        let stale_err = execute_tool(
+            &rt,
+            "zalo_call_capture_frame",
+            &json!({ "source": "remote" }),
+        )
+        .await;
+        assert!(stale_err.is_error);
+
+        rt.ingest_call_event(CallEvent::IncomingCall {
+            call_id: 2002,
+            caller_id: "u_blocked".into(),
+            caller_name: "Secret".into(),
+            is_video: true,
+            is_group: false,
+        });
+        let st = execute_tool(&rt, "zalo_status", &json!({})).await;
+        assert_eq!(st.json_payload["call_state"]["state"], "free");
+        assert!(st.json_payload["call_state"]["call_id"].is_null());
+        let ans = execute_tool(&rt, "zalo_call_answer", &json!({ "accept": true })).await;
+        assert!(ans.is_error);
+
+        rt.shutdown();
+    }
+
+    #[test]
+    fn event_bus_scoped_pagination_does_not_skip_allowed_events() {
+        let bus = McpEventBus::new();
+        bus.publish("message_received", Some("u_ok".into()), json!({ "n": 1 }));
+        bus.publish("message_received", Some("u_bad".into()), json!({ "n": 2 }));
+        bus.publish("message_received", Some("u_ok".into()), json!({ "n": 3 }));
+        let (page1, latest) = bus.events_since_scoped(0, None, None, 1, |tid| tid == "u_ok");
+        assert_eq!(latest, 3);
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].cursor, 1);
+        let (page2, _) =
+            bus.events_since_scoped(page1[0].cursor, None, None, 10, |tid| tid == "u_ok");
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].cursor, 3);
+    }
+
+    #[test]
+    fn store_scoped_queries_and_exact_delete_work_across_mixed_threads() {
+        let ws = TempWorkspace::new("store_scoped");
+        let db = ws.db_path();
+        let mut st = MessageStore::open(&db).unwrap();
+        st.upsert_message(&StoredMessage {
+            msg_id: "m1".into(),
+            thread_id: "t1".into(),
+            sender_id: "t1".into(),
+            sender_name: "One".into(),
+            text: "alpha target".into(),
+            msg_type: "chat.photo".into(),
+            ts: 100,
+            is_outgoing: false,
+            raw_json: json!({ "photo_original_url": "https://cdn.example.invalid/pic.jpg" })
+                .to_string(),
+        })
+        .unwrap();
+        st.upsert_message(&StoredMessage {
+            msg_id: "m2".into(),
+            thread_id: "t2".into(),
+            sender_id: "t2".into(),
+            sender_name: "Two".into(),
+            text: "alpha secret".into(),
+            msg_type: "chat.voice".into(),
+            ts: 200,
+            is_outgoing: false,
+            raw_json:
+                json!({ "link_url": "https://cdn.example.invalid/v.aac", "link_src": "Thoại Zalo" })
+                    .to_string(),
+        })
+        .unwrap();
+
+        let hits = st
+            .search_messages_filtered_scoped(
+                &SearchFilter {
+                    query: "alpha".into(),
+                    limit: 1,
+                    ..Default::default()
+                },
+                |tid| tid == "t1",
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message.thread_id, "t1");
+
+        let atts = st
+            .list_attachments_scoped(None, None, 1, 0, |tid| tid == "t1")
+            .unwrap();
+        assert_eq!(atts.len(), 1);
+        assert_eq!(
+            atts[0].attachment.url,
+            "https://cdn.example.invalid/pic.jpg"
+        );
+
+        let voice_atts = st
+            .list_attachments_scoped(Some("t2"), Some("voice"), 1, 0, |_| true)
+            .unwrap();
+        assert_eq!(voice_atts.len(), 1);
+        assert_eq!(voice_atts[0].attachment.kind, "voice");
+        assert_eq!(
+            voice_atts[0].attachment.url,
+            "https://cdn.example.invalid/v.aac"
+        );
+
+        assert_eq!(st.delete_message_exact("t1", "m2").unwrap(), 0);
+        let deleted = st.delete_message_exact("t1", "m1").unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(
+            st.messages_for_window("t2", None, None, 10).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn scheduler_scoped_claim_cancel_and_owner_recovery_isolate_threads() {
+        let ws = TempWorkspace::new("sched_scoped");
+        let db = ws.db_path();
+        let s1 = scheduler::schedule_message(&db, "u1", "U1", false, "hi 1", 100, 10).unwrap();
+        let s2 = scheduler::schedule_message(&db, "u2", "U2", false, "hi 2", 100, 10).unwrap();
+
+        let cancel_bad =
+            scheduler::cancel_scheduled_message_scoped(&db, s2.id, |tid| tid == "u1").unwrap();
+        assert_eq!(
+            cancel_bad,
+            scheduler::CancelScheduledOutcome::Disallowed("u2".into())
+        );
+
+        let claimed =
+            scheduler::claim_next_due_scheduled_message_scoped(&db, 200, "mcp-test", |tid| {
+                tid == "u2"
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, s2.id);
+
+        assert_eq!(
+            scheduler::cancel_scheduled_message_scoped(&db, s2.id, |_| true).unwrap(),
+            scheduler::CancelScheduledOutcome::AlreadyInFlightOrSent
+        );
+        assert_eq!(
+            scheduler::cancel_scheduled_message_scoped(&db, s1.id, |tid| tid == "u1").unwrap(),
+            scheduler::CancelScheduledOutcome::Cancelled
+        );
+
+        let recovered =
+            scheduler::recover_stale_sending_messages_for_owner(&db, "mcp-test", 200, |tid| {
+                tid == "u2"
+            })
+            .unwrap();
+        assert_eq!(recovered, 1);
     }
 }

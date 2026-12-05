@@ -18,7 +18,8 @@ use super::config::{constant_time_eq, normalize_thread_key};
 use super::events::McpEvent;
 use super::protocol::handle_mcp_message;
 use super::runtime::{
-    load_account_threads, load_autoreply_rules, save_autoreply_rules, AutoReplyRule, McpRuntime,
+    edit_autoreply_rules, load_account_threads, load_autoreply_rules_strict,
+    validate_autoreply_rule, AutoReplyRule, McpRuntime,
 };
 use super::tools;
 
@@ -74,6 +75,15 @@ fn subscribed_uris_for_event(runtime: &McpRuntime, ev: &McpEvent) -> Vec<String>
     {
         matched.push("zalo://threads".to_string());
     }
+    if ev.kind == "scheduled_updated" && subs.contains("zalo://scheduled") {
+        matched.push("zalo://scheduled".to_string());
+    }
+    if ev.kind == "autoreply_updated"
+        && runtime.config.bound_thread.is_none()
+        && subs.contains("zalo://autoreply")
+    {
+        matched.push("zalo://autoreply".to_string());
+    }
     if let Some(ref tid) = ev.thread_id {
         let tid_norm = normalize_thread_key(tid);
         for uri in subs.iter() {
@@ -97,6 +107,50 @@ fn event_permitted(runtime: &McpRuntime, ev: &McpEvent) -> bool {
     ev.thread_id
         .as_deref()
         .is_none_or(|tid| runtime.config.is_thread_allowed(tid))
+}
+
+fn jsonrpc_contains_tool_call(raw: &Value) -> bool {
+    match raw {
+        Value::Object(_) => raw.get("method").and_then(Value::as_str) == Some("tools/call"),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| item.get("method").and_then(Value::as_str) == Some("tools/call")),
+        _ => false,
+    }
+}
+
+fn extract_jsonrpc_request_ids(raw: &Value) -> Vec<Value> {
+    let mut ids = Vec::new();
+    match raw {
+        Value::Object(_) => {
+            if let Some(id) = raw.get("id") {
+                let is_notif = id.is_null()
+                    && raw
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m.starts_with("notifications/"));
+                if !is_notif {
+                    ids.push(id.clone());
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(id) = item.get("id") {
+                    let is_notif = id.is_null()
+                        && item
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .is_some_and(|m| m.starts_with("notifications/"));
+                    if !is_notif {
+                        ids.push(id.clone());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    ids
 }
 
 /// Run the MCP server over `stdin`/`stdout` (newline-delimited JSON-RPC 2.0) using dedicated OS
@@ -147,15 +201,25 @@ pub async fn run_mcp_stdio_server_with_runtime(runtime: Arc<McpRuntime>) -> Resu
             }
         })?;
 
-    struct InFlightGuard(Arc<AtomicUsize>);
+    struct InFlightGuard {
+        task_id: u64,
+        pending: Arc<std::sync::Mutex<HashMap<u64, Vec<Value>>>>,
+        count: Arc<AtomicUsize>,
+    }
     impl Drop for InFlightGuard {
         fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::SeqCst);
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&self.task_id);
+            }
+            self.count.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
     let mut ev_rx = runtime.events.subscribe();
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let pending_ids: Arc<std::sync::Mutex<HashMap<u64, Vec<Value>>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut next_task_id: u64 = 1;
     let mut stdin_open = true;
 
     while stdin_open {
@@ -165,17 +229,24 @@ pub async fn run_mcp_stdio_server_with_runtime(runtime: Arc<McpRuntime>) -> Resu
                     Some(line) => {
                         match serde_json::from_str::<Value>(&line) {
                             Ok(raw) => {
-                                let is_tool_call = raw
-                                    .get("method")
-                                    .and_then(Value::as_str)
-                                    == Some("tools/call");
-                                if is_tool_call {
+                                if jsonrpc_contains_tool_call(&raw) {
                                     let rt_clone = Arc::clone(&runtime);
                                     let rtx = resp_tx.clone();
                                     let inflight_ref = Arc::clone(&in_flight);
+                                    let pending_ref = Arc::clone(&pending_ids);
+                                    let task_id = next_task_id;
+                                    next_task_id = next_task_id.wrapping_add(1);
+                                    let ids = extract_jsonrpc_request_ids(&raw);
+                                    if let Ok(mut map) = pending_ref.lock() {
+                                        map.insert(task_id, ids);
+                                    }
                                     inflight_ref.fetch_add(1, Ordering::SeqCst);
                                     tokio::spawn(async move {
-                                        let _guard = InFlightGuard(inflight_ref);
+                                        let _guard = InFlightGuard {
+                                            task_id,
+                                            pending: pending_ref,
+                                            count: inflight_ref,
+                                        };
                                         if let Some(resp) = handle_mcp_message(&rt_clone, &raw).await {
                                             if let Ok(text) = serde_json::to_string(&resp) {
                                                 let _ = rtx.send(text).await;
@@ -251,7 +322,7 @@ pub async fn run_mcp_stdio_server_with_runtime(runtime: Arc<McpRuntime>) -> Resu
         }
     }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
     loop {
         while let Ok(text) = resp_rx.try_recv() {
             let _ = out_tx.send(text);
@@ -264,6 +335,23 @@ pub async fn run_mcp_stdio_server_with_runtime(runtime: Arc<McpRuntime>) -> Resu
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
+            if let Ok(mut map) = pending_ids.lock() {
+                for (_, ids) in map.drain() {
+                    for id in ids {
+                        let cancel_resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32000,
+                                "message": "Request cancelled: stdin closed before tool execution completed",
+                            }
+                        });
+                        if let Ok(text) = serde_json::to_string(&cancel_resp) {
+                            let _ = out_tx.send(text);
+                        }
+                    }
+                }
+            }
             break;
         }
         let step = (deadline - now).min(Duration::from_millis(50));
@@ -338,6 +426,7 @@ fn map_tool_error_status(err: &Value) -> u16 {
     if msg.contains("--mcp-read-only")
         || msg.contains("--mcp-allow-threads")
         || msg.contains("--mcp-upload-dir")
+        || msg.contains("wrong_thread:")
     {
         403
     } else {
@@ -425,7 +514,9 @@ async fn handle_rest_request_inner(
             tool_result_to_http(tools::execute_tool(runtime, "zalo_status", &json!({})).await)
         }
         ("GET", "/api/v1/threads") => {
-            let mut args = json!({});
+            let mut args = json!({
+                "limit": query.get("limit").and_then(|s| s.parse::<u64>().ok()).unwrap_or(100),
+            });
             if let Some(kind) = query.get("type").or_else(|| query.get("kind")) {
                 args["kind"] = json!(kind);
             }
@@ -435,9 +526,6 @@ async fn handle_rest_request_inner(
                 .or_else(|| query.get("q"))
             {
                 args["name_query"] = json!(q);
-            }
-            if let Some(limit) = query.get("limit").and_then(|s| s.parse::<u64>().ok()) {
-                args["limit"] = json!(limit);
             }
             if let Some(offset) = query.get("offset").and_then(|s| s.parse::<u64>().ok()) {
                 args["offset"] = json!(offset);
@@ -456,10 +544,10 @@ async fn handle_rest_request_inner(
             if thread_id.is_empty() || thread_id.contains('/') {
                 return (400, json!({ "error": "thread_id không hợp lệ" }));
             }
-            let mut args = json!({ "thread_id": thread_id });
-            if let Some(limit) = query.get("limit").and_then(|s| s.parse::<u64>().ok()) {
-                args["limit"] = json!(limit);
-            }
+            let mut args = json!({
+                "thread_id": thread_id,
+                "limit": query.get("limit").and_then(|s| s.parse::<u64>().ok()).unwrap_or(100),
+            });
             if let Some(b) = query.get("before_ts").and_then(|s| s.parse::<i64>().ok()) {
                 args["before_ts"] = json!(b);
             }
@@ -567,6 +655,12 @@ async fn handle_rest_request_inner(
             .await,
         ),
         ("POST", "/api/v1/autoreply") => {
+            if runtime.config.bound_thread.is_some() {
+                return (
+                    403,
+                    json!({ "error": "wrong_thread: autoreply is global-only (run unbound --mcp)" }),
+                );
+            }
             let Ok(parsed) = serde_json::from_str::<Value>(body) else {
                 return (400, json!({ "error": "JSON body không hợp lệ" }));
             };
@@ -585,12 +679,37 @@ async fn handle_rest_request_inner(
                         json!({ "error": "Danh sách AutoReplyRule không hợp lệ" }),
                     );
                 };
+                let mut seen_ids = std::collections::HashSet::with_capacity(rules.len());
+                for rule in &rules {
+                    if rule.id.trim().is_empty() {
+                        return (400, json!({ "error": "AutoReplyRule thiếu id hợp lệ" }));
+                    }
+                    if !seen_ids.insert(rule.id.clone()) {
+                        return (
+                            400,
+                            json!({ "error": format!("Trùng ID AutoReplyRule: '{}'", rule.id) }),
+                        );
+                    }
+                    if let Err(e) = validate_autoreply_rule(rule) {
+                        return (400, json!({ "error": e }));
+                    }
+                }
                 let res = tokio::task::spawn_blocking(move || {
-                    save_autoreply_rules(&rules).map(|()| rules)
+                    edit_autoreply_rules(|dst| {
+                        *dst = rules;
+                        Ok(dst.clone())
+                    })
                 })
                 .await;
                 match res {
-                    Ok(Ok(rules)) => (200, json!({ "ok": true, "rules": rules })),
+                    Ok(Ok(rules)) => {
+                        runtime.events.publish(
+                            "autoreply_updated",
+                            None,
+                            json!({ "action": "replace", "count": rules.len() }),
+                        );
+                        (200, json!({ "ok": true, "rules": rules }))
+                    }
                     Ok(Err(e)) => (500, json!({ "error": e.to_string() })),
                     Err(e) => (500, json!({ "error": format!("Lỗi lưu quy tắc: {e}") })),
                 }
@@ -629,7 +748,21 @@ async fn handle_rest_request_inner(
             let body_json: Value = if body.trim().is_empty() {
                 json!({})
             } else {
-                serde_json::from_str(body).unwrap_or_else(|_| json!({}))
+                match serde_json::from_str::<Value>(body) {
+                    Ok(v) if v.is_object() => v,
+                    Ok(_) => {
+                        return (
+                            400,
+                            json!({ "error": "Body /api/v1/export phải là JSON object" }),
+                        );
+                    }
+                    Err(e) => {
+                        return (
+                            400,
+                            json!({ "error": format!("JSON body /api/v1/export không hợp lệ: {e}") }),
+                        );
+                    }
+                }
             };
             let thread_id = query
                 .get("thread_id")
@@ -659,9 +792,15 @@ async fn handle_rest_request_inner(
                     }
                     None => (Vec::new(), Vec::new()),
                 };
-                let rules = tokio::task::spawn_blocking(load_autoreply_rules)
+                let rules = if runtime.config.bound_thread.is_none() {
+                    tokio::task::spawn_blocking(|| {
+                        load_autoreply_rules_strict().unwrap_or_default()
+                    })
                     .await
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 return (
                     200,
                     json!({
@@ -703,7 +842,7 @@ async fn handle_rest_request_inner(
                     let tid = thread_id.clone();
                     let msgs_res = tokio::task::spawn_blocking(move || {
                         let st = MessageStore::open(&db)?;
-                        st.messages_for_window(&tid, None, None, limit)
+                        st.messages_for_export(&tid, limit)
                     })
                     .await;
                     match msgs_res {
@@ -1073,6 +1212,12 @@ async fn stream_sse_events(
     session_id: String,
     cors_origin: Option<String>,
 ) {
+    let mut ev_rx = runtime.events.subscribe();
+    let mut shut = runtime.subscribe_shutdown();
+    if *shut.borrow() {
+        return;
+    }
+
     let mut head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nMcp-Session-Id: {session_id}\r\n"
     );
@@ -1090,8 +1235,6 @@ async fn stream_sse_events(
         return;
     }
 
-    let mut ev_rx = runtime.events.subscribe();
-    let mut shut = runtime.subscribe_shutdown();
     let mut keepalive = tokio::time::interval(Duration::from_secs(15));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive.tick().await;
@@ -1113,6 +1256,19 @@ async fn stream_sse_events(
                     Ok(ev) => {
                         if !event_permitted(&runtime, &ev) {
                             continue;
+                        }
+                        for uri in subscribed_uris_for_event(&runtime, &ev) {
+                            let upd = json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/resources/updated",
+                                "params": { "uri": uri },
+                            });
+                            let sse_upd = format!("id: {}\nevent: message\ndata: {upd}\n\n", ev.cursor);
+                            if stream.write_all(sse_upd.as_bytes()).await.is_err()
+                                || stream.flush().await.is_err()
+                            {
+                                return;
+                            }
                         }
                         let payload = json!({
                             "jsonrpc": "2.0",
@@ -1139,13 +1295,12 @@ async fn stream_sse_events(
 /// # Errors
 /// Returns an error if `CTDOZLITE_API_TOKEN` is unset/empty or if binding the TCP socket fails.
 pub async fn run_local_http_server_with_runtime(runtime: Arc<McpRuntime>, port: u16) -> Result<()> {
-    if runtime
+    if !runtime
         .config
         .api_token
         .as_deref()
         .map(str::trim)
-        .unwrap_or("")
-        .is_empty()
+        .is_some_and(|t| !t.is_empty())
     {
         anyhow::bail!("Cần đặt CTDOZLITE_API_TOKEN để bật REST/MCP HTTP");
     }
@@ -1156,8 +1311,17 @@ pub async fn run_local_http_server_with_runtime(runtime: Arc<McpRuntime>, port: 
 /// Serve HTTP REST + Streamable HTTP + SSE on an already-bound `TcpListener`.
 ///
 /// # Errors
-/// Returns an error only on fatal listener accept errors.
+/// Returns an error if `api_token` is unset/empty or on fatal listener setup failures.
 pub async fn serve_http_on_listener(runtime: Arc<McpRuntime>, listener: TcpListener) -> Result<()> {
+    if !runtime
+        .config
+        .api_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty())
+    {
+        anyhow::bail!("Cần đặt CTDOZLITE_API_TOKEN để bật REST/MCP HTTP");
+    }
     let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
     let session_id = format!("ctdozlite-mcp-{}-{seq}", std::process::id());
     let mut shut = runtime.subscribe_shutdown();
@@ -1209,19 +1373,13 @@ pub async fn serve_http_on_listener(runtime: Arc<McpRuntime>, listener: TcpListe
                         return;
                     }
 
-                    if let Some(ref expected) = rt.config.api_token {
-                        if !is_bearer_authorized(&req.headers, expected) {
-                            let body = json!({ "error": "Thiếu hoặc sai Bearer token" }).to_string();
-                            write_http_response(
-                                &mut stream,
-                                401,
-                                body.as_bytes(),
-                                &[("WWW-Authenticate", "Bearer realm=\"ctdozlite-mcp\"")],
-                                cors.as_deref(),
-                            )
-                            .await;
-                            return;
-                        }
+                    if req.headers.contains_key("origin") && cors.is_none() {
+                        let body = json!({
+                            "error": "Từ chối Origin header không hợp lệ (MCP 2025-03-26)"
+                        })
+                        .to_string();
+                        write_http_response(&mut stream, 403, body.as_bytes(), &[], None).await;
+                        return;
                     }
 
                     let method_up = req.method.to_ascii_uppercase();
@@ -1235,6 +1393,20 @@ pub async fn serve_http_on_listener(runtime: Arc<McpRuntime>, listener: TcpListe
                             ("Mcp-Session-Id", sid.as_str()),
                         ];
                         write_http_response(&mut stream, 204, &[], &extra, cors.as_deref()).await;
+                        return;
+                    }
+
+                    let expected_token = rt.config.api_token.as_deref().unwrap_or("");
+                    if !is_bearer_authorized(&req.headers, expected_token) {
+                        let body = json!({ "error": "Thiếu hoặc sai Bearer token" }).to_string();
+                        write_http_response(
+                            &mut stream,
+                            401,
+                            body.as_bytes(),
+                            &[("WWW-Authenticate", "Bearer realm=\"ctdozlite-mcp\"")],
+                            cors.as_deref(),
+                        )
+                        .await;
                         return;
                     }
 

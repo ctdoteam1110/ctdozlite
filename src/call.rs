@@ -1209,6 +1209,7 @@ impl Drop for PureRustCallState {
         if let Some(tx) = self.keepalive_abort.take() {
             let _ = tx.send(true);
         }
+        crate::media::reset_call_audio_buffers();
     }
 }
 
@@ -2206,6 +2207,7 @@ enum CallEngineCmd {
         is_group: bool,
     },
     AnswerCall {
+        expected_call_id: Option<i64>,
         accept: bool,
         cam_start_off: bool,
     },
@@ -2216,8 +2218,11 @@ enum CallEngineCmd {
     InviteGroupMembers {
         user_ids: Vec<String>,
     },
-    EndCall,
+    EndCall {
+        expected_call_id: Option<i64>,
+    },
     ControlEvent(Value),
+    Shutdown,
 }
 
 /// Domain-level call and decoded video frame events emitted by headless [`CallBridge`] workers.
@@ -2230,18 +2235,29 @@ pub enum CallEvent {
         is_video: bool,
         is_group: bool,
     },
-    StateChanged(String),
+    StateChanged {
+        state: String,
+        call_id: Option<i64>,
+        thread_id: Option<String>,
+    },
     Rejected {
         code: i64,
         reason: String,
+        call_id: Option<i64>,
+        thread_id: Option<String>,
     },
     VideoFrame {
+        call_id: Option<i64>,
         key: String,
         width: usize,
         height: usize,
         rgba: Vec<u8>,
     },
-    StatusUpdate(String),
+    StatusUpdate {
+        message: String,
+        call_id: Option<i64>,
+        thread_id: Option<String>,
+    },
 }
 
 /// Point-in-time snapshot of the currently active call for non-GUI consumers such as MCP.
@@ -2262,6 +2278,14 @@ pub struct CallSnapshot {
 pub struct CallBridge {
     cmd_tx: mpsc::UnboundedSender<CallEngineCmd>,
     active_call: Arc<Mutex<Option<PureRustCallState>>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for CallBridge {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.cmd_tx.send(CallEngineCmd::Shutdown);
+    }
 }
 
 impl CallBridge {
@@ -2275,6 +2299,8 @@ impl CallBridge {
         let active_call: Arc<Mutex<Option<PureRustCallState>>> = Arc::new(Mutex::new(None));
         let active_call_handle = active_call.clone();
         let cmd_tx_inner = cmd_tx.clone();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let shutdown_tx_worker = shutdown_tx.clone();
         // Call đã dismiss vì thiết bị khác xử lý (nghe/từ chối/kết thúc):
         // decline sau đó chỉ đóng UI local, TUYỆT ĐỐI không gửi 402 lên server
         // (server đã chuyển call cho mobile, 402 lúc này gây -101 + chập chờn).
@@ -2282,8 +2308,21 @@ impl CallBridge {
             std::collections::HashSet::new();
 
         tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
+            loop {
+                let cmd = tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                        Some(c) => c,
+                        None => break,
+                    }
+                };
                 match cmd {
+                    CallEngineCmd::Shutdown => break,
                     CallEngineCmd::MakeCall {
                         partner_id,
                         partner_name,
@@ -2667,6 +2706,9 @@ impl CallBridge {
                                         let _ =
                                             dispatch_send_signal(&s_snap, 12098, &req_12098_init)
                                                 .await;
+                                        let prev_call = active_clone.lock().await.take();
+                                        drop(prev_call);
+                                        crate::media::set_active_media_call_id(Some(real_call_id));
                                         crate::media::set_group_srtp_key(
                                             Some(sess_id.clone()),
                                             true,
@@ -2683,7 +2725,7 @@ impl CallBridge {
                                                 udp_rtcp_sock.clone(),
                                                 0,
                                                 is_video,
-                                                Some(gui_tx_clone.clone()),
+                                                Some(gui_tx_clone.with_call_id(real_call_id)),
                                                 Some(ctx_clone.clone()),
                                             )
                                             .ok();
@@ -2961,6 +3003,9 @@ impl CallBridge {
                             let n_ringing = dialed_legs.len();
                             let mut primary = dialed_legs.remove(0);
                             let primary_cid = primary.call_id;
+                            let prev_call = active_clone.lock().await.take();
+                            drop(prev_call);
+                            crate::media::set_active_media_call_id(Some(primary_cid));
                             *active_clone.lock().await = Some(PureRustCallState {
                                 call_id: primary.call_id,
                                 thread_id: partner_id.clone(),
@@ -3010,6 +3055,7 @@ impl CallBridge {
                     }
 
                     CallEngineCmd::AnswerCall {
+                        expected_call_id,
                         accept,
                         cam_start_off,
                     } => {
@@ -3019,16 +3065,20 @@ impl CallBridge {
                         let ctx_clone = egui_ctx.clone();
                         tokio::spawn(async move {
                             if accept {
-                                // Passive ringing: probe + 407 chỉ chạy KHI user bấm Nghe
-                                // (invite tới không chạm gì để khỏi xung đột mobile).
-                                let need_probe = active_clone
-                                    .lock()
-                                    .await
-                                    .as_ref()
-                                    .map(|s| !s.is_caller && !s.ringing_sent)
-                                    .unwrap_or(false);
+                                let need_probe = {
+                                    let g = active_clone.lock().await;
+                                    match g.as_ref() {
+                                        Some(s) => {
+                                            if expected_call_id.is_some_and(|exp| s.call_id != exp)
+                                            {
+                                                return;
+                                            }
+                                            !s.is_caller && !s.ringing_sent
+                                        }
+                                        None => false,
+                                    }
+                                };
                                 if need_probe {
-                                    // Gửi 407 ringing trước.
                                     let (cid, caller, grp, gid, imei) = {
                                         let g = active_clone.lock().await;
                                         match g.as_ref() {
@@ -3057,10 +3107,7 @@ impl CallBridge {
                                             .lock()
                                             .await
                                             .as_ref()
-                                            .map(|s| {
-                                                // group_id dạng số; server nhận cả string.
-                                                gid.to_string()
-                                            })
+                                            .map(|_| gid.to_string())
                                             .unwrap_or_default();
                                         let req_12439 = json!({
                                             "calleeId": host_val,
@@ -3080,15 +3127,7 @@ impl CallBridge {
                                         "imei": imei,
                                     });
                                     let _ = dispatch_send_signal(&s_snap, 407, &req_407).await;
-                                    // Probe UDP relay + ZRTP (logic cũ chuyển từ invite sang).
-                                    let (
-                                        relay_src,
-                                        from_u,
-                                        part_u,
-                                        is_vid,
-                                        sess_raw,
-                                        grp_u32,
-                                    ) = {
+                                    let (relay_src, from_u, part_u, is_vid, sess_raw, grp_u32) = {
                                         let g = active_clone.lock().await;
                                         match g.as_ref() {
                                             Some(s) => (
@@ -3172,14 +3211,21 @@ impl CallBridge {
                             }
                             let mut guard = active_clone.lock().await;
                             eprintln!(
-                                "[call] AnswerCall accept={} guard={}",
+                                "[call] AnswerCall accept={} expected={:?} guard={}",
                                 accept,
-                                guard.as_ref().map(|st| format!(
-                                    "call_id={} connected={} ringing_sent={}",
-                                    st.call_id, st.is_connected, st.ringing_sent
-                                )).unwrap_or_else(|| "None".into())
+                                expected_call_id,
+                                guard
+                                    .as_ref()
+                                    .map(|st| format!(
+                                        "call_id={} connected={} ringing_sent={}",
+                                        st.call_id, st.is_connected, st.ringing_sent
+                                    ))
+                                    .unwrap_or_else(|| "None".into())
                             );
                             if let Some(ref mut st) = *guard {
+                                if expected_call_id.is_some_and(|exp| st.call_id != exp) {
+                                    return;
+                                }
                                 let call_id = st.call_id;
                                 let caller_id = st.partner_id.clone();
                                 let thread_id = st.thread_id.clone();
@@ -3196,6 +3242,7 @@ impl CallBridge {
                                 if accept {
                                     st.is_connected = true;
                                     st.started_at = std::time::Instant::now();
+                                    crate::media::set_active_media_call_id(Some(call_id));
                                     if let (Some(rsock), Ok(target)) = (
                                         &st.udp_rtp_sock,
                                         st.rtp_ip.parse::<std::net::SocketAddr>(),
@@ -3259,7 +3306,7 @@ impl CallBridge {
                                         st.udp_rtcp_sock.clone(),
                                         0,
                                         st.is_video,
-                                        Some(gui_tx_clone.clone()),
+                                        Some(gui_tx_clone.with_call_id(call_id)),
                                         Some(ctx_clone.clone()),
                                     ) {
                                         Ok(m) => {
@@ -3421,7 +3468,7 @@ impl CallBridge {
                                     st.udp_rtcp_sock.clone(),
                                     0,
                                     true,
-                                    Some(gui_tx.clone()),
+                                    Some(gui_tx.with_call_id(st.call_id)),
                                     Some(egui_ctx.clone()),
                                 )
                                 .ok();
@@ -3581,9 +3628,15 @@ impl CallBridge {
                         }
                     }
 
-                    CallEngineCmd::EndCall => {
+                    CallEngineCmd::EndCall { expected_call_id } => {
                         let s_snap = session.lock().await.clone();
-                        let taken = active_call.lock().await.take();
+                        let taken = {
+                            let mut g = active_call.lock().await;
+                            match (expected_call_id, g.as_ref()) {
+                                (Some(exp), Some(st)) if st.call_id != exp => None,
+                                _ => g.take(),
+                            }
+                        };
                         if let Some(mut st) = taken {
                             let duration_sec = if st.is_connected {
                                 st.started_at.elapsed().as_secs()
@@ -4020,7 +4073,7 @@ impl CallBridge {
                                                         leg.udp_rtcp_sock.clone(),
                                                         (idx as u16) + 1,
                                                         is_vid,
-                                                        Some(gui_tx.clone()),
+                                                        Some(gui_tx.with_call_id(leg.call_id)),
                                                         Some(egui_ctx.clone()),
                                                     )
                                                     .ok();
@@ -4125,6 +4178,9 @@ impl CallBridge {
                                             && st.relay_token != 0)
                                         {
                                             st.media = None;
+                                            crate::media::set_active_media_call_id(Some(
+                                                st.call_id,
+                                            ));
                                             if st.is_group {
                                                 crate::media::set_group_srtp_key(
                                                     Some(st.sess_id.clone()),
@@ -4144,7 +4200,7 @@ impl CallBridge {
                                                 st.udp_rtcp_sock.clone(),
                                                 0,
                                                 st.is_video,
-                                                Some(gui_tx.clone()),
+                                                Some(gui_tx.with_call_id(st.call_id)),
                                                 Some(egui_ctx.clone()),
                                             ) {
                                                 Ok(m) => {
@@ -4625,9 +4681,11 @@ impl CallBridge {
                                     .next()
                                     .map(|(r, _)| r)
                                     .unwrap_or_default();
+                                let mut became_pending = false;
                                 {
                                     let mut g = active_call.lock().await;
                                     if g.is_none() {
+                                        became_pending = true;
                                         *g = Some(PureRustCallState {
                                             call_id,
                                             thread_id: effective_thread_id.clone(),
@@ -4666,15 +4724,13 @@ impl CallBridge {
                                             ringing_sent: false,
                                         });
                                     } else if let Some(st) = g.as_mut() {
-                                        // Invite lặp lại (re-invite): cập nhật payload mới nhất.
                                         if st.call_id == call_id {
                                             st.invite_payload = relay_source.clone();
                                         }
                                     }
                                 }
 
-                                // Show incoming call window in GUI immediately (before 280ms UDP probe)
-                                if !is_upgrade {
+                                if !is_upgrade && became_pending {
                                     let _ = gui_tx_clone.send(GuiEvent::IncomingCall {
                                         call_id,
                                         caller_id: effective_thread_id.clone(),
@@ -4685,14 +4741,23 @@ impl CallBridge {
                                     ctx_clone.request_repaint();
                                 }
 
-                                // Tự dismiss chuông sau 60s nếu không ai bấm gì và không
-                                // có event nào (tránh treo vĩnh viễn khi miss event).
-                                {
+                                if became_pending {
                                     let active_timeout = active_call.clone();
                                     let gui_tx_timeout = gui_tx.clone();
                                     let ctx_timeout = egui_ctx.clone();
+                                    let mut shut_timeout = shutdown_tx_worker.subscribe();
                                     tokio::spawn(async move {
-                                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                                        if *shut_timeout.borrow() {
+                                            return;
+                                        }
+                                        tokio::select! {
+                                            _ = shut_timeout.changed() => {
+                                                if *shut_timeout.borrow() {
+                                                    return;
+                                                }
+                                            }
+                                            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+                                        }
                                         let mut g = active_timeout.lock().await;
                                         if let Some(st) = g.as_ref() {
                                             if st.call_id == call_id
@@ -4720,24 +4785,61 @@ impl CallBridge {
                     }
                 }
             }
+            let taken = active_call.lock().await.take();
+            drop(taken);
         });
 
         Self {
             cmd_tx,
             active_call: active_call_handle,
+            shutdown_tx,
         }
     }
 
-    /// Spawn a headless `CallBridge` decoupled from GUI types, forwarding call events on `event_tx`.
-    pub fn spawn_headless(
-        session: Arc<Mutex<Session>>,
-        event_tx: std::sync::mpsc::Sender<CallEvent>,
-    ) -> Self {
+    /// Spawn a headless `CallBridge` decoupled from GUI types, forwarding call events on a bounded `event_tx`.
+    pub fn spawn_headless(session: Arc<Mutex<Session>>, event_tx: mpsc::Sender<CallEvent>) -> Self {
         let (gui_tx, gui_rx) = std::sync::mpsc::channel::<GuiEvent>();
+        let frames_map = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let frame_notify = Arc::new(tokio::sync::Notify::new());
+        let bridge = Self::spawn(
+            session,
+            crate::gui::GuiTx::headless_with_frames(
+                gui_tx,
+                Arc::clone(&frames_map),
+                Arc::clone(&frame_notify),
+            ),
+            eframe::egui::Context::default(),
+        );
+        let active_for_ev = Arc::clone(&bridge.active_call);
+        let shut_bridge = bridge.shutdown_tx.subscribe();
+        let event_tx_ctrl = event_tx.clone();
         let _ = std::thread::Builder::new()
             .name("mcp-call-event-bridge".into())
             .spawn(move || {
-                while let Ok(ev) = gui_rx.recv() {
+                let mut tracked_call: Option<(i64, String)> = None;
+                let mut last_call: Option<(i64, String, std::time::Instant)> = None;
+                loop {
+                    let ev = match gui_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                        Ok(ev) => ev,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if *shut_bridge.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if let Ok(g) = active_for_ev.try_lock() {
+                        if let Some(ref st) = *g {
+                            let tid = if st.thread_id.is_empty() {
+                                st.partner_id.clone()
+                            } else {
+                                st.thread_id.clone()
+                            };
+                            tracked_call = Some((st.call_id, tid.clone()));
+                            last_call = Some((st.call_id, tid, std::time::Instant::now()));
+                        }
+                    }
                     let mapped = match ev {
                         GuiEvent::IncomingCall {
                             call_id,
@@ -4745,46 +4847,118 @@ impl CallBridge {
                             caller_name,
                             is_video,
                             is_group,
-                        } => Some(CallEvent::IncomingCall {
-                            call_id,
-                            caller_id,
-                            caller_name,
-                            is_video,
-                            is_group,
-                        }),
-                        GuiEvent::CallStateChanged(s) => Some(CallEvent::StateChanged(s)),
-                        GuiEvent::CallRejected { code, reason } => {
-                            Some(CallEvent::Rejected { code, reason })
-                        }
-                        GuiEvent::StickerImageReady { key, image }
-                            if key.starts_with("call_") =>
-                        {
-                            let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
-                            for px in &image.pixels {
-                                rgba.extend_from_slice(&px.to_array());
-                            }
-                            Some(CallEvent::VideoFrame {
-                                key,
-                                width: image.size[0],
-                                height: image.size[1],
-                                rgba,
+                        } => {
+                            tracked_call = Some((call_id, caller_id.clone()));
+                            last_call =
+                                Some((call_id, caller_id.clone(), std::time::Instant::now()));
+                            Some(CallEvent::IncomingCall {
+                                call_id,
+                                caller_id,
+                                caller_name,
+                                is_video,
+                                is_group,
                             })
                         }
-                        GuiEvent::StatusUpdate(s) => Some(CallEvent::StatusUpdate(s)),
+                        GuiEvent::CallStateChanged(state) => {
+                            let meta = if state == "free" {
+                                let taken = tracked_call.take();
+                                if let Some((cid, ref tid)) = taken {
+                                    last_call = Some((cid, tid.clone(), std::time::Instant::now()));
+                                }
+                                taken
+                            } else {
+                                tracked_call.clone()
+                            };
+                            Some(CallEvent::StateChanged {
+                                state,
+                                call_id: meta.as_ref().map(|m| m.0),
+                                thread_id: meta.map(|m| m.1),
+                            })
+                        }
+                        GuiEvent::CallRejected { code, reason } => {
+                            let meta = tracked_call.take();
+                            if let Some((cid, ref tid)) = meta {
+                                last_call = Some((cid, tid.clone(), std::time::Instant::now()));
+                            }
+                            Some(CallEvent::Rejected {
+                                code,
+                                reason,
+                                call_id: meta.as_ref().map(|m| m.0),
+                                thread_id: meta.map(|m| m.1),
+                            })
+                        }
+                        GuiEvent::StatusUpdate(message) => {
+                            let meta = tracked_call.clone().or_else(|| {
+                                last_call
+                                    .as_ref()
+                                    .filter(|(_, _, at)| {
+                                        at.elapsed() < std::time::Duration::from_secs(5)
+                                    })
+                                    .map(|(cid, tid, _)| (*cid, tid.clone()))
+                            });
+                            Some(CallEvent::StatusUpdate {
+                                message,
+                                call_id: meta.as_ref().map(|m| m.0),
+                                thread_id: meta.map(|m| m.1),
+                            })
+                        }
                         _ => None,
                     };
                     if let Some(call_ev) = mapped {
-                        if event_tx.send(call_ev).is_err() {
+                        if event_tx_ctrl.blocking_send(call_ev).is_err() {
                             break;
                         }
                     }
                 }
             });
-        Self::spawn(
-            session,
-            crate::gui::GuiTx::headless(gui_tx),
-            eframe::egui::Context::default(),
-        )
+
+        let mut shut_frames = bridge.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                if *shut_frames.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shut_frames.changed() => {
+                        if *shut_frames.borrow() {
+                            break;
+                        }
+                    }
+                    _ = frame_notify.notified() => {
+                        let batch = if let Ok(mut guard) = frames_map.lock() {
+                            std::mem::take(&mut *guard)
+                        } else {
+                            continue;
+                        };
+                        for (key, (call_id, image)) in batch {
+                            let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
+                            for px in &image.pixels {
+                                rgba.extend_from_slice(&px.to_array());
+                            }
+                            let ev = CallEvent::VideoFrame {
+                                call_id,
+                                key,
+                                width: image.size[0],
+                                height: image.size[1],
+                                rgba,
+                            };
+                            match event_tx.try_send(ev) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        bridge
+    }
+
+    /// Gracefully stop the call engine command loop and headless adapter tasks.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.cmd_tx.send(CallEngineCmd::Shutdown);
     }
 
     /// Return a point-in-time snapshot of the current active call, if any.
@@ -4828,6 +5002,16 @@ impl CallBridge {
     /// Accept (`true`) or decline (`false`) an incoming VoIP call.
     pub fn answer_call(&self, accept: bool, cam_start_off: bool) {
         let _ = self.cmd_tx.send(CallEngineCmd::AnswerCall {
+            expected_call_id: None,
+            accept,
+            cam_start_off,
+        });
+    }
+
+    /// Accept (`true`) or decline (`false`) a specific incoming VoIP call matching `call_id`.
+    pub fn answer_call_for(&self, call_id: i64, accept: bool, cam_start_off: bool) {
+        let _ = self.cmd_tx.send(CallEngineCmd::AnswerCall {
+            expected_call_id: Some(call_id),
             accept,
             cam_start_off,
         });
@@ -4855,6 +5039,15 @@ impl CallBridge {
 
     /// Hang up or cancel the current active call in pure Rust (`405` cancel or `409` endcall).
     pub fn end_call(&self) {
-        let _ = self.cmd_tx.send(CallEngineCmd::EndCall);
+        let _ = self.cmd_tx.send(CallEngineCmd::EndCall {
+            expected_call_id: None,
+        });
+    }
+
+    /// Hang up or cancel the current active call only if it matches `call_id`.
+    pub fn end_call_for(&self, call_id: i64) {
+        let _ = self.cmd_tx.send(CallEngineCmd::EndCall {
+            expected_call_id: Some(call_id),
+        });
     }
 }

@@ -1,16 +1,16 @@
 //! Shared headless runtime owning Zalo session, WebSocket/polling sync, CallBridge, and auto-reply rules.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
-use crate::call::{CallBridge, CallEvent, CtrlPollState};
+use crate::call::{CallBridge, CallEvent, CallSnapshot, CtrlPollState};
 use crate::chat::{self, PollState, Thread};
 use crate::qr::QrLogin;
 use crate::scheduler;
@@ -19,6 +19,16 @@ use crate::store::{self, MessageStore, StoredMessage};
 
 use super::config::McpConfig;
 use super::events::McpEventBus;
+
+static AUTOREPLY_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Return current Unix timestamp in milliseconds for monotonic frame/call ordering.
+pub fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_else(|_| crate::login::unix_now() * 1000)
+}
 
 /// Resolve the SQLite path for an active UIN, respecting an explicit non-empty `configured_db`.
 pub fn resolve_db_for_uin(uin: &str, configured_db: &str) -> Option<String> {
@@ -73,12 +83,39 @@ fn default_scope() -> String {
     "all".into()
 }
 
-/// Load saved auto-reply rules from `autoreply_rules.json`.
+/// Validate auto-reply rule fields (`keyword`, `reply_text`, `match_mode`, and `scope`).
+///
+/// # Errors
+/// Returns a descriptive Vietnamese validation message when any field is invalid.
+pub fn validate_autoreply_rule(rule: &AutoReplyRule) -> std::result::Result<(), String> {
+    if rule.keyword.trim().is_empty() || rule.reply_text.trim().is_empty() {
+        return Err("Cần cung cấp cả keyword và reply_text khác rỗng".into());
+    }
+    if !matches!(rule.match_mode.as_str(), "contains" | "exact" | "prefix") {
+        return Err(format!("match_mode không hợp lệ: '{}'", rule.match_mode));
+    }
+    if !matches!(rule.scope.as_str(), "all" | "direct" | "group") {
+        return Err(format!("scope không hợp lệ: '{}'", rule.scope));
+    }
+    Ok(())
+}
+
+/// Strictly load saved auto-reply rules from `autoreply_rules.json`, returning an empty
+/// vector only when the file does not exist and propagating IO or JSON parse failures.
+///
+/// # Errors
+/// Returns an error if reading fails (other than `NotFound`) or JSON parsing fails.
+pub fn load_autoreply_rules_strict() -> Result<Vec<AutoReplyRule>> {
+    match std::fs::read_to_string(AUTOREPLY_FILE) {
+        Ok(s) => Ok(serde_json::from_str::<Vec<AutoReplyRule>>(&s)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Load saved auto-reply rules from `autoreply_rules.json` (best-effort for GUI callers).
 pub fn load_autoreply_rules() -> Vec<AutoReplyRule> {
-    std::fs::read_to_string(AUTOREPLY_FILE)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<AutoReplyRule>>(&s).ok())
-        .unwrap_or_default()
+    load_autoreply_rules_strict().unwrap_or_default()
 }
 
 /// Atomically persist auto-reply rules to `autoreply_rules.json` with private permissions.
@@ -86,9 +123,30 @@ pub fn load_autoreply_rules() -> Vec<AutoReplyRule> {
 /// # Errors
 /// Returns an error if serialization or atomic file replacement fails.
 pub fn save_autoreply_rules(rules: &[AutoReplyRule]) -> Result<()> {
+    let _guard = AUTOREPLY_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let text = serde_json::to_string_pretty(rules)?;
     crate::data_dir::write_private_atomic(std::path::Path::new(AUTOREPLY_FILE), text.as_bytes())?;
     Ok(())
+}
+
+/// Atomically load, mutate, and persist `autoreply_rules.json` under one serialization lock.
+///
+/// # Errors
+/// Returns an error if strict loading, `f`, JSON serialization, or atomic write fails.
+pub fn edit_autoreply_rules<F, T>(f: F) -> Result<T>
+where
+    F: FnOnce(&mut Vec<AutoReplyRule>) -> Result<T>,
+{
+    let _guard = AUTOREPLY_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut rules = load_autoreply_rules_strict()?;
+    let out = f(&mut rules)?;
+    let text = serde_json::to_string_pretty(&rules)?;
+    crate::data_dir::write_private_atomic(std::path::Path::new(AUTOREPLY_FILE), text.as_bytes())?;
+    Ok(out)
 }
 
 /// Match an incoming message against active auto-reply rules.
@@ -110,9 +168,10 @@ pub fn match_autoreply_rule(
             continue;
         }
         match rule.scope.as_str() {
-            "direct" if is_group => continue,
-            "group" if !is_group => continue,
-            _ => {}
+            "all" => {}
+            "direct" if !is_group => {}
+            "group" if is_group => {}
+            _ => continue,
         }
         let matched = match rule.match_mode.as_str() {
             "exact" => msg_lower == kw,
@@ -129,10 +188,21 @@ pub fn match_autoreply_rule(
 /// Cached decoded RGBA video frame captured from local or remote VoIP streams.
 #[derive(Debug, Clone)]
 pub struct CapturedVideoFrame {
+    pub call_id: Option<i64>,
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
     pub captured_at_unix: i64,
+    pub captured_at_ms: i64,
+}
+
+/// Point-in-time session snapshot tying `session`, `uin`, `db_path`, and generation counter together.
+#[derive(Clone)]
+pub struct SessionContext {
+    pub gen: u64,
+    pub session: Session,
+    pub uin: String,
+    pub db_path: Option<String>,
 }
 
 /// Live VoIP call status tracked by [`McpRuntime`].
@@ -154,6 +224,8 @@ pub struct CallRuntimeState {
     pub last_reject_code: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reject_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
 }
 
 impl Default for CallRuntimeState {
@@ -170,6 +242,7 @@ impl Default for CallRuntimeState {
             last_status: String::new(),
             last_reject_code: None,
             last_reject_reason: None,
+            started_at_ms: None,
         }
     }
 }
@@ -184,9 +257,13 @@ pub struct McpRuntime {
     pub call_state: Arc<RwLock<CallRuntimeState>>,
     pub video_frames: Arc<RwLock<HashMap<String, CapturedVideoFrame>>>,
     pub poll_state: Arc<Mutex<PollState>>,
+    pub poll_lock: Arc<Mutex<()>>,
     pub pending_qr: Arc<Mutex<Option<QrLogin>>>,
     pub subscriptions: Arc<std::sync::Mutex<HashSet<String>>>,
     pub log_level: Arc<std::sync::Mutex<String>>,
+    session_gen: AtomicU64,
+    live_receipt_seen: Arc<std::sync::Mutex<(String, HashSet<String>)>>,
+    scheduler_owner: String,
     workers_started: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -194,8 +271,8 @@ pub struct McpRuntime {
 impl McpRuntime {
     /// Initialize a headless `McpRuntime`, spawning `CallBridge::spawn_headless` and wiring [`CallEvent`] ingestion.
     pub fn new(session: Arc<Mutex<Session>>, db_path: String, config: McpConfig) -> Arc<Self> {
-        let (call_std_tx, call_std_rx) = std::sync::mpsc::channel::<CallEvent>();
-        let call_bridge = Arc::new(CallBridge::spawn_headless(session.clone(), call_std_tx));
+        let (ev_tx, mut ev_rx) = mpsc::channel::<CallEvent>(128);
+        let call_bridge = Arc::new(CallBridge::spawn_headless(session.clone(), ev_tx));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let runtime = Arc::new(Self {
@@ -207,23 +284,16 @@ impl McpRuntime {
             call_state: Arc::new(RwLock::new(CallRuntimeState::default())),
             video_frames: Arc::new(RwLock::new(HashMap::new())),
             poll_state: Arc::new(Mutex::new(PollState::default())),
+            poll_lock: Arc::new(Mutex::new(())),
             pending_qr: Arc::new(Mutex::new(None)),
             subscriptions: Arc::new(std::sync::Mutex::new(HashSet::new())),
             log_level: Arc::new(std::sync::Mutex::new("info".to_string())),
+            session_gen: AtomicU64::new(1),
+            live_receipt_seen: Arc::new(std::sync::Mutex::new((String::new(), HashSet::new()))),
+            scheduler_owner: format!("mcp-{}", std::process::id()),
             workers_started: AtomicBool::new(false),
             shutdown_tx,
         });
-
-        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<CallEvent>();
-        let _ = std::thread::Builder::new()
-            .name("mcp-call-event-bridge".into())
-            .spawn(move || {
-                while let Ok(ev) = call_std_rx.recv() {
-                    if ev_tx.send(ev).is_err() {
-                        break;
-                    }
-                }
-            });
 
         let rt_ev = Arc::clone(&runtime);
         tokio::spawn(async move {
@@ -247,19 +317,103 @@ impl McpRuntime {
         runtime
     }
 
-    /// Resolve the active session's UIN and effective SQLite database path dynamically.
-    pub async fn resolve_session_context(&self) -> (String, Option<String>) {
-        let uin = {
-            let s = self.session.lock().await;
-            s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default()
-        };
-        let db = resolve_db_for_uin(&uin, &self.db_path);
-        (uin, db)
+    /// Return the current monotonic session generation counter.
+    pub fn current_session_gen(&self) -> u64 {
+        self.session_gen.load(Ordering::SeqCst)
     }
 
-    /// Signal all background loops to stop cleanly.
+    /// Atomically snapshot the active session, UIN, resolved SQLite path, and session generation.
+    pub async fn snapshot_session_context(&self) -> SessionContext {
+        let s = self.session.lock().await;
+        let gen = self.session_gen.load(Ordering::SeqCst);
+        let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+        let db_path = resolve_db_for_uin(&uin, &self.db_path);
+        SessionContext {
+            gen,
+            session: s.clone(),
+            uin,
+            db_path,
+        }
+    }
+
+    /// Resolve the active session's UIN and effective SQLite database path dynamically.
+    pub async fn resolve_session_context(&self) -> (String, Option<String>) {
+        let ctx = self.snapshot_session_context().await;
+        (ctx.uin, ctx.db_path)
+    }
+
+    /// Atomically install a new logged-in or switched session, advancing `session_gen` and clearing
+    /// per-account polling caches.
+    pub async fn replace_session(&self, new_session: Session) {
+        let mut s = self.session.lock().await;
+        *s = new_session;
+        self.session_gen.fetch_add(1, Ordering::SeqCst);
+        drop(s);
+        *self.poll_state.lock().await = PollState::default();
+        if let Ok(mut seen) = self.live_receipt_seen.lock() {
+            seen.0.clear();
+            seen.1.clear();
+        }
+    }
+
+    /// Return thread-authorized `(call_state, live_snapshot, available_frame_keys)` with disallowed
+    /// call details and stale video frames redacted.
+    pub fn filtered_call_view(
+        &self,
+        live: Option<CallSnapshot>,
+    ) -> (CallRuntimeState, Option<CallSnapshot>, Vec<String>) {
+        let live_forbidden = live.as_ref().is_some_and(|snap| {
+            let tid = if snap.thread_id.is_empty() {
+                snap.partner_id.as_str()
+            } else {
+                snap.thread_id.as_str()
+            };
+            !self.config.is_thread_allowed(tid)
+        });
+        let cs = self
+            .call_state
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        let cs_forbidden = cs
+            .partner_id
+            .as_deref()
+            .is_some_and(|tid| !self.config.is_thread_allowed(tid));
+
+        if live_forbidden || cs_forbidden {
+            let redacted = CallRuntimeState {
+                mic_on: cs.mic_on,
+                cam_on: cs.cam_on,
+                ..CallRuntimeState::default()
+            };
+            return (redacted, None, Vec::new());
+        }
+
+        let visible_cid = live.as_ref().map(|s| s.call_id).or(cs.call_id);
+        let started_ms = cs.started_at_ms;
+        let frame_keys = visible_cid
+            .and_then(|cid| {
+                self.video_frames.read().ok().map(|frames| {
+                    let mut keys: Vec<String> = frames
+                        .iter()
+                        .filter(|(_, f)| {
+                            f.call_id == Some(cid)
+                                && started_ms.is_none_or(|start| f.captured_at_ms >= start)
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    keys.sort();
+                    keys
+                })
+            })
+            .unwrap_or_default();
+        (cs, live, frame_keys)
+    }
+
+    /// Signal all background loops and the call bridge to stop cleanly.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.call_bridge.shutdown();
     }
 
     /// Subscribe to runtime shutdown notifications.
@@ -278,6 +432,9 @@ impl McpRuntime {
                 is_video,
                 is_group,
             } => {
+                if let Ok(mut frames) = self.video_frames.write() {
+                    frames.clear();
+                }
                 if let Ok(mut cs) = self.call_state.write() {
                     cs.state = "incoming".into();
                     cs.call_id = Some(call_id);
@@ -286,6 +443,7 @@ impl McpRuntime {
                     cs.is_video = is_video;
                     cs.is_group = is_group;
                     cs.cam_on = is_video;
+                    cs.started_at_ms = Some(unix_now_ms());
                     cs.last_reject_code = None;
                     cs.last_reject_reason = None;
                 }
@@ -303,74 +461,145 @@ impl McpRuntime {
                     );
                 }
             }
-            CallEvent::StateChanged(new_state) => {
-                let partner_tid = if let Ok(mut cs) = self.call_state.write() {
-                    cs.state = new_state.clone();
-                    let tid = cs.partner_id.clone();
-                    if new_state == "free" {
+            CallEvent::StateChanged {
+                state,
+                call_id,
+                thread_id,
+            } => {
+                let (eff_cid, partner_tid, tid_allowed) =
+                    if let Ok(mut cs) = self.call_state.write() {
+                        let eff_cid = call_id.or(cs.call_id);
+                        let eff_tid = thread_id.clone().or_else(|| cs.partner_id.clone());
+                        let allowed = eff_tid
+                            .as_deref()
+                            .is_none_or(|tid| self.config.is_thread_allowed(tid));
+                        if state == "free" {
+                            cs.state = "free".into();
+                            cs.call_id = None;
+                            cs.partner_id = None;
+                            cs.partner_name = None;
+                            cs.is_video = false;
+                            cs.is_group = false;
+                            cs.cam_on = false;
+                            cs.started_at_ms = None;
+                        } else {
+                            cs.state = state.clone();
+                            if call_id.is_some() {
+                                cs.call_id = call_id;
+                            }
+                            if thread_id.is_some() {
+                                cs.partner_id = thread_id;
+                            }
+                            if cs.started_at_ms.is_none() {
+                                cs.started_at_ms = Some(unix_now_ms());
+                            }
+                        }
+                        (eff_cid, eff_tid, allowed)
+                    } else {
+                        (call_id, thread_id, false)
+                    };
+                if state == "free" {
+                    if let Ok(mut frames) = self.video_frames.write() {
+                        frames.clear();
+                    }
+                }
+                if tid_allowed {
+                    let mut data = json!({ "state": state });
+                    if let Some(cid) = eff_cid {
+                        data["call_id"] = json!(cid);
+                    }
+                    self.events.publish("call_state_changed", partner_tid, data);
+                }
+            }
+            CallEvent::Rejected {
+                code,
+                reason,
+                call_id,
+                thread_id,
+            } => {
+                let (eff_cid, partner_tid, tid_allowed) =
+                    if let Ok(mut cs) = self.call_state.write() {
+                        let eff_cid = call_id.or(cs.call_id);
+                        let eff_tid = thread_id.or_else(|| cs.partner_id.clone());
+                        let allowed = eff_tid
+                            .as_deref()
+                            .is_none_or(|tid| self.config.is_thread_allowed(tid));
+                        cs.state = "free".into();
                         cs.call_id = None;
                         cs.partner_id = None;
                         cs.partner_name = None;
                         cs.is_video = false;
                         cs.is_group = false;
                         cs.cam_on = false;
+                        cs.started_at_ms = None;
+                        if allowed {
+                            cs.last_reject_code = Some(code);
+                            cs.last_reject_reason = Some(reason.clone());
+                        }
+                        (eff_cid, eff_tid, allowed)
+                    } else {
+                        (call_id, thread_id, false)
+                    };
+                if let Ok(mut frames) = self.video_frames.write() {
+                    frames.clear();
+                }
+                if tid_allowed {
+                    let mut data = json!({ "code": code, "reason": reason });
+                    if let Some(cid) = eff_cid {
+                        data["call_id"] = json!(cid);
                     }
-                    tid
-                } else {
-                    None
-                };
-                self.events.publish(
-                    "call_state_changed",
-                    partner_tid,
-                    json!({ "state": new_state }),
-                );
-            }
-            CallEvent::Rejected { code, reason } => {
-                let partner_tid = if let Ok(mut cs) = self.call_state.write() {
-                    let tid = cs.partner_id.clone();
-                    cs.state = "free".into();
-                    cs.call_id = None;
-                    cs.partner_id = None;
-                    cs.partner_name = None;
-                    cs.is_video = false;
-                    cs.is_group = false;
-                    cs.cam_on = false;
-                    cs.last_reject_code = Some(code);
-                    cs.last_reject_reason = Some(reason.clone());
-                    tid
-                } else {
-                    None
-                };
-                self.events.publish(
-                    "call_rejected",
-                    partner_tid,
-                    json!({ "code": code, "reason": reason }),
-                );
+                    self.events.publish("call_rejected", partner_tid, data);
+                }
             }
             CallEvent::VideoFrame {
+                call_id,
                 key,
                 width,
                 height,
                 rgba,
             } => {
+                let eff_cid =
+                    call_id.or_else(|| self.call_state.read().ok().and_then(|cs| cs.call_id));
                 if let Ok(mut frames) = self.video_frames.write() {
                     frames.insert(
                         key,
                         CapturedVideoFrame {
+                            call_id: eff_cid,
                             width,
                             height,
                             rgba,
                             captured_at_unix: crate::login::unix_now(),
+                            captured_at_ms: unix_now_ms(),
                         },
                     );
                 }
             }
-            CallEvent::StatusUpdate(msg) => {
-                if let Ok(mut cs) = self.call_state.write() {
-                    cs.last_status = msg.clone();
+            CallEvent::StatusUpdate {
+                message,
+                call_id,
+                thread_id,
+            } => {
+                let (eff_cid, eff_tid, tid_allowed) = if let Ok(mut cs) = self.call_state.write() {
+                    let eff_tid = thread_id.or_else(|| cs.partner_id.clone());
+                    let eff_cid = call_id.or(cs.call_id);
+                    let allowed = eff_tid
+                        .as_deref()
+                        .is_none_or(|tid| self.config.is_thread_allowed(tid));
+                    if allowed {
+                        cs.last_status = message.clone();
+                    }
+                    (eff_cid, eff_tid, allowed)
+                } else {
+                    (call_id, thread_id, false)
+                };
+                if !tid_allowed {
+                    return;
                 }
-                self.events
-                    .publish("status", None, json!({ "message": msg }));
+                let mut payload = json!({ "message": message });
+                if let Some(cid) = eff_cid {
+                    payload["call_id"] = json!(cid);
+                }
+                self.events.publish("status", eff_tid, payload);
             }
         }
     }
@@ -388,12 +617,18 @@ impl McpRuntime {
         {
             let rt = Arc::clone(self);
             tokio::spawn(async move {
-                let mut s = rt.session.lock().await.clone();
+                let ctx = rt.snapshot_session_context().await;
+                if ctx.session.login.is_none() {
+                    return;
+                }
+                let mut s = ctx.session;
                 if let Ok(resp) = crate::login::get_server_info(&s).await {
                     if let Some(d) = resp.get("data") {
                         s.apply_server_info(d);
                         let mut lock = rt.session.lock().await;
-                        lock.domains = s.domains;
+                        if rt.current_session_gen() == ctx.gen {
+                            lock.domains = s.domains;
+                        }
                     }
                 }
             });
@@ -403,20 +638,22 @@ impl McpRuntime {
             let rt = Arc::clone(self);
             let mut shut = self.shutdown_tx.subscribe();
             tokio::spawn(async move {
-                let mut ws_rx: Option<
-                    tokio::sync::mpsc::UnboundedReceiver<crate::socket::WsEvent>,
-                > = None;
+                let mut ws_rx: Option<mpsc::UnboundedReceiver<crate::socket::WsEvent>> = None;
                 let mut ws_sek = String::new();
+                let mut ws_gen: u64 = 0;
                 loop {
                     if *shut.borrow() {
                         break;
                     }
-                    let s_snap = rt.session.lock().await.clone();
-                    if s_snap.login.is_some() {
-                        let cur_sek = s_snap.zpw_sek.clone().unwrap_or_default();
-                        if !cur_sek.is_empty() && (ws_rx.is_none() || ws_sek != cur_sek) {
+                    let ctx = rt.snapshot_session_context().await;
+                    if ctx.session.login.is_some() {
+                        let cur_sek = ctx.session.zpw_sek.clone().unwrap_or_default();
+                        if !cur_sek.is_empty()
+                            && (ws_rx.is_none() || ws_sek != cur_sek || ws_gen != ctx.gen)
+                        {
                             ws_sek = cur_sek;
-                            ws_rx = Some(crate::socket::spawn(s_snap.clone()));
+                            ws_gen = ctx.gen;
+                            ws_rx = Some(crate::socket::spawn(ctx.session.clone()));
                         }
                         if let Some(rx) = ws_rx.as_mut() {
                             tokio::select! {
@@ -428,6 +665,9 @@ impl McpRuntime {
                                 item = tokio::time::timeout(Duration::from_millis(1500), rx.recv()) => {
                                     match item {
                                         Ok(Some(ev)) => {
+                                            if rt.current_session_gen() != ctx.gen {
+                                                continue;
+                                            }
                                             let data_node = ev.payload.get("data").unwrap_or(&ev.payload);
                                             for voip_ev in crate::call::extract_voip_controls(data_node) {
                                                 rt.call_bridge.handle_control_event(voip_ev);
@@ -435,7 +675,7 @@ impl McpRuntime {
                                             crate::chat::dispatch_file_done_controls(data_node);
                                             if ev.is_chat_ish() {
                                                 let mut ws_threads = Vec::new();
-                                                if let Some(li) = s_snap.login.as_ref() {
+                                                if let Some(li) = ctx.session.login.as_ref() {
                                                     if !li.send2me_id.is_empty() {
                                                         ws_threads.push(Thread {
                                                             id: li.send2me_id.clone(),
@@ -447,8 +687,8 @@ impl McpRuntime {
                                                 chat::merge_previews(&mut ws_threads, &ev.payload);
                                                 ws_threads.retain(|t| !t.messages.is_empty());
                                                 if !ws_threads.is_empty() {
-                                                    chat::resolve_thread_names(&s_snap, &mut ws_threads).await;
-                                                    persist_and_emit_threads(&rt, &s_snap, ws_threads, true).await;
+                                                    chat::resolve_thread_names(&ctx.session, &mut ws_threads).await;
+                                                    persist_and_emit_threads(&rt, &ctx, ws_threads, true).await;
                                                 }
                                             }
                                         }
@@ -466,6 +706,7 @@ impl McpRuntime {
                     } else {
                         ws_rx = None;
                         ws_sek.clear();
+                        ws_gen = 0;
                         tokio::select! {
                             _ = shut.changed() => break,
                             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
@@ -480,19 +721,29 @@ impl McpRuntime {
             let mut shut = self.shutdown_tx.subscribe();
             let cps = Arc::new(Mutex::new(CtrlPollState::default()));
             tokio::spawn(async move {
+                let mut last_uin = String::new();
+                let mut last_gen: u64 = 0;
                 loop {
                     if *shut.borrow() {
                         break;
                     }
-                    let s_snap = rt.session.lock().await.clone();
-                    if s_snap.login.is_some() {
+                    let ctx = rt.snapshot_session_context().await;
+                    if ctx.gen != last_gen || ctx.uin != last_uin {
+                        *cps.lock().await = CtrlPollState::default();
+                        last_gen = ctx.gen;
+                        last_uin = ctx.uin.clone();
+                    }
+                    if ctx.session.login.is_some() {
                         let poll_fut = async {
                             let mut st = cps.lock().await;
-                            crate::call::poll_control_events(&s_snap, &mut st).await
+                            crate::call::poll_control_events(&ctx.session, &mut st).await
                         };
                         tokio::select! {
                             _ = shut.changed() => break,
                             res = poll_fut => {
+                                if rt.current_session_gen() != ctx.gen {
+                                    continue;
+                                }
                                 if let Ok((events, _, _, _, _)) = res {
                                     for ev in events {
                                         rt.call_bridge.handle_control_event(ev);
@@ -519,37 +770,67 @@ impl McpRuntime {
                 let mut tick = tokio::time::interval(Duration::from_secs(15));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 tick.tick().await;
+                let mut baseline_gen: u64 = 0;
+                let mut baseline_uin = String::new();
                 loop {
                     tokio::select! {
                         _ = shut.changed() => break,
                         _ = tick.tick() => {}
                     }
-                    let s_snap = rt.session.lock().await.clone();
-                    if s_snap.login.is_none() {
+                    let _poll_guard = rt.poll_lock.lock().await;
+                    let ctx = rt.snapshot_session_context().await;
+                    if ctx.session.login.is_none() {
                         continue;
                     }
-                    let (uin, effective_db) = rt.resolve_session_context().await;
-                    let Some(db) = effective_db else {
+                    let Some(db) = ctx.db_path.clone() else {
                         continue;
                     };
                     let db_read = db.clone();
-                    let uin_read = uin.clone();
+                    let uin_read = ctx.uin.clone();
                     let mut threads = tokio::task::spawn_blocking(move || {
                         load_account_threads(&uin_read, &db_read, 10)
                     })
                     .await
                     .unwrap_or_default();
 
-                    let mut ps = rt.poll_state.lock().await.clone();
-                    if let Ok(added) =
-                        chat::poll_new_messages_with_db(&s_snap, &mut ps, &mut threads, &db).await
+                    let is_baseline = baseline_gen != ctx.gen || baseline_uin != ctx.uin;
+                    let mut ps = if is_baseline {
+                        PollState::default()
+                    } else {
+                        rt.poll_state.lock().await.clone()
+                    };
+
+                    if let Ok(inserted) = chat::poll_new_messages_with_db_returning_new(
+                        &ctx.session,
+                        &mut ps,
+                        &mut threads,
+                        &db,
+                    )
+                    .await
                     {
+                        if rt.current_session_gen() != ctx.gen {
+                            continue;
+                        }
                         *rt.poll_state.lock().await = ps;
-                        if added > 0 {
+                        baseline_gen = ctx.gen;
+                        baseline_uin = ctx.uin.clone();
+
+                        let allowed_added = inserted
+                            .iter()
+                            .filter(|(tid, ..)| rt.config.is_thread_allowed(tid))
+                            .count();
+                        if !is_baseline && !inserted.is_empty() {
+                            emit_live_messages(&rt, &ctx, inserted, true).await;
+                        }
+                        if allowed_added > 0 {
+                            let allowed_threads = threads
+                                .iter()
+                                .filter(|t| rt.config.is_thread_allowed(&t.id))
+                                .count();
                             rt.events.publish(
                                 "messages_synced",
                                 None,
-                                json!({ "added": added, "thread_count": threads.len() }),
+                                json!({ "added": allowed_added, "thread_count": allowed_threads }),
                             );
                         }
                     }
@@ -563,59 +844,102 @@ impl McpRuntime {
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(2));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut last_recovered_key: Option<(u64, String, i64)> = None;
                 loop {
                     tokio::select! {
                         _ = shut.changed() => break,
                         _ = tick.tick() => {}
                     }
-                    let (_, effective_db) = rt.resolve_session_context().await;
-                    let Some(db) = effective_db else {
+                    if rt.config.read_only {
+                        continue;
+                    }
+                    let ctx = rt.snapshot_session_context().await;
+                    let Some(db) = ctx.db_path.clone() else {
                         continue;
                     };
                     let now_ts = crate::login::unix_now();
-                    let db_claim = db.clone();
-                    let due = tokio::task::spawn_blocking(move || {
-                        scheduler::claim_due_scheduled_messages(&db_claim, now_ts)
-                            .unwrap_or_default()
-                    })
-                    .await
-                    .unwrap_or_default();
-                    if due.is_empty() {
+
+                    let should_recover = last_recovered_key
+                        .as_ref()
+                        .is_none_or(|(g, d, ts)| *g != ctx.gen || *d != db || now_ts - *ts >= 30);
+                    if should_recover {
+                        let db_rec = db.clone();
+                        let owner_rec = rt.scheduler_owner.clone();
+                        let cfg_rec = Arc::clone(&rt.config);
+                        let recovered = tokio::task::spawn_blocking(move || {
+                            scheduler::recover_stale_sending_messages_for_owner(
+                                &db_rec,
+                                &owner_rec,
+                                now_ts - 120,
+                                |tid| cfg_rec.is_thread_allowed(tid),
+                            )
+                            .unwrap_or(0)
+                        })
+                        .await
+                        .unwrap_or(0);
+                        last_recovered_key = Some((ctx.gen, db.clone(), now_ts));
+                        if recovered > 0 {
+                            rt.events.publish(
+                                "scheduled_updated",
+                                None,
+                                json!({ "recovered_stale": recovered }),
+                            );
+                        }
+                    }
+
+                    if ctx.session.login.is_none() {
                         continue;
                     }
-                    let s = rt.session.lock().await.clone();
-                    if s.login.is_none() {
-                        let db_fail = db.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            for item in due {
-                                let _ = scheduler::mark_scheduled_failed(
-                                    &db_fail,
-                                    item.id,
-                                    "Chưa đăng nhập phiên Zalo",
-                                );
-                            }
+
+                    loop {
+                        if *shut.borrow() || rt.current_session_gen() != ctx.gen {
+                            break;
+                        }
+                        let db_claim = db.clone();
+                        let owner_claim = rt.scheduler_owner.clone();
+                        let cfg_claim = Arc::clone(&rt.config);
+                        let claim_res = tokio::task::spawn_blocking(move || {
+                            scheduler::claim_next_due_scheduled_message_scoped(
+                                &db_claim,
+                                now_ts,
+                                &owner_claim,
+                                |tid| cfg_claim.is_thread_allowed(tid),
+                            )
                         })
                         .await;
-                        continue;
-                    }
-                    for item in due {
-                        if rt.config.read_only || !rt.config.is_thread_allowed(&item.thread_id) {
-                            let db_fail = db.clone();
-                            let id = item.id;
+                        let Some(item) = claim_res.ok().and_then(Result::ok).flatten() else {
+                            break;
+                        };
+
+                        if rt.current_session_gen() != ctx.gen {
+                            let db_rel = db.clone();
+                            let owner_rel = rt.scheduler_owner.clone();
                             let _ = tokio::task::spawn_blocking(move || {
-                                let _ = scheduler::mark_scheduled_failed(
-                                    &db_fail,
-                                    id,
-                                    "Bị chặn bởi cấu hình bảo vệ MCP",
+                                let _ = scheduler::release_claimed_scheduled_message(
+                                    &db_rel, item.id, &owner_rel,
+                                );
+                            })
+                            .await;
+                            break;
+                        }
+
+                        if rt.config.read_only || !rt.config.is_thread_allowed(&item.thread_id) {
+                            let db_rel = db.clone();
+                            let owner_rel = rt.scheduler_owner.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = scheduler::release_claimed_scheduled_message(
+                                    &db_rel, item.id, &owner_rel,
                                 );
                             })
                             .await;
                             continue;
                         }
+
                         let send_res = if item.is_group {
-                            chat::send_group_message(&s, &item.thread_id, &item.text).await
+                            chat::send_group_message(&ctx.session, &item.thread_id, &item.text)
+                                .await
                         } else {
-                            chat::send_message(&s, &item.thread_id, &item.text).await
+                            chat::send_message(&ctx.session, &item.thread_id, &item.text).await
                         };
                         let db_upd = db.clone();
                         match send_res {
@@ -633,6 +957,11 @@ impl McpRuntime {
                                         );
                                     })
                                     .await;
+                                    rt.events.publish(
+                                        "scheduled_updated",
+                                        Some(item.thread_id.clone()),
+                                        json!({ "id": item.id, "status": "failed" }),
+                                    );
                                 } else {
                                     let msg_id = resp
                                         .pointer("/data/msgId")
@@ -642,19 +971,37 @@ impl McpRuntime {
                                             _ => None,
                                         })
                                         .unwrap_or_default();
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        let _ = scheduler::mark_scheduled_sent(&db_upd, item.id);
+                                    let mark_res = tokio::task::spawn_blocking(move || {
+                                        if let Err(e) =
+                                            scheduler::mark_scheduled_sent(&db_upd, item.id)
+                                        {
+                                            let _ = scheduler::mark_scheduled_failed(
+                                                &db_upd,
+                                                item.id,
+                                                &format!("Đã gửi nhưng lỗi cập nhật DB: {e}"),
+                                            );
+                                            return false;
+                                        }
+                                        true
                                     })
-                                    .await;
+                                    .await
+                                    .unwrap_or(false);
+                                    if mark_res {
+                                        rt.events.publish(
+                                            "message_sent",
+                                            Some(item.thread_id.clone()),
+                                            json!({
+                                                "msg_id": msg_id,
+                                                "thread_id": item.thread_id,
+                                                "text": item.text,
+                                                "scheduled": true,
+                                            }),
+                                        );
+                                    }
                                     rt.events.publish(
-                                        "message_sent",
+                                        "scheduled_updated",
                                         Some(item.thread_id.clone()),
-                                        json!({
-                                            "msg_id": msg_id,
-                                            "thread_id": item.thread_id,
-                                            "text": item.text,
-                                            "scheduled": true,
-                                        }),
+                                        json!({ "id": item.id, "status": if mark_res { "sent" } else { "failed" } }),
                                     );
                                 }
                             }
@@ -665,6 +1012,11 @@ impl McpRuntime {
                                         scheduler::mark_scheduled_failed(&db_upd, item.id, &err_s);
                                 })
                                 .await;
+                                rt.events.publish(
+                                    "scheduled_updated",
+                                    Some(item.thread_id.clone()),
+                                    json!({ "id": item.id, "status": "failed" }),
+                                );
                             }
                         }
                     }
@@ -676,86 +1028,109 @@ impl McpRuntime {
 
 async fn persist_and_emit_threads(
     rt: &Arc<McpRuntime>,
-    s: &Session,
+    ctx: &SessionContext,
     threads: Vec<Thread>,
     trigger_autoreply: bool,
 ) {
-    let (_, effective_db) = rt.resolve_session_context().await;
-    let threads_for_db = threads.clone();
-    let inserted = match effective_db {
-        Some(db) => {
-            tokio::task::spawn_blocking(move || -> Vec<(String, String, bool, StoredMessage)> {
-                let Ok(mut store) = MessageStore::open(&db) else {
-                    return Vec::new();
-                };
-                let mut newly = Vec::new();
-                for t in &threads_for_db {
-                    let last_ts = t.messages.iter().map(|m| m.ts).max().unwrap_or(0);
-                    let _ = store.upsert_thread(&store::StoredThread {
-                        thread_id: t.id.clone(),
-                        name: t.name.clone(),
-                        is_group: t.is_group,
-                        last_ts,
-                        ..Default::default()
-                    });
-                    for m in t.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
-                        let mut sm = StoredMessage::from(m);
-                        sm.thread_id = t.id.clone();
-                        if sm.msg_id.is_empty() {
-                            sm.msg_id = format!("{}_{}", t.id, sm.ts);
-                        }
-                        if store.upsert_message(&sm).unwrap_or(false) {
-                            newly.push((t.id.clone(), t.name.clone(), t.is_group, sm));
-                        }
-                    }
-                }
-                newly
-            })
-            .await
-            .unwrap_or_default()
+    let Some(db) = ctx.db_path.clone() else {
+        return;
+    };
+    let inserted = tokio::task::spawn_blocking(move || {
+        let Ok(mut store) = MessageStore::open(&db) else {
+            return Vec::new();
+        };
+        store::persist_threads_returning_new(&mut store, &threads).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+
+    if rt.current_session_gen() != ctx.gen || inserted.is_empty() {
+        return;
+    }
+    emit_live_messages(rt, ctx, inserted, trigger_autoreply).await;
+}
+
+async fn emit_live_messages(
+    rt: &Arc<McpRuntime>,
+    ctx: &SessionContext,
+    inserted: Vec<(String, String, bool, StoredMessage)>,
+    trigger_autoreply: bool,
+) {
+    if rt.current_session_gen() != ctx.gen || inserted.is_empty() {
+        return;
+    }
+    let unseen = if let Ok(mut seen_guard) = rt.live_receipt_seen.lock() {
+        if seen_guard.0 != ctx.uin {
+            seen_guard.0 = ctx.uin.clone();
+            seen_guard.1.clear();
         }
-        None => Vec::new(),
+        let mut fresh = Vec::with_capacity(inserted.len());
+        for item in inserted {
+            let dedup_key = if item.3.msg_id.is_empty() {
+                format!("{}_{}_{}", item.0, item.3.ts, item.3.text)
+            } else {
+                item.3.msg_id.clone()
+            };
+            if seen_guard.1.insert(dedup_key) {
+                if seen_guard.1.len() > 4096 {
+                    seen_guard.1.clear();
+                }
+                fresh.push(item);
+            }
+        }
+        fresh
+    } else {
+        inserted
     };
 
-    let rules = if trigger_autoreply && !rt.config.read_only {
+    if unseen.is_empty() {
+        return;
+    }
+
+    let allow_autoreply =
+        trigger_autoreply && !rt.config.read_only && rt.config.bound_thread.is_none();
+    let rules = if allow_autoreply {
         load_autoreply_rules()
     } else {
         Vec::new()
     };
 
-    for (tid, tname, is_group, sm) in inserted {
-        if rt.config.is_thread_allowed(&tid) {
-            let att = store::extract_attachment_info(&sm);
-            rt.events.publish(
-                "message_received",
-                Some(tid.clone()),
-                json!({
-                    "msg_id": sm.msg_id,
-                    "thread_id": tid,
-                    "thread_name": tname,
-                    "is_group": is_group,
-                    "sender_id": sm.sender_id,
-                    "sender_name": sm.sender_name,
-                    "text": sm.text,
-                    "msg_type": sm.msg_type,
-                    "ts": sm.ts,
-                    "is_outgoing": sm.is_outgoing,
-                    "attachment": att,
-                }),
-            );
+    for (tid, tname, is_group, sm) in unseen {
+        if rt.current_session_gen() != ctx.gen {
+            break;
         }
+        if !rt.config.is_thread_allowed(&tid) {
+            continue;
+        }
+        let att = store::extract_attachment_info(&sm);
+        rt.events.publish(
+            "message_received",
+            Some(tid.clone()),
+            json!({
+                "msg_id": sm.msg_id,
+                "thread_id": tid,
+                "thread_name": tname,
+                "is_group": is_group,
+                "sender_id": sm.sender_id,
+                "sender_name": sm.sender_name,
+                "text": sm.text,
+                "msg_type": sm.msg_type,
+                "ts": sm.ts,
+                "is_outgoing": sm.is_outgoing,
+                "attachment": att,
+            }),
+        );
 
-        if trigger_autoreply
-            && !sm.is_outgoing
-            && !rt.config.read_only
-            && rt.config.is_thread_allowed(&tid)
-        {
+        if allow_autoreply && !sm.is_outgoing {
             if let Some(matched) = match_autoreply_rule(&rules, &sm.text, is_group) {
+                if rt.current_session_gen() != ctx.gen {
+                    break;
+                }
                 let reply_text = matched.reply_text;
                 let res = if is_group {
-                    chat::send_group_message(s, &tid, &reply_text).await
+                    chat::send_group_message(&ctx.session, &tid, &reply_text).await
                 } else {
-                    chat::send_message(s, &tid, &reply_text).await
+                    chat::send_message(&ctx.session, &tid, &reply_text).await
                 };
                 if let Ok(resp) = res {
                     let msg_id = resp

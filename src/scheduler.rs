@@ -56,6 +56,7 @@ fn open_scheduler_db(db_path: &str) -> Result<Connection> {
     } else {
         Connection::open(db_path)?
     };
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     init_scheduler_schema(&conn)?;
     Ok(conn)
 }
@@ -76,6 +77,29 @@ pub fn init_scheduler_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_sched_status_deliver
             ON scheduled_messages(status, deliver_at);",
     )?;
+    let mut has_claim_owner = false;
+    let mut has_claim_at = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(scheduled_messages)")?;
+        let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in cols.flatten() {
+            if col == "claim_owner" {
+                has_claim_owner = true;
+            } else if col == "claim_at" {
+                has_claim_at = true;
+            }
+        }
+    }
+    if !has_claim_owner {
+        conn.execute_batch(
+            "ALTER TABLE scheduled_messages ADD COLUMN claim_owner TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    if !has_claim_at {
+        conn.execute_batch(
+            "ALTER TABLE scheduled_messages ADD COLUMN claim_at INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     Ok(())
 }
 
@@ -412,14 +436,79 @@ pub fn update_scheduled_message(
     Ok(updated > 0)
 }
 
-/// Cancel and remove a scheduled message before it is sent (#38).
+/// Outcome of [`cancel_scheduled_message_scoped`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelScheduledOutcome {
+    Cancelled,
+    NotFound,
+    Disallowed(String),
+    AlreadyInFlightOrSent,
+}
+
+/// Cancel and remove a scheduled message before dispatch begins (#38).
 pub fn cancel_scheduled_message(db_path: &str, id: i64) -> Result<bool> {
     let conn = open_scheduler_db(db_path)?;
     let changed = conn.execute(
-        "DELETE FROM scheduled_messages WHERE id = ?1 AND status != 'sent'",
+        "DELETE FROM scheduled_messages WHERE id = ?1 AND status IN ('pending', 'failed')",
         params![id],
     )?;
     Ok(changed > 0)
+}
+
+/// Atomically cancel a pending or failed scheduled message only if `allow_thread(&thread_id)` passes
+/// and dispatch has not already started (`status != 'sending'` and `status != 'sent'`).
+///
+/// # Errors
+/// Returns an error if opening or committing the scheduler SQLite transaction fails.
+pub fn cancel_scheduled_message_scoped<F>(
+    db_path: &str,
+    id: i64,
+    mut allow_thread: F,
+) -> Result<CancelScheduledOutcome>
+where
+    F: FnMut(&str) -> bool,
+{
+    let conn = open_scheduler_db(db_path)?;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let res = (|| -> Result<CancelScheduledOutcome> {
+        let mut stmt =
+            conn.prepare("SELECT thread_id, status FROM scheduled_messages WHERE id = ?1")?;
+        let mut rows = stmt.query_map(params![id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let Some(row_res) = rows.next() else {
+            return Ok(CancelScheduledOutcome::NotFound);
+        };
+        let (thread_id, status) = row_res?;
+        drop(rows);
+        drop(stmt);
+
+        if !allow_thread(&thread_id) {
+            return Ok(CancelScheduledOutcome::Disallowed(thread_id));
+        }
+        if matches!(status.as_str(), "sending" | "sent") {
+            return Ok(CancelScheduledOutcome::AlreadyInFlightOrSent);
+        }
+        let changed = conn.execute(
+            "DELETE FROM scheduled_messages WHERE id = ?1 AND status IN ('pending', 'failed')",
+            params![id],
+        )?;
+        if changed > 0 {
+            Ok(CancelScheduledOutcome::Cancelled)
+        } else {
+            Ok(CancelScheduledOutcome::AlreadyInFlightOrSent)
+        }
+    })();
+    match res {
+        Ok(outcome) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(outcome)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 /// Atomically claim all scheduled messages whose `deliver_at <= now_ts` and `status = 'pending'`.
@@ -440,8 +529,8 @@ pub fn claim_due_scheduled_messages(db_path: &str, now_ts: i64) -> Result<Vec<Sc
         }
         for item in &due {
             conn.execute(
-                "UPDATE scheduled_messages SET status = 'sending' WHERE id = ?1",
-                params![item.id],
+                "UPDATE scheduled_messages SET status = 'sending', claim_owner = 'gui', claim_at = ?1 WHERE id = ?2",
+                params![now_ts, item.id],
             )?;
         }
         Ok(due)
@@ -458,6 +547,81 @@ pub fn claim_due_scheduled_messages(db_path: &str, now_ts: i64) -> Result<Vec<Sc
     }
 }
 
+/// Atomically claim the next due `'pending'` message permitted by `allow_thread`, recording
+/// `owner` and `now_ts` so excluded threads remain untouched for other workers.
+///
+/// # Errors
+/// Returns an error if opening or committing the scheduler SQLite transaction fails.
+pub fn claim_next_due_scheduled_message_scoped<F>(
+    db_path: &str,
+    now_ts: i64,
+    owner: &str,
+    mut allow_thread: F,
+) -> Result<Option<ScheduledMessage>>
+where
+    F: FnMut(&str) -> bool,
+{
+    let conn = open_scheduler_db(db_path)?;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let res = (|| -> Result<Option<ScheduledMessage>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, thread_name, is_group, text, deliver_at, created_at, status, error_msg
+             FROM scheduled_messages
+             WHERE status = 'pending' AND deliver_at <= ?1
+             ORDER BY deliver_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![now_ts], map_scheduled_row)?;
+        let mut chosen = None;
+        for r in rows {
+            let item = r?;
+            if allow_thread(&item.thread_id) {
+                chosen = Some(item);
+                break;
+            }
+        }
+        drop(stmt);
+        if let Some(mut item) = chosen {
+            let updated = conn.execute(
+                "UPDATE scheduled_messages
+                 SET status = 'sending', claim_owner = ?1, claim_at = ?2
+                 WHERE id = ?3 AND status = 'pending'",
+                params![owner, now_ts, item.id],
+            )?;
+            if updated > 0 {
+                item.status = "sending".into();
+                return Ok(Some(item));
+            }
+        }
+        Ok(None)
+    })();
+    match res {
+        Ok(opt) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(opt)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// Return a claimed `'sending'` row back to `'pending'` if `owner` has not yet dispatched it
+/// (for instance, when the active account changed before sending).
+///
+/// # Errors
+/// Returns an error if updating SQLite fails.
+pub fn release_claimed_scheduled_message(db_path: &str, id: i64, owner: &str) -> Result<bool> {
+    let conn = open_scheduler_db(db_path)?;
+    let updated = conn.execute(
+        "UPDATE scheduled_messages
+         SET status = 'pending', claim_owner = '', claim_at = 0
+         WHERE id = ?1 AND status = 'sending' AND claim_owner = ?2",
+        params![id, owner],
+    )?;
+    Ok(updated > 0)
+}
+
 /// Mark a claimed scheduled message as sent (removes it from active queue).
 pub fn mark_scheduled_sent(db_path: &str, id: i64) -> Result<()> {
     let conn = open_scheduler_db(db_path)?;
@@ -469,7 +633,9 @@ pub fn mark_scheduled_sent(db_path: &str, id: i64) -> Result<()> {
 pub fn mark_scheduled_failed(db_path: &str, id: i64, err: &str) -> Result<()> {
     let conn = open_scheduler_db(db_path)?;
     conn.execute(
-        "UPDATE scheduled_messages SET status = 'failed', error_msg = ?1 WHERE id = ?2",
+        "UPDATE scheduled_messages
+         SET status = 'failed', error_msg = ?1, claim_owner = '', claim_at = 0
+         WHERE id = ?2",
         params![err, id],
     )?;
     Ok(())
@@ -480,8 +646,71 @@ pub fn mark_scheduled_failed(db_path: &str, id: i64, err: &str) -> Result<()> {
 pub fn recover_stale_sending_messages(db_path: &str) -> Result<usize> {
     let conn = open_scheduler_db(db_path)?;
     let updated = conn.execute(
-        "UPDATE scheduled_messages SET status = 'failed', error_msg = ?1 WHERE status = 'sending'",
+        "UPDATE scheduled_messages
+         SET status = 'failed', error_msg = ?1, claim_owner = '', claim_at = 0
+         WHERE status = 'sending'",
         params!["Ứng dụng đã đóng đột ngột khi đang gửi — vui lòng kiểm tra và thử lại"],
     )?;
     Ok(updated)
+}
+
+/// Recover interrupted `'sending'` rows owned by `owner`, unowned (`''`), or older than `stale_before_ts`
+/// whose thread is permitted by `allow_thread`, marking them `'failed'` without auto-resending.
+///
+/// # Errors
+/// Returns an error if opening or committing the scheduler SQLite transaction fails.
+pub fn recover_stale_sending_messages_for_owner<F>(
+    db_path: &str,
+    owner: &str,
+    stale_before_ts: i64,
+    mut allow_thread: F,
+) -> Result<usize>
+where
+    F: FnMut(&str) -> bool,
+{
+    let conn = open_scheduler_db(db_path)?;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let res = (|| -> Result<usize> {
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id
+             FROM scheduled_messages
+             WHERE status = 'sending'
+               AND (claim_owner = ?1 OR claim_owner = '' OR (claim_at > 0 AND claim_at <= ?2))",
+        )?;
+        let rows = stmt.query_map(params![owner, stale_before_ts], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut ids = Vec::new();
+        for r in rows {
+            let (id, tid) = r?;
+            if allow_thread(&tid) {
+                ids.push(id);
+            }
+        }
+        drop(stmt);
+        let mut updated = 0usize;
+        for id in ids {
+            let n = conn.execute(
+                "UPDATE scheduled_messages
+                 SET status = 'failed', error_msg = ?1, claim_owner = '', claim_at = 0
+                 WHERE id = ?2 AND status = 'sending'",
+                params![
+                    "Tiến trình trước đã ngắt giữa chừng khi đang gửi — vui lòng kiểm tra trước khi gửi lại",
+                    id
+                ],
+            )?;
+            updated += n;
+        }
+        Ok(updated)
+    })();
+    match res {
+        Ok(count) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(count)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
