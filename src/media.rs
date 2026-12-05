@@ -4,20 +4,22 @@
 //! decodes Opus, plays to speaker. Simple blocking loop with 20 ms frames.
 //! No jitter buffer / resampling / echo cancellation yet.
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use opus::{Channels as OpusChannels, Decoder, Encoder};
 use std::collections::VecDeque;
 use std::net::UdpSocket;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const SAMPLE_RATE: u32 = 16000;
 const FRAME_SAMPLES: usize = 320; // 20 ms @ 16 kHz
+const MAX_TX_INJECT_SAMPLES: usize = (SAMPLE_RATE as usize) * 600;
+const MAX_RX_RECORD_SAMPLES: usize = (SAMPLE_RATE as usize) * 300;
 
 static SELECTED_MIC_DEVICE: Mutex<String> = Mutex::new(String::new());
 static SELECTED_CAMERA_DEVICE: Mutex<String> = Mutex::new(String::new());
@@ -26,8 +28,459 @@ static DEVICES_SCANNING: AtomicBool = AtomicBool::new(false);
 static SHARED_CAM_H264: Mutex<(u64, Vec<u8>, Vec<u8>)> = Mutex::new((0, Vec::new(), Vec::new()));
 static MIC_GAIN_PERCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 static MIC_LEVEL_PERMILLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static REMOTE_AUDIO_ACTIVE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static REMOTE_AUDIO_ACTIVE: AtomicBool = AtomicBool::new(false);
+static VIRTUAL_AUDIO_ONLY: AtomicBool = AtomicBool::new(false);
+static VIRTUAL_VIDEO_SOURCE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static TX_INJECT_PCM: OnceLock<Mutex<VecDeque<f32>>> = OnceLock::new();
+static RX_AUDIO_TAP: OnceLock<Mutex<RxAudioTap>> = OnceLock::new();
+
+#[derive(Default)]
+struct RxAudioTap {
+    active: bool,
+    samples: Vec<f32>,
+    started_at: i64,
+}
+
+/// Metadata describing an exported WAV recording captured from a live VoIP call.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RecordedAudioInfo {
+    pub path: String,
+    pub duration_ms: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bytes: usize,
+}
+
+fn tx_inject_queue() -> &'static Mutex<VecDeque<f32>> {
+    TX_INJECT_PCM.get_or_init(|| Mutex::new(VecDeque::with_capacity(SAMPLE_RATE as usize * 10)))
+}
+
+fn rx_audio_tap() -> &'static Mutex<RxAudioTap> {
+    RX_AUDIO_TAP.get_or_init(|| Mutex::new(RxAudioTap::default()))
+}
+
+fn virtual_video_slot() -> &'static Mutex<Option<String>> {
+    VIRTUAL_VIDEO_SOURCE.get_or_init(|| Mutex::new(None))
+}
+
+/// Enable or disable headless virtual-audio-only mode (skips OS `cpal` audio device setup).
+pub fn set_virtual_audio_only(enabled: bool) {
+    VIRTUAL_AUDIO_ONLY.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether virtual-audio-only mode is currently active.
+pub fn is_virtual_audio_only() -> bool {
+    VIRTUAL_AUDIO_ONLY.load(Ordering::Relaxed)
+}
+
+/// Configure or clear a virtual camera source file (image or video) for headless video calls.
+pub fn set_virtual_video_source(path: Option<&str>) {
+    if let Ok(mut g) = virtual_video_slot().lock() {
+        *g = path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+}
+
+/// Return the currently configured virtual camera file path, if any.
+pub fn virtual_video_source() -> Option<String> {
+    virtual_video_slot().lock().ok().and_then(|g| g.clone())
+}
+
+/// Enqueue 16 kHz mono `f32` PCM samples to be mixed into outgoing call audio.
+/// Returns the number of samples accepted (bounded to 10 minutes total).
+pub fn enqueue_call_audio_pcm(samples: &[f32]) -> usize {
+    let Ok(mut q) = tx_inject_queue().lock() else {
+        return 0;
+    };
+    let avail = MAX_TX_INJECT_SAMPLES.saturating_sub(q.len());
+    let take = samples.len().min(avail);
+    for &s in &samples[..take] {
+        q.push_back(s.clamp(-1.0, 1.0));
+    }
+    take
+}
+
+#[cfg(test)]
+static TEST_AUDIO_BUSY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) struct AudioTestGuard;
+
+#[cfg(test)]
+impl Drop for AudioTestGuard {
+    fn drop(&mut self) {
+        TEST_AUDIO_BUSY.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lock_audio_test_sync() -> AudioTestGuard {
+    while TEST_AUDIO_BUSY.swap(true, Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    AudioTestGuard
+}
+
+#[cfg(test)]
+pub(crate) async fn lock_audio_test_async() -> AudioTestGuard {
+    while TEST_AUDIO_BUSY.swap(true, Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    AudioTestGuard
+}
+
+/// Clear any queued outgoing call audio samples.
+pub fn clear_call_audio_queue() {
+    if let Ok(mut q) = tx_inject_queue().lock() {
+        q.clear();
+    }
+}
+
+/// Return the remaining duration (in milliseconds) of queued outgoing call audio.
+pub fn call_audio_queue_ms() -> u64 {
+    let len = tx_inject_queue().lock().map(|q| q.len()).unwrap_or(0);
+    (len as u64 * 1000) / u64::from(SAMPLE_RATE)
+}
+
+fn pop_tx_inject_frame(count: usize) -> Vec<f32> {
+    let Ok(mut q) = tx_inject_queue().lock() else {
+        return Vec::new();
+    };
+    let n = q.len().min(count);
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        if let Some(s) = q.pop_front() {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn push_rx_audio_tap(pcm: &[f32]) {
+    let Ok(mut tap) = rx_audio_tap().lock() else {
+        return;
+    };
+    if !tap.active {
+        return;
+    }
+    let avail = MAX_RX_RECORD_SAMPLES.saturating_sub(tap.samples.len());
+    if avail == 0 {
+        return;
+    }
+    let take = pcm.len().min(avail);
+    tap.samples.extend_from_slice(&pcm[..take]);
+}
+
+/// Start (or restart) recording incoming remote call audio into the bounded RX PCM tap.
+pub fn start_call_audio_recording() {
+    if let Ok(mut tap) = rx_audio_tap().lock() {
+        tap.active = true;
+        tap.samples.clear();
+        tap.started_at = crate::login::unix_now();
+    }
+}
+
+/// Return `(is_recording, recorded_duration_ms)` for the incoming call audio tap.
+pub fn call_audio_recording_status() -> (bool, u64) {
+    let Ok(tap) = rx_audio_tap().lock() else {
+        return (false, 0);
+    };
+    let ms = (tap.samples.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
+    (tap.active, ms)
+}
+
+/// Encode 16 kHz mono `f32` PCM samples into a standard RIFF/WAVE 16-bit PCM byte buffer.
+pub fn encode_pcm_16k_to_wav(samples: &[f32]) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36_u32.saturating_add(data_bytes);
+    let byte_rate = SAMPLE_RATE * 2;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2_u16.to_le_bytes());
+    out.extend_from_slice(&16_u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        let pcm_i16 = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&pcm_i16.to_le_bytes());
+    }
+    out
+}
+
+/// Decode RIFF/WAVE bytes (PCM 8/16/24/32-bit or IEEE float32, any channel count/rate) into 16 kHz mono `f32` PCM.
+///
+/// # Errors
+/// Returns an error if the buffer is not a valid WAV file or uses an unsupported audio codec.
+pub fn decode_wav_bytes_to_pcm_16k(bytes: &[u8]) -> Result<Vec<f32>> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(anyhow!("Dữ liệu không phải định dạng WAV hợp lệ"));
+    }
+    let mut pos = 12usize;
+    let mut audio_format: Option<u16> = None;
+    let mut channels: u16 = 0;
+    let mut src_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        let end = pos.saturating_add(chunk_len).min(bytes.len());
+        if chunk_id == b"fmt " {
+            if end - pos < 16 {
+                return Err(anyhow!("WAV fmt chunk quá ngắn"));
+            }
+            let fmt_raw = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            channels = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]);
+            src_rate = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]);
+            bits_per_sample = u16::from_le_bytes([bytes[pos + 14], bytes[pos + 15]]);
+            let resolved_fmt = if fmt_raw == 0xFFFE && end - pos >= 26 {
+                u16::from_le_bytes([bytes[pos + 24], bytes[pos + 25]])
+            } else {
+                fmt_raw
+            };
+            audio_format = Some(resolved_fmt);
+        } else if chunk_id == b"data" {
+            data_slice = Some(&bytes[pos..end]);
+        }
+        pos = end + (chunk_len % 2);
+    }
+
+    let fmt = audio_format.ok_or_else(|| anyhow!("Thiếu chunk fmt trong tệp WAV"))?;
+    let raw = data_slice.ok_or_else(|| anyhow!("Thiếu chunk data trong tệp WAV"))?;
+    if channels == 0 || src_rate == 0 {
+        return Err(anyhow!("Thông số kênh hoặc tần số mẫu WAV không hợp lệ"));
+    }
+
+    let ch = channels as usize;
+    let mut mono: Vec<f32> = Vec::new();
+    match (fmt, bits_per_sample) {
+        (1, 8) => {
+            let frames = raw.len() / ch;
+            mono.reserve(frames);
+            for f in 0..frames {
+                let mut sum = 0.0_f32;
+                for c in 0..ch {
+                    sum += (raw[f * ch + c] as f32 - 128.0) / 128.0;
+                }
+                mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+            }
+        }
+        (1, 16) => {
+            let step = ch * 2;
+            let frames = raw.len() / step;
+            mono.reserve(frames);
+            for f in 0..frames {
+                let mut sum = 0.0_f32;
+                for c in 0..ch {
+                    let i = f * step + c * 2;
+                    let s = i16::from_le_bytes([raw[i], raw[i + 1]]);
+                    sum += s as f32 / 32768.0;
+                }
+                mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+            }
+        }
+        (1, 24) => {
+            let step = ch * 3;
+            let frames = raw.len() / step;
+            mono.reserve(frames);
+            for f in 0..frames {
+                let mut sum = 0.0_f32;
+                for c in 0..ch {
+                    let i = f * step + c * 3;
+                    let sign = if (raw[i + 2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                    let s = i32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], sign]);
+                    sum += s as f32 / 8_388_608.0;
+                }
+                mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+            }
+        }
+        (1, 32) => {
+            let step = ch * 4;
+            let frames = raw.len() / step;
+            mono.reserve(frames);
+            for f in 0..frames {
+                let mut sum = 0.0_f32;
+                for c in 0..ch {
+                    let i = f * step + c * 4;
+                    let s = i32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
+                    sum += s as f32 / 2_147_483_648.0;
+                }
+                mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+            }
+        }
+        (3, 32) => {
+            let step = ch * 4;
+            let frames = raw.len() / step;
+            mono.reserve(frames);
+            for f in 0..frames {
+                let mut sum = 0.0_f32;
+                for c in 0..ch {
+                    let i = f * step + c * 4;
+                    let s = f32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
+                    sum += s;
+                }
+                mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+            }
+        }
+        _ => {
+            return Err(anyhow!(
+                "Định dạng WAV không hỗ trợ (format={fmt}, bits={bits_per_sample})"
+            ));
+        }
+    }
+
+    if src_rate == SAMPLE_RATE || mono.is_empty() {
+        mono.truncate(MAX_TX_INJECT_SAMPLES);
+        return Ok(mono);
+    }
+
+    let target_len = (((mono.len() as u64) * u64::from(SAMPLE_RATE)) / u64::from(src_rate))
+        .min(MAX_TX_INJECT_SAMPLES as u64) as usize;
+    let mut resampled = Vec::with_capacity(target_len);
+    let ratio = src_rate as f64 / f64::from(SAMPLE_RATE);
+    for out_idx in 0..target_len {
+        let src_pos = out_idx as f64 * ratio;
+        let idx0 = (src_pos.floor() as usize).min(mono.len() - 1);
+        let idx1 = (idx0 + 1).min(mono.len() - 1);
+        let frac = (src_pos - idx0 as f64) as f32;
+        resampled.push(mono[idx0] * (1.0 - frac) + mono[idx1] * frac);
+    }
+    Ok(resampled)
+}
+
+/// Decode an audio file (pure-Rust WAV or any codec supported by `ffmpeg`) into 16 kHz mono `f32` PCM.
+///
+/// # Errors
+/// Returns an error if the file cannot be read, is not WAV and `ffmpeg` is missing, or decoding fails.
+pub fn decode_audio_file_to_pcm_16k(path: &std::path::Path) -> Result<Vec<f32>> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return decode_wav_bytes_to_pcm_16k(&bytes);
+    }
+    if !is_ffmpeg_available() {
+        return Err(anyhow!(
+            "Tệp không phải WAV và không tìm thấy ffmpeg trong PATH để giải mã"
+        ));
+    }
+    let mut cmd = ffmpeg_command();
+    cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = cmd.output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("ffmpeg giải mã âm thanh thất bại: {}", err.trim()));
+    }
+    let max_bytes = MAX_TX_INJECT_SAMPLES * 4;
+    let raw = &out.stdout[..out.stdout.len().min(max_bytes)];
+    let mut samples = Vec::with_capacity(raw.len() / 4);
+    for idx in (0..raw.len().saturating_sub(3)).step_by(4) {
+        let val = f32::from_le_bytes([raw[idx], raw[idx + 1], raw[idx + 2], raw[idx + 3]]);
+        samples.push(val.clamp(-1.0, 1.0));
+    }
+    Ok(samples)
+}
+
+/// Decode an audio file and enqueue it into the active call's outgoing audio queue.
+/// Returns the enqueued audio duration in milliseconds.
+///
+/// # Errors
+/// Returns an error if decoding the audio file fails or yields zero samples.
+pub fn enqueue_call_audio_file(path: &std::path::Path) -> Result<u64> {
+    let samples = decode_audio_file_to_pcm_16k(path)?;
+    if samples.is_empty() {
+        return Err(anyhow!("Tệp âm thanh không chứa mẫu dữ liệu nào"));
+    }
+    let accepted = enqueue_call_audio_pcm(&samples);
+    Ok((accepted as u64 * 1000) / u64::from(SAMPLE_RATE))
+}
+
+/// Snapshot the current incoming call audio tap as a 16 kHz mono WAV file at `output_path`.
+/// When `clear` is `true`, drains the accumulated samples without stopping recording.
+///
+/// # Errors
+/// Returns an error if creating parent directories or writing the WAV file fails.
+pub fn snapshot_call_audio_to_wav(
+    output_path: &std::path::Path,
+    clear: bool,
+) -> Result<RecordedAudioInfo> {
+    let samples = {
+        let mut tap = rx_audio_tap()
+            .lock()
+            .map_err(|_| anyhow!("RX audio tap mutex poisoned"))?;
+        if clear {
+            std::mem::take(&mut tap.samples)
+        } else {
+            tap.samples.clone()
+        }
+    };
+    let wav = encode_pcm_16k_to_wav(&samples);
+    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::data_dir::write_private_atomic(output_path, &wav)?;
+    let duration_ms = (samples.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
+    Ok(RecordedAudioInfo {
+        path: output_path.display().to_string(),
+        duration_ms,
+        sample_rate: SAMPLE_RATE,
+        channels: 1,
+        bytes: wav.len(),
+    })
+}
+
+/// Stop recording incoming call audio and write all captured PCM samples to a WAV file.
+///
+/// # Errors
+/// Returns an error if creating parent directories or writing the WAV file fails.
+pub fn stop_call_audio_recording_to_wav(output_path: &std::path::Path) -> Result<RecordedAudioInfo> {
+    let samples = {
+        let mut tap = rx_audio_tap()
+            .lock()
+            .map_err(|_| anyhow!("RX audio tap mutex poisoned"))?;
+        tap.active = false;
+        std::mem::take(&mut tap.samples)
+    };
+    let wav = encode_pcm_16k_to_wav(&samples);
+    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::data_dir::write_private_atomic(output_path, &wav)?;
+    let duration_ms = (samples.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
+    Ok(RecordedAudioInfo {
+        path: output_path.display().to_string(),
+        duration_ms,
+        sample_rate: SAMPLE_RATE,
+        channels: 1,
+        bytes: wav.len(),
+    })
+}
 
 /// Set real-time microphone input gain (`0..=200` percent, `100` = unity gain).
 pub fn set_mic_gain_percent(pct: u32) {
@@ -1292,13 +1745,20 @@ fn spawn_camera_capture_thread(
             }
 
             let desired = {
-                let sel = selected_camera_device();
-                let (_, mut cams) = list_media_devices(false);
-                if cams.is_empty() && !refreshed_empty_cams {
-                    refreshed_empty_cams = true;
-                    cams = list_media_devices(true).1;
+                if let Some(vpath) = virtual_video_source().filter(|p| {
+                    let candidate = format!("virtual:{p}");
+                    std::path::Path::new(p).is_file() && !failed_devs.contains(&candidate)
+                }) {
+                    format!("virtual:{vpath}")
+                } else {
+                    let sel = selected_camera_device();
+                    let (_, mut cams) = list_media_devices(false);
+                    if cams.is_empty() && !refreshed_empty_cams {
+                        refreshed_empty_cams = true;
+                        cams = list_media_devices(true).1;
+                    }
+                    resolve_capture_camera_device(&sel, &cams, &failed_devs).unwrap_or_default()
                 }
-                resolve_capture_camera_device(&sel, &cams, &failed_devs).unwrap_or_default()
             };
             if desired.is_empty() {
                 if !warned_missing {
@@ -1327,26 +1787,39 @@ fn spawn_camera_capture_thread(
 
                 let mut cmd = ffmpeg_command();
                 cmd.args(["-hide_banner", "-loglevel", "error"]);
-                #[cfg(target_os = "windows")]
-                cmd.args([
-                    "-f",
-                    "dshow",
-                    "-rtbufsize",
-                    "32M",
-                    "-i",
-                    &format!("video={current_dev}"),
-                ]);
-                #[cfg(target_os = "macos")]
-                cmd.args([
-                    "-f",
-                    "avfoundation",
-                    "-framerate",
-                    "30",
-                    "-i",
-                    &format!("{current_dev}:none"),
-                ]);
-                #[cfg(target_os = "linux")]
-                cmd.args(["-f", "v4l2", "-i", &current_dev]);
+                if let Some(vpath) = current_dev.strip_prefix("virtual:") {
+                    let ext = std::path::Path::new(vpath)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
+                        cmd.args(["-re", "-loop", "1", "-framerate", "15", "-i", vpath]);
+                    } else {
+                        cmd.args(["-re", "-stream_loop", "-1", "-i", vpath]);
+                    }
+                } else {
+                    #[cfg(target_os = "windows")]
+                    cmd.args([
+                        "-f",
+                        "dshow",
+                        "-rtbufsize",
+                        "32M",
+                        "-i",
+                        &format!("video={current_dev}"),
+                    ]);
+                    #[cfg(target_os = "macos")]
+                    cmd.args([
+                        "-f",
+                        "avfoundation",
+                        "-framerate",
+                        "30",
+                        "-i",
+                        &format!("{current_dev}:none"),
+                    ]);
+                    #[cfg(target_os = "linux")]
+                    cmd.args(["-f", "v4l2", "-i", &current_dev]);
+                }
                 cmd.args([
                     "-vf",
                     "fps=15,scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
@@ -1946,137 +2419,159 @@ fn run_media_loop(
         );
     }
     let mut fu_a_buf: Vec<u8> = Vec::with_capacity(65536);
-    let host = cpal::default_host();
-    let preferred_mic = selected_mic_device();
-    let input_dev = host
-        .input_devices()
-        .ok()
-        .and_then(|mut ds| {
-            if preferred_mic.is_empty() {
-                None
-            } else {
-                ds.find(|d| d.name().map(|n| n.trim() == preferred_mic).unwrap_or(false))
-            }
-        })
-        .or_else(|| host.default_input_device());
-    let input_dev = match input_dev {
-        Some(d) => d,
-        None => {
-            eprintln!("media: no input device");
-            return;
-        }
-    };
-    let output_dev = match host.default_output_device() {
-        Some(d) => d,
-        None => {
-            eprintln!("media: no output device");
-            return;
-        }
-    };
-
-    let in_cfg = match input_dev.default_input_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("media: input config err {e}");
-            return;
-        }
-    };
-    let out_cfg = match output_dev.default_output_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("media: output config err {e}");
-            return;
-        }
-    };
-    let in_rate = in_cfg.sample_rate().0.max(8000);
-    let in_channels = (in_cfg.channels() as usize).max(1);
-    let out_rate = out_cfg.sample_rate().0.max(8000);
-    let out_channels = (out_cfg.channels() as usize).max(1);
-
     let input_buf: Arc<Mutex<Vec<f32>>> =
         Arc::new(Mutex::new(Vec::with_capacity(FRAME_SAMPLES * 8)));
     let output_buf: Arc<Mutex<Vec<f32>>> =
         Arc::new(Mutex::new(Vec::with_capacity(FRAME_SAMPLES * 8)));
-    let ib = input_buf.clone();
 
-    // Input stream: downmix stereo -> mono and downsample `in_rate` -> 16000 Hz
-    let input_stream = match input_dev.build_input_stream(
-        &in_cfg.into(),
-        move |data: &[f32], _| {
-            if let Ok(mut b) = ib.lock() {
-                let total_frames = data.len() / in_channels;
-                let step = (in_rate as f32 / SAMPLE_RATE as f32).max(1.0);
-                let out_frames = (total_frames as f32 / step) as usize;
-                for i in 0..out_frames {
-                    let src_idx = ((i as f32 * step) as usize).min(total_frames.saturating_sub(1));
-                    let mut sum = 0.0_f32;
-                    for ch in 0..in_channels {
-                        sum += data[src_idx * in_channels + ch];
-                    }
-                    b.push(sum / in_channels as f32);
+    let mut _input_stream: Option<cpal::Stream> = None;
+    let mut _output_stream: Option<cpal::Stream> = None;
+
+    if is_virtual_audio_only() {
+        crate::voip_log::line("CALL", "media running in virtual-audio-only headless mode");
+    } else {
+        let host = cpal::default_host();
+        let preferred_mic = selected_mic_device();
+        let input_dev = host
+            .input_devices()
+            .ok()
+            .and_then(|mut ds| {
+                if preferred_mic.is_empty() {
+                    None
+                } else {
+                    ds.find(|d| d.name().map(|n| n.trim() == preferred_mic).unwrap_or(false))
                 }
-                if b.len() > FRAME_SAMPLES * 25 {
-                    let drop_n = b.len() - FRAME_SAMPLES * 25;
-                    b.drain(0..drop_n);
+            })
+            .or_else(|| host.default_input_device());
+
+        if let Some(input_dev) = input_dev {
+            match input_dev.default_input_config() {
+                Ok(in_cfg) => {
+                    let in_rate = in_cfg.sample_rate().0.max(8000);
+                    let in_channels = (in_cfg.channels() as usize).max(1);
+                    let ib = input_buf.clone();
+                    match input_dev.build_input_stream(
+                        &in_cfg.into(),
+                        move |data: &[f32], _| {
+                            if let Ok(mut b) = ib.lock() {
+                                let total_frames = data.len() / in_channels;
+                                let step = (in_rate as f32 / SAMPLE_RATE as f32).max(1.0);
+                                let out_frames = (total_frames as f32 / step) as usize;
+                                for i in 0..out_frames {
+                                    let src_idx = ((i as f32 * step) as usize)
+                                        .min(total_frames.saturating_sub(1));
+                                    let mut sum = 0.0_f32;
+                                    for ch in 0..in_channels {
+                                        sum += data[src_idx * in_channels + ch];
+                                    }
+                                    b.push(sum / in_channels as f32);
+                                }
+                                if b.len() > FRAME_SAMPLES * 25 {
+                                    let drop_n = b.len() - FRAME_SAMPLES * 25;
+                                    b.drain(0..drop_n);
+                                }
+                            }
+                        },
+                        |e| crate::voip_log::line("CALL", format!("input stream err: {e}")),
+                        None,
+                    ) {
+                        Ok(s) => {
+                            if let Err(e) = s.play() {
+                                crate::voip_log::line("CALL", format!("play input err: {e}"));
+                            } else {
+                                _input_stream = Some(s);
+                            }
+                        }
+                        Err(e) => {
+                            crate::voip_log::line(
+                                "CALL",
+                                format!("build input err (headless fallback): {e}"),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    crate::voip_log::line(
+                        "CALL",
+                        format!("input config err (headless fallback): {e}"),
+                    );
                 }
             }
-        },
-        |e| eprintln!("input stream err {e}"),
-        None,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("media: build input err {e}");
-            return;
+        } else {
+            crate::voip_log::line(
+                "CALL",
+                "no input audio device found; running TX without OS mic",
+            );
         }
-    };
-    if let Err(e) = input_stream.play() {
-        eprintln!("media: play input err {e}");
-    }
 
-    // Output stream: upsample 16000 Hz mono -> `out_rate` and duplicate across `out_channels`
-    let ob2 = output_buf.clone();
-    let output_stream = match output_dev.build_output_stream(
-        &out_cfg.into(),
-        move |data: &mut [f32], _| {
-            if let Ok(mut b) = ob2.lock() {
-                let out_frames = data.len() / out_channels;
-                let step = SAMPLE_RATE as f32 / out_rate as f32;
-                let mut consumed = 0usize;
-                for i in 0..out_frames {
-                    let src_idx = (i as f32 * step) as usize;
-                    let sample = if src_idx < b.len() {
-                        consumed = consumed.max(src_idx + 1);
-                        b[src_idx]
-                    } else {
-                        0.0
-                    };
-                    for ch in 0..out_channels {
-                        data[i * out_channels + ch] = sample;
+        if let Some(output_dev) = host.default_output_device() {
+            match output_dev.default_output_config() {
+                Ok(out_cfg) => {
+                    let out_rate = out_cfg.sample_rate().0.max(8000);
+                    let out_channels = (out_cfg.channels() as usize).max(1);
+                    let ob2 = output_buf.clone();
+                    match output_dev.build_output_stream(
+                        &out_cfg.into(),
+                        move |data: &mut [f32], _| {
+                            if let Ok(mut b) = ob2.lock() {
+                                let out_frames = data.len() / out_channels;
+                                let step = SAMPLE_RATE as f32 / out_rate as f32;
+                                let mut consumed = 0usize;
+                                for i in 0..out_frames {
+                                    let src_idx = (i as f32 * step) as usize;
+                                    let sample = if src_idx < b.len() {
+                                        consumed = consumed.max(src_idx + 1);
+                                        b[src_idx]
+                                    } else {
+                                        0.0
+                                    };
+                                    for ch in 0..out_channels {
+                                        data[i * out_channels + ch] = sample;
+                                    }
+                                }
+                                if consumed > 0 {
+                                    let drain_n = consumed.min(b.len());
+                                    b.drain(0..drain_n);
+                                }
+                            } else {
+                                for s in data.iter_mut() {
+                                    *s = 0.0;
+                                }
+                            }
+                        },
+                        |e| crate::voip_log::line("CALL", format!("output stream err: {e}")),
+                        None,
+                    ) {
+                        Ok(s) => {
+                            if let Err(e) = s.play() {
+                                crate::voip_log::line("CALL", format!("play output err: {e}"));
+                            } else {
+                                _output_stream = Some(s);
+                            }
+                        }
+                        Err(e) => {
+                            crate::voip_log::line(
+                                "CALL",
+                                format!("build output err (headless fallback): {e}"),
+                            );
+                        }
                     }
                 }
-                if consumed > 0 {
-                    let drain_n = consumed.min(b.len());
-                    b.drain(0..drain_n);
-                }
-            } else {
-                for s in data.iter_mut() {
-                    *s = 0.0;
+                Err(e) => {
+                    crate::voip_log::line(
+                        "CALL",
+                        format!("output config err (headless fallback): {e}"),
+                    );
                 }
             }
-        },
-        |e| eprintln!("output stream err {e}"),
-        None,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("media: build output err {e}");
-            return;
+        } else {
+            crate::voip_log::line(
+                "CALL",
+                "no output audio device found; running RX without OS speaker",
+            );
         }
-    };
-    if let Err(e) = output_stream.play() {
-        eprintln!("media: play output err {e}");
     }
+    let has_output_stream = _output_stream.is_some();
 
     let mut encoder = match Encoder::new(SAMPLE_RATE, OpusChannels::Mono, opus::Application::Voip) {
         Ok(e) => e,
@@ -2179,12 +2674,22 @@ fn run_media_loop(
             last_rtp_tx = std::time::Instant::now();
             let gain = (MIC_GAIN_PERCENT.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 2.0);
             let mut peak = 0.0_f32;
-            if mic_muted.load(Ordering::Relaxed) || gain <= 0.001 {
+            let muted = mic_muted.load(Ordering::Relaxed);
+            if muted || gain <= 0.001 {
                 frame.fill(0.0);
             } else {
                 for s in &mut frame {
                     *s = (*s * gain).clamp(-1.0, 1.0);
                     peak = peak.max(s.abs());
+                }
+            }
+            if !muted {
+                let injected = pop_tx_inject_frame(FRAME_SAMPLES);
+                if !injected.is_empty() {
+                    for (dst, src) in frame.iter_mut().zip(injected) {
+                        *dst = (*dst + src).clamp(-1.0, 1.0);
+                        peak = peak.max(dst.abs());
+                    }
                 }
             }
             MIC_LEVEL_PERMILLE.store((peak * 1000.0).clamp(0.0, 1000.0) as u32, Ordering::Relaxed);
@@ -2627,9 +3132,16 @@ fn run_media_loop(
                         if decoder.decode_float(payload, &mut pcm, false).is_ok() {
                             let r_peak = pcm.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
                             REMOTE_AUDIO_ACTIVE.store(r_peak > 0.025, Ordering::Relaxed);
+                            push_rx_audio_tap(&pcm);
                             push_peer_bridge_audio(slot_idx, &pcm);
-                            if let Ok(mut b) = output_buf.lock() {
-                                b.extend_from_slice(&pcm);
+                            if has_output_stream {
+                                if let Ok(mut b) = output_buf.lock() {
+                                    b.extend_from_slice(&pcm);
+                                    if b.len() > FRAME_SAMPLES * 25 {
+                                        let drop_n = b.len() - FRAME_SAMPLES * 25;
+                                        b.drain(0..drop_n);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2798,8 +3310,8 @@ fn run_media_loop(
     }
     crate::voip_log::line("CALL", "media stop");
 
-    drop(input_stream);
-    drop(output_stream);
+    drop(_input_stream);
+    drop(_output_stream);
 }
 
 /// Reassemble RFC 6184 H.264 RTP payloads (Single NAL 1..23, STAP-A 24, FU-A 28) into Annex-B (`00 00 00 01`) byte stream.
@@ -3200,4 +3712,116 @@ pub fn play_notification_chime() {
         tx
     });
     let _ = tx.try_send(());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_test_wav(
+        format: u16,
+        channels: u16,
+        sample_rate: u32,
+        bits: u16,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let block_align = channels * (bits / 8);
+        let byte_rate = sample_rate * u32::from(block_align);
+        let data_len = data.len() as u32;
+        let riff_len = 36_u32 + data_len;
+        let mut out = Vec::with_capacity(44 + data.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_len.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16_u32.to_le_bytes());
+        out.extend_from_slice(&format.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[test]
+    fn wav_encode_decode_roundtrip_16k_mono_48k_stereo_and_float32() {
+        let src: Vec<f32> = (0..320)
+            .map(|i| ((i as f32 / 320.0) * std::f32::consts::TAU).sin() * 0.6)
+            .collect();
+        let wav_16k = encode_pcm_16k_to_wav(&src);
+        let dec_16k = decode_wav_bytes_to_pcm_16k(&wav_16k).expect("decode 16k mono wav");
+        assert_eq!(dec_16k.len(), src.len());
+        for (a, b) in src.iter().zip(dec_16k.iter()) {
+            assert!((a - b).abs() < 0.002, "sample drift too large: {a} vs {b}");
+        }
+
+        let mut stereo_48k_bytes = Vec::with_capacity(480 * 4);
+        for _ in 0..480 {
+            let l: i16 = 16_384;
+            let r: i16 = 0;
+            stereo_48k_bytes.extend_from_slice(&l.to_le_bytes());
+            stereo_48k_bytes.extend_from_slice(&r.to_le_bytes());
+        }
+        let wav_48k = build_test_wav(1, 2, 48_000, 16, &stereo_48k_bytes);
+        let dec_48k = decode_wav_bytes_to_pcm_16k(&wav_48k).expect("decode 48k stereo wav");
+        assert_eq!(dec_48k.len(), 160);
+        assert!(dec_48k.iter().all(|&s| (s - 0.25).abs() < 0.01));
+
+        let mut float_bytes = Vec::with_capacity(160 * 4);
+        for _ in 0..160 {
+            float_bytes.extend_from_slice(&(-0.35_f32).to_le_bytes());
+        }
+        let wav_f32 = build_test_wav(3, 1, 16_000, 32, &float_bytes);
+        let dec_f32 = decode_wav_bytes_to_pcm_16k(&wav_f32).expect("decode float32 wav");
+        assert_eq!(dec_f32.len(), 160);
+        assert!(dec_f32.iter().all(|&s| (s + 0.35).abs() < 0.001));
+
+        assert!(decode_wav_bytes_to_pcm_16k(b"not a wav").is_err());
+    }
+
+    #[test]
+    fn tx_inject_queue_and_rx_audio_tap_record_wav() {
+        let _guard = lock_audio_test_sync();
+
+        clear_call_audio_queue();
+        assert_eq!(call_audio_queue_ms(), 0);
+        assert_eq!(enqueue_call_audio_pcm(&[0.1_f32; 320]), 320);
+        assert_eq!(call_audio_queue_ms(), 20);
+
+        let chunk = pop_tx_inject_frame(160);
+        assert_eq!(chunk.len(), 160);
+        assert_eq!(call_audio_queue_ms(), 10);
+        clear_call_audio_queue();
+        assert_eq!(call_audio_queue_ms(), 0);
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ctdozlite-media-wav-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("snap.wav");
+        let stop_path = dir.join("stop.wav");
+
+        start_call_audio_recording();
+        push_rx_audio_tap(&[0.2_f32; 320]);
+        assert_eq!(call_audio_recording_status(), (true, 20));
+
+        let snap_info = snapshot_call_audio_to_wav(&snap_path, false).expect("snapshot wav");
+        assert_eq!(snap_info.duration_ms, 20);
+        assert!(snap_path.is_file());
+        assert!(std::fs::read(&snap_path).unwrap().starts_with(b"RIFF"));
+
+        let stop_info = stop_call_audio_recording_to_wav(&stop_path).expect("stop wav");
+        assert_eq!(stop_info.duration_ms, 20);
+        assert!(!call_audio_recording_status().0);
+        let decoded = decode_wav_bytes_to_pcm_16k(&std::fs::read(&stop_path).unwrap()).unwrap();
+        assert_eq!(decoded.len(), 320);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

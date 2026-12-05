@@ -1620,6 +1620,14 @@ impl GuiTx {
         Self { tx, ctx }
     }
 
+    /// Create a headless `GuiTx` backed by a detached egui context for background/MCP workers.
+    pub fn headless(tx: Sender<GuiEvent>) -> Self {
+        Self {
+            tx,
+            ctx: egui::Context::default(),
+        }
+    }
+
     /// Same contract as `Sender::send` (callers already `let _ =` it), plus the wake-up.
     #[allow(clippy::result_large_err)]
     pub fn send(&self, ev: GuiEvent) -> Result<(), std::sync::mpsc::SendError<GuiEvent>> {

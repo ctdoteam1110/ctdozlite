@@ -7780,6 +7780,24 @@ pub async fn poll_new_messages(
     state: &mut PollState,
     threads: &mut Vec<Thread>,
 ) -> Result<()> {
+    let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
+    let acc_db = crate::store::db_path_for_account(uin);
+    poll_new_messages_with_db(s, state, threads, &acc_db)
+        .await
+        .map(|_| ())
+}
+
+/// Poll live/offline queues, conversation previews, Cloud, and groups, persisting to `db_path`.
+/// Returns the number of newly persisted messages.
+///
+/// # Errors
+/// Returns an error when the session is unauthenticated or SQLite persistence fails.
+pub async fn poll_new_messages_with_db(
+    s: &Session,
+    state: &mut PollState,
+    threads: &mut Vec<Thread>,
+    db_path: &str,
+) -> Result<usize> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -7848,13 +7866,24 @@ pub async fn poll_new_messages(
     resolve_thread_names(s, threads).await;
     threads.retain(|t| !t.messages.is_empty() || !t.name.starts_with("Người dùng "));
     deduplicate_threads(threads, None);
-    let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
-    let acc_db = crate::store::db_path_for_account(uin);
-    if let Ok(mut store) = crate::store::MessageStore::open(&acc_db) {
-        let _ = crate::store::persist_threads(&mut store, threads);
-    }
-    save_threads_cache_for(uin, threads);
-    Ok(())
+
+    let db = db_path.to_string();
+    let uin = s
+        .login
+        .as_ref()
+        .map(|l| l.uin.clone())
+        .unwrap_or_default();
+    let snapshot = threads.clone();
+    let added = tokio::task::spawn_blocking(move || {
+        let mut store = crate::store::MessageStore::open(&db)?;
+        let count = crate::store::persist_threads(&mut store, &snapshot)?;
+        save_threads_cache_for(&uin, &snapshot);
+        Ok::<usize, anyhow::Error>(count)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("persist_threads task panicked: {e}"))??;
+
+    Ok(added)
 }
 
 fn extract_content_text(v: &Value) -> Option<String> {

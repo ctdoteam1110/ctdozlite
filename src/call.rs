@@ -2220,8 +2220,48 @@ enum CallEngineCmd {
     ControlEvent(Value),
 }
 
+/// Domain-level call and decoded video frame events emitted by headless [`CallBridge`] workers.
+#[derive(Debug, Clone)]
+pub enum CallEvent {
+    IncomingCall {
+        call_id: i64,
+        caller_id: String,
+        caller_name: String,
+        is_video: bool,
+        is_group: bool,
+    },
+    StateChanged(String),
+    Rejected {
+        code: i64,
+        reason: String,
+    },
+    VideoFrame {
+        key: String,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    },
+    StatusUpdate(String),
+}
+
+/// Point-in-time snapshot of the currently active call for non-GUI consumers such as MCP.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CallSnapshot {
+    pub call_id: i64,
+    pub thread_id: String,
+    pub partner_id: String,
+    pub partner_name: String,
+    pub is_video: bool,
+    pub is_group: bool,
+    pub is_caller: bool,
+    pub is_connected: bool,
+    pub duration_sec: u64,
+    pub group_active_uids: Vec<u32>,
+}
+
 pub struct CallBridge {
     cmd_tx: mpsc::UnboundedSender<CallEngineCmd>,
+    active_call: Arc<Mutex<Option<PureRustCallState>>>,
 }
 
 impl CallBridge {
@@ -2233,6 +2273,7 @@ impl CallBridge {
     ) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CallEngineCmd>();
         let active_call: Arc<Mutex<Option<PureRustCallState>>> = Arc::new(Mutex::new(None));
+        let active_call_handle = active_call.clone();
         let cmd_tx_inner = cmd_tx.clone();
         // Call đã dismiss vì thiết bị khác xử lý (nghe/từ chối/kết thúc):
         // decline sau đó chỉ đóng UI local, TUYỆT ĐỐI không gửi 402 lên server
@@ -4681,7 +4722,90 @@ impl CallBridge {
             }
         });
 
-        Self { cmd_tx }
+        Self {
+            cmd_tx,
+            active_call: active_call_handle,
+        }
+    }
+
+    /// Spawn a headless `CallBridge` decoupled from GUI types, forwarding call events on `event_tx`.
+    pub fn spawn_headless(
+        session: Arc<Mutex<Session>>,
+        event_tx: std::sync::mpsc::Sender<CallEvent>,
+    ) -> Self {
+        let (gui_tx, gui_rx) = std::sync::mpsc::channel::<GuiEvent>();
+        let _ = std::thread::Builder::new()
+            .name("mcp-call-event-bridge".into())
+            .spawn(move || {
+                while let Ok(ev) = gui_rx.recv() {
+                    let mapped = match ev {
+                        GuiEvent::IncomingCall {
+                            call_id,
+                            caller_id,
+                            caller_name,
+                            is_video,
+                            is_group,
+                        } => Some(CallEvent::IncomingCall {
+                            call_id,
+                            caller_id,
+                            caller_name,
+                            is_video,
+                            is_group,
+                        }),
+                        GuiEvent::CallStateChanged(s) => Some(CallEvent::StateChanged(s)),
+                        GuiEvent::CallRejected { code, reason } => {
+                            Some(CallEvent::Rejected { code, reason })
+                        }
+                        GuiEvent::StickerImageReady { key, image }
+                            if key.starts_with("call_") =>
+                        {
+                            let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
+                            for px in &image.pixels {
+                                rgba.extend_from_slice(&px.to_array());
+                            }
+                            Some(CallEvent::VideoFrame {
+                                key,
+                                width: image.size[0],
+                                height: image.size[1],
+                                rgba,
+                            })
+                        }
+                        GuiEvent::StatusUpdate(s) => Some(CallEvent::StatusUpdate(s)),
+                        _ => None,
+                    };
+                    if let Some(call_ev) = mapped {
+                        if event_tx.send(call_ev).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        Self::spawn(
+            session,
+            crate::gui::GuiTx::headless(gui_tx),
+            eframe::egui::Context::default(),
+        )
+    }
+
+    /// Return a point-in-time snapshot of the current active call, if any.
+    pub async fn snapshot(&self) -> Option<CallSnapshot> {
+        let guard = self.active_call.lock().await;
+        guard.as_ref().map(|st| CallSnapshot {
+            call_id: st.call_id,
+            thread_id: st.thread_id.clone(),
+            partner_id: st.partner_id.clone(),
+            partner_name: st.partner_name.clone(),
+            is_video: st.is_video,
+            is_group: st.is_group,
+            is_caller: st.is_caller,
+            is_connected: st.is_connected,
+            duration_sec: if st.is_connected {
+                st.started_at.elapsed().as_secs()
+            } else {
+                0
+            },
+            group_active_uids: st.group_active_uids.clone(),
+        })
     }
 
     /// Initiate an outgoing voice or video call (1-on-1 or Group) 100% in pure Rust.
