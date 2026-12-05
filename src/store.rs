@@ -246,6 +246,7 @@ impl MessageStore {
                 raw_json TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_thread_ts ON messages(thread_id, ts);
+            CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts);
             CREATE TABLE IF NOT EXISTS threads (
                 thread_id TEXT PRIMARY KEY,
                 name TEXT,
@@ -1549,6 +1550,23 @@ impl MessageStore {
         Ok(())
     }
 
+    /// Delete a single persisted message matching both `thread_id` and `msg_id` exactly.
+    ///
+    /// # Errors
+    /// Returns an error if `thread_id`/`msg_id` is empty or the SQLite delete fails.
+    pub fn delete_message_exact(&mut self, thread_id: &str, msg_id: &str) -> Result<usize> {
+        let tid = thread_id.trim();
+        let mid = msg_id.trim();
+        if tid.is_empty() || mid.is_empty() {
+            anyhow::bail!("Thiếu thread_id hoặc msg_id khi xóa tin nhắn cục bộ");
+        }
+        let changed = self.conn.execute(
+            "DELETE FROM messages WHERE thread_id = ?1 AND msg_id = ?2",
+            params![tid, mid],
+        )?;
+        Ok(changed)
+    }
+
     pub fn mark_outgoing_recalled(&mut self, thread_id: &str, msg_id: &str, ts: i64) -> Result<()> {
         if !msg_id.is_empty() {
             let _ = self.conn.execute(
@@ -1794,6 +1812,550 @@ impl MessageStore {
             )
             .ok()
             .filter(|id| crate::history_sync::is_server_msg_id(id))
+    }
+
+    /// Retrieve a single persisted message by `msg_id`.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn get_message_by_id(&self, msg_id: &str) -> Result<Option<StoredMessage>> {
+        let trimmed = msg_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+             FROM messages
+             WHERE msg_id = ?1
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![trimmed], map_stored_message_row)?;
+        match rows.next() {
+            Some(Ok(msg)) => Ok(Some(msg)),
+            Some(Err(e)) => Err(e.into()),
+            None => Ok(None),
+        }
+    }
+
+    /// Look up whether a stored thread is a group, checking `group_`/`g`/`G`/bare numeric aliases.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn get_thread_is_group(&self, thread_id: &str) -> Result<Option<bool>> {
+        let raw = thread_id.trim();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let norm = normalize_store_thread_digits(raw);
+        let mut candidates = vec![raw.to_string()];
+        for c in [
+            format!("group_{norm}"),
+            norm.to_string(),
+            format!("g{norm}"),
+        ] {
+            if !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
+        for cand in candidates {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT is_group FROM threads WHERE thread_id = ?1 LIMIT 1")?;
+            let mut rows = stmt.query_map(params![cand], |r| Ok(r.get::<_, i64>(0)? != 0))?;
+            if let Some(res) = rows.next() {
+                return Ok(Some(res?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve a caller-supplied thread identifier (`raw_tid`) to the canonical `thread_id` key
+    /// stored in SQLite, honoring `expected_is_group` to avoid colliding group and direct IDs.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn resolve_thread_id_by_key(
+        &self,
+        raw_tid: &str,
+        expected_is_group: Option<bool>,
+    ) -> Result<Option<String>> {
+        let raw = raw_tid.trim();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let norm = normalize_store_thread_digits(raw);
+        let mut candidates = Vec::new();
+        match expected_is_group {
+            Some(false) => {
+                candidates.push(raw.to_string());
+                if norm != raw
+                    && !raw.starts_with("group_")
+                    && !(raw.starts_with('g') || raw.starts_with('G'))
+                {
+                    candidates.push(norm.to_string());
+                }
+            }
+            Some(true) | None => {
+                for c in [
+                    raw.to_string(),
+                    format!("group_{norm}"),
+                    norm.to_string(),
+                    format!("g{norm}"),
+                ] {
+                    if !candidates.contains(&c) {
+                        candidates.push(c);
+                    }
+                }
+            }
+        }
+        for cand in &candidates {
+            if let Some(exp_group) = expected_is_group {
+                let mut stmt = self.conn.prepare(
+                    "SELECT thread_id FROM threads WHERE thread_id = ?1 AND is_group = ?2 LIMIT 1",
+                )?;
+                let mut rows = stmt.query_map(
+                    params![cand, if exp_group { 1i64 } else { 0i64 }],
+                    |r| r.get::<_, String>(0),
+                )?;
+                if let Some(res) = rows.next() {
+                    return Ok(Some(res?));
+                }
+            } else {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT thread_id FROM threads WHERE thread_id = ?1 LIMIT 1")?;
+                let mut rows = stmt.query_map(params![cand], |r| r.get::<_, String>(0))?;
+                if let Some(res) = rows.next() {
+                    return Ok(Some(res?));
+                }
+            }
+        }
+        for cand in &candidates {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT thread_id FROM messages WHERE thread_id = ?1 LIMIT 1")?;
+            let mut rows = stmt.query_map(params![cand], |r| r.get::<_, String>(0))?;
+            if let Some(res) = rows.next() {
+                return Ok(Some(res?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Return the SQLite `EXPLAIN QUERY PLAN` lines for global history pagination queries.
+    ///
+    /// # Errors
+    /// Returns an error if preparing or running `EXPLAIN QUERY PLAN` fails.
+    pub fn explain_global_history_plan(&self, with_cursor: bool) -> Result<Vec<String>> {
+        let sql = if with_cursor {
+            "EXPLAIN QUERY PLAN SELECT rowid, msg_id FROM messages WHERE 1 = 1 AND (ts, rowid) < (1000, 50) ORDER BY ts DESC, rowid DESC LIMIT 1000"
+        } else {
+            "EXPLAIN QUERY PLAN SELECT rowid, msg_id FROM messages WHERE 1 = 1 ORDER BY ts DESC, rowid DESC LIMIT 1000"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(3))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Retrieve up to `limit` messages for a thread within an optional `(after_ts, before_ts)` window,
+    /// returned in ascending chronological order.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn messages_for_window(
+        &self,
+        thread_id: &str,
+        before_ts: Option<i64>,
+        after_ts: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
+        self.messages_for_window_with_cap(thread_id, before_ts, after_ts, limit, 500)
+    }
+
+    /// Retrieve up to `limit` (bounded to `5000`) messages for a thread for export endpoints.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn messages_for_export(&self, thread_id: &str, limit: usize) -> Result<Vec<StoredMessage>> {
+        self.messages_for_window_with_cap(thread_id, None, None, limit, 5000)
+    }
+
+    fn messages_for_window_with_cap(
+        &self,
+        thread_id: &str,
+        before_ts: Option<i64>,
+        after_ts: Option<i64>,
+        limit: usize,
+        max_limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
+        let clamped_limit = limit.clamp(1, max_limit.max(1)) as i64;
+        let mut sql = String::from(
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+             FROM (
+                 SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+                 FROM messages
+                 WHERE thread_id = ?1",
+        );
+        let mut sql_params: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Text(thread_id.to_string())];
+        if let Some(before) = before_ts {
+            sql_params.push(rusqlite::types::Value::Integer(before));
+            sql.push_str(&format!(" AND ts < ?{}", sql_params.len()));
+        }
+        if let Some(after) = after_ts {
+            sql_params.push(rusqlite::types::Value::Integer(after));
+            sql.push_str(&format!(" AND ts > ?{}", sql_params.len()));
+        }
+        sql_params.push(rusqlite::types::Value::Integer(clamped_limit));
+        sql.push_str(&format!(
+            " ORDER BY ts DESC LIMIT ?{}) ORDER BY ts ASC",
+            sql_params.len()
+        ));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(sql_params.iter()),
+            map_stored_message_row,
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Search messages using Vietnamese diacritic-insensitive matching, structured filters,
+    /// attachment metadata inspection, pagination, and optional surrounding thread context.
+    ///
+    /// # Errors
+    /// Returns an error if any SQLite query fails.
+    pub fn search_messages_filtered(&self, filter: &SearchFilter) -> Result<Vec<SearchHit>> {
+        self.search_messages_filtered_scoped(filter, |_| true)
+    }
+
+    /// Search messages while applying `allow_thread` before `offset` and `limit` pagination
+    /// across deterministic keyset batches.
+    ///
+    /// # Errors
+    /// Returns an error if any SQLite query fails.
+    pub fn search_messages_filtered_scoped<F>(
+        &self,
+        filter: &SearchFilter,
+        mut allow_thread: F,
+    ) -> Result<Vec<SearchHit>>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        const SCAN_BATCH: i64 = 1000;
+
+        let mut where_clause = String::new();
+        let mut base_params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(tid) = filter
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            base_params.push(rusqlite::types::Value::Text(tid.to_string()));
+            where_clause.push_str(&format!(" AND thread_id = ?{}", base_params.len()));
+        }
+        if let Some(from_ts) = filter.from_ts {
+            base_params.push(rusqlite::types::Value::Integer(from_ts));
+            where_clause.push_str(&format!(" AND ts >= ?{}", base_params.len()));
+        }
+        if let Some(to_ts) = filter.to_ts {
+            base_params.push(rusqlite::types::Value::Integer(to_ts));
+            where_clause.push_str(&format!(" AND ts <= ?{}", base_params.len()));
+        }
+        if let Some(out_flag) = filter.is_outgoing {
+            base_params.push(rusqlite::types::Value::Integer(if out_flag {
+                1
+            } else {
+                0
+            }));
+            where_clause.push_str(&format!(" AND is_outgoing = ?{}", base_params.len()));
+        }
+
+        let query_norm = normalize_search_text(&filter.query, filter.diacritic_insensitive);
+        let sender_norm = filter
+            .sender
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_search_text(s, filter.diacritic_insensitive));
+        let kind_filter = filter
+            .msg_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_msg_kind_token);
+
+        let limit = filter.limit.clamp(1, 200);
+        let offset = filter.offset;
+        let ctx_before = filter.context_before.min(10);
+        let ctx_after = filter.context_after.min(10);
+
+        let mut matched: Vec<(StoredMessage, Option<AttachmentInfo>)> = Vec::new();
+        let mut skipped = 0usize;
+        let mut cursor: Option<(i64, i64)> = None;
+
+        loop {
+            let mut batch_sql = format!(
+                "SELECT rowid, msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+                 FROM messages
+                 WHERE 1 = 1{where_clause}"
+            );
+            let mut sql_params = base_params.clone();
+            if let Some((cur_ts, cur_rowid)) = cursor {
+                sql_params.push(rusqlite::types::Value::Integer(cur_ts));
+                let p_ts = sql_params.len();
+                sql_params.push(rusqlite::types::Value::Integer(cur_rowid));
+                let p_rid = sql_params.len();
+                batch_sql.push_str(&format!(
+                    " AND (ts, rowid) < (?{p_ts}, ?{p_rid})"
+                ));
+            }
+            sql_params.push(rusqlite::types::Value::Integer(SCAN_BATCH));
+            batch_sql.push_str(&format!(
+                " ORDER BY ts DESC, rowid DESC LIMIT ?{}",
+                sql_params.len()
+            ));
+
+            let mut stmt = self.conn.prepare(&batch_sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(sql_params.iter()),
+                map_stored_message_with_rowid,
+            )?;
+            let mut batch_rows = Vec::new();
+            for r in rows {
+                batch_rows.push(r?);
+            }
+            let batch_len = batch_rows.len();
+            if batch_len == 0 {
+                break;
+            }
+            cursor = batch_rows.last().map(|(rid, msg)| (msg.ts, *rid));
+
+            for (_, msg) in batch_rows {
+                if !allow_thread(&msg.thread_id) {
+                    continue;
+                }
+                if let Some(expected_kind) = kind_filter {
+                    if message_logical_kind(&msg) != expected_kind {
+                        continue;
+                    }
+                }
+                if let Some(ref s_q) = sender_norm {
+                    let s_name_n =
+                        normalize_search_text(&msg.sender_name, filter.diacritic_insensitive);
+                    let s_id_n =
+                        normalize_search_text(&msg.sender_id, filter.diacritic_insensitive);
+                    if !s_name_n.contains(s_q) && !s_id_n.contains(s_q) {
+                        continue;
+                    }
+                }
+                let att = extract_attachment_info(&msg);
+                if !query_norm.is_empty() {
+                    let text_n = normalize_search_text(&msg.text, filter.diacritic_insensitive);
+                    let sender_n =
+                        normalize_search_text(&msg.sender_name, filter.diacritic_insensitive);
+                    let att_hit = att.as_ref().is_some_and(|a| {
+                        let fn_n =
+                            normalize_search_text(&a.file_name, filter.diacritic_insensitive);
+                        let cap_n = a
+                            .caption
+                            .as_deref()
+                            .map(|c| normalize_search_text(c, filter.diacritic_insensitive))
+                            .unwrap_or_default();
+                        let url_low = a.url.to_ascii_lowercase();
+                        fn_n.contains(&query_norm)
+                            || cap_n.contains(&query_norm)
+                            || url_low.contains(&filter.query.trim().to_ascii_lowercase())
+                    });
+                    if !text_n.contains(&query_norm) && !sender_n.contains(&query_norm) && !att_hit
+                    {
+                        continue;
+                    }
+                }
+                if skipped < offset {
+                    skipped += 1;
+                    continue;
+                }
+                matched.push((msg, att));
+                if matched.len() >= limit {
+                    break;
+                }
+            }
+
+            if matched.len() >= limit || batch_len < SCAN_BATCH as usize {
+                break;
+            }
+        }
+
+        let mut hits = Vec::with_capacity(matched.len());
+        for (msg, att) in matched {
+            let before = if ctx_before > 0 {
+                self.messages_for_window(&msg.thread_id, Some(msg.ts), None, ctx_before)?
+            } else {
+                Vec::new()
+            };
+            let after = if ctx_after > 0 {
+                let mut stmt_after = self.conn.prepare(
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+                     FROM messages
+                     WHERE thread_id = ?1 AND ts > ?2
+                     ORDER BY ts ASC
+                     LIMIT ?3",
+                )?;
+                let after_rows = stmt_after.query_map(
+                    params![msg.thread_id, msg.ts, ctx_after as i64],
+                    map_stored_message_row,
+                )?;
+                let mut vec_after = Vec::new();
+                for r in after_rows {
+                    vec_after.push(r?);
+                }
+                vec_after
+            } else {
+                Vec::new()
+            };
+            hits.push(SearchHit {
+                message: msg,
+                attachment: att,
+                context_before: before,
+                context_after: after,
+            });
+        }
+
+        Ok(hits)
+    }
+
+    /// List attachments (images, files, videos, voice notes, links) from persisted history.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn list_attachments(
+        &self,
+        thread_id: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<AttachmentRecord>> {
+        self.list_attachments_scoped(thread_id, kind, limit, offset, |_| true)
+    }
+
+    /// List attachments across bounded keyset batches while enforcing `allow_thread` before
+    /// `offset` and `limit` pagination.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn list_attachments_scoped<F>(
+        &self,
+        thread_id: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+        offset: usize,
+        mut allow_thread: F,
+    ) -> Result<Vec<AttachmentRecord>>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        const SCAN_BATCH: i64 = 1000;
+
+        let mut where_clause = String::new();
+        let mut base_params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            base_params.push(rusqlite::types::Value::Text(tid.to_string()));
+            where_clause.push_str(&format!(" AND thread_id = ?{}", base_params.len()));
+        }
+
+        let kind_filter = kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(normalize_msg_kind_token);
+        let clamped_limit = limit.clamp(1, 200);
+
+        let mut out = Vec::new();
+        let mut skipped = 0usize;
+        let mut cursor: Option<(i64, i64)> = None;
+
+        loop {
+            let mut batch_sql = format!(
+                "SELECT rowid, msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+                 FROM messages
+                 WHERE 1 = 1{where_clause}"
+            );
+            let mut sql_params = base_params.clone();
+            if let Some((cur_ts, cur_rowid)) = cursor {
+                sql_params.push(rusqlite::types::Value::Integer(cur_ts));
+                let p_ts = sql_params.len();
+                sql_params.push(rusqlite::types::Value::Integer(cur_rowid));
+                let p_rid = sql_params.len();
+                batch_sql.push_str(&format!(
+                    " AND (ts, rowid) < (?{p_ts}, ?{p_rid})"
+                ));
+            }
+            sql_params.push(rusqlite::types::Value::Integer(SCAN_BATCH));
+            batch_sql.push_str(&format!(
+                " ORDER BY ts DESC, rowid DESC LIMIT ?{}",
+                sql_params.len()
+            ));
+
+            let mut stmt = self.conn.prepare(&batch_sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(sql_params.iter()),
+                map_stored_message_with_rowid,
+            )?;
+            let mut batch_rows = Vec::new();
+            for r in rows {
+                batch_rows.push(r?);
+            }
+            let batch_len = batch_rows.len();
+            if batch_len == 0 {
+                break;
+            }
+            cursor = batch_rows.last().map(|(rid, msg)| (msg.ts, *rid));
+
+            for (_, msg) in batch_rows {
+                if !allow_thread(&msg.thread_id) {
+                    continue;
+                }
+                let Some(att) = extract_attachment_info(&msg) else {
+                    continue;
+                };
+                if let Some(expected_kind) = kind_filter {
+                    if att.kind != expected_kind {
+                        continue;
+                    }
+                }
+                if skipped < offset {
+                    skipped += 1;
+                    continue;
+                }
+                out.push(AttachmentRecord {
+                    msg_id: msg.msg_id,
+                    thread_id: msg.thread_id,
+                    sender_id: msg.sender_id,
+                    sender_name: msg.sender_name,
+                    ts: msg.ts,
+                    is_outgoing: msg.is_outgoing,
+                    text: msg.text,
+                    attachment: att,
+                });
+                if out.len() >= clamped_limit {
+                    break;
+                }
+            }
+
+            if out.len() >= clamped_limit || batch_len < SCAN_BATCH as usize {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Retrieve the newest `limit` messages for a thread, ordered by timestamp ascending.
@@ -2534,6 +3096,394 @@ impl MessageStore {
     }
 }
 
+/// Normalized attachment or rich link metadata extracted from a stored message.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentInfo {
+    pub kind: String,
+    pub file_name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
+
+/// Structured filter parameters for [`MessageStore::search_messages_filtered`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchFilter {
+    pub query: String,
+    pub thread_id: Option<String>,
+    pub sender: Option<String>,
+    pub msg_type: Option<String>,
+    pub is_outgoing: Option<bool>,
+    pub from_ts: Option<i64>,
+    pub to_ts: Option<i64>,
+    pub diacritic_insensitive: bool,
+    pub context_before: usize,
+    pub context_after: usize,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+impl Default for SearchFilter {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            thread_id: None,
+            sender: None,
+            msg_type: None,
+            is_outgoing: None,
+            from_ts: None,
+            to_ts: None,
+            diacritic_insensitive: true,
+            context_before: 0,
+            context_after: 0,
+            limit: 50,
+            offset: 0,
+        }
+    }
+}
+
+/// Single hit returned by [`MessageStore::search_messages_filtered`] with optional thread context.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SearchHit {
+    pub message: StoredMessage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<AttachmentInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_before: Vec<StoredMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_after: Vec<StoredMessage>,
+}
+
+/// Attachment metadata paired with owning message metadata from [`MessageStore::list_attachments`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentRecord {
+    pub msg_id: String,
+    pub thread_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub ts: i64,
+    pub is_outgoing: bool,
+    pub text: String,
+    pub attachment: AttachmentInfo,
+}
+
+/// Extract normalized attachment or link metadata from a persisted message, if present.
+pub fn extract_attachment_info(msg: &StoredMessage) -> Option<AttachmentInfo> {
+    let mt_low = msg.msg_type.trim().to_ascii_lowercase();
+    if mt_low.contains("sticker") || mt_low == "5" || msg.text == "[Nhãn dán]" {
+        return None;
+    }
+
+    let mut url = String::new();
+    let mut title: Option<String> = None;
+    let mut thumb_url: Option<String> = None;
+    let mut source: Option<String> = None;
+    let mut caption: Option<String> = None;
+
+    if !msg.raw_json.trim().is_empty() {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg.raw_json) {
+            url = ["link_url", "href", "url", "fileUrl", "photo_original_url"]
+                .iter()
+                .find_map(|key| {
+                    val.get(*key)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default()
+                .to_string();
+            title = val
+                .get("link_title")
+                .or_else(|| val.get("fileName"))
+                .or_else(|| val.get("name"))
+                .or_else(|| val.get("title"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            thumb_url = val
+                .get("link_thumb")
+                .or_else(|| val.get("thumb"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            source = val
+                .get("link_src")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            caption = val
+                .get("link_desc")
+                .or_else(|| val.get("description"))
+                .or_else(|| val.get("caption"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+
+    let is_image = matches!(mt_low.as_str(), "chat.photo" | "photo" | "image" | "2")
+        || source.as_deref() == Some("Hình ảnh Zalo")
+        || msg.text.starts_with("[Hình ảnh]")
+        || (!url.is_empty() && crate::chat::is_zalo_photo_cdn_url(&url));
+    let is_video = matches!(mt_low.as_str(), "chat.video" | "video" | "4")
+        || source.as_deref() == Some("Video Zalo")
+        || msg.text.starts_with("[Video]");
+    let is_voice = matches!(mt_low.as_str(), "chat.voice" | "voice" | "3")
+        || source.as_deref() == Some("Thoại Zalo")
+        || msg.text.starts_with("[Tin nhắn thoại]");
+    let is_file = matches!(mt_low.as_str(), "chat.file" | "file" | "19" | "share.file")
+        || source.as_deref() == Some("Tập tin Zalo")
+        || msg.text.starts_with("[Tập tin]")
+        || url.to_ascii_lowercase().contains("/renewmedia");
+
+    let kind = if is_image && !is_file {
+        "image"
+    } else if is_video {
+        "video"
+    } else if is_voice {
+        "voice"
+    } else if is_file {
+        "file"
+    } else if !url.is_empty() {
+        "link"
+    } else {
+        return None;
+    };
+
+    let file_name = crate::chat::resolve_attachment_file_name(title.as_deref(), &msg.text, &url);
+    Some(AttachmentInfo {
+        kind: kind.to_string(),
+        file_name,
+        url,
+        thumb_url,
+        source,
+        caption,
+    })
+}
+
+fn map_stored_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
+    let is_outgoing_num: i64 = row.get(7)?;
+    Ok(StoredMessage {
+        msg_id: row.get(0)?,
+        thread_id: row.get(1)?,
+        sender_id: row.get(2).unwrap_or_default(),
+        sender_name: row.get(3).unwrap_or_default(),
+        text: row.get(4).unwrap_or_default(),
+        msg_type: row.get(5).unwrap_or_default(),
+        ts: row.get(6)?,
+        is_outgoing: is_outgoing_num != 0,
+        raw_json: row.get(8).unwrap_or_default(),
+    })
+}
+
+fn map_stored_message_with_rowid(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(i64, StoredMessage)> {
+    let rowid: i64 = row.get(0)?;
+    let is_outgoing_num: i64 = row.get(8)?;
+    Ok((
+        rowid,
+        StoredMessage {
+            msg_id: row.get(1)?,
+            thread_id: row.get(2)?,
+            sender_id: row.get(3).unwrap_or_default(),
+            sender_name: row.get(4).unwrap_or_default(),
+            text: row.get(5).unwrap_or_default(),
+            msg_type: row.get(6).unwrap_or_default(),
+            ts: row.get(7)?,
+            is_outgoing: is_outgoing_num != 0,
+            raw_json: row.get(9).unwrap_or_default(),
+        },
+    ))
+}
+
+/// Reconstruct a [`ChatMessage`] from a persisted [`StoredMessage`], restoring sticker,
+/// link, photo, voice, and reply metadata encoded in `raw_json`.
+pub fn stored_message_to_chat_message(sm: &StoredMessage) -> ChatMessage {
+    let mt_low = sm.msg_type.trim().to_ascii_lowercase();
+    let is_sticker_msg = mt_low.contains("sticker") || mt_low == "5" || sm.text == "[Nhãn dán]";
+
+    let mut sticker_id = None;
+    let mut sticker_cate_id = None;
+    let mut sticker_type = None;
+    let mut reply_to_id = None;
+    let mut reply_to_sender = None;
+    let mut reply_to_text = None;
+    let mut reply_to_thumb = None;
+    let mut link_url = None;
+    let mut link_title = None;
+    let mut link_desc = None;
+    let mut link_thumb = None;
+    let mut photo_original_url = None;
+    let mut link_src = None;
+
+    if !sm.raw_json.trim().is_empty() {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&sm.raw_json) {
+            sticker_id = val.get("stickerId").and_then(|v| v.as_u64()).or_else(|| {
+                if is_sticker_msg {
+                    val.get("id").and_then(|v| v.as_u64())
+                } else {
+                    None
+                }
+            });
+            if sticker_id.is_some() || is_sticker_msg {
+                sticker_cate_id = val
+                    .get("cateId")
+                    .or_else(|| val.get("catId"))
+                    .and_then(|v| v.as_u64());
+                sticker_type = val.get("type").and_then(|v| v.as_u64()).map(|n| n as u32);
+            }
+            reply_to_id = val
+                .get("reply_to_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            reply_to_sender = val
+                .get("reply_to_sender")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            reply_to_text = val
+                .get("reply_to_text")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            reply_to_thumb = val
+                .get("reply_to_thumb")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            link_url = ["link_url", "href", "url", "fileUrl"].iter().find_map(|k| {
+                val.get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+            link_title = ["link_title", "fileName", "name", "title"]
+                .iter()
+                .find_map(|k| {
+                    val.get(*k)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            link_desc = ["link_desc", "description", "caption"]
+                .iter()
+                .find_map(|k| {
+                    val.get(*k)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            link_thumb = val
+                .get("link_thumb")
+                .or_else(|| val.get("thumb"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            photo_original_url = val
+                .get("photo_original_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            link_src = val
+                .get("link_src")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+
+    let parsed_kind = crate::message_model::MessageKind::from_wire_name(&sm.msg_type);
+    let kind = if sticker_id.is_some() || is_sticker_msg {
+        crate::message_model::MessageKind::Sticker
+    } else if parsed_kind != crate::message_model::MessageKind::Unknown {
+        parsed_kind
+    } else {
+        crate::message_model::MessageKind::Text
+    };
+
+    ChatMessage {
+        id: sm.msg_id.clone(),
+        sender: if !sm.sender_name.is_empty() {
+            sm.sender_name.clone()
+        } else {
+            sm.sender_id.clone()
+        },
+        text: sm.text.clone(),
+        time: crate::clock::message_time(sm.ts),
+        is_outgoing: sm.is_outgoing,
+        ts: sm.ts,
+        kind,
+        sticker_id,
+        sticker_cate_id,
+        sticker_type,
+        reply_to_id,
+        reply_to_sender,
+        reply_to_text,
+        reply_to_thumb,
+        link_url,
+        link_title,
+        link_desc,
+        link_thumb,
+        photo_original_url,
+        link_src,
+        ..Default::default()
+    }
+}
+
+fn normalize_search_text(input: &str, diacritic_insensitive: bool) -> String {
+    if diacritic_insensitive {
+        crate::chat::strip_vn_for_sticker_kw(input)
+    } else {
+        input
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+}
+
+fn normalize_msg_kind_token(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "image" | "photo" | "chat.photo" | "2" => "image",
+        "file" | "chat.file" | "share.file" | "19" => "file",
+        "video" | "chat.video" | "4" => "video",
+        "voice" | "audio" | "chat.voice" | "3" => "voice",
+        "sticker" | "chat.sticker" | "5" => "sticker",
+        "link" | "chat.link" => "link",
+        _ => "text",
+    }
+}
+
+fn message_logical_kind(msg: &StoredMessage) -> &'static str {
+    let mt = msg.msg_type.trim().to_ascii_lowercase();
+    if mt.contains("sticker") || mt == "5" || msg.text == "[Nhãn dán]" {
+        return "sticker";
+    }
+    if let Some(att) = extract_attachment_info(msg) {
+        return match att.kind.as_str() {
+            "image" => "image",
+            "file" => "file",
+            "video" => "video",
+            "voice" => "voice",
+            "link" => "link",
+            _ => "text",
+        };
+    }
+    "text"
+}
+
 impl From<&ChatMessage> for StoredMessage {
     fn from(m: &ChatMessage) -> Self {
         let mut meta = serde_json::Map::new();
@@ -2548,6 +3498,29 @@ impl From<&ChatMessage> for StoredMessage {
             match m.kind {
                 crate::message_model::MessageKind::Action => "chat.list.action".to_string(),
                 crate::message_model::MessageKind::WebContent => "chat.webcontent".to_string(),
+                crate::message_model::MessageKind::Voice => "chat.voice".to_string(),
+                _ if m.link_src.as_deref() == Some("Thoại Zalo")
+                    || m.text.starts_with("[Tin nhắn thoại]") =>
+                {
+                    "chat.voice".to_string()
+                }
+                _ if m.photo_original_url.is_some()
+                    || m.link_src.as_deref() == Some("Hình ảnh Zalo")
+                    || m.text.starts_with("[Hình ảnh]") =>
+                {
+                    "chat.photo".to_string()
+                }
+                _ if m.link_src.as_deref() == Some("Tập tin Zalo")
+                    || m.text.starts_with("[Tập tin]") =>
+                {
+                    "chat.file".to_string()
+                }
+                _ if m.link_src.as_deref() == Some("Video Zalo")
+                    || m.text.starts_with("[Video]") =>
+                {
+                    "chat.video".to_string()
+                }
+                _ if m.link_url.is_some() => "chat.link".to_string(),
                 _ => "chat.text".to_string(),
             }
         };
@@ -2690,7 +3663,49 @@ pub fn merge_stored_read_point(unread: &mut crate::unread::UnreadState, stored: 
 
 /// Persist threads and their messages to SQLite store, returning the count of newly inserted messages.
 pub fn persist_threads(store: &mut MessageStore, threads: &[Thread]) -> Result<usize> {
-    persist_threads_in_transaction(store, threads, true)
+    persist_threads_in_transaction(store, threads, true, None)
+}
+
+/// Persist threads and their messages, returning `(thread_id, thread_name, is_group, StoredMessage)`
+/// for every message newly inserted into SQLite.
+///
+/// # Errors
+/// Returns an error when the transaction or any row write fails.
+pub fn persist_threads_returning_new(
+    store: &mut MessageStore,
+    threads: &[Thread],
+) -> Result<Vec<(String, String, bool, StoredMessage)>> {
+    let mut inserted = Vec::new();
+    let _ = persist_threads_in_transaction(store, threads, true, Some(&mut inserted))?;
+    Ok(inserted)
+}
+
+/// Persist incoming threads and messages while preserving local per-thread vanish settings and
+/// read-points, returning `(thread_id, thread_name, is_group, StoredMessage)` for new rows.
+///
+/// # Errors
+/// Returns an error when the transaction or any row write fails.
+pub fn persist_threads_returning_new_preserving_local(
+    store: &mut MessageStore,
+    threads: &[Thread],
+) -> Result<Vec<(String, String, bool, StoredMessage)>> {
+    let mut inserted = Vec::new();
+    let _ = persist_threads_in_transaction(store, threads, false, Some(&mut inserted))?;
+    Ok(inserted)
+}
+
+fn normalize_store_thread_digits(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("group_") {
+        rest
+    } else if (trimmed.starts_with('g') || trimmed.starts_with('G'))
+        && trimmed.len() > 1
+        && trimmed[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        &trimmed[1..]
+    } else {
+        trimmed
+    }
 }
 
 /// Persist received messages without touching per-thread user state.
@@ -2702,17 +3717,18 @@ pub fn persist_threads(store: &mut MessageStore, threads: &[Thread]) -> Result<u
 /// # Errors
 /// Returns an error when the transaction or any row write fails.
 pub fn persist_received_messages(store: &mut MessageStore, threads: &[Thread]) -> Result<usize> {
-    persist_threads_in_transaction(store, threads, false)
+    persist_threads_in_transaction(store, threads, false, None)
 }
 
 fn persist_threads_in_transaction(
     store: &mut MessageStore,
     threads: &[Thread],
     with_user_state: bool,
+    inserted: Option<&mut Vec<(String, String, bool, StoredMessage)>>,
 ) -> Result<usize> {
     // One transaction for the whole snapshot: in autocommit every row was its own fsync.
     store.conn.execute_batch("BEGIN")?;
-    let res = persist_threads_inner(store, threads, with_user_state);
+    let res = persist_threads_inner(store, threads, with_user_state, inserted);
     store
         .conn
         .execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
@@ -2722,6 +3738,7 @@ fn persist_threads_inner(
     store: &mut MessageStore,
     threads: &[Thread],
     with_user_state: bool,
+    mut inserted: Option<&mut Vec<(String, String, bool, StoredMessage)>>,
 ) -> Result<usize> {
     let mut new_count = 0;
     for t in threads {
@@ -2751,6 +3768,9 @@ fn persist_threads_inner(
             }
             if store.upsert_message(&sm)? {
                 new_count += 1;
+                if let Some(ref mut out) = inserted {
+                    out.push((t.id.clone(), t.name.clone(), t.is_group, sm));
+                }
             }
         }
     }
@@ -3670,4 +4690,224 @@ fn import_official_zalo_pc_db(
         cipher_key,
         report,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_messages_filtered_supports_vn_diacritics_filters_and_context() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        store
+            .upsert_thread(&StoredThread {
+                thread_id: "t1".into(),
+                name: "Nhóm Dự Án".into(),
+                is_group: true,
+                last_ts: 4000,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_thread(&StoredThread {
+                thread_id: "t2".into(),
+                name: "Khách Hàng".into(),
+                is_group: false,
+                last_ts: 5000,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let seed = [
+            (
+                "m1",
+                "t1",
+                "u1",
+                "Nguyễn Anh",
+                "Chào mọi người",
+                "chat.text",
+                1000,
+                false,
+                "{}",
+            ),
+            (
+                "m2",
+                "t1",
+                "u2",
+                "Trần Bình",
+                "Đây là báo cáo tiến độ tuần 1",
+                "chat.text",
+                2000,
+                false,
+                "{}",
+            ),
+            (
+                "m3",
+                "t1",
+                "0",
+                "Tôi",
+                "Đã nhận, cảm ơn Bình",
+                "chat.text",
+                3000,
+                true,
+                "{}",
+            ),
+            (
+                "m4",
+                "t1",
+                "u1",
+                "Nguyễn Anh",
+                "[Tập tin] hop_dong_chinh_thuc.pdf",
+                "chat.file",
+                4000,
+                false,
+                r#"{"href":"https://cdn.example.invalid/hop_dong_chinh_thuc.pdf","title":"hop_dong_chinh_thuc.pdf"}"#,
+            ),
+            (
+                "m5",
+                "t2",
+                "u3",
+                "Lê Cường",
+                "Báo cáo tiến độ tháng 5 gửi riêng",
+                "chat.text",
+                5000,
+                false,
+                "{}",
+            ),
+        ];
+
+        for (id, tid, sid, sname, txt, mt, ts, out, raw) in seed {
+            store
+                .upsert_message(&StoredMessage {
+                    msg_id: id.into(),
+                    thread_id: tid.into(),
+                    sender_id: sid.into(),
+                    sender_name: sname.into(),
+                    text: txt.into(),
+                    msg_type: mt.into(),
+                    ts,
+                    is_outgoing: out,
+                    raw_json: raw.into(),
+                })
+                .unwrap();
+        }
+
+        let hits = store
+            .search_messages_filtered(&SearchFilter {
+                query: "bao cao tien do".into(),
+                thread_id: Some("t1".into()),
+                diacritic_insensitive: true,
+                context_before: 1,
+                context_after: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message.msg_id, "m2");
+        assert_eq!(hits[0].context_before.len(), 1);
+        assert_eq!(hits[0].context_before[0].msg_id, "m1");
+        assert_eq!(hits[0].context_after.len(), 1);
+        assert_eq!(hits[0].context_after[0].msg_id, "m3");
+
+        let file_hits = store
+            .search_messages_filtered(&SearchFilter {
+                query: "hop_dong".into(),
+                sender: Some("Nguyen Anh".into()),
+                msg_type: Some("file".into()),
+                is_outgoing: Some(false),
+                from_ts: Some(3500),
+                to_ts: Some(4500),
+                diacritic_insensitive: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(file_hits.len(), 1);
+        assert_eq!(file_hits[0].message.msg_id, "m4");
+
+        let window_all = store.messages_for_window("t1", None, None, 10).unwrap();
+        let ids: Vec<&str> = window_all.iter().map(|m| m.msg_id.as_str()).collect();
+        assert_eq!(ids, vec!["m1", "m2", "m3", "m4"]);
+
+        let before_3k = store
+            .messages_for_window("t1", Some(3000), None, 10)
+            .unwrap();
+        assert_eq!(
+            before_3k
+                .iter()
+                .map(|m| m.msg_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m1", "m2"]
+        );
+    }
+
+    #[test]
+    fn list_attachments_and_wal_file_mode_work() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ctdozlite-wal-test-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("wal_history.db");
+
+        {
+            let mut store = MessageStore::open(db_file.to_str().unwrap()).unwrap();
+            let mode: String = store
+                .conn
+                .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+
+            store
+                .upsert_thread(&StoredThread {
+                    thread_id: "att_t1".into(),
+                    name: "Tệp Tin".into(),
+                    is_group: false,
+                    last_ts: 300,
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+                .upsert_message(&StoredMessage {
+                    msg_id: "img1".into(),
+                    thread_id: "att_t1".into(),
+                    sender_id: "u1".into(),
+                    sender_name: "An".into(),
+                    text: "[Hình ảnh]".into(),
+                    msg_type: "chat.photo".into(),
+                    ts: 100,
+                    is_outgoing: false,
+                    raw_json:
+                        r#"{"href":"https://cdn.example.invalid/anh_1.png","title":"anh_1.png"}"#
+                            .into(),
+                })
+                .unwrap();
+            store
+                .upsert_message(&StoredMessage {
+                    msg_id: "doc1".into(),
+                    thread_id: "att_t1".into(),
+                    sender_id: "u1".into(),
+                    sender_name: "An".into(),
+                    text: "[Tập tin] bang_gia.xlsx".into(),
+                    msg_type: "chat.file".into(),
+                    ts: 200,
+                    is_outgoing: false,
+                    raw_json:
+                        r#"{"href":"https://cdn.example.invalid/bang_gia.xlsx","title":"bang_gia.xlsx"}"#
+                            .into(),
+                })
+                .unwrap();
+
+            let all_atts = store.list_attachments(Some("att_t1"), None, 10, 0).unwrap();
+            assert_eq!(all_atts.len(), 2);
+
+            let file_only = store
+                .list_attachments(Some("att_t1"), Some("file"), 10, 0)
+                .unwrap();
+            assert_eq!(file_only.len(), 1);
+            assert_eq!(file_only[0].attachment.file_name, "bang_gia.xlsx");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
