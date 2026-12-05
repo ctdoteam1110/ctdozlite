@@ -1015,19 +1015,27 @@ pub fn extract_voip_controls(data_node: &Value) -> Vec<Value> {
     voip_events
 }
 
-/// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return incoming VoIP
-/// control events, real-time conversation mute/unmute events, typing indicators, seen events,
-/// and mobile sync control events (`transfer_msg` / `syncmsgmb` / `transfer_sync2`).
-pub async fn poll_control_events(
+/// Decoded control events returned by a single `lp_control` long-poll cycle.
+#[derive(Debug, Default)]
+pub struct PolledControlEvents {
+    pub voip: Vec<Value>,
+    pub mute: Vec<crate::chat::MuteControlEvent>,
+    pub typing: Vec<crate::chat::TypingEvent>,
+    pub seen: Vec<crate::chat::SeenEvent>,
+    pub sync: Vec<crate::chat::MobileSyncControlEvent>,
+    pub archived_chat: Vec<crate::chat::ArchivedChatControlEvent>,
+    pub archived_chat_status: Vec<crate::chat::ArchivedChatStatusEvent>,
+}
+
+/// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return all decoded
+/// control events including `archived_chat` and `my_settings` updates.
+///
+/// # Errors
+/// Returns an error when not signed in or when the HTTP request fails.
+pub async fn poll_control_events_full(
     s: &Session,
     state: &mut CtrlPollState,
-) -> Result<(
-    Vec<Value>,
-    Vec<crate::chat::MuteControlEvent>,
-    Vec<crate::chat::TypingEvent>,
-    Vec<crate::chat::SeenEvent>,
-    Vec<crate::chat::MobileSyncControlEvent>,
-)> {
+) -> Result<PolledControlEvents> {
     if s.login.is_none() {
         bail!("chưa đăng nhập");
     }
@@ -1052,12 +1060,12 @@ pub async fn poll_control_events(
     }
     state.update_from_response(data_node);
     crate::chat::dispatch_file_done_controls(data_node);
-    let mute_events = crate::chat::extract_mute_controls(data_node, ts);
-    let (typing_events, seen_events) = crate::chat::extract_typing_and_seen_controls(data_node);
+    let mute = crate::chat::extract_mute_controls(data_node, ts);
+    let (typing, seen) = crate::chat::extract_typing_and_seen_controls(data_node);
     if is_initial_cursor {
         // First poll with cursor "1" syncs `lastActionId`, but preserve any fresh (< 45s) incoming
         // `request` / `group_request` invite so a call ringing right as the app opens is not dropped.
-        let now_ms = (crate::login::unix_now() * 1000) as i64;
+        let now_ms = crate::login::unix_now() * 1000;
         let fresh_invites: Vec<Value> = extract_voip_controls(data_node)
             .into_iter()
             .filter(|ev| {
@@ -1081,28 +1089,63 @@ pub async fn poll_control_events(
                 ev_ms > 0 && now_ms.saturating_sub(ev_ms) <= 45_000
             })
             .collect();
-        return Ok((
-            fresh_invites,
-            mute_events,
-            typing_events,
-            seen_events,
-            Vec::new(),
-        ));
+        return Ok(PolledControlEvents {
+            voip: fresh_invites,
+            mute,
+            typing,
+            seen,
+            sync: Vec::new(),
+            archived_chat: Vec::new(),
+            archived_chat_status: Vec::new(),
+        });
     }
-    let sync_events = crate::chat::extract_mobile_sync_controls(data_node);
-    let events = extract_voip_controls(data_node);
-    if !events.is_empty() {
+    let sync = crate::chat::extract_mobile_sync_controls(data_node);
+    let archived_chat = crate::chat::extract_archived_chat_controls(data_node);
+    let archived_chat_status = crate::chat::extract_archived_chat_status_controls(data_node);
+    let voip = extract_voip_controls(data_node);
+    if !voip.is_empty() {
         trace_line(
             "CTRL",
             format!(
                 "n={} lastActionId={} raw={}",
-                events.len(),
+                voip.len(),
                 state.last_action_id,
                 data_node
             ),
         );
     }
-    Ok((events, mute_events, typing_events, seen_events, sync_events))
+    Ok(PolledControlEvents {
+        voip,
+        mute,
+        typing,
+        seen,
+        sync,
+        archived_chat,
+        archived_chat_status,
+    })
+}
+
+/// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return incoming VoIP
+/// control events, real-time conversation mute/unmute events, typing indicators, seen events,
+/// and mobile sync control events (`transfer_msg` / `syncmsgmb` / `transfer_sync2`).
+pub async fn poll_control_events(
+    s: &Session,
+    state: &mut CtrlPollState,
+) -> Result<(
+    Vec<Value>,
+    Vec<crate::chat::MuteControlEvent>,
+    Vec<crate::chat::TypingEvent>,
+    Vec<crate::chat::SeenEvent>,
+    Vec<crate::chat::MobileSyncControlEvent>,
+)> {
+    let batch = poll_control_events_full(s, state).await?;
+    Ok((
+        batch.voip,
+        batch.mute,
+        batch.typing,
+        batch.seen,
+        batch.sync,
+    ))
 }
 
 /// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return any incoming VoIP control events.
