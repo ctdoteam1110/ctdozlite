@@ -1100,6 +1100,36 @@ fn cancels_pending_resync_when_activation_generation_changes() {
 }
 
 #[test]
+fn ignores_stale_record_pending_when_activation_generation_has_advanced() {
+    let mut resync = ArchivedResyncState::new();
+    let active_id = resync.mark_pending(20, 6).expect("active retry token");
+    resync.record_pending(12, 5);
+    assert_eq!(resync.pending_version(6), Some(20));
+    assert_eq!(resync.active_retry_id(6), Some(active_id));
+    assert_eq!(resync.pending_version(5), None);
+}
+
+#[test]
+fn ignores_stale_mark_pending_when_activation_generation_has_advanced() {
+    let mut resync = ArchivedResyncState::new();
+    let active_id = resync.mark_pending(20, 6).expect("active retry token");
+    assert_eq!(resync.mark_pending(12, 5), None);
+    assert_eq!(resync.pending_version(6), Some(20));
+    assert_eq!(resync.active_retry_id(6), Some(active_id));
+    assert_eq!(resync.pending_version(5), None);
+    assert_eq!(resync.active_retry_id(5), None);
+}
+
+#[test]
+fn ignores_stale_reset_for_activation_when_activation_generation_has_advanced() {
+    let mut resync = ArchivedResyncState::new();
+    let active_id = resync.mark_pending(20, 6).expect("active retry token");
+    resync.reset_for_activation(5);
+    assert_eq!(resync.pending_version(6), Some(20));
+    assert_eq!(resync.active_retry_id(6), Some(active_id));
+}
+
+#[test]
 fn rejects_stale_synced_snapshot_in_thread_update_when_ack_version_is_newer() {
     let mut state = ArchivedMembershipState::default();
     let (prev, seq) = state.begin_toggle("10001", false, true);

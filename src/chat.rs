@@ -13572,6 +13572,9 @@ impl ArchivedResyncState {
 
     /// Record a pending resync requirement for `activation_gen` without spawning a retry loop.
     pub fn record_pending(&mut self, required_version: i64, activation_gen: u64) {
+        if activation_gen < self.activation_gen {
+            return;
+        }
         if self.activation_gen != activation_gen {
             self.pending_min_version = None;
             self.active_retry_id = None;
@@ -13587,8 +13590,11 @@ impl ArchivedResyncState {
     /// Mark a resync as pending for `activation_gen` at `required_version`.
     ///
     /// Returns `Some(retry_id)` when the caller should spawn a coalesced retry loop, or `None`
-    /// when an active retry loop is already running for this activation.
+    /// when an active retry loop is already running for this activation or `activation_gen` is stale.
     pub fn mark_pending(&mut self, required_version: i64, activation_gen: u64) -> Option<u64> {
+        if activation_gen < self.activation_gen {
+            return None;
+        }
         self.record_pending(required_version, activation_gen);
         if self.active_retry_id.is_none() {
             self.next_retry_id = self.next_retry_id.wrapping_add(1).max(1);
@@ -13661,6 +13667,9 @@ impl ArchivedResyncState {
 
     /// Cancel any pending resync and retry loop when the active account activation changes.
     pub fn reset_for_activation(&mut self, activation_gen: u64) {
+        if activation_gen < self.activation_gen {
+            return;
+        }
         self.pending_min_version = None;
         self.active_retry_id = None;
         self.activation_gen = activation_gen;
