@@ -12673,6 +12673,575 @@ pub async fn leave_group(s: &Session, grid: &str, silent: bool) -> Result<Value>
     Ok(resp)
 }
 
+/// Entry in Zalo's archived chat list (`/api/archivedchat/list` and `/api/archivedchat/update`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ArchivedChatItem {
+    /// Raw Zalo peer or group ID without `g` / `group_` prefix.
+    pub id: String,
+    /// `0` for 1-1 direct chat, `1` for group chat.
+    #[serde(rename = "type")]
+    pub item_type: u8,
+}
+
+impl ArchivedChatItem {
+    /// Convert this server entry into the canonical local thread ID (`g<id>` for groups, `<id>` for 1-1).
+    pub fn to_canonical_thread_id(&self) -> String {
+        canonical_archived_thread_id(&self.id, self.item_type == 1)
+    }
+}
+
+/// Snapshot returned by `GET /api/archivedchat/list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchivedChatListSnapshot {
+    /// `Some(items)` when the server included an `items` array; `None` when omitted (unchanged version).
+    pub items: Option<Vec<ArchivedChatItem>>,
+    pub version: i64,
+}
+
+/// Result returned by `POST /api/archivedchat/update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchivedChatUpdateResult {
+    pub version: i64,
+    /// True when the server set either `needSync` or `needResync`.
+    pub need_sync: bool,
+}
+
+/// Real-time `act_type == "archived_chat"` control payload from WebSocket or `lp_control`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedChatControlEvent {
+    pub version: i64,
+    pub items: Vec<ArchivedChatItem>,
+}
+
+/// Real-time `act_type == "my_settings"` control payload updating `archived_chat_status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchivedChatStatusEvent {
+    pub enabled: bool,
+}
+
+/// Sidebar inbox filter tab mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InboxTabFilter {
+    /// "Ưu tiên" when priority split is enabled, or "Tất cả" when disabled.
+    AllOrPriority,
+    /// "Khác" (archived conversations) when priority split is enabled.
+    Other,
+    /// "Cá nhân" (non-archived direct chats when split is enabled).
+    Direct,
+    /// "Nhóm" (non-archived group chats when split is enabled).
+    Groups,
+}
+
+/// Strip a single group prefix (`group_`, `g_`, `G_`, `g`, `G`) from a thread ID for Zalo API payloads.
+pub fn raw_archived_item_id(thread_id: &str) -> String {
+    let trimmed = thread_id.trim();
+    let stripped = trimmed
+        .strip_prefix("group_")
+        .or_else(|| trimmed.strip_prefix("g_"))
+        .or_else(|| trimmed.strip_prefix("G_"))
+        .or_else(|| trimmed.strip_prefix('g'))
+        .or_else(|| trimmed.strip_prefix('G'))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() || stripped == "0" {
+        String::new()
+    } else {
+        stripped.to_string()
+    }
+}
+
+/// Canonicalize a thread ID for archived-chat membership (`g<id>` for groups, `<id>` for 1-1 chats).
+pub fn canonical_archived_thread_id(raw_id: &str, is_group: bool) -> String {
+    let clean = raw_archived_item_id(raw_id);
+    if clean.is_empty() {
+        return String::new();
+    }
+    if is_group {
+        format!("g{clean}")
+    } else {
+        clean
+    }
+}
+
+/// Return whether `(thread_id, is_group)` is present in a canonical archived-thread set.
+pub fn is_thread_archived_in_set(
+    thread_id: &str,
+    is_group: bool,
+    archived_ids: &std::collections::HashSet<String>,
+) -> bool {
+    let canonical = canonical_archived_thread_id(thread_id, is_group);
+    !canonical.is_empty() && archived_ids.contains(&canonical)
+}
+
+/// Return whether a thread belongs in the active sidebar tab under priority-inbox rules.
+///
+/// Hidden threads are never shown in [`InboxTabFilter::Other`]. Searching (`!query_is_empty`)
+/// still matches archived threads across tabs.
+pub fn thread_matches_inbox_filter(
+    tab: InboxTabFilter,
+    split_priority_inbox: bool,
+    query_is_empty: bool,
+    is_group: bool,
+    is_archived: bool,
+    is_hidden: bool,
+) -> bool {
+    if !split_priority_inbox {
+        return match tab {
+            InboxTabFilter::AllOrPriority | InboxTabFilter::Other => true,
+            InboxTabFilter::Direct => !is_group,
+            InboxTabFilter::Groups => is_group,
+        };
+    }
+    if tab == InboxTabFilter::Other && is_hidden {
+        return false;
+    }
+    if !query_is_empty {
+        return match tab {
+            InboxTabFilter::AllOrPriority | InboxTabFilter::Other => true,
+            InboxTabFilter::Direct => !is_group,
+            InboxTabFilter::Groups => is_group,
+        };
+    }
+    match tab {
+        InboxTabFilter::AllOrPriority => !is_archived,
+        InboxTabFilter::Other => is_archived && !is_hidden,
+        InboxTabFilter::Direct => !is_group && !is_archived,
+        InboxTabFilter::Groups => is_group && !is_archived,
+    }
+}
+
+/// Sum unread message counts across non-hidden archived threads for the "Khác" tab indicator.
+pub fn count_other_inbox_unread<F>(
+    threads: &[Thread],
+    unread_counts: &std::collections::HashMap<String, usize>,
+    archived_ids: &std::collections::HashSet<String>,
+    mut is_hidden: F,
+) -> usize
+where
+    F: FnMut(&Thread) -> bool,
+{
+    threads
+        .iter()
+        .filter(|t| !is_hidden(t) && is_thread_archived_in_set(&t.id, t.is_group, archived_ids))
+        .map(|t| unread_counts.get(&t.id).copied().unwrap_or(0))
+        .sum()
+}
+
+fn parse_json_i64(v: Option<&Value>) -> Option<i64> {
+    match v? {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok())),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_json_bool(v: Option<&Value>) -> Option<bool> {
+    match v? {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n
+            .as_i64()
+            .map(|x| x != 0)
+            .or_else(|| n.as_u64().map(|x| x != 0)),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_json_id_str(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Return whether an archived-chat list snapshot is fresh enough to replace local state.
+///
+/// Rejects snapshots with an older version than `current_version` so slow background refreshes
+/// cannot roll back newer local or server-confirmed mutations.
+pub fn should_apply_archived_list_snapshot(current_version: i64, incoming_version: i64) -> bool {
+    current_version <= 0 || incoming_version >= current_version
+}
+
+fn parse_json_object_or_str(v: &Value) -> Option<std::borrow::Cow<'_, Value>> {
+    match v {
+        Value::Object(_) => Some(std::borrow::Cow::Borrowed(v)),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') {
+                serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .filter(Value::is_object)
+                    .map(std::borrow::Cow::Owned)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn check_error_code_on_obj(obj: &serde_json::Map<String, Value>, default_msg: &str) -> Result<()> {
+    if let Some(code) = parse_json_i64(obj.get("error_code")) {
+        if code != 0 {
+            let msg = obj
+                .get("error_message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(default_msg);
+            anyhow::bail!("{msg} (mã {code})");
+        }
+    }
+    Ok(())
+}
+
+fn check_nested_error_code(resp: &Value, default_msg: &str) -> Result<()> {
+    if let Some(obj) = resp.as_object() {
+        check_error_code_on_obj(obj, default_msg)?;
+    }
+    if let Some(data_val) = resp.get("data").and_then(parse_json_object_or_str) {
+        if let Some(obj) = data_val.as_object() {
+            check_error_code_on_obj(obj, default_msg)?;
+        }
+        if let Some(inner_val) = data_val.get("data").and_then(parse_json_object_or_str) {
+            if let Some(obj) = inner_val.as_object() {
+                check_error_code_on_obj(obj, default_msg)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unwrap_response_payload(resp: &Value) -> std::borrow::Cow<'_, Value> {
+    if let Some(data_val) = resp.get("data").and_then(parse_json_object_or_str) {
+        if let Some(inner_val) = data_val.get("data").and_then(parse_json_object_or_str) {
+            return std::borrow::Cow::Owned(inner_val.into_owned());
+        }
+        return data_val;
+    }
+    std::borrow::Cow::Borrowed(resp)
+}
+
+fn parse_archived_items_array(arr: &[Value]) -> Vec<ArchivedChatItem> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in arr {
+        let Some(raw) = parse_json_id_str(entry.get("id")) else {
+            continue;
+        };
+        let clean = raw_archived_item_id(&raw);
+        if clean.is_empty() {
+            continue;
+        }
+        let item_type = match parse_json_i64(entry.get("type")).unwrap_or(0) {
+            1 => 1,
+            _ => 0,
+        };
+        if seen.insert((clean.clone(), item_type)) {
+            out.push(ArchivedChatItem {
+                id: clean,
+                item_type,
+            });
+        }
+    }
+    out
+}
+
+/// Build the inner JSON params for `GET /api/archivedchat/list` (`commandId 12076`).
+pub fn build_archived_chat_list_params(version: i64, imei: &str) -> Value {
+    json!({
+        "version": version,
+        "imei": imei,
+    })
+}
+
+/// Build the inner JSON params for `POST /api/archivedchat/update` (`commandId 12077`).
+///
+/// `actionType = 0` moves a conversation to "Khác" (archive); `actionType = 1` moves it back
+/// to "Ưu tiên" (unarchive).
+///
+/// # Errors
+/// Returns an error when `thread_id` normalizes to an empty or zero identifier.
+pub fn build_archived_chat_update_params(
+    thread_id: &str,
+    is_group: bool,
+    archive: bool,
+    version: i64,
+    imei: &str,
+) -> Result<Value> {
+    let raw_id = raw_archived_item_id(thread_id);
+    if raw_id.is_empty() {
+        anyhow::bail!("ID hội thoại không hợp lệ");
+    }
+    Ok(json!({
+        "ids": [{
+            "id": raw_id,
+            "type": if is_group { 1 } else { 0 },
+        }],
+        "version": version,
+        "actionType": if archive { 0 } else { 1 },
+        "imei": imei,
+    }))
+}
+
+/// Build the inner JSON params for `GET /api/setting/update` (`commandId 12033`).
+pub fn build_archived_chat_status_update_params(enabled: bool) -> Value {
+    json!({
+        "archivedChatStatus": if enabled { 1 } else { 0 },
+    })
+}
+
+/// Parse a decrypted `GET /api/archivedchat/list` response envelope.
+///
+/// # Errors
+/// Returns an error when the server reports a non-zero `error_code`.
+pub fn parse_archived_chat_list(resp: &Value) -> Result<ArchivedChatListSnapshot> {
+    check_nested_error_code(resp, "Không thể tải danh sách mục Khác")?;
+    let node = unwrap_response_payload(resp);
+    let version = parse_json_i64(node.get("version")).unwrap_or(0);
+    let items = node
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|arr| parse_archived_items_array(arr));
+    Ok(ArchivedChatListSnapshot { items, version })
+}
+
+/// Parse a decrypted `POST /api/archivedchat/update` response envelope.
+///
+/// Handles both `needSync` and `needResync` resync flags.
+///
+/// # Errors
+/// Returns an error when the server reports a non-zero `error_code`.
+pub fn parse_archived_chat_update(resp: &Value) -> Result<ArchivedChatUpdateResult> {
+    check_nested_error_code(resp, "Không thể cập nhật mục Ưu tiên/Khác")?;
+    let node = unwrap_response_payload(resp);
+    let version = parse_json_i64(node.get("version")).unwrap_or(0);
+    let need_sync = parse_json_bool(node.get("needSync")).unwrap_or(false)
+        || parse_json_bool(node.get("needResync")).unwrap_or(false);
+    Ok(ArchivedChatUpdateResult { version, need_sync })
+}
+
+fn find_archived_status_in_node(node: &Value) -> Option<bool> {
+    let candidates = [
+        node.get("setting"),
+        node.get("privacy_settings"),
+        Some(node),
+    ];
+    for obj in candidates.into_iter().flatten() {
+        if let Some(val) = obj
+            .get("archived_chat_status")
+            .or_else(|| obj.get("archivedChatStatus"))
+        {
+            if let Some(enabled) = parse_json_bool(Some(val)) {
+                return Some(enabled);
+            }
+        }
+    }
+    None
+}
+
+/// Parse `archived_chat_status` (`0` or `1`) from a decrypted `GET /api/setting/me` response.
+///
+/// Returns `Ok(None)` when the field is absent from the response.
+///
+/// # Errors
+/// Returns an error when the server reports a non-zero `error_code`.
+pub fn parse_archived_chat_status_setting(resp: &Value) -> Result<Option<bool>> {
+    check_nested_error_code(resp, "Không thể tải cài đặt tài khoản")?;
+    let payload = unwrap_response_payload(resp);
+    if let Some(enabled) = find_archived_status_in_node(payload.as_ref()) {
+        return Ok(Some(enabled));
+    }
+    if let Some(data_val) = resp.get("data").and_then(parse_json_object_or_str) {
+        if let Some(enabled) = find_archived_status_in_node(data_val.as_ref()) {
+            return Ok(Some(enabled));
+        }
+    }
+    Ok(find_archived_status_in_node(resp))
+}
+
+fn collect_control_items(data_node: &Value) -> Vec<&Value> {
+    let mut candidates = Vec::new();
+    if let Some(arr) = data_node.get("controls").and_then(Value::as_array) {
+        candidates.extend(arr.iter());
+    } else if let Some(arr) = data_node.as_array() {
+        for item in arr {
+            if let Some(sub) = item.get("controls").and_then(Value::as_array) {
+                candidates.extend(sub.iter());
+            } else {
+                candidates.push(item);
+            }
+        }
+    } else {
+        candidates.push(data_node);
+    }
+    candidates
+}
+
+fn unwrap_control_content(item: &Value) -> Option<std::borrow::Cow<'_, Value>> {
+    match item.get("content") {
+        Some(raw) => parse_json_object_or_str(raw),
+        None => parse_json_object_or_str(item),
+    }
+}
+
+/// Extract `act_type == "archived_chat"` (`act == "update"`) control events from WebSocket
+/// (`cmd 601`/`602`/`603`) or `lp_control` payloads.
+pub fn extract_archived_chat_controls(data_node: &Value) -> Vec<ArchivedChatControlEvent> {
+    let mut out = Vec::new();
+    for item in collect_control_items(data_node) {
+        let Some(c) = unwrap_control_content(item) else {
+            continue;
+        };
+        if c.get("act_type").and_then(Value::as_str) != Some("archived_chat") {
+            continue;
+        }
+        if c.get("act").and_then(Value::as_str) != Some("update") {
+            continue;
+        }
+        let d = match c.get("data") {
+            Some(raw) => {
+                let Some(parsed) = parse_json_object_or_str(raw) else {
+                    continue;
+                };
+                parsed
+            }
+            None => std::borrow::Cow::Borrowed(c.as_ref()),
+        };
+        let version = parse_json_i64(d.get("version")).unwrap_or(0);
+        let items = d
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| parse_archived_items_array(arr))
+            .unwrap_or_default();
+        out.push(ArchivedChatControlEvent { version, items });
+    }
+    out
+}
+
+/// Extract `archived_chat_status` updates from `act_type == "my_settings"` (`act == "update"`)
+/// control events received over WebSocket or `lp_control`.
+pub fn extract_archived_chat_status_controls(data_node: &Value) -> Vec<ArchivedChatStatusEvent> {
+    let mut out = Vec::new();
+    for item in collect_control_items(data_node) {
+        let Some(c) = unwrap_control_content(item) else {
+            continue;
+        };
+        if c.get("act_type").and_then(Value::as_str) != Some("my_settings") {
+            continue;
+        }
+        if c.get("act").and_then(Value::as_str) != Some("update") {
+            continue;
+        }
+        let d = match c.get("data") {
+            Some(raw) => {
+                let Some(parsed) = parse_json_object_or_str(raw) else {
+                    continue;
+                };
+                parsed
+            }
+            None => std::borrow::Cow::Borrowed(c.as_ref()),
+        };
+        if let Some(enabled) = find_archived_status_in_node(d.as_ref()) {
+            out.push(ArchivedChatStatusEvent { enabled });
+        }
+    }
+    out
+}
+
+/// Fetch the archived conversation list via `GET {label}/api/archivedchat/list` (`commandId 12076`).
+///
+/// Pass `version = 0` to force a full snapshot from the server.
+///
+/// # Errors
+/// Returns an error when not signed in, parameter encryption fails, the HTTP call fails,
+/// or Zalo responds with a non-zero `error_code`.
+pub async fn get_archived_chat_list(
+    s: &Session,
+    version: i64,
+) -> Result<ArchivedChatListSnapshot> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let body = build_archived_chat_list_params(version, &s.imei);
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/archivedchat/list?{}&params={params}", s.common_params());
+    let resp = s.get_endpoint("label", &path).await?;
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    parse_archived_chat_list(&dec)
+}
+
+/// Move a conversation between "Ưu tiên" and "Khác" via `POST {label}/api/archivedchat/update` (`commandId 12077`).
+///
+/// # Errors
+/// Returns an error when not signed in, `thread_id` is invalid, parameter encryption fails,
+/// the HTTP call fails, or Zalo responds with a non-zero `error_code`.
+pub async fn update_archived_chat_list(
+    s: &Session,
+    thread_id: &str,
+    is_group: bool,
+    archive: bool,
+    version: i64,
+) -> Result<ArchivedChatUpdateResult> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let body = build_archived_chat_update_params(thread_id, is_group, archive, version, &s.imei)?;
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/archivedchat/update?{}", s.common_params());
+    let resp = s
+        .post_endpoint_form("label", &path, format!("params={params}"))
+        .await?;
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    parse_archived_chat_update(&dec)
+}
+
+/// Fetch account privacy/inbox settings via `GET {wpa_chat}/api/setting/me` (`commandId 12113`).
+///
+/// # Errors
+/// Returns an error when not signed in or the HTTP call fails.
+pub async fn get_user_settings(s: &Session) -> Result<Value> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let path = format!("/api/setting/me?{}", s.common_params());
+    let resp = s.get_endpoint("wpa_chat", &path).await?;
+    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+}
+
+/// Fetch the server's `archived_chat_status` setting via `GET {wpa_chat}/api/setting/me`.
+///
+/// # Errors
+/// Returns an error when not signed in, the HTTP call fails, or Zalo returns a non-zero `error_code`.
+pub async fn get_archived_chat_status(s: &Session) -> Result<Option<bool>> {
+    let dec = get_user_settings(s).await?;
+    parse_archived_chat_status_setting(&dec)
+}
+
+/// Update `archivedChatStatus` (`0` or `1`) via `GET {wpa_chat}/api/setting/update` (`commandId 12033`).
+///
+/// # Errors
+/// Returns an error when not signed in, parameter encryption fails, the HTTP call fails,
+/// or Zalo responds with a non-zero `error_code`.
+pub async fn update_archived_chat_status(s: &Session, enabled: bool) -> Result<()> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let body = build_archived_chat_status_update_params(enabled);
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/setting/update?{}&params={params}", s.common_params());
+    let resp = s.get_endpoint("wpa_chat", &path).await?;
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    check_nested_error_code(&dec, "Không thể cập nhật cài đặt mục Ưu tiên/Khác")
+}
+
 #[cfg(test)]
 mod attachment_tests {
     use super::*;

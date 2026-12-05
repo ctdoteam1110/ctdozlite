@@ -120,6 +120,9 @@ pub struct Domains {
     /// `zpw_service_map_v3.sticker[0]` — `/api/message/sticker/*` catalog & search endpoints.
     #[serde(default = "default_sticker")]
     pub sticker: String,
+    /// `zpw_service_map_v3.label[0]` — `/api/archivedchat/*` and label endpoints.
+    #[serde(default = "default_label")]
+    pub label: String,
     /// `zpw_ws[...]` — control websocket endpoints (`wss://wsN-msg.chat.zalo.me`).
     ///
     /// [O] The server hands back full `wss://` URLs in the login config; the client never
@@ -161,6 +164,12 @@ fn default_sticker() -> String {
         .into()
 }
 
+fn default_label() -> String {
+    crate::endpoints::service("label")
+        .unwrap_or_default()
+        .into()
+}
+
 /// [O] `re-notes/02_chat_data.md`: `zpw_ws` = `wss://ws{1..8}-msg.chat.zalo.me`.
 fn default_ws() -> Vec<String> {
     (1..=8)
@@ -188,6 +197,7 @@ impl Default for Domains {
             cloud_msg: default_cloud_msg(),
             voice_call: default_voice_call(),
             sticker: default_sticker(),
+            label: default_label(),
             ws: default_ws(),
             service_map_candidates: std::collections::BTreeMap::new(),
             saved_candidates: std::collections::BTreeMap::new(),
@@ -259,6 +269,7 @@ impl Domains {
             ("file", &mut self.file),
             ("voice_call", &mut self.voice_call),
             ("sticker", &mut self.sticker),
+            ("label", &mut self.label),
         ] {
             if let Some(v) = service(key) {
                 let prev = slot.trim_end_matches('/').to_string();
@@ -283,6 +294,7 @@ impl Domains {
             ("group_cloud_message", &mut self.cloud_msg),
             ("voice_call", &mut self.voice_call),
             ("sticker", &mut self.sticker),
+            ("label", &mut self.label),
         ] {
             let urls = map.get(key).map(all_urls).unwrap_or_default();
             if !urls.is_empty() {
@@ -321,6 +333,7 @@ impl Domains {
             "group_cloud_message" | "cloud_msg" => &self.cloud_msg,
             "voice_call" => &self.voice_call,
             "sticker" => &self.sticker,
+            "label" => &self.label,
             "auth" => &self.auth,
             "wpa_chat" => &self.wpa_chat,
             _ => "",
@@ -370,6 +383,9 @@ impl Domains {
         // re-notes/44_group_poll.md). A session without that entry tries the group host.
         if canonical == "group_poll" {
             push_unique_host(&mut list, &self.group);
+        }
+        if canonical == "wpa_chat" {
+            push_unique_host(&mut list, crate::endpoints::WPA_CHAT);
         }
         list
     }
@@ -878,6 +894,7 @@ impl Session {
             &self.domains.cloud_msg,
             &self.domains.voice_call,
             &self.domains.sticker,
+            &self.domains.label,
         ];
         for host in hosts {
             if let Ok(url) = reqwest::Url::parse(host) {
