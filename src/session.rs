@@ -240,6 +240,29 @@ fn push_unique_host(out: &mut Vec<String>, candidate: &str) {
     }
 }
 
+/// Return whether `raw` is a safe `https://` Zalo service origin for the `label` endpoint.
+pub fn is_valid_label_host(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !(url.path().is_empty() || url.path() == "/")
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    (host.ends_with(".chat.zalo.me") && host.len() > ".chat.zalo.me".len())
+        || (host.ends_with(".zaloapp.com") && host.len() > ".zaloapp.com".len())
+}
+
 impl Domains {
     /// Restore every endpoint that has a **verified** entry in
     /// [`crate::endpoints::SERVICE_MAP_V3`], overriding whatever a previous run
@@ -273,7 +296,8 @@ impl Domains {
         ] {
             if let Some(v) = service(key) {
                 let prev = slot.trim_end_matches('/').to_string();
-                if !prev.is_empty() {
+                let allow_saved = !prev.is_empty() && (key != "label" || is_valid_label_host(&prev));
+                if allow_saved {
                     self.saved_candidates.insert(key.into(), prev);
                 }
                 *slot = v.into();
@@ -296,7 +320,10 @@ impl Domains {
             ("sticker", &mut self.sticker),
             ("label", &mut self.label),
         ] {
-            let urls = map.get(key).map(all_urls).unwrap_or_default();
+            let mut urls = map.get(key).map(all_urls).unwrap_or_default();
+            if key == "label" {
+                urls.retain(|u| is_valid_label_host(u));
+            }
             if !urls.is_empty() {
                 self.service_map_candidates.insert(key.into(), urls.clone());
             }
@@ -387,6 +414,9 @@ impl Domains {
         if canonical == "wpa_chat" {
             push_unique_host(&mut list, crate::endpoints::WPA_CHAT);
         }
+        if canonical == "label" {
+            list.retain(|u| is_valid_label_host(u));
+        }
         list
     }
 
@@ -400,6 +430,9 @@ impl Domains {
             endpoint
         };
         let trimmed = host.trim().trim_end_matches('/');
+        if canonical == "label" && !is_valid_label_host(trimmed) {
+            return;
+        }
         if !trimmed.is_empty() {
             if let Ok(mut pref) = self.preferred_host.lock() {
                 pref.insert(canonical.to_string(), trimmed.to_string());
@@ -850,11 +883,11 @@ impl Session {
         for (base_url, domain) in domain_seeds {
             if let Ok(url) = reqwest::Url::parse(base_url) {
                 self.jar.add_cookie_str(
-                    &format!("zpw_sek={v}; Domain={domain}; Path=/"),
+                    &format!("zpw_sek={v}; Domain={domain}; Path=/; Secure"),
                     &url,
                 );
                 self.jar.add_cookie_str(
-                    &format!("zpw_sek={v}; Domain=.{domain}; Path=/"),
+                    &format!("zpw_sek={v}; Domain=.{domain}; Path=/; Secure"),
                     &url,
                 );
             }
@@ -894,17 +927,22 @@ impl Session {
             &self.domains.cloud_msg,
             &self.domains.voice_call,
             &self.domains.sticker,
-            &self.domains.label,
         ];
         for host in hosts {
             if let Ok(url) = reqwest::Url::parse(host) {
-                let cookie = format!("zpw_sek={v}; Path=/");
+                let cookie = format!("zpw_sek={v}; Path=/; Secure");
+                self.jar.add_cookie_str(&cookie, &url);
+            }
+        }
+        if is_valid_label_host(&self.domains.label) {
+            if let Ok(url) = reqwest::Url::parse(&self.domains.label) {
+                let cookie = format!("zpw_sek={v}; Path=/; Secure");
                 self.jar.add_cookie_str(&cookie, &url);
             }
         }
         for (_, host) in crate::endpoints::SERVICE_MAP_V3 {
             if let Ok(url) = reqwest::Url::parse(host) {
-                let cookie = format!("zpw_sek={v}; Path=/");
+                let cookie = format!("zpw_sek={v}; Path=/; Secure");
                 self.jar.add_cookie_str(&cookie, &url);
             }
         }

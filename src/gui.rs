@@ -916,11 +916,13 @@ pub enum GuiEvent {
     /// Server-synced `archived_chat_status` setting for the active account.
     ArchivedChatStatusSynced {
         uin: String,
+        activation_gen: u64,
         enabled: bool,
     },
     /// Completion event for toggling `split_priority_inbox` (`archivedChatStatus`).
     ArchivedChatStatusUpdated {
         uin: String,
+        activation_gen: u64,
         enabled: bool,
         previous: bool,
         op_seq: u64,
@@ -929,19 +931,21 @@ pub enum GuiEvent {
     /// Server-synced archived conversation list snapshot (`/api/archivedchat/list`).
     ArchivedChatListSynced {
         uin: String,
+        activation_gen: u64,
         items: Option<Vec<crate::chat::ArchivedChatItem>>,
         version: i64,
     },
     /// Completion event for moving a conversation between "Ưu tiên" and "Khác".
     ArchivedThreadUpdated {
         uin: String,
+        activation_gen: u64,
         thread_id: String,
         is_group: bool,
         archived: bool,
         previous_archived: bool,
         op_seq: u64,
         version: i64,
-        synced_items: Option<Vec<crate::chat::ArchivedChatItem>>,
+        synced_snapshot: Option<(Vec<crate::chat::ArchivedChatItem>, i64)>,
         error: Option<String>,
     },
     PhoneSyncProgress {
@@ -1053,6 +1057,8 @@ pub enum GuiEvent {
     ScriptToast { thread_id: String, message: String },
     /// Kết quả rời nhóm gửi từ worker thread
     GroupLeft {
+        uin: String,
+        activation_gen: u64,
         group_id: String,
         success: bool,
         error: Option<String>,
@@ -2280,20 +2286,12 @@ pub struct ZaloGuiApp {
     pub(super) unlocked_hidden_threads: HashSet<String>,
     pub(super) hidden_pin_modal: Option<HiddenPinModalState>,
     pub(super) hidden_pin_search_cache: (String, bool),
-    /// Per-account canonical thread IDs (`g<id>` or `<id>`) currently in the "Khác" inbox.
-    pub(super) archived_threads: HashSet<String>,
-    /// Per-account server version for `/api/archivedchat/list` and `/api/archivedchat/update`.
-    pub(super) archived_chat_version: i64,
+    /// Per-account archived ("Khác") membership, version, and optimistic rollback baselines.
+    pub(super) archived_state: crate::chat::ArchivedMembershipState,
     /// Monotonic local revision bumped on every archived-set mutation to bust sidebar cache.
     pub(super) archived_ui_rev: u64,
-    /// Per-thread monotonic sequence for optimistic archive updates to prevent stale rollbacks.
-    pub(super) archived_op_seq: HashMap<String, u64>,
-    /// Pre-optimistic server-confirmed archive state per thread while updates are in flight.
-    pub(super) archived_rollback_baseline: HashMap<String, bool>,
-    /// Monotonic sequence for optimistic `split_priority_inbox` toggles.
-    pub(super) split_priority_op_seq: u64,
-    /// Pre-optimistic server-confirmed `split_priority_inbox` state while a toggle is in flight.
-    pub(super) split_priority_rollback_baseline: Option<bool>,
+    /// Optimistic toggle state for `split_priority_inbox` with separate server-confirmed baseline.
+    pub(super) split_priority_state: crate::chat::SplitPriorityOptimisticState,
 }
 
 #[derive(Clone, Debug)]
@@ -2406,6 +2404,10 @@ impl ZaloGuiApp {
 
         // Media written from the first frame on must land in this account's cache.
         crate::account_manager::set_active_uin(&user_uin);
+        loaded_settings.split_priority_inbox = crate::chat::resolve_split_priority_inbox_for_uin(
+            is_logged_in.then_some(user_uin.as_str()),
+            &loaded_settings.split_priority_inbox_by_uin,
+        );
 
         // main() already read threads_cache.json and hydrated it from SQLite; reading, merging,
         // hydrating and rewriting the cache again here doubled startup I/O.
@@ -2728,13 +2730,9 @@ impl ZaloGuiApp {
             unlocked_hidden_threads: HashSet::new(),
             hidden_pin_modal: None,
             hidden_pin_search_cache: (String::new(), false),
-            archived_threads: HashSet::new(),
-            archived_chat_version: 0,
+            archived_state: crate::chat::ArchivedMembershipState::default(),
             archived_ui_rev: 0,
-            archived_op_seq: HashMap::new(),
-            archived_rollback_baseline: HashMap::new(),
-            split_priority_op_seq: 0,
-            split_priority_rollback_baseline: None,
+            split_priority_state: crate::chat::SplitPriorityOptimisticState::default(),
         };
         let mut app = app;
         let _ = app.reload_custom_sticker_packs();
@@ -3772,21 +3770,7 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn is_thread_archived(&self, tid: &str, is_group: bool) -> bool {
-        crate::chat::is_thread_archived_in_set(tid, is_group, &self.archived_threads)
-    }
-
-    pub(super) fn set_thread_archived_local(&mut self, tid: &str, is_group: bool, archive: bool) {
-        let canonical = crate::chat::canonical_archived_thread_id(tid, is_group);
-        if canonical.is_empty() {
-            return;
-        }
-        if archive {
-            self.archived_threads.insert(canonical);
-        } else {
-            self.archived_threads.remove(&canonical);
-        }
-        self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
-        self.thread_list_cache = None;
+        self.archived_state.is_archived(tid, is_group)
     }
 
     pub(super) fn begin_archived_thread_toggle(
@@ -3795,67 +3779,34 @@ impl ZaloGuiApp {
         is_group: bool,
         archive: bool,
     ) -> (bool, u64) {
-        let canonical = crate::chat::canonical_archived_thread_id(tid, is_group);
-        let current = self.is_thread_archived(tid, is_group);
-        let rollback_target = if canonical.is_empty() {
-            current
-        } else {
-            *self
-                .archived_rollback_baseline
-                .entry(canonical.clone())
-                .or_insert(current)
-        };
-        let next = self
-            .archived_op_seq
-            .get(&canonical)
-            .copied()
-            .unwrap_or(0)
-            .wrapping_add(1);
-        if !canonical.is_empty() {
-            self.archived_op_seq.insert(canonical, next);
-        }
-        self.set_thread_archived_local(tid, is_group, archive);
-        (rollback_target, next)
-    }
-
-    pub(super) fn apply_archived_list_preserving_in_flight(
-        &mut self,
-        items: Vec<crate::chat::ArchivedChatItem>,
-        version: i64,
-    ) {
-        let in_flight: Vec<(String, bool)> = self
-            .archived_rollback_baseline
-            .keys()
-            .map(|k| (k.clone(), self.archived_threads.contains(k)))
-            .collect();
-        self.archived_threads = items
-            .into_iter()
-            .map(|it| it.to_canonical_thread_id())
-            .filter(|id| !id.is_empty())
-            .collect();
-        for (k, want_archived) in in_flight {
-            if want_archived {
-                self.archived_threads.insert(k);
-            } else {
-                self.archived_threads.remove(&k);
-            }
-        }
-        self.archived_chat_version = self.archived_chat_version.max(version.max(0));
+        let res = self.archived_state.begin_toggle(tid, is_group, archive);
         self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
         self.thread_list_cache = None;
+        res
+    }
+
+    pub(super) fn restore_split_priority_inbox_for_uin(&mut self, uin: Option<&str>) {
+        let effective = crate::chat::resolve_split_priority_inbox_for_uin(
+            uin,
+            &self.settings.split_priority_inbox_by_uin,
+        );
+        if self.settings.split_priority_inbox != effective {
+            self.settings.split_priority_inbox = effective;
+            if !effective && self.thread_filter == ThreadFilter::Other {
+                self.thread_filter = ThreadFilter::All;
+            }
+            self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+            self.thread_list_cache = None;
+        }
     }
 
     pub(super) fn reset_archived_chat_state(&mut self, next_uin: Option<&str>) {
-        self.archived_threads.clear();
-        self.archived_chat_version = 0;
-        self.archived_op_seq.clear();
-        self.archived_rollback_baseline.clear();
-        self.split_priority_op_seq = self.split_priority_op_seq.wrapping_add(1);
-        self.split_priority_rollback_baseline = None;
-        self.settings.split_priority_inbox = next_uin
-            .filter(|u| !u.is_empty())
-            .and_then(|u| self.settings.split_priority_inbox_by_uin.get(u).copied())
-            .unwrap_or(false);
+        self.archived_state.reset();
+        self.split_priority_state.reset();
+        self.settings.split_priority_inbox = crate::chat::resolve_split_priority_inbox_for_uin(
+            next_uin,
+            &self.settings.split_priority_inbox_by_uin,
+        );
         self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
         if self.thread_filter == ThreadFilter::Other {
             self.thread_filter = ThreadFilter::All;
@@ -3875,14 +3826,12 @@ impl ZaloGuiApp {
         self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
         self.thread_list_cache = None;
         self.settings.save();
-        if self.is_logged_in {
-            let rollback_target = *self
-                .split_priority_rollback_baseline
-                .get_or_insert(previous);
-            self.split_priority_op_seq = self.split_priority_op_seq.wrapping_add(1);
-            let op_seq = self.split_priority_op_seq;
+        if self.is_logged_in && !self.user_uin.is_empty() {
+            let (rollback_target, op_seq) = self.split_priority_state.begin_toggle(previous);
             if let Some(tx) = WORKER_TX.get() {
                 let _ = tx.send(WorkerCmd::SetSplitPriorityInbox {
+                    uin: self.user_uin.clone(),
+                    activation_gen: crate::account_manager::account_epoch(),
                     enabled,
                     previous: rollback_target,
                     op_seq,
@@ -4230,6 +4179,10 @@ impl ZaloGuiApp {
                         self.group_jump_pending = None;
                         self.clear_pending_texture_uploads();
                         self.reset_archived_chat_state(Some(&uin));
+                    } else if !self.is_logged_in {
+                        self.reset_archived_chat_state(Some(&uin));
+                    } else if !self.split_priority_state.has_in_flight() {
+                        self.restore_split_priority_inbox_for_uin(Some(&uin));
                     }
                     // Refresh (đã login ĐÚNG cùng tài khoản) thì merge, KHÔNG clear —
                     // đổi sang tài khoản khác PHẢI clear sạch state cũ (#119).
@@ -5914,9 +5867,26 @@ impl ZaloGuiApp {
                 GuiEvent::ScriptToast { message, .. } => {
                     self.show_toast(self.mask_toast_if_locked("Thông báo mới", message));
                 }
-                GuiEvent::GroupLeft { group_id, success, error } => {
+                GuiEvent::GroupLeft {
+                    uin,
+                    activation_gen,
+                    group_id,
+                    success,
+                    error,
+                } => {
+                    if !crate::chat::matches_account_activation(
+                        &uin,
+                        activation_gen,
+                        &self.user_uin,
+                        crate::account_manager::account_epoch(),
+                    ) {
+                        continue;
+                    }
                     if success {
-                        self.set_thread_archived_local(&group_id, true, false);
+                        if self.archived_state.on_group_left(&group_id) {
+                            self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+                            self.thread_list_cache = None;
+                        }
                         self.show_toast("Đã rời nhóm thành công");
                     } else if let Some(err) = error {
                         self.show_toast(format!("Rời nhóm thất bại: {err}"));
@@ -6261,29 +6231,38 @@ impl ZaloGuiApp {
                         self.persist_threads_async();
                     }
                 }
-                GuiEvent::ArchivedChatStatusSynced { uin, enabled } => {
-                    if !uin.is_empty() && !self.user_uin.is_empty() && uin != self.user_uin {
+                GuiEvent::ArchivedChatStatusSynced {
+                    uin,
+                    activation_gen,
+                    enabled,
+                } => {
+                    if !crate::chat::matches_account_activation(
+                        &uin,
+                        activation_gen,
+                        &self.user_uin,
+                        crate::account_manager::account_epoch(),
+                    ) {
                         continue;
                     }
-                    if self.split_priority_rollback_baseline.is_some() {
+                    let crate::chat::SplitPriorityUpdateEffect::Apply(effective) =
+                        self.split_priority_state.on_synced(enabled)
+                    else {
                         continue;
-                    }
-                    let uin_key = if !uin.is_empty() {
-                        uin
-                    } else {
-                        self.user_uin.clone()
                     };
-                    let map_changed = !uin_key.is_empty()
-                        && self.settings.split_priority_inbox_by_uin.get(&uin_key).copied()
-                            != Some(enabled);
+                    let map_changed = self
+                        .settings
+                        .split_priority_inbox_by_uin
+                        .get(&uin)
+                        .copied()
+                        != Some(effective);
                     if map_changed {
                         self.settings
                             .split_priority_inbox_by_uin
-                            .insert(uin_key, enabled);
+                            .insert(uin, effective);
                     }
-                    if self.settings.split_priority_inbox != enabled {
-                        self.settings.split_priority_inbox = enabled;
-                        if !enabled && self.thread_filter == ThreadFilter::Other {
+                    if self.settings.split_priority_inbox != effective {
+                        self.settings.split_priority_inbox = effective;
+                        if !effective && self.thread_filter == ThreadFilter::Other {
                             self.thread_filter = ThreadFilter::All;
                         }
                         self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
@@ -6295,112 +6274,96 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::ArchivedChatStatusUpdated {
                     uin,
+                    activation_gen,
                     enabled,
                     previous,
                     op_seq,
                     error,
                 } => {
-                    if !uin.is_empty() && !self.user_uin.is_empty() && uin != self.user_uin {
+                    if !crate::chat::matches_account_activation(
+                        &uin,
+                        activation_gen,
+                        &self.user_uin,
+                        crate::account_manager::account_epoch(),
+                    ) {
                         continue;
                     }
-                    let uin_key = if !uin.is_empty() {
-                        uin
-                    } else {
-                        self.user_uin.clone()
-                    };
-                    if let Some(err) = error {
-                        if self.split_priority_op_seq == op_seq {
-                            let rollback = self
-                                .split_priority_rollback_baseline
-                                .take()
-                                .unwrap_or(previous);
-                            self.settings.split_priority_inbox = rollback;
-                            if !uin_key.is_empty() {
-                                self.settings
-                                    .split_priority_inbox_by_uin
-                                    .insert(uin_key, rollback);
-                            }
-                            if !rollback && self.thread_filter == ThreadFilter::Other {
-                                self.thread_filter = ThreadFilter::All;
-                            }
-                            self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
-                            self.thread_list_cache = None;
-                            self.settings.save();
+                    let effect = self.split_priority_state.on_update_result(
+                        op_seq,
+                        enabled,
+                        previous,
+                        error.is_none(),
+                    );
+                    if let crate::chat::SplitPriorityUpdateEffect::Apply(effective) = effect {
+                        self.settings.split_priority_inbox = effective;
+                        self.settings
+                            .split_priority_inbox_by_uin
+                            .insert(uin, effective);
+                        if !effective && self.thread_filter == ThreadFilter::Other {
+                            self.thread_filter = ThreadFilter::All;
                         }
-                        self.show_toast(format!("Không thể đồng bộ mục Ưu tiên/Khác: {err}"));
-                    } else if self.split_priority_op_seq == op_seq {
-                        self.split_priority_rollback_baseline = None;
-                        self.settings.split_priority_inbox = enabled;
-                        if !uin_key.is_empty() {
-                            self.settings
-                                .split_priority_inbox_by_uin
-                                .insert(uin_key, enabled);
-                        }
+                        self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+                        self.thread_list_cache = None;
                         self.settings.save();
+                    }
+                    if let Some(err) = error {
+                        self.show_toast(format!("Không thể đồng bộ mục Ưu tiên/Khác: {err}"));
                     }
                 }
                 GuiEvent::ArchivedChatListSynced {
                     uin,
+                    activation_gen,
                     items,
                     version,
                 } => {
-                    if !uin.is_empty() && !self.user_uin.is_empty() && uin != self.user_uin {
-                        continue;
-                    }
-                    if !crate::chat::should_apply_archived_list_snapshot(
-                        self.archived_chat_version,
-                        version,
+                    if !crate::chat::matches_account_activation(
+                        &uin,
+                        activation_gen,
+                        &self.user_uin,
+                        crate::account_manager::account_epoch(),
                     ) {
                         continue;
                     }
-                    if let Some(list) = items {
-                        self.apply_archived_list_preserving_in_flight(list, version);
-                    } else if version > self.archived_chat_version {
-                        self.archived_chat_version = version;
+                    if self.archived_state.apply_synced_list(items, version) {
+                        self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+                        self.thread_list_cache = None;
                     }
                 }
                 GuiEvent::ArchivedThreadUpdated {
                     uin,
+                    activation_gen,
                     thread_id,
                     is_group,
                     archived,
                     previous_archived,
                     op_seq,
                     version,
-                    synced_items,
+                    synced_snapshot,
                     error,
                 } => {
-                    if !uin.is_empty() && !self.user_uin.is_empty() && uin != self.user_uin {
+                    if !crate::chat::matches_account_activation(
+                        &uin,
+                        activation_gen,
+                        &self.user_uin,
+                        crate::account_manager::account_epoch(),
+                    ) {
                         continue;
                     }
-                    let canonical = crate::chat::canonical_archived_thread_id(&thread_id, is_group);
-                    let is_latest = self.archived_op_seq.get(&canonical).copied() == Some(op_seq);
+                    if self.archived_state.apply_thread_updated(
+                        &thread_id,
+                        is_group,
+                        archived,
+                        previous_archived,
+                        op_seq,
+                        version,
+                        synced_snapshot,
+                        error.is_none(),
+                    ) {
+                        self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+                        self.thread_list_cache = None;
+                    }
                     if let Some(err) = error {
-                        if is_latest {
-                            let rollback = self
-                                .archived_rollback_baseline
-                                .remove(&canonical)
-                                .unwrap_or(previous_archived);
-                            self.set_thread_archived_local(&thread_id, is_group, rollback);
-                        }
                         self.show_toast(format!("Không thể chuyển mục hội thoại: {err}"));
-                    } else {
-                        if is_latest {
-                            self.archived_rollback_baseline.remove(&canonical);
-                        }
-                        if version > self.archived_chat_version {
-                            self.archived_chat_version = version;
-                        }
-                        if let Some(list) = synced_items {
-                            if crate::chat::should_apply_archived_list_snapshot(
-                                self.archived_chat_version,
-                                version,
-                            ) {
-                                self.apply_archived_list_preserving_in_flight(list, version);
-                            }
-                        } else if is_latest {
-                            self.set_thread_archived_local(&thread_id, is_group, archived);
-                        }
                     }
                 }
                 GuiEvent::PhoneSyncProgress { progress, status } => {

@@ -1025,6 +1025,75 @@ pub struct PolledControlEvents {
     pub sync: Vec<crate::chat::MobileSyncControlEvent>,
     pub archived_chat: Vec<crate::chat::ArchivedChatControlEvent>,
     pub archived_chat_status: Vec<crate::chat::ArchivedChatStatusEvent>,
+    /// True on an initial-cursor poll when historical `my_settings` events contained
+    /// `archived_chat_status`, signalling the worker to run an authoritative GET instead of
+    /// applying historical replay values directly.
+    pub archived_status_needs_resync: bool,
+}
+
+/// Decode a single `lp_control` response payload into structured control events.
+///
+/// On an initial-cursor poll (`"1"` or `"0"`), historical `archived_chat` events are preserved
+/// only to drive version-guarded authoritative list reconciliation, while `archived_chat_status`
+/// updates are converted into [`PolledControlEvents::archived_status_needs_resync`] so stale
+/// cursor-`1` replay values cannot overwrite current account settings.
+pub fn decode_polled_control_events(
+    data_node: &Value,
+    is_initial_cursor: bool,
+    now_sec: i64,
+) -> PolledControlEvents {
+    let mute = crate::chat::extract_mute_controls(data_node, now_sec);
+    let (typing, seen) = crate::chat::extract_typing_and_seen_controls(data_node);
+    let archived_chat = crate::chat::extract_archived_chat_controls(data_node);
+    let archived_chat_status = crate::chat::extract_archived_chat_status_controls(data_node);
+    if is_initial_cursor {
+        let now_ms = now_sec.saturating_mul(1000);
+        let fresh_invites: Vec<Value> = extract_voip_controls(data_node)
+            .into_iter()
+            .filter(|ev| {
+                let act = ev.get("act").and_then(Value::as_str).unwrap_or("");
+                if !matches!(act, "request" | "group_request") {
+                    return false;
+                }
+                let ev_ts = ev
+                    .get("data")
+                    .and_then(|d| d.get("ts"))
+                    .and_then(|v| {
+                        v.as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
+                    .unwrap_or(0);
+                let ev_ms = if ev_ts > 0 && ev_ts < 10_000_000_000 {
+                    ev_ts * 1000
+                } else {
+                    ev_ts
+                };
+                ev_ms > 0 && now_ms.saturating_sub(ev_ms) <= 45_000
+            })
+            .collect();
+        return PolledControlEvents {
+            voip: fresh_invites,
+            mute,
+            typing,
+            seen,
+            sync: Vec::new(),
+            archived_chat,
+            archived_chat_status: Vec::new(),
+            archived_status_needs_resync: !archived_chat_status.is_empty(),
+        };
+    }
+    let sync = crate::chat::extract_mobile_sync_controls(data_node);
+    let voip = extract_voip_controls(data_node);
+    PolledControlEvents {
+        voip,
+        mute,
+        typing,
+        seen,
+        sync,
+        archived_chat,
+        archived_chat_status,
+        archived_status_needs_resync: false,
+    }
 }
 
 /// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return all decoded
@@ -1060,69 +1129,19 @@ pub async fn poll_control_events_full(
     }
     state.update_from_response(data_node);
     crate::chat::dispatch_file_done_controls(data_node);
-    let mute = crate::chat::extract_mute_controls(data_node, ts);
-    let (typing, seen) = crate::chat::extract_typing_and_seen_controls(data_node);
-    if is_initial_cursor {
-        // First poll with cursor "1" syncs `lastActionId`, but preserve any fresh (< 45s) incoming
-        // `request` / `group_request` invite so a call ringing right as the app opens is not dropped.
-        let now_ms = crate::login::unix_now() * 1000;
-        let fresh_invites: Vec<Value> = extract_voip_controls(data_node)
-            .into_iter()
-            .filter(|ev| {
-                let act = ev.get("act").and_then(Value::as_str).unwrap_or("");
-                if !matches!(act, "request" | "group_request") {
-                    return false;
-                }
-                let ev_ts = ev
-                    .get("data")
-                    .and_then(|d| d.get("ts"))
-                    .and_then(|v| {
-                        v.as_i64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .unwrap_or(0);
-                let ev_ms = if ev_ts > 0 && ev_ts < 10_000_000_000 {
-                    ev_ts * 1000
-                } else {
-                    ev_ts
-                };
-                ev_ms > 0 && now_ms.saturating_sub(ev_ms) <= 45_000
-            })
-            .collect();
-        return Ok(PolledControlEvents {
-            voip: fresh_invites,
-            mute,
-            typing,
-            seen,
-            sync: Vec::new(),
-            archived_chat: Vec::new(),
-            archived_chat_status: Vec::new(),
-        });
-    }
-    let sync = crate::chat::extract_mobile_sync_controls(data_node);
-    let archived_chat = crate::chat::extract_archived_chat_controls(data_node);
-    let archived_chat_status = crate::chat::extract_archived_chat_status_controls(data_node);
-    let voip = extract_voip_controls(data_node);
-    if !voip.is_empty() {
+    let events = decode_polled_control_events(data_node, is_initial_cursor, ts);
+    if !is_initial_cursor && !events.voip.is_empty() {
         trace_line(
             "CTRL",
             format!(
                 "n={} lastActionId={} raw={}",
-                voip.len(),
+                events.voip.len(),
                 state.last_action_id,
                 data_node
             ),
         );
     }
-    Ok(PolledControlEvents {
-        voip,
-        mute,
-        typing,
-        seen,
-        sync,
-        archived_chat,
-        archived_chat_status,
-    })
+    Ok(events)
 }
 
 /// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return incoming VoIP

@@ -1,21 +1,31 @@
-//! Regression tests for split Priority / Other ("Ưu tiên" / "Khác") inbox protocol,
-//! WebSocket/control parsing, endpoint wiring, and sidebar tab filtering.
+//! Regression tests for split Priority / Other ("Uu tien" / "Khac") inbox protocol,
+//! WebSocket/control parsing, endpoint host validation, optimistic reconciliation,
+//! FIFO mutation ordering, resync retries, account isolation, and sidebar tab filtering.
 //!
 //! Uses only synthetic identifiers and offline payloads (no network, no real user data).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use reqwest::cookie::CookieStore;
 use serde_json::json;
+use zalo_rust::call::decode_polled_control_events;
 use zalo_rust::chat::{
     build_archived_chat_list_params, build_archived_chat_status_update_params,
     build_archived_chat_update_params, canonical_archived_thread_id, count_other_inbox_unread,
-    extract_archived_chat_controls, extract_archived_chat_status_controls,
-    is_thread_archived_in_set, parse_archived_chat_list, parse_archived_chat_status_setting,
-    parse_archived_chat_update, raw_archived_item_id, should_apply_archived_list_snapshot,
-    thread_matches_inbox_filter, ArchivedChatItem, InboxTabFilter, Thread,
+    evaluate_archived_resync_snapshot, extract_archived_chat_controls,
+    extract_archived_chat_status_controls, is_archived_status_epoch_current,
+    is_thread_archived_in_set, matches_account_activation, parse_archived_chat_list,
+    parse_archived_chat_status_setting, parse_archived_chat_status_update,
+    parse_archived_chat_update, process_fifo_channel, raw_archived_item_id,
+    resolve_split_priority_inbox_for_uin, should_apply_archived_list_snapshot,
+    thread_matches_inbox_filter, ArchivedChatItem, ArchivedChatListSnapshot,
+    ArchivedMembershipState, ArchivedResyncEval, ArchivedResyncState, InboxTabFilter,
+    SplitPriorityOptimisticState, SplitPriorityUpdateEffect, Thread,
 };
 use zalo_rust::endpoints;
-use zalo_rust::session::Domains;
+use zalo_rust::session::{is_valid_label_host, Domains, Session};
 
 fn sample_thread(id: &str, is_group: bool, hidden: bool) -> Thread {
     let mut t = Thread {
@@ -28,24 +38,35 @@ fn sample_thread(id: &str, is_group: bool, hidden: bool) -> Thread {
     t
 }
 
+fn item(id: &str, item_type: u8) -> ArchivedChatItem {
+    ArchivedChatItem {
+        id: id.to_string(),
+        item_type,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint wiring and `label` host validation (#13)
+// ---------------------------------------------------------------------------
+
 #[test]
-fn label_and_wpa_chat_domains_are_wired_into_candidates() {
-    let mut domains = Domains::default();
+fn includes_verified_label_and_wpa_chat_hosts_when_domains_are_initialized() {
+    let domains = Domains::default();
     let verified_label = endpoints::service("label").expect("label service must exist");
     assert_eq!(domains.label, verified_label);
-    assert_eq!(domains.candidates("label").first().map(String::as_str), Some(verified_label));
+    assert_eq!(
+        domains.candidates("label").first().map(String::as_str),
+        Some(verified_label)
+    );
     assert_eq!(
         domains.candidates("wpa_chat").first().map(String::as_str),
         Some(endpoints::WPA_CHAT)
     );
+}
 
-    domains.apply_service_map(&json!({
-        "label": ["https://label-alt.example.invalid/"]
-    }));
-    let cands = domains.candidates("label");
-    assert_eq!(cands[0], verified_label);
-    assert!(cands.iter().any(|h| h == "https://label-alt.example.invalid"));
-
+#[test]
+fn falls_back_to_verified_wpa_chat_when_wpa_chat_slot_is_empty() {
+    let mut domains = Domains::default();
     domains.wpa_chat.clear();
     assert_eq!(
         domains.candidates("wpa_chat"),
@@ -54,15 +75,136 @@ fn label_and_wpa_chat_domains_are_wired_into_candidates() {
 }
 
 #[test]
-fn canonical_and_raw_archived_ids_disambiguate_groups_from_direct_threads() {
+fn includes_valid_zalo_label_fallback_when_service_map_provides_https_zalo_host() {
+    let mut domains = Domains::default();
+    let verified_label = endpoints::service("label").expect("label service must exist");
+    domains.apply_service_map(&json!({
+        "label": [
+            "https://label-alt.chat.zalo.me/",
+            "https://label-wpa.api.zaloapp.com/"
+        ]
+    }));
+    let cands = domains.candidates("label");
+    assert_eq!(cands[0], verified_label);
+    assert!(cands.iter().any(|h| h == "https://label-alt.chat.zalo.me"));
+    assert!(cands
+        .iter()
+        .any(|h| h == "https://label-wpa.api.zaloapp.com"));
+}
+
+#[test]
+fn excludes_non_zalo_and_http_label_hosts_when_applied_via_service_map() {
+    let mut domains = Domains::default();
+    domains.apply_service_map(&json!({
+        "label": [
+            "http://label-wpa.chat.zalo.me/",
+            "https://label-alt.example.invalid/",
+            "https://chat.zalo.me.attacker.invalid/",
+            "https://user:pass@label-wpa.chat.zalo.me/",
+            "https://label-wpa.chat.zalo.me:8443/"
+        ]
+    }));
+    let cands = domains.candidates("label");
+    assert!(!cands.iter().any(|h| h.starts_with("http://")));
+    assert!(!cands.iter().any(|h| h.contains("example.invalid")));
+    assert!(!cands.iter().any(|h| h.contains("attacker.invalid")));
+    assert!(!cands.iter().any(|h| h.contains("user:pass")));
+    assert!(!cands.iter().any(|h| h.contains(":8443")));
+}
+
+#[test]
+fn excludes_non_zalo_and_http_label_hosts_when_healing_from_verified() {
+    let mut domains = Domains {
+        label: "https://label-alt.example.invalid".to_string(),
+        ..Default::default()
+    };
+    domains.heal_from_verified();
+    let cands = domains.candidates("label");
+    assert!(!cands.iter().any(|h| h.contains("example.invalid")));
+
+    let mut http_domains = Domains {
+        label: "http://label-wpa.chat.zalo.me".to_string(),
+        ..Default::default()
+    };
+    http_domains.heal_from_verified();
+    let http_cands = http_domains.candidates("label");
+    assert!(!http_cands.iter().any(|h| h.starts_with("http://")));
+}
+
+#[test]
+fn excludes_non_zalo_and_http_label_hosts_when_remembered_or_assigned_directly() {
+    let domains = Domains {
+        label: "https://label-alt.example.invalid".to_string(),
+        ..Default::default()
+    };
+    domains.remember_winner("label", "http://label-wpa.chat.zalo.me");
+    domains.remember_winner("label", "https://evil.example.invalid");
+    let cands = domains.candidates("label");
+    assert_eq!(
+        cands,
+        vec![endpoints::service("label")
+            .expect("label service must exist")
+            .to_string()]
+    );
+    assert!(!is_valid_label_host("http://label-wpa.chat.zalo.me"));
+    assert!(!is_valid_label_host("https://label-alt.example.invalid"));
+    assert!(is_valid_label_host("https://label-wpa.chat.zalo.me"));
+    assert!(is_valid_label_host("https://label-wpa.api.zaloapp.com"));
+}
+
+#[test]
+fn omits_zpw_sek_cookie_when_label_domain_uses_http_or_non_zalo_host() {
+    let mut session = Session::new(false, false, false).expect("session init");
+    session.domains.label = "https://label-alt.example.invalid".to_string();
+    session.seed_zpw_sek_cookies("synthetic-sek-token");
+
+    let evil_url = reqwest::Url::parse("https://label-alt.example.invalid").unwrap();
+    assert!(session.jar.cookies(&evil_url).is_none());
+
+    let http_label_url = reqwest::Url::parse("http://label-wpa.chat.zalo.me").unwrap();
+    session.domains.label = http_label_url.as_str().trim_end_matches('/').to_string();
+    session.seed_zpw_sek_cookies("synthetic-sek-token");
+    assert!(session.jar.cookies(&http_label_url).is_none());
+}
+
+#[test]
+fn seeds_zpw_sek_cookie_when_label_domain_is_valid_https_zalo_host() {
+    let mut session = Session::new(false, false, false).expect("session init");
+    session.domains.label = "https://label-alt.chat.zalo.me".to_string();
+    session.seed_zpw_sek_cookies("synthetic-sek-token");
+
+    let valid_url = reqwest::Url::parse("https://label-alt.chat.zalo.me").unwrap();
+    let cookie_header = session
+        .jar
+        .cookies(&valid_url)
+        .expect("valid https Zalo label host must receive zpw_sek cookie");
+    assert!(cookie_header
+        .to_str()
+        .unwrap()
+        .contains("zpw_sek=synthetic-sek-token"));
+}
+
+// ---------------------------------------------------------------------------
+// Canonical and raw ID normalization
+// ---------------------------------------------------------------------------
+
+#[test]
+fn strips_group_prefixes_when_normalizing_raw_archived_item_ids() {
     assert_eq!(raw_archived_item_id("10001"), "10001");
     assert_eq!(raw_archived_item_id("g90001"), "90001");
     assert_eq!(raw_archived_item_id("G90001"), "90001");
     assert_eq!(raw_archived_item_id("group_90001"), "90001");
     assert_eq!(raw_archived_item_id("g_90001"), "90001");
+}
+
+#[test]
+fn returns_empty_string_when_raw_archived_item_id_is_zero_or_blank() {
     assert_eq!(raw_archived_item_id("0"), "");
     assert_eq!(raw_archived_item_id("   "), "");
+}
 
+#[test]
+fn disambiguates_group_from_direct_ids_when_checking_archived_membership() {
     assert_eq!(canonical_archived_thread_id("10001", false), "10001");
     assert_eq!(canonical_archived_thread_id("90001", true), "g90001");
     assert_eq!(canonical_archived_thread_id("g90001", true), "g90001");
@@ -75,8 +217,12 @@ fn canonical_and_raw_archived_ids_disambiguate_groups_from_direct_threads() {
     assert!(!is_thread_archived_in_set("12345", false, &archived));
 }
 
+// ---------------------------------------------------------------------------
+// Wire request parameter builders
+// ---------------------------------------------------------------------------
+
 #[test]
-fn archived_chat_request_param_builders_match_zalo_wire_schema() {
+fn builds_list_params_when_version_and_imei_are_provided() {
     assert_eq!(
         build_archived_chat_list_params(7, "test-imei-0001"),
         json!({
@@ -84,7 +230,10 @@ fn archived_chat_request_param_builders_match_zalo_wire_schema() {
             "imei": "test-imei-0001",
         })
     );
+}
 
+#[test]
+fn builds_archive_group_params_when_archiving_group_thread() {
     let archive_group =
         build_archived_chat_update_params("g90001", true, true, 7, "test-imei-0001").unwrap();
     assert_eq!(
@@ -96,7 +245,10 @@ fn archived_chat_request_param_builders_match_zalo_wire_schema() {
             "imei": "test-imei-0001",
         })
     );
+}
 
+#[test]
+fn builds_unarchive_direct_params_when_moving_direct_thread_to_priority() {
     let unarchive_direct =
         build_archived_chat_update_params("10001", false, false, 8, "test-imei-0001").unwrap();
     assert_eq!(
@@ -108,10 +260,16 @@ fn archived_chat_request_param_builders_match_zalo_wire_schema() {
             "imei": "test-imei-0001",
         })
     );
+}
 
+#[test]
+fn rejects_update_params_when_thread_id_is_empty_or_zero() {
     assert!(build_archived_chat_update_params("", false, true, 0, "imei").is_err());
     assert!(build_archived_chat_update_params("0", true, true, 0, "imei").is_err());
+}
 
+#[test]
+fn builds_status_update_params_when_toggling_split_inbox() {
     assert_eq!(
         build_archived_chat_status_update_params(true),
         json!({ "archivedChatStatus": 1 })
@@ -122,8 +280,12 @@ fn archived_chat_request_param_builders_match_zalo_wire_schema() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Response parsers: single-behavior tests (#14) and non-object rejection (#2)
+// ---------------------------------------------------------------------------
+
 #[test]
-fn parse_archived_chat_list_handles_items_omitted_items_and_errors() {
+fn parses_and_deduplicates_items_when_archived_list_response_is_valid() {
     let payload = json!({
         "error_code": 0,
         "data": {
@@ -138,20 +300,11 @@ fn parse_archived_chat_list_handles_items_omitted_items_and_errors() {
     });
     let snap = parse_archived_chat_list(&payload).unwrap();
     assert_eq!(snap.version, 15);
-    assert_eq!(
-        snap.items,
-        Some(vec![
-            ArchivedChatItem {
-                id: "10001".into(),
-                item_type: 0,
-            },
-            ArchivedChatItem {
-                id: "90001".into(),
-                item_type: 1,
-            },
-        ])
-    );
+    assert_eq!(snap.items, Some(vec![item("10001", 0), item("90001", 1)]));
+}
 
+#[test]
+fn returns_empty_item_list_when_archived_list_contains_empty_array() {
     let empty_list = parse_archived_chat_list(&json!({
         "error_code": 0,
         "data": { "version": 16, "items": [] }
@@ -159,7 +312,10 @@ fn parse_archived_chat_list_handles_items_omitted_items_and_errors() {
     .unwrap();
     assert_eq!(empty_list.items, Some(vec![]));
     assert_eq!(empty_list.version, 16);
+}
 
+#[test]
+fn returns_none_items_when_archived_list_omits_items_field() {
     let unchanged = parse_archived_chat_list(&json!({
         "error_code": 0,
         "data": { "version": 16 }
@@ -167,12 +323,19 @@ fn parse_archived_chat_list_handles_items_omitted_items_and_errors() {
     .unwrap();
     assert_eq!(unchanged.items, None);
     assert_eq!(unchanged.version, 16);
+}
 
+#[test]
+fn rejects_archived_list_when_top_level_error_code_is_nonzero() {
     assert!(parse_archived_chat_list(&json!({
         "error_code": 114,
         "error_message": "Invalid parameter"
     }))
     .is_err());
+}
+
+#[test]
+fn rejects_archived_list_when_nested_data_error_code_is_nonzero() {
     assert!(parse_archived_chat_list(&json!({
         "error_code": 0,
         "data": { "error_code": -102, "error_message": "Expired" }
@@ -181,7 +344,37 @@ fn parse_archived_chat_list_handles_items_omitted_items_and_errors() {
 }
 
 #[test]
-fn parse_archived_chat_update_handles_both_need_sync_and_need_resync() {
+fn parses_archived_list_when_data_is_stringified_json() {
+    let list_snap = parse_archived_chat_list(&json!({
+        "error_code": 0,
+        "data": "{\"version\":19,\"items\":[{\"id\":\"20001\",\"type\":0},{\"id\":\"80001\",\"type\":1}]}"
+    }))
+    .unwrap();
+    assert_eq!(list_snap.version, 19);
+    assert_eq!(
+        list_snap.items,
+        Some(vec![item("20001", 0), item("80001", 1)])
+    );
+}
+
+#[test]
+fn rejects_archived_list_when_stringified_data_contains_an_error() {
+    assert!(parse_archived_chat_list(&json!({
+        "error_code": 0,
+        "data": "{\"error_code\":-102,\"error_message\":\"Expired\"}"
+    }))
+    .is_err());
+}
+
+#[test]
+fn rejects_archived_list_when_response_is_not_a_json_object() {
+    assert!(parse_archived_chat_list(&json!("<html>502 Bad Gateway</html>")).is_err());
+    assert!(parse_archived_chat_list(&json!(null)).is_err());
+    assert!(parse_archived_chat_list(&json!([])).is_err());
+}
+
+#[test]
+fn sets_need_sync_when_update_response_contains_need_sync_or_need_resync() {
     let r_sync = parse_archived_chat_update(&json!({
         "error_code": 0,
         "data": { "version": 20, "needSync": true }
@@ -204,7 +397,10 @@ fn parse_archived_chat_update_handles_both_need_sync_and_need_resync() {
     }))
     .unwrap();
     assert!(r_resync_int.need_sync);
+}
 
+#[test]
+fn clears_need_sync_when_update_response_flags_are_false() {
     let r_clean = parse_archived_chat_update(&json!({
         "error_code": 0,
         "data": { "version": 23, "needSync": false, "needResync": false }
@@ -212,7 +408,10 @@ fn parse_archived_chat_update_handles_both_need_sync_and_need_resync() {
     .unwrap();
     assert_eq!(r_clean.version, 23);
     assert!(!r_clean.need_sync);
+}
 
+#[test]
+fn rejects_archived_update_when_error_code_is_nonzero() {
     assert!(parse_archived_chat_update(&json!({
         "error_code": 429,
         "error_message": "Too many requests"
@@ -221,7 +420,34 @@ fn parse_archived_chat_update_handles_both_need_sync_and_need_resync() {
 }
 
 #[test]
-fn parse_archived_chat_status_setting_handles_flat_nested_missing_and_errors() {
+fn parses_archived_update_when_data_is_stringified_json() {
+    let upd = parse_archived_chat_update(&json!({
+        "error_code": 0,
+        "data": "{\"version\":20,\"needResync\":true}"
+    }))
+    .unwrap();
+    assert_eq!(upd.version, 20);
+    assert!(upd.need_sync);
+}
+
+#[test]
+fn rejects_archived_update_when_stringified_data_contains_an_error() {
+    assert!(parse_archived_chat_update(&json!({
+        "error_code": 0,
+        "data": "{\"error_code\":114,\"error_message\":\"Bad version\"}"
+    }))
+    .is_err());
+}
+
+#[test]
+fn rejects_archived_update_when_response_is_not_a_json_object() {
+    assert!(parse_archived_chat_update(&json!("OK")).is_err());
+    assert!(parse_archived_chat_update(&json!(null)).is_err());
+    assert!(parse_archived_chat_update(&json!(123)).is_err());
+}
+
+#[test]
+fn parses_status_setting_when_payload_is_flat_or_nested() {
     assert_eq!(
         parse_archived_chat_status_setting(&json!({
             "error_code": 0,
@@ -246,6 +472,10 @@ fn parse_archived_chat_status_setting_handles_flat_nested_missing_and_errors() {
         .unwrap(),
         Some(true)
     );
+}
+
+#[test]
+fn returns_none_when_status_setting_field_is_absent() {
     assert_eq!(
         parse_archived_chat_status_setting(&json!({
             "error_code": 0,
@@ -254,6 +484,10 @@ fn parse_archived_chat_status_setting_handles_flat_nested_missing_and_errors() {
         .unwrap(),
         None
     );
+}
+
+#[test]
+fn rejects_status_setting_when_error_code_is_nonzero() {
     assert!(parse_archived_chat_status_setting(&json!({
         "error_code": 600,
         "error_message": "Session expired"
@@ -262,7 +496,62 @@ fn parse_archived_chat_status_setting_handles_flat_nested_missing_and_errors() {
 }
 
 #[test]
-fn extract_archived_chat_and_setting_controls_from_ws_payloads() {
+fn parses_status_setting_when_data_is_stringified_json() {
+    let setting = parse_archived_chat_status_setting(&json!({
+        "error_code": 0,
+        "data": "{\"setting\":{\"archived_chat_status\":1}}"
+    }))
+    .unwrap();
+    assert_eq!(setting, Some(true));
+}
+
+#[test]
+fn rejects_status_response_when_stringified_data_contains_an_error() {
+    assert!(parse_archived_chat_status_setting(&json!({
+        "error_code": 0,
+        "data": "{\"error_code\":600,\"error_message\":\"Unauthorized\"}"
+    }))
+    .is_err());
+}
+
+#[test]
+fn rejects_status_setting_when_response_is_not_a_json_object() {
+    assert!(parse_archived_chat_status_setting(&json!("plain text")).is_err());
+    assert!(parse_archived_chat_status_setting(&json!(false)).is_err());
+}
+
+#[test]
+fn accepts_status_update_when_envelope_reports_error_code_zero() {
+    assert!(parse_archived_chat_status_update(&json!({
+        "error_code": 0,
+        "error_message": "Successful.",
+        "data": ""
+    }))
+    .is_ok());
+}
+
+#[test]
+fn rejects_status_update_when_envelope_reports_nonzero_error_code() {
+    assert!(parse_archived_chat_status_update(&json!({
+        "error_code": 600,
+        "error_message": "Session expired"
+    }))
+    .is_err());
+}
+
+#[test]
+fn rejects_status_update_when_response_is_not_a_json_object() {
+    assert!(parse_archived_chat_status_update(&json!("<html>error</html>")).is_err());
+    assert!(parse_archived_chat_status_update(&json!(null)).is_err());
+    assert!(parse_archived_chat_status_update(&json!([0])).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket and lp_control extractors + initial-cursor reconciliation (#1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn extracts_archived_chat_controls_when_ws_payload_has_object_and_stringified_data() {
     let payload = json!({
         "controls": [
             {
@@ -291,7 +580,23 @@ fn extract_archived_chat_and_setting_controls_from_ws_payloads() {
                     "act": "noop",
                     "data": { "version": 99 }
                 }
-            },
+            }
+        ]
+    });
+
+    let archived_evs = extract_archived_chat_controls(&payload);
+    assert_eq!(archived_evs.len(), 2);
+    assert_eq!(archived_evs[0].version, 31);
+    assert_eq!(archived_evs[0].items.len(), 2);
+    assert_eq!(archived_evs[0].items[1].to_canonical_thread_id(), "g90002");
+    assert_eq!(archived_evs[1].version, 32);
+    assert_eq!(archived_evs[1].items[0].to_canonical_thread_id(), "10002");
+}
+
+#[test]
+fn extracts_status_controls_when_ws_payload_has_object_and_stringified_data() {
+    let payload = json!({
+        "controls": [
             {
                 "content": {
                     "act_type": "my_settings",
@@ -309,14 +614,6 @@ fn extract_archived_chat_and_setting_controls_from_ws_payloads() {
         ]
     });
 
-    let archived_evs = extract_archived_chat_controls(&payload);
-    assert_eq!(archived_evs.len(), 2);
-    assert_eq!(archived_evs[0].version, 31);
-    assert_eq!(archived_evs[0].items.len(), 2);
-    assert_eq!(archived_evs[0].items[1].to_canonical_thread_id(), "g90002");
-    assert_eq!(archived_evs[1].version, 32);
-    assert_eq!(archived_evs[1].items[0].to_canonical_thread_id(), "10002");
-
     let status_evs = extract_archived_chat_status_controls(&payload);
     assert_eq!(status_evs.len(), 2);
     assert!(status_evs[0].enabled);
@@ -324,8 +621,438 @@ fn extract_archived_chat_and_setting_controls_from_ws_payloads() {
 }
 
 #[test]
-fn inbox_tab_filter_enforces_priority_other_search_and_hidden_rules() {
-    // Split disabled: archived flag does not hide threads from All / Direct / Groups.
+fn ignores_malformed_archived_control_data_when_content_is_stringified_or_invalid() {
+    let payload = json!({
+        "controls": [
+            {
+                "content": "{\"act_type\":\"archived_chat\",\"act\":\"update\",\"data\":{\"version\":41,\"items\":[{\"id\":\"70001\",\"type\":1}]}}"
+            },
+            {
+                "content": {
+                    "act_type": "archived_chat",
+                    "act": "update",
+                    "data": "not-json"
+                }
+            }
+        ]
+    });
+
+    let archived_evs = extract_archived_chat_controls(&payload);
+    assert_eq!(archived_evs.len(), 1);
+    assert_eq!(archived_evs[0].version, 41);
+    assert_eq!(archived_evs[0].items[0].to_canonical_thread_id(), "g70001");
+}
+
+#[test]
+fn ignores_malformed_status_control_data_when_content_is_stringified_or_invalid() {
+    let payload = json!({
+        "controls": [
+            {
+                "content": "{\"act_type\":\"my_settings\",\"act\":\"update\",\"data\":{\"setting\":{\"archived_chat_status\":1}}}"
+            },
+            {
+                "content": {
+                    "act_type": "my_settings",
+                    "act": "update",
+                    "data": "not-json"
+                }
+            }
+        ]
+    });
+
+    let status_evs = extract_archived_chat_status_controls(&payload);
+    assert_eq!(status_evs.len(), 1);
+    assert!(status_evs[0].enabled);
+}
+
+#[test]
+fn preserves_archived_chat_controls_when_initial_cursor_poll_arrives() {
+    let payload = json!({
+        "controls": [
+            {
+                "content": {
+                    "act_type": "archived_chat",
+                    "act": "update",
+                    "data": { "version": 45, "items": [{ "id": "10001", "type": 0 }] }
+                }
+            }
+        ]
+    });
+    let batch = decode_polled_control_events(&payload, true, 1_700_000_000);
+    assert_eq!(batch.archived_chat.len(), 1);
+    assert_eq!(batch.archived_chat[0].version, 45);
+    assert!(!batch.archived_status_needs_resync);
+}
+
+#[test]
+fn flags_status_resync_without_applying_replay_when_initial_cursor_poll_contains_status_update() {
+    let payload = json!({
+        "controls": [
+            {
+                "content": {
+                    "act_type": "my_settings",
+                    "act": "update",
+                    "data": { "archived_chat_status": 0 }
+                }
+            }
+        ]
+    });
+    let batch = decode_polled_control_events(&payload, true, 1_700_000_000);
+    assert!(batch.archived_chat_status.is_empty());
+    assert!(batch.archived_status_needs_resync);
+}
+
+#[test]
+fn emits_direct_status_events_when_subsequent_cursor_poll_contains_status_update() {
+    let payload = json!({
+        "controls": [
+            {
+                "content": {
+                    "act_type": "my_settings",
+                    "act": "update",
+                    "data": { "archived_chat_status": 1 }
+                }
+            }
+        ]
+    });
+    let batch = decode_polled_control_events(&payload, false, 1_700_000_000);
+    assert_eq!(batch.archived_chat_status.len(), 1);
+    assert!(batch.archived_chat_status[0].enabled);
+    assert!(!batch.archived_status_needs_resync);
+}
+
+// ---------------------------------------------------------------------------
+// Per-account split setting resolution at startup / same-account login (#3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restores_per_account_split_setting_when_account_has_saved_entry() {
+    let mut by_uin = HashMap::new();
+    by_uin.insert("acct_a".to_string(), false);
+    by_uin.insert("acct_b".to_string(), true);
+
+    assert!(!resolve_split_priority_inbox_for_uin(Some("acct_a"), &by_uin));
+    assert!(resolve_split_priority_inbox_for_uin(Some("acct_b"), &by_uin));
+}
+
+#[test]
+fn defaults_split_setting_to_false_when_account_has_no_saved_entry() {
+    let mut by_uin = HashMap::new();
+    by_uin.insert("acct_b".to_string(), true);
+
+    assert!(!resolve_split_priority_inbox_for_uin(Some("acct_c"), &by_uin));
+}
+
+#[test]
+fn defaults_split_setting_to_false_when_uin_is_missing_or_empty() {
+    let mut by_uin = HashMap::new();
+    by_uin.insert("acct_a".to_string(), true);
+
+    assert!(!resolve_split_priority_inbox_for_uin(None, &by_uin));
+    assert!(!resolve_split_priority_inbox_for_uin(Some(""), &by_uin));
+}
+
+// ---------------------------------------------------------------------------
+// Account isolation across switches and A -> B -> A roundtrips (#4, #10)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn accepts_account_event_when_uin_and_activation_generation_match() {
+    assert!(matches_account_activation("acct_a", 7, "acct_a", 7));
+}
+
+#[test]
+fn rejects_account_event_when_active_account_switches_to_another_uin() {
+    assert!(!matches_account_activation("acct_a", 7, "acct_b", 8));
+    assert!(!matches_account_activation("", 7, "acct_b", 7));
+    assert!(!matches_account_activation("acct_a", 7, "", 7));
+}
+
+#[test]
+fn rejects_stale_same_uin_event_when_activation_generation_advances_after_roundtrip_switch() {
+    assert!(!matches_account_activation("acct_a", 7, "acct_a", 9));
+}
+
+#[test]
+fn removes_group_and_clears_pending_baseline_when_group_left_for_active_account() {
+    let mut state = ArchivedMembershipState::default();
+    state.set_local("g90001", true, true);
+    let (_prev, op_seq) = state.begin_toggle("g90001", true, false);
+    assert!(state.on_group_left("g90001"));
+    assert!(!state.is_archived("g90001", true));
+    assert!(!state.apply_thread_updated("g90001", true, false, true, op_seq, 0, None, false));
+    assert!(!state.is_archived("g90001", true));
+}
+
+// ---------------------------------------------------------------------------
+// Confirmed baseline rollback for split setting (#6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rolls_back_split_setting_to_confirmed_enabled_when_earlier_enable_succeeds_and_later_disable_fails()
+{
+    let mut state = SplitPriorityOptimisticState::default();
+    let (prev1, seq1) = state.begin_toggle(false);
+    let (prev2, seq2) = state.begin_toggle(true);
+    assert!(!prev1);
+    assert!(!prev2);
+
+    assert_eq!(
+        state.on_update_result(seq1, true, prev1, true),
+        SplitPriorityUpdateEffect::NoUiChange
+    );
+    assert_eq!(
+        state.on_update_result(seq2, false, prev2, false),
+        SplitPriorityUpdateEffect::Apply(true)
+    );
+    assert!(!state.has_in_flight());
+}
+
+#[test]
+fn keeps_pending_split_choice_when_earlier_toggle_succeeds_before_newer_toggle_finishes() {
+    let mut state = SplitPriorityOptimisticState::default();
+    let (prev1, seq1) = state.begin_toggle(false);
+    let (prev2, seq2) = state.begin_toggle(true);
+
+    assert_eq!(
+        state.on_update_result(seq1, true, prev1, true),
+        SplitPriorityUpdateEffect::NoUiChange
+    );
+    assert!(state.has_in_flight());
+    assert_eq!(
+        state.on_update_result(seq2, false, prev2, true),
+        SplitPriorityUpdateEffect::Apply(false)
+    );
+    assert!(!state.has_in_flight());
+}
+
+#[test]
+fn rolls_back_split_setting_to_synced_value_when_server_sync_arrives_during_failing_toggle() {
+    let mut state = SplitPriorityOptimisticState::default();
+    let (prev1, seq1) = state.begin_toggle(false);
+
+    assert_eq!(state.on_synced(true), SplitPriorityUpdateEffect::NoUiChange);
+    assert_eq!(
+        state.on_update_result(seq1, false, prev1, false),
+        SplitPriorityUpdateEffect::Apply(true)
+    );
+}
+
+#[test]
+fn ignores_late_superseded_split_completion_when_newer_toggle_already_confirmed() {
+    let mut state = SplitPriorityOptimisticState::default();
+    let (prev1, seq1) = state.begin_toggle(false);
+    let (prev2, seq2) = state.begin_toggle(true);
+
+    assert_eq!(
+        state.on_update_result(seq2, false, prev2, true),
+        SplitPriorityUpdateEffect::Apply(false)
+    );
+    assert_eq!(
+        state.on_update_result(seq1, true, prev1, true),
+        SplitPriorityUpdateEffect::NoUiChange
+    );
+    assert!(!state.has_in_flight());
+}
+
+// ---------------------------------------------------------------------------
+// Confirmed baseline rollback for archived thread membership (#7)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rolls_back_thread_to_other_when_earlier_archive_succeeds_and_later_unarchive_fails() {
+    let mut state = ArchivedMembershipState::default();
+    let (prev1, seq1) = state.begin_toggle("g90001", true, true);
+    let (prev2, seq2) = state.begin_toggle("g90001", true, false);
+    assert!(!prev1);
+    assert!(!prev2);
+    assert!(!state.is_archived("g90001", true));
+
+    assert!(!state.apply_thread_updated("g90001", true, true, prev1, seq1, 10, None, true));
+    assert!(!state.is_archived("g90001", true));
+
+    assert!(state.apply_thread_updated("g90001", true, false, prev2, seq2, 10, None, false));
+    assert!(state.is_archived("g90001", true));
+}
+
+#[test]
+fn rolls_back_thread_to_snapshot_membership_when_fresh_snapshot_arrives_during_failing_move() {
+    let mut state = ArchivedMembershipState::default();
+    let (_prev1, _seq1) = state.begin_toggle("g90001", true, true);
+    let (prev2, seq2) = state.begin_toggle("g90001", true, false);
+
+    assert!(state.apply_snapshot_preserving_in_flight(vec![item("90001", 1)], 12));
+    assert!(!state.is_archived("g90001", true));
+
+    assert!(state.apply_thread_updated("g90001", true, false, prev2, seq2, 12, None, false));
+    assert!(state.is_archived("g90001", true));
+}
+
+#[test]
+fn preserves_pending_move_in_ui_when_fresh_snapshot_arrives_before_move_completes() {
+    let mut state = ArchivedMembershipState::default();
+    let (_prev, _seq) = state.begin_toggle("10001", false, true);
+    assert!(state.is_archived("10001", false));
+
+    assert!(state.apply_snapshot_preserving_in_flight(vec![item("90002", 1)], 5));
+    assert!(state.is_archived("10001", false));
+    assert!(state.is_archived("g90002", true));
+    assert_eq!(state.version, 5);
+}
+
+// ---------------------------------------------------------------------------
+// Status epoch race guard (#8) and FIFO mutation ordering (#9)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rejects_overlapping_status_read_when_write_completion_bumps_epoch() {
+    let write_admit_epoch = 10u64;
+    let read_start_epoch = write_admit_epoch;
+    let write_complete_epoch = write_admit_epoch + 1;
+    assert!(!is_archived_status_epoch_current(
+        read_start_epoch,
+        write_complete_epoch
+    ));
+}
+
+#[test]
+fn accepts_status_read_when_started_after_write_completion() {
+    let write_complete_epoch = 11u64;
+    let read_start_epoch = write_complete_epoch;
+    assert!(is_archived_status_epoch_current(
+        read_start_epoch,
+        write_complete_epoch
+    ));
+}
+
+#[test]
+fn executes_queued_mutations_in_fifo_order_when_earlier_operation_takes_longer() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
+        let executed = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let executed_clone = executed.clone();
+        let consumer = tokio::spawn(process_fifo_channel(rx, move |(seq, delay_ms)| {
+            let log = executed_clone.clone();
+            async move {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                log.lock().unwrap().push(seq);
+            }
+        }));
+
+        tx.send((1, 40)).unwrap();
+        tx.send((2, 0)).unwrap();
+        tx.send((3, 15)).unwrap();
+        tx.send((4, 0)).unwrap();
+        drop(tx);
+
+        consumer.await.unwrap();
+        assert_eq!(*executed.lock().unwrap(), vec![1, 2, 3, 4]);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Stale snapshot rejection and resync retry state (#11, #12)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rejects_resync_snapshot_when_snapshot_version_is_older_than_ack_version() {
+    let eval = evaluate_archived_resync_snapshot(
+        12,
+        ArchivedChatListSnapshot {
+            version: 11,
+            items: Some(vec![item("10001", 0)]),
+        },
+    );
+    assert_eq!(eval, ArchivedResyncEval::StillPending);
+}
+
+#[test]
+fn applies_resync_snapshot_when_snapshot_version_matches_ack_version_with_items() {
+    let expected = vec![item("10001", 0), item("90001", 1)];
+    let eval = evaluate_archived_resync_snapshot(
+        12,
+        ArchivedChatListSnapshot {
+            version: 12,
+            items: Some(expected.clone()),
+        },
+    );
+    assert_eq!(
+        eval,
+        ArchivedResyncEval::Apply {
+            items: expected,
+            snapshot_version: 12,
+        }
+    );
+}
+
+#[test]
+fn keeps_resync_pending_when_snapshot_omits_items() {
+    let eval = evaluate_archived_resync_snapshot(
+        12,
+        ArchivedChatListSnapshot {
+            version: 12,
+            items: None,
+        },
+    );
+    assert_eq!(eval, ArchivedResyncEval::StillPending);
+
+    let mut resync = ArchivedResyncState::new();
+    assert!(resync.mark_pending(12, 3));
+    assert!(!resync.complete_with_snapshot(3, 12, false));
+    assert_eq!(resync.pending_version(3), Some(12));
+    assert!(resync.complete_with_snapshot(3, 12, true));
+    assert_eq!(resync.pending_version(3), None);
+}
+
+#[test]
+fn coalesces_resync_retries_and_cancels_when_activation_generation_changes() {
+    let mut resync = ArchivedResyncState::new();
+    assert!(resync.mark_pending(12, 5));
+    assert!(!resync.mark_pending(13, 5));
+    assert_eq!(resync.pending_version(5), Some(13));
+
+    resync.finish_retry_loop(5);
+    assert_eq!(resync.pending_version(5), Some(13));
+    assert!(resync.mark_pending(13, 5));
+
+    resync.reset_for_activation(6);
+    assert_eq!(resync.pending_version(5), None);
+    assert_eq!(resync.pending_version(6), None);
+}
+
+#[test]
+fn rejects_stale_synced_snapshot_in_thread_update_when_ack_version_is_newer() {
+    let mut state = ArchivedMembershipState::default();
+    let (prev, seq) = state.begin_toggle("10001", false, true);
+
+    assert!(state.apply_thread_updated(
+        "10001",
+        false,
+        true,
+        prev,
+        seq,
+        12,
+        Some((vec![item("99999", 0)], 11)),
+        true,
+    ));
+    assert_eq!(state.version, 12);
+    assert!(state.is_archived("10001", false));
+    assert!(!state.is_archived("99999", false));
+}
+
+// ---------------------------------------------------------------------------
+// Inbox tab filter, unread badge, and snapshot version guard
+// ---------------------------------------------------------------------------
+
+#[test]
+fn includes_archived_threads_in_standard_tabs_when_split_is_disabled() {
     assert!(thread_matches_inbox_filter(
         InboxTabFilter::AllOrPriority,
         false,
@@ -350,9 +1077,10 @@ fn inbox_tab_filter_enforces_priority_other_search_and_hidden_rules() {
         true,
         false,
     ));
+}
 
-    // Split enabled, empty search query:
-    // Priority ("Ưu tiên") excludes archived.
+#[test]
+fn excludes_archived_threads_from_priority_direct_and_groups_when_split_is_enabled() {
     assert!(thread_matches_inbox_filter(
         InboxTabFilter::AllOrPriority,
         true,
@@ -369,42 +1097,6 @@ fn inbox_tab_filter_enforces_priority_other_search_and_hidden_rules() {
         true,
         false,
     ));
-
-    // Other ("Khác") includes archived non-hidden, excludes priority and hidden.
-    assert!(thread_matches_inbox_filter(
-        InboxTabFilter::Other,
-        true,
-        true,
-        false,
-        true,
-        false,
-    ));
-    assert!(thread_matches_inbox_filter(
-        InboxTabFilter::Other,
-        true,
-        true,
-        true,
-        true,
-        false,
-    ));
-    assert!(!thread_matches_inbox_filter(
-        InboxTabFilter::Other,
-        true,
-        true,
-        false,
-        false,
-        false,
-    ));
-    assert!(!thread_matches_inbox_filter(
-        InboxTabFilter::Other,
-        true,
-        true,
-        false,
-        true,
-        true,
-    ));
-
-    // Direct ("Cá nhân") & Groups ("Nhóm") exclude archived when split is enabled.
     assert!(thread_matches_inbox_filter(
         InboxTabFilter::Direct,
         true,
@@ -437,9 +1129,46 @@ fn inbox_tab_filter_enforces_priority_other_search_and_hidden_rules() {
         true,
         false,
     ));
+}
 
-    // Active search (`query_is_empty == false`) still matches archived threads across tabs,
-    // while keeping hidden threads excluded from "Khác".
+#[test]
+fn matches_only_non_hidden_archived_threads_when_other_tab_is_selected() {
+    assert!(thread_matches_inbox_filter(
+        InboxTabFilter::Other,
+        true,
+        true,
+        false,
+        true,
+        false,
+    ));
+    assert!(thread_matches_inbox_filter(
+        InboxTabFilter::Other,
+        true,
+        true,
+        true,
+        true,
+        false,
+    ));
+    assert!(!thread_matches_inbox_filter(
+        InboxTabFilter::Other,
+        true,
+        true,
+        false,
+        false,
+        false,
+    ));
+    assert!(!thread_matches_inbox_filter(
+        InboxTabFilter::Other,
+        true,
+        true,
+        false,
+        true,
+        true,
+    ));
+}
+
+#[test]
+fn includes_archived_threads_and_excludes_hidden_other_when_search_query_is_active() {
     assert!(thread_matches_inbox_filter(
         InboxTabFilter::AllOrPriority,
         true,
@@ -475,7 +1204,7 @@ fn inbox_tab_filter_enforces_priority_other_search_and_hidden_rules() {
 }
 
 #[test]
-fn other_inbox_unread_count_sums_archived_and_excludes_hidden_and_priority() {
+fn sums_only_non_hidden_archived_unread_counts_when_counting_other_inbox_unread() {
     let threads = vec![
         sample_thread("10001", false, false),
         sample_thread("10002", false, false),
@@ -498,102 +1227,15 @@ fn other_inbox_unread_count_sums_archived_and_excludes_hidden_and_priority() {
 }
 
 #[test]
-fn parsers_unwrap_stringified_json_data_and_nested_errors() {
-    let list_snap = parse_archived_chat_list(&json!({
-        "error_code": 0,
-        "data": "{\"version\":19,\"items\":[{\"id\":\"20001\",\"type\":0},{\"id\":\"80001\",\"type\":1}]}"
-    }))
-    .unwrap();
-    assert_eq!(list_snap.version, 19);
-    assert_eq!(
-        list_snap.items,
-        Some(vec![
-            ArchivedChatItem {
-                id: "20001".into(),
-                item_type: 0,
-            },
-            ArchivedChatItem {
-                id: "80001".into(),
-                item_type: 1,
-            },
-        ])
-    );
-
-    let upd = parse_archived_chat_update(&json!({
-        "error_code": 0,
-        "data": "{\"version\":20,\"needResync\":true}"
-    }))
-    .unwrap();
-    assert_eq!(upd.version, 20);
-    assert!(upd.need_sync);
-
-    let setting = parse_archived_chat_status_setting(&json!({
-        "error_code": 0,
-        "data": "{\"setting\":{\"archived_chat_status\":1}}"
-    }))
-    .unwrap();
-    assert_eq!(setting, Some(true));
-
-    assert!(parse_archived_chat_list(&json!({
-        "error_code": 0,
-        "data": "{\"error_code\":-102,\"error_message\":\"Expired\"}"
-    }))
-    .is_err());
-    assert!(parse_archived_chat_update(&json!({
-        "error_code": 0,
-        "data": "{\"error_code\":114,\"error_message\":\"Bad version\"}"
-    }))
-    .is_err());
-    assert!(parse_archived_chat_status_setting(&json!({
-        "error_code": 0,
-        "data": "{\"error_code\":600,\"error_message\":\"Unauthorized\"}"
-    }))
-    .is_err());
-}
-
-#[test]
-fn control_extractors_handle_stringified_content_nested_settings_and_ignore_malformed_data() {
-    let payload = json!({
-        "controls": [
-            {
-                "content": "{\"act_type\":\"archived_chat\",\"act\":\"update\",\"data\":{\"version\":41,\"items\":[{\"id\":\"70001\",\"type\":1}]}}"
-            },
-            {
-                "content": {
-                    "act_type": "archived_chat",
-                    "act": "update",
-                    "data": "not-json"
-                }
-            },
-            {
-                "content": "{\"act_type\":\"my_settings\",\"act\":\"update\",\"data\":{\"setting\":{\"archived_chat_status\":1}}}"
-            },
-            {
-                "content": {
-                    "act_type": "my_settings",
-                    "act": "update",
-                    "data": "not-json"
-                }
-            }
-        ]
-    });
-
-    let archived_evs = extract_archived_chat_controls(&payload);
-    assert_eq!(archived_evs.len(), 1);
-    assert_eq!(archived_evs[0].version, 41);
-    assert_eq!(archived_evs[0].items[0].to_canonical_thread_id(), "g70001");
-
-    let status_evs = extract_archived_chat_status_controls(&payload);
-    assert_eq!(status_evs.len(), 1);
-    assert!(status_evs[0].enabled);
-}
-
-#[test]
-fn archived_list_snapshot_version_guard_rejects_stale_rollbacks() {
+fn accepts_archived_snapshot_when_version_is_initial_equal_or_newer() {
     assert!(should_apply_archived_list_snapshot(0, 0));
     assert!(should_apply_archived_list_snapshot(0, 15));
     assert!(should_apply_archived_list_snapshot(11, 11));
     assert!(should_apply_archived_list_snapshot(11, 12));
+}
+
+#[test]
+fn rejects_archived_snapshot_when_version_is_older_than_current() {
     assert!(!should_apply_archived_list_snapshot(11, 10));
     assert!(!should_apply_archived_list_snapshot(11, 0));
 }
