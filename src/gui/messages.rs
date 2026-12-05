@@ -2095,6 +2095,330 @@ fn photo_placeholder_status_label() -> &'static str {
     "Đang tải hình ảnh..."
 }
 
+pub(super) struct MapCacheState<'a> {
+    pub textures: &'a HashMap<String, TextureHandle>,
+    pub loading: &'a mut HashSet<String>,
+    pub failed: &'a mut HashMap<String, String>,
+}
+
+/// Default Slippy Map zoom level for inline chat bubble map previews.
+pub(super) const INLINE_MAP_ZOOM: u8 = 15;
+
+/// Paint a crisp vector red drop-pin whose bottom tip lands exactly at `tip`.
+pub(super) fn paint_map_pin(painter: &egui::Painter, tip: Pos2) {
+    painter.circle_filled(
+        Pos2::new(tip.x, tip.y + 1.5),
+        5.5,
+        Color32::from_rgba_unmultiplied(15, 23, 42, 72),
+    );
+    let head_center = Pos2::new(tip.x, tip.y - 16.0);
+    let radius = 9.5_f32;
+    let pin_red = Color32::from_rgb(239, 68, 68);
+    let pin_border = Color32::from_rgb(185, 28, 28);
+
+    let pointer = vec![
+        Pos2::new(head_center.x - radius * 0.78, head_center.y + radius * 0.45),
+        Pos2::new(head_center.x + radius * 0.78, head_center.y + radius * 0.45),
+        tip,
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        pointer,
+        pin_red,
+        Stroke::new(1.0_f32, pin_border),
+    ));
+    painter.circle_filled(head_center, radius, pin_red);
+    painter.circle_stroke(head_center, radius, Stroke::new(1.2_f32, pin_border));
+    painter.circle_filled(head_center, 3.6, Color32::WHITE);
+}
+
+/// Paint a stylized vector map grid backdrop used while tiles are loading or offline.
+pub(super) fn paint_map_fallback_grid(painter: &egui::Painter, rect: Rect, is_dark: bool) {
+    let (bg, minor_road, major_road, park) = if is_dark {
+        (
+            Color32::from_rgb(33, 41, 54),
+            Color32::from_rgb(47, 58, 74),
+            Color32::from_rgb(64, 79, 99),
+            Color32::from_rgba_unmultiplied(34, 90, 62, 110),
+        )
+    } else {
+        (
+            Color32::from_rgb(238, 242, 247),
+            Color32::from_rgb(218, 226, 236),
+            Color32::from_rgb(253, 230, 138),
+            Color32::from_rgba_unmultiplied(187, 247, 208, 150),
+        )
+    };
+    painter.rect_filled(rect, Rounding::same(8.0), bg);
+
+    let park_rect = Rect::from_min_size(
+        Pos2::new(
+            rect.left() + rect.width() * 0.08,
+            rect.top() + rect.height() * 0.14,
+        ),
+        Vec2::new(rect.width() * 0.24, rect.height() * 0.30),
+    );
+    painter.rect_filled(park_rect, Rounding::same(4.0), park);
+
+    let step = 28.0_f32;
+    let mut x = rect.left() + step;
+    while x < rect.right() {
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0_f32, minor_road),
+        );
+        x += step;
+    }
+    let mut y = rect.top() + step;
+    while y < rect.bottom() {
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(1.0_f32, minor_road),
+        );
+        y += step;
+    }
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), rect.center().y + 12.0),
+            Pos2::new(rect.right(), rect.center().y - 16.0),
+        ],
+        Stroke::new(3.0_f32, major_road),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(rect.center().x - 24.0, rect.top()),
+            Pos2::new(rect.center().x + 18.0, rect.bottom()),
+        ],
+        Stroke::new(2.5_f32, major_road),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_location_card(
+    ui: &mut egui::Ui,
+    loc: &crate::location::LocationData,
+    sender_label: &str,
+    time_label: &str,
+    pal: &ThemePalette,
+    text_col: Color32,
+    meta_col: Color32,
+    max_text_width: f32,
+    map_cache: &mut MapCacheState<'_>,
+) -> Option<BubbleAction> {
+    let mut action = None;
+    let map_w = max_text_width.clamp(220.0, 300.0);
+    let map_h = (map_w * 0.56).clamp(136.0, 172.0);
+    let req_w = 300u32;
+    let req_h = 170u32;
+    let key =
+        crate::location::map_preview_cache_key(loc.lat, loc.lon, INLINE_MAP_ZOOM, req_w, req_h);
+
+    if !map_cache.textures.contains_key(&key)
+        && !map_cache.failed.contains_key(&key)
+        && map_cache.loading.insert(key.clone())
+    {
+        let sent = WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::FetchMapPreview {
+                key: key.clone(),
+                lat: loc.lat,
+                lon: loc.lon,
+                zoom: INLINE_MAP_ZOOM,
+                width: req_w,
+                height: req_h,
+            })
+            .is_ok()
+        });
+        if !sent {
+            map_cache.loading.remove(&key);
+            map_cache
+                .failed
+                .insert(key.clone(), "Kết nối nền không khả dụng".to_string());
+        }
+    }
+
+    let (map_rect, map_resp) = ui.allocate_exact_size(Vec2::new(map_w, map_h), Sense::click());
+    let painter = ui.painter().with_clip_rect(map_rect);
+    let rounding = Rounding::same(8.0);
+
+    let failed_err = map_cache.failed.get(&key).cloned();
+    if let Some(tex) = map_cache.textures.get(&key) {
+        painter.image(
+            tex.id(),
+            map_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        if map_resp.hovered() {
+            painter.rect_filled(
+                map_rect,
+                rounding,
+                Color32::from_rgba_unmultiplied(15, 23, 42, 24),
+            );
+        }
+        paint_map_pin(&painter, map_rect.center());
+
+        let attr_galley = ui.fonts(|f| {
+            f.layout_no_wrap(
+                "© OpenStreetMap".to_string(),
+                FontId::proportional(9.5),
+                Color32::from_rgb(30, 41, 59),
+            )
+        });
+        let pill_size = attr_galley.size() + Vec2::new(8.0, 4.0);
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(
+                map_rect.right() - pill_size.x - 4.0,
+                map_rect.bottom() - pill_size.y - 4.0,
+            ),
+            pill_size,
+        );
+        painter.rect_filled(
+            pill_rect,
+            Rounding::same(4.0),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+        );
+        painter.galley(
+            pill_rect.min + Vec2::new(4.0, 2.0),
+            attr_galley,
+            Color32::from_rgb(30, 41, 59),
+        );
+    } else {
+        paint_map_fallback_grid(&painter, map_rect, pal.is_dark);
+        paint_map_pin(&painter, map_rect.center() - Vec2::new(0.0, 8.0));
+        let status_text = if failed_err.is_some() {
+            "Không tải được bản đồ"
+        } else {
+            "Đang tải bản đồ…"
+        };
+        let badge_galley = ui.fonts(|f| {
+            f.layout_no_wrap(
+                status_text.to_string(),
+                FontId::proportional(11.0),
+                Color32::WHITE,
+            )
+        });
+        let badge_size = badge_galley.size() + Vec2::new(14.0, 6.0);
+        let badge_rect = Rect::from_center_size(
+            Pos2::new(map_rect.center().x, map_rect.bottom() - 18.0),
+            badge_size,
+        );
+        painter.rect_filled(
+            badge_rect,
+            Rounding::same(10.0),
+            Color32::from_rgba_unmultiplied(15, 23, 42, 185),
+        );
+        painter.galley(
+            badge_rect.min + Vec2::new(7.0, 3.0),
+            badge_galley,
+            Color32::WHITE,
+        );
+    }
+
+    painter.rect_stroke(map_rect, rounding, Stroke::new(1.0_f32, pal.border));
+
+    if map_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if map_resp.clicked() {
+        action = Some(BubbleAction::OpenMapPopup {
+            lat: loc.lat,
+            lon: loc.lon,
+            title: loc.label.clone(),
+            address: loc.address.clone(),
+            sender: sender_label.to_string(),
+            time: time_label.to_string(),
+        });
+    }
+
+    ui.add_space(6.0);
+
+    let title_str = loc
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Vị trí được chia sẻ");
+    ui.label(
+        RichText::new(format!("{} {title_str}", lucide::PIN))
+            .size(13.5)
+            .strong()
+            .color(text_col),
+    );
+    if let Some(addr) = loc
+        .address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != title_str)
+    {
+        ui.label(RichText::new(addr).size(12.0).color(meta_col));
+    }
+    let coords_text = crate::location::format_coords(loc.lat, loc.lon);
+    ui.label(
+        RichText::new(format!("Tọa độ ({coords_text})"))
+            .size(12.0)
+            .color(meta_col),
+    );
+
+    ui.add_space(5.0);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        if ui
+            .small_button(format!("{} Mở rộng", lucide::SEARCH))
+            .clicked()
+        {
+            action = Some(BubbleAction::OpenMapPopup {
+                lat: loc.lat,
+                lon: loc.lon,
+                title: loc.label.clone(),
+                address: loc.address.clone(),
+                sender: sender_label.to_string(),
+                time: time_label.to_string(),
+            });
+        }
+        if ui
+            .small_button(format!("{} Google Maps", lucide::EXTERNAL_LINK))
+            .clicked()
+        {
+            let _ = open_external_url(&crate::location::google_maps_url(loc.lat, loc.lon));
+        }
+        if ui
+            .small_button(format!("{} Sao chép", lucide::COPY))
+            .clicked()
+        {
+            ui.ctx().copy_text(coords_text.clone());
+        }
+        if failed_err.is_some()
+            && ui
+                .small_button(format!("{} Thử tải lại", lucide::REFRESH))
+                .clicked()
+        {
+            map_cache.failed.remove(&key);
+            if map_cache.loading.insert(key.clone()) {
+                let sent = WORKER_TX.get().is_some_and(|tx| {
+                    tx.send(WorkerCmd::FetchMapPreview {
+                        key: key.clone(),
+                        lat: loc.lat,
+                        lon: loc.lon,
+                        zoom: INLINE_MAP_ZOOM,
+                        width: req_w,
+                        height: req_h,
+                    })
+                    .is_ok()
+                });
+                if !sent {
+                    map_cache.loading.remove(&key);
+                    map_cache
+                        .failed
+                        .insert(key.clone(), "Kết nối nền không khả dụng".to_string());
+                }
+            }
+        }
+    });
+
+    action
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_message_body(
     ui: &mut egui::Ui,
     msg: &ChatMessage,
@@ -2104,6 +2428,7 @@ pub(super) fn render_message_body(
     max_text_width: f32,
     sticker_textures: &HashMap<String, TextureHandle>,
     loading_stickers: &mut HashSet<String>,
+    map_cache: &mut MapCacheState<'_>,
     emoji_textures: &HashMap<String, TextureHandle>,
     album: &[(usize, &ChatMessage)],
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
@@ -2481,6 +2806,50 @@ pub(super) fn render_message_body(
 
     // Compact structured cards for Location, Contact, Poll/Vote, and Album messages.
     let card_text = strip_recall_prefix(trimmed_text);
+    if let Some(loc) = msg
+        .resolved_location()
+        .filter(|_| extract_oa_card_view(msg).is_none())
+    {
+        let display_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
+            stripped
+        } else {
+            &msg.text
+        };
+        let trimmed_display = display_text.trim();
+        let coords = crate::location::format_coords(loc.lat, loc.lon);
+        let has_extra_text = !trimmed_display.is_empty()
+            && trimmed_display != "[Vị trí]"
+            && trimmed_display != loc.summary_text()
+            && trimmed_display != format!("Tọa độ ({coords})");
+        let mut mention_action = None;
+        if has_extra_text {
+            let shown = crate::chat::text_emoticons_to_emoji(display_text);
+            let clicked = with_mention_names(msg, display_text, || {
+                render_chat_markdown_block_opts(ui, &shown, text_col, pal, md.enabled, md.zalo_bold)
+            });
+            mention_action = clicked.map(|name| BubbleAction::OpenMentionProfile { name });
+            ui.add_space(6.0);
+        }
+        let sender_label = if outgoing {
+            "Tôi"
+        } else if !msg.sender.trim().is_empty() {
+            msg.sender.as_str()
+        } else {
+            thread_name
+        };
+        let map_action = render_location_card(
+            ui,
+            &loc,
+            sender_label,
+            &msg.time,
+            pal,
+            text_col,
+            meta_col,
+            max_text_width,
+            map_cache,
+        );
+        return map_action.or(mention_action);
+    }
     if msg.kind == crate::message_model::MessageKind::Location
         || card_text.starts_with("[Vị trí]")
     {
@@ -4967,6 +5336,7 @@ pub(super) fn render_chat_bubble(
     sticker_textures: &HashMap<String, TextureHandle>,
     loading_stickers: &mut HashSet<String>,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
+    map_cache: &mut MapCacheState<'_>,
     emoji_textures: &HashMap<String, TextureHandle>,
     idx: usize,
     album: &[(usize, &ChatMessage)],
@@ -5004,15 +5374,27 @@ pub(super) fn render_chat_bubble(
             extract_oa_card_view(msg)
         };
     let is_oa_card = oa_card_opt.is_some();
+    let is_location_card = !suppress_cards
+        && !has_sticker
+        && !is_call_card
+        && !is_photo_card
+        && !is_file_card
+        && !is_oa_card
+        && msg.resolved_location().is_some();
     let has_link_card = !suppress_cards
         && !has_sticker
         && !is_call_card
         && !is_photo_card
         && !is_file_card
         && !is_oa_card
+        && !is_location_card
         && extract_message_link_view(msg).is_some();
-    let has_interactive_card =
-        is_call_card || is_oa_card || has_link_card || is_photo_card || is_file_card;
+    let has_interactive_card = is_call_card
+        || is_oa_card
+        || is_location_card
+        || has_link_card
+        || is_photo_card
+        || is_file_card;
 
     let show_timestamp = !msg.time.is_empty()
         && (!next_same_sender
@@ -5092,6 +5474,8 @@ pub(super) fn render_chat_bubble(
             oa_card_has_banner(oa_card),
             !oa_card.items.is_empty(),
         )
+    } else if is_location_card {
+        max_text_width.min(280.0).max(220.0_f32.min(max_text_width))
     } else if is_photo_card && album.len() >= 2 {
         album_rendered_width(album.len(), max_text_width)
     } else if is_photo_card {
@@ -5410,6 +5794,7 @@ pub(super) fn render_chat_bubble(
                                     content_width,
                                     sticker_textures,
                                     loading_stickers,
+                                    map_cache,
                                     emoji_textures,
                                     album,
                                     failed_stickers,
@@ -5644,6 +6029,7 @@ pub(super) fn render_chat_bubble(
                                     content_width,
                                     sticker_textures,
                                     loading_stickers,
+                                    map_cache,
                                     emoji_textures,
                                     album,
                                     failed_stickers,
@@ -5757,6 +6143,14 @@ pub(super) enum BubbleAction {
         tex_key: String,
         full_url: String,
         title: String,
+        sender: String,
+        time: String,
+    },
+    OpenMapPopup {
+        lat: f64,
+        lon: f64,
+        title: Option<String>,
+        address: Option<String>,
         sender: String,
         time: String,
     },
@@ -6227,6 +6621,47 @@ pub(super) fn bubble_context_menu(
                     {
                         ui.ctx().copy_text(msg.text.clone());
                         close_menu = true;
+                    }
+                    if !vanished {
+                        if let Some(loc) = msg.resolved_location() {
+                            if menu_item(ui, lucide::GLOBE, "Xem bản đồ phóng to", pal.text_primary)
+                                .clicked()
+                            {
+                                action = Some(BubbleAction::OpenMapPopup {
+                                    lat: loc.lat,
+                                    lon: loc.lon,
+                                    title: loc.label.clone(),
+                                    address: loc.address.clone(),
+                                    sender: if msg.is_outgoing {
+                                        "Tôi".to_string()
+                                    } else {
+                                        _display_sender.to_string()
+                                    },
+                                    time: msg.time.clone(),
+                                });
+                                close_menu = true;
+                            }
+                            if menu_item(
+                                ui,
+                                lucide::EXTERNAL_LINK,
+                                "Mở trên Google Maps",
+                                pal.text_primary,
+                            )
+                            .clicked()
+                            {
+                                let _ = open_external_url(&crate::location::google_maps_url(
+                                    loc.lat, loc.lon,
+                                ));
+                                close_menu = true;
+                            }
+                            if menu_item(ui, lucide::COPY, "Sao chép tọa độ", pal.text_primary)
+                                .clicked()
+                            {
+                                ui.ctx()
+                                    .copy_text(crate::location::format_coords(loc.lat, loc.lon));
+                                close_menu = true;
+                            }
+                        }
                     }
                     // dịch"; đang pending → disable; còn lại chọn nguồn
                     // ("Tự động" = heuristic; Latin ngoài en nên chọn tay vì
