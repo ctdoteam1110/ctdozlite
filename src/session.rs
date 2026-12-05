@@ -259,6 +259,9 @@ pub fn is_valid_label_host(raw: &str) -> bool {
         return false;
     };
     let host = host.to_ascii_lowercase();
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
     (host.ends_with(".chat.zalo.me") && host.len() > ".chat.zalo.me".len())
         || (host.ends_with(".zaloapp.com") && host.len() > ".zaloapp.com".len())
 }
@@ -331,7 +334,7 @@ impl Domains {
                 continue;
             };
             let verified = crate::endpoints::service(key).is_some();
-            if !verified || slot.is_empty() {
+            if !verified || slot.is_empty() || (key == "label" && !is_valid_label_host(slot)) {
                 *slot = v;
             }
         }

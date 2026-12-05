@@ -153,6 +153,26 @@ fn excludes_non_zalo_and_http_label_hosts_when_remembered_or_assigned_directly()
 }
 
 #[test]
+fn excludes_malformed_empty_dns_label_hosts_when_validating_label_origin() {
+    assert!(!is_valid_label_host("https://..chat.zalo.me"));
+    assert!(!is_valid_label_host("https://a..chat.zalo.me"));
+    assert!(!is_valid_label_host("https://label-wpa.chat.zalo.me."));
+    assert!(!is_valid_label_host("https://.zaloapp.com"));
+}
+
+#[test]
+fn replaces_poisoned_label_slot_when_service_map_supplies_valid_https_zalo_host() {
+    let mut domains = Domains {
+        label: "https://evil.example.invalid".to_string(),
+        ..Default::default()
+    };
+    domains.apply_service_map(&json!({
+        "label": ["https://label-alt.chat.zalo.me/"]
+    }));
+    assert_eq!(domains.label, "https://label-alt.chat.zalo.me");
+}
+
+#[test]
 fn omits_zpw_sek_cookie_when_label_domain_uses_http_or_non_zalo_host() {
     let mut session = Session::new(false, false, false).expect("session init");
     session.domains.label = "https://label-alt.example.invalid".to_string();
@@ -993,7 +1013,7 @@ fn applies_resync_snapshot_when_snapshot_version_matches_ack_version_with_items(
 }
 
 #[test]
-fn keeps_resync_pending_when_snapshot_omits_items() {
+fn keeps_resync_eval_pending_when_snapshot_omits_items() {
     let eval = evaluate_archived_resync_snapshot(
         12,
         ArchivedChatListSnapshot {
@@ -1002,9 +1022,12 @@ fn keeps_resync_pending_when_snapshot_omits_items() {
         },
     );
     assert_eq!(eval, ArchivedResyncEval::StillPending);
+}
 
+#[test]
+fn keeps_resync_state_pending_when_completed_without_items() {
     let mut resync = ArchivedResyncState::new();
-    assert!(resync.mark_pending(12, 3));
+    assert!(resync.mark_pending(12, 3).is_some());
     assert!(!resync.complete_with_snapshot(3, 12, false));
     assert_eq!(resync.pending_version(3), Some(12));
     assert!(resync.complete_with_snapshot(3, 12, true));
@@ -1012,19 +1035,68 @@ fn keeps_resync_pending_when_snapshot_omits_items() {
 }
 
 #[test]
-fn coalesces_resync_retries_and_cancels_when_activation_generation_changes() {
+fn records_pending_resync_without_spawning_retry_when_follow_up_get_is_in_flight() {
     let mut resync = ArchivedResyncState::new();
-    assert!(resync.mark_pending(12, 5));
-    assert!(!resync.mark_pending(13, 5));
-    assert_eq!(resync.pending_version(5), Some(13));
+    resync.record_pending(12, 5);
+    assert_eq!(resync.pending_version(5), Some(12));
+    assert_eq!(resync.active_retry_id(5), None);
+    assert!(resync.mark_pending(12, 5).is_some());
+}
 
-    resync.finish_retry_loop(5);
+#[test]
+fn coalesces_resync_retry_spawn_when_retry_loop_is_already_running() {
+    let mut resync = ArchivedResyncState::new();
+    let first_id = resync.mark_pending(12, 5).expect("initial retry token");
+    assert_eq!(resync.mark_pending(13, 5), None);
     assert_eq!(resync.pending_version(5), Some(13));
-    assert!(resync.mark_pending(13, 5));
+    assert_eq!(resync.active_retry_id(5), Some(first_id));
+}
 
+#[test]
+fn prevents_duplicate_retry_spawn_when_uncancelled_retry_loop_is_still_active() {
+    let mut resync = ArchivedResyncState::new();
+    let first_id = resync.mark_pending(12, 5).expect("initial retry token");
+    assert!(resync.complete_with_snapshot(5, 12, true));
+    assert_eq!(resync.pending_version(5), None);
+    assert_eq!(resync.mark_pending(13, 5), None);
+    assert_eq!(resync.pending_version(5), Some(13));
+    assert!(resync.finish_retry_loop(5, first_id));
+    assert_eq!(resync.pending_version(5), Some(13));
+    assert!(resync.mark_pending(13, 5).is_some());
+}
+
+#[test]
+fn keeps_resync_pending_when_completed_snapshot_is_older_than_raised_required_version() {
+    let mut resync = ArchivedResyncState::new();
+    assert!(resync.mark_pending(12, 5).is_some());
+    assert_eq!(resync.mark_pending(13, 5), None);
+    assert!(!resync.complete_with_snapshot(5, 12, true));
+    assert_eq!(resync.pending_version(5), Some(13));
+}
+
+#[test]
+fn ignores_stale_retry_finish_when_newer_retry_loop_is_active() {
+    let mut resync = ArchivedResyncState::new();
+    let first_id = resync.mark_pending(12, 5).expect("first retry token");
+    assert!(resync.complete_with_snapshot(5, 12, true));
+    resync.cancel_active_retry(5);
+    let second_id = resync.mark_pending(13, 5).expect("second retry token");
+    assert_ne!(first_id, second_id);
+
+    assert!(!resync.finish_retry_loop(5, first_id));
+    assert_eq!(resync.active_retry_id(5), Some(second_id));
+    assert_eq!(resync.mark_pending(14, 5), None);
+}
+
+#[test]
+fn cancels_pending_resync_when_activation_generation_changes() {
+    let mut resync = ArchivedResyncState::new();
+    assert!(resync.mark_pending(12, 5).is_some());
     resync.reset_for_activation(6);
     assert_eq!(resync.pending_version(5), None);
     assert_eq!(resync.pending_version(6), None);
+    assert_eq!(resync.active_retry_id(5), None);
+    assert_eq!(resync.active_retry_id(6), None);
 }
 
 #[test]
