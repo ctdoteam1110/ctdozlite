@@ -1,0 +1,1289 @@
+//! Non-blocking stdio JSON-RPC 2.0, local HTTP REST, Streamable HTTP (`/mcp`), and SSE transports.
+
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::scheduler;
+use crate::store::MessageStore;
+
+use super::config::{constant_time_eq, normalize_thread_key};
+use super::events::McpEvent;
+use super::protocol::handle_mcp_message;
+use super::runtime::{
+    load_account_threads, load_autoreply_rules, save_autoreply_rules, AutoReplyRule, McpRuntime,
+};
+use super::tools;
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn log_level_rank(level: &str) -> u8 {
+    match level.to_ascii_lowercase().as_str() {
+        "debug" => 0,
+        "info" => 1,
+        "notice" => 2,
+        "warning" => 3,
+        "error" => 4,
+        "critical" => 5,
+        "alert" => 6,
+        "emergency" => 7,
+        _ => 1,
+    }
+}
+
+fn event_log_level(kind: &str) -> &'static str {
+    match kind {
+        "session_expired" | "call_rejected" => "warning",
+        "status" => "notice",
+        _ => "info",
+    }
+}
+
+fn subscribed_uris_for_event(runtime: &McpRuntime, ev: &McpEvent) -> Vec<String> {
+    let Ok(subs) = runtime.subscriptions.lock() else {
+        return Vec::new();
+    };
+    if subs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matched = Vec::new();
+    if subs.contains("zalo://inbox/events") {
+        matched.push("zalo://inbox/events".to_string());
+    }
+    if ev.kind.starts_with("call_") && subs.contains("zalo://calls/active") {
+        matched.push("zalo://calls/active".to_string());
+    }
+    if matches!(ev.kind.as_str(), "status" | "session_expired") && subs.contains("zalo://status") {
+        matched.push("zalo://status".to_string());
+    }
+    if matches!(
+        ev.kind.as_str(),
+        "message" | "message_received" | "message_sent" | "file_done" | "messages_synced"
+    ) && subs.contains("zalo://threads")
+    {
+        matched.push("zalo://threads".to_string());
+    }
+    if let Some(ref tid) = ev.thread_id {
+        let tid_norm = normalize_thread_key(tid);
+        for uri in subs.iter() {
+            if let Some(rest) = uri.strip_prefix("zalo://threads/") {
+                let target_base = rest.split_once('?').map(|(b, _)| b).unwrap_or(rest);
+                if let Some(sub_tid) = target_base
+                    .strip_suffix("/messages")
+                    .or_else(|| target_base.strip_suffix("/attachments"))
+                {
+                    if sub_tid == tid || normalize_thread_key(sub_tid) == tid_norm {
+                        matched.push(uri.clone());
+                    }
+                }
+            }
+        }
+    }
+    matched
+}
+
+fn event_permitted(runtime: &McpRuntime, ev: &McpEvent) -> bool {
+    ev.thread_id
+        .as_deref()
+        .is_none_or(|tid| runtime.config.is_thread_allowed(tid))
+}
+
+/// Run the MCP server over `stdin`/`stdout` (newline-delimited JSON-RPC 2.0) using dedicated OS
+/// reader and writer threads so neither async workers nor event notifications ever block.
+///
+/// # Errors
+/// Returns an error only on fatal internal channel/task failures.
+pub async fn run_mcp_stdio_server_with_runtime(runtime: Arc<McpRuntime>) -> Result<()> {
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<String>(128);
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<String>(128);
+
+    std::thread::Builder::new()
+        .name("mcp-stdin-reader".into())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut lock = stdin.lock();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match lock.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if in_tx.blocking_send(trimmed.to_string()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })?;
+
+    let writer_handle = std::thread::Builder::new()
+        .name("mcp-stdout-writer".into())
+        .spawn(move || {
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            while let Ok(payload) = out_rx.recv() {
+                if lock.write_all(payload.as_bytes()).is_err()
+                    || lock.write_all(b"\n").is_err()
+                    || lock.flush().is_err()
+                {
+                    break;
+                }
+            }
+        })?;
+
+    struct InFlightGuard(Arc<AtomicUsize>);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    let mut ev_rx = runtime.events.subscribe();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let mut stdin_open = true;
+
+    while stdin_open {
+        tokio::select! {
+            maybe_line = in_rx.recv(), if stdin_open => {
+                match maybe_line {
+                    Some(line) => {
+                        match serde_json::from_str::<Value>(&line) {
+                            Ok(raw) => {
+                                let is_tool_call = raw
+                                    .get("method")
+                                    .and_then(Value::as_str)
+                                    == Some("tools/call");
+                                if is_tool_call {
+                                    let rt_clone = Arc::clone(&runtime);
+                                    let rtx = resp_tx.clone();
+                                    let inflight_ref = Arc::clone(&in_flight);
+                                    inflight_ref.fetch_add(1, Ordering::SeqCst);
+                                    tokio::spawn(async move {
+                                        let _guard = InFlightGuard(inflight_ref);
+                                        if let Some(resp) = handle_mcp_message(&rt_clone, &raw).await {
+                                            if let Ok(text) = serde_json::to_string(&resp) {
+                                                let _ = rtx.send(text).await;
+                                            }
+                                        }
+                                    });
+                                } else if let Some(resp) = handle_mcp_message(&runtime, &raw).await {
+                                    if let Ok(text) = serde_json::to_string(&resp) {
+                                        let _ = out_tx.send(text);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let err_resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": Value::Null,
+                                    "error": {
+                                        "code": -32700,
+                                        "message": format!("Parse error: {e}"),
+                                    }
+                                });
+                                if let Ok(text) = serde_json::to_string(&err_resp) {
+                                    let _ = out_tx.send(text);
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        stdin_open = false;
+                    }
+                }
+            }
+            Some(async_resp) = resp_rx.recv() => {
+                let _ = out_tx.send(async_resp);
+            }
+            ev_res = ev_rx.recv() => {
+                if let Ok(ev) = ev_res {
+                    if !event_permitted(&runtime, &ev) {
+                        continue;
+                    }
+                    for uri in subscribed_uris_for_event(&runtime, &ev) {
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/resources/updated",
+                            "params": { "uri": uri },
+                        });
+                        if let Ok(text) = serde_json::to_string(&notif) {
+                            let _ = out_tx.send(text);
+                        }
+                    }
+                    let ev_level = event_log_level(&ev.kind);
+                    let min_level = runtime
+                        .log_level
+                        .lock()
+                        .map(|l| l.clone())
+                        .unwrap_or_else(|_| "info".into());
+                    if log_level_rank(ev_level) >= log_level_rank(&min_level) && ev.kind != "status" {
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/message",
+                            "params": {
+                                "level": ev_level,
+                                "logger": "ctdozlite",
+                                "data": ev,
+                            }
+                        });
+                        if let Ok(text) = serde_json::to_string(&notif) {
+                            let _ = out_tx.send(text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        while let Ok(text) = resp_rx.try_recv() {
+            let _ = out_tx.send(text);
+        }
+        if in_flight.load(Ordering::SeqCst) == 0 {
+            while let Ok(text) = resp_rx.try_recv() {
+                let _ = out_tx.send(text);
+            }
+            break;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = (deadline - now).min(Duration::from_millis(50));
+        if let Ok(Some(text)) = tokio::time::timeout(step, resp_rx.recv()).await {
+            let _ = out_tx.send(text);
+        }
+    }
+
+    runtime.shutdown();
+    drop(out_tx);
+    let _ = writer_handle.join();
+    Ok(())
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let h1 = (bytes[i + 1] as char).to_digit(16);
+                let h2 = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(a), Some(b)) = (h1, h2) {
+                    out.push(((a << 4) | b) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_params(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (percent_decode(k), percent_decode(v)),
+            None => (percent_decode(pair), String::new()),
+        };
+        if !k.is_empty() {
+            map.insert(k, v);
+        }
+    }
+    map
+}
+
+fn parse_opt_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn map_tool_error_status(err: &Value) -> u16 {
+    let msg = err.get("error").and_then(Value::as_str).unwrap_or_default();
+    if msg.contains("--mcp-read-only")
+        || msg.contains("--mcp-allow-threads")
+        || msg.contains("--mcp-upload-dir")
+    {
+        403
+    } else {
+        400
+    }
+}
+
+fn tool_result_to_http(res: tools::ToolResult) -> (u16, Value) {
+    if res.is_error {
+        (map_tool_error_status(&res.json_payload), res.json_payload)
+    } else {
+        (200, res.json_payload)
+    }
+}
+
+fn normalize_send_body(mut v: Value) -> Value {
+    if let Some(obj) = v.as_object_mut() {
+        if !obj.contains_key("to_id") {
+            if let Some(tid) = obj.get("thread_id").cloned() {
+                obj.insert("to_id".into(), tid);
+            }
+        }
+        if !obj.contains_key("when") {
+            if let Some(deliver_at) = obj.get("deliver_at").and_then(Value::as_i64) {
+                obj.insert("when".into(), json!(deliver_at.to_string()));
+            }
+        }
+    }
+    v
+}
+
+/// Handle a REST API or Streamable HTTP JSON-RPC request against [`McpRuntime`].
+pub async fn handle_rest_request_with_runtime(
+    runtime: &Arc<McpRuntime>,
+    method: &str,
+    path_and_query: &str,
+    body: &str,
+) -> (u16, Value) {
+    Box::pin(handle_rest_request_inner(
+        runtime,
+        method,
+        path_and_query,
+        body,
+    ))
+    .await
+}
+
+async fn handle_rest_request_inner(
+    runtime: &Arc<McpRuntime>,
+    method: &str,
+    path_and_query: &str,
+    body: &str,
+) -> (u16, Value) {
+    let method_up = method.trim().to_ascii_uppercase();
+    let (path_raw, query_raw) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (path_and_query, ""),
+    };
+    let path = path_raw.trim_end_matches('/');
+    let path = if path.is_empty() { "/" } else { path };
+    let query = parse_query_params(query_raw);
+
+    if method_up == "POST" && matches!(path, "/mcp" | "/api/v1/mcp") {
+        let parsed: Value = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    400,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                    }),
+                );
+            }
+        };
+        return match Box::pin(handle_mcp_message(runtime, &parsed)).await {
+            Some(resp) => (200, resp),
+            None => (202, json!({ "ok": true, "accepted": true })),
+        };
+    }
+
+    match (method_up.as_str(), path) {
+        ("GET", "/api/v1/status") | ("GET", "/api/v1/health") | ("GET", "/health") => {
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_status", &json!({})).await)
+        }
+        ("GET", "/api/v1/threads") => {
+            let mut args = json!({});
+            if let Some(kind) = query.get("type").or_else(|| query.get("kind")) {
+                args["kind"] = json!(kind);
+            }
+            if let Some(q) = query
+                .get("name_query")
+                .or_else(|| query.get("query"))
+                .or_else(|| query.get("q"))
+            {
+                args["name_query"] = json!(q);
+            }
+            if let Some(limit) = query.get("limit").and_then(|s| s.parse::<u64>().ok()) {
+                args["limit"] = json!(limit);
+            }
+            if let Some(offset) = query.get("offset").and_then(|s| s.parse::<u64>().ok()) {
+                args["offset"] = json!(offset);
+            }
+            if let Some(refresh) = query.get("refresh").and_then(|s| parse_opt_bool(s)) {
+                args["refresh"] = json!(refresh);
+            }
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_list_threads", &args).await)
+        }
+        ("GET", p) if p.starts_with("/api/v1/threads/") && p.ends_with("/messages") => {
+            let inner = p
+                .trim_start_matches("/api/v1/threads/")
+                .trim_end_matches("/messages")
+                .trim_matches('/');
+            let thread_id = percent_decode(inner);
+            if thread_id.is_empty() || thread_id.contains('/') {
+                return (400, json!({ "error": "thread_id không hợp lệ" }));
+            }
+            let mut args = json!({ "thread_id": thread_id });
+            if let Some(limit) = query.get("limit").and_then(|s| s.parse::<u64>().ok()) {
+                args["limit"] = json!(limit);
+            }
+            if let Some(b) = query.get("before_ts").and_then(|s| s.parse::<i64>().ok()) {
+                args["before_ts"] = json!(b);
+            }
+            if let Some(a) = query.get("after_ts").and_then(|s| s.parse::<i64>().ok()) {
+                args["after_ts"] = json!(a);
+            }
+            if let Some(sr) = query.get("sync_remote").and_then(|s| parse_opt_bool(s)) {
+                args["sync_remote"] = json!(sr);
+            }
+            if let Some(ig) = query.get("is_group").and_then(|s| parse_opt_bool(s)) {
+                args["is_group"] = json!(ig);
+            }
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_get_messages", &args).await)
+        }
+        ("GET", "/api/v1/search") => {
+            let mut args = json!({});
+            if let Some(q) = query.get("q").or_else(|| query.get("query")) {
+                args["query"] = json!(q);
+            }
+            if let Some(tid) = query.get("thread_id") {
+                args["thread_id"] = json!(tid);
+            }
+            if let Some(sender) = query.get("sender") {
+                args["sender"] = json!(sender);
+            }
+            if let Some(mt) = query.get("msg_type") {
+                args["msg_type"] = json!(mt);
+            }
+            if let Some(out) = query.get("is_outgoing").and_then(|s| parse_opt_bool(s)) {
+                args["is_outgoing"] = json!(out);
+            }
+            if let Some(ft) = query.get("from_ts").and_then(|s| s.parse::<i64>().ok()) {
+                args["from_ts"] = json!(ft);
+            }
+            if let Some(tt) = query.get("to_ts").and_then(|s| s.parse::<i64>().ok()) {
+                args["to_ts"] = json!(tt);
+            }
+            if let Some(di) = query
+                .get("diacritic_insensitive")
+                .and_then(|s| parse_opt_bool(s))
+            {
+                args["diacritic_insensitive"] = json!(di);
+            }
+            if let Some(cb) = query
+                .get("context_before")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                args["context_before"] = json!(cb);
+            }
+            if let Some(ca) = query
+                .get("context_after")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                args["context_after"] = json!(ca);
+            }
+            if let Some(limit) = query.get("limit").and_then(|s| s.parse::<u64>().ok()) {
+                args["limit"] = json!(limit);
+            }
+            if let Some(offset) = query.get("offset").and_then(|s| s.parse::<u64>().ok()) {
+                args["offset"] = json!(offset);
+            }
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_search_messages", &args).await)
+        }
+        ("POST", "/api/v1/messages/send") | ("POST", "/api/v1/send") => {
+            let Ok(v) = serde_json::from_str::<Value>(body) else {
+                return (400, json!({ "error": "JSON body không hợp lệ" }));
+            };
+            let args = normalize_send_body(v);
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_send_message", &args).await)
+        }
+        ("POST", "/api/v1/messages/schedule") | ("POST", "/api/v1/schedule") => {
+            let Ok(v) = serde_json::from_str::<Value>(body) else {
+                return (400, json!({ "error": "JSON body không hợp lệ" }));
+            };
+            let args = normalize_send_body(v);
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_schedule_message", &args).await)
+        }
+        ("GET", "/api/v1/scheduled") => {
+            let mut args = json!({ "action": "list" });
+            if let Some(tid) = query.get("thread_id") {
+                args["thread_id"] = json!(tid);
+            }
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_manage_scheduled", &args).await)
+        }
+        ("DELETE", p) if p.starts_with("/api/v1/scheduled/") => {
+            let raw_id = p.trim_start_matches("/api/v1/scheduled/");
+            let Ok(id) = raw_id.parse::<i64>() else {
+                return (400, json!({ "error": "ID lịch hẹn không hợp lệ" }));
+            };
+            tool_result_to_http(
+                tools::execute_tool(
+                    runtime,
+                    "zalo_manage_scheduled",
+                    &json!({ "action": "cancel", "id": id }),
+                )
+                .await,
+            )
+        }
+        ("GET", "/api/v1/autoreply") => tool_result_to_http(
+            tools::execute_tool(
+                runtime,
+                "zalo_configure_autoreply",
+                &json!({ "action": "list" }),
+            )
+            .await,
+        ),
+        ("POST", "/api/v1/autoreply") => {
+            let Ok(parsed) = serde_json::from_str::<Value>(body) else {
+                return (400, json!({ "error": "JSON body không hợp lệ" }));
+            };
+            let rules_array = if parsed.is_array() {
+                Some(parsed.clone())
+            } else {
+                parsed.get("rules").filter(|v| v.is_array()).cloned()
+            };
+            if let Some(arr_val) = rules_array {
+                if let Err(e) = runtime.config.check_write_allowed("autoreply:replace") {
+                    return (403, json!({ "error": e }));
+                }
+                let Ok(rules) = serde_json::from_value::<Vec<AutoReplyRule>>(arr_val) else {
+                    return (
+                        400,
+                        json!({ "error": "Danh sách AutoReplyRule không hợp lệ" }),
+                    );
+                };
+                let res = tokio::task::spawn_blocking(move || {
+                    save_autoreply_rules(&rules).map(|()| rules)
+                })
+                .await;
+                match res {
+                    Ok(Ok(rules)) => (200, json!({ "ok": true, "rules": rules })),
+                    Ok(Err(e)) => (500, json!({ "error": e.to_string() })),
+                    Err(e) => (500, json!({ "error": format!("Lỗi lưu quy tắc: {e}") })),
+                }
+            } else {
+                let mut args = parsed;
+                if let Some(obj) = args.as_object_mut() {
+                    if !obj.contains_key("action") {
+                        obj.insert("action".into(), json!("add"));
+                    }
+                }
+                tool_result_to_http(
+                    tools::execute_tool(runtime, "zalo_configure_autoreply", &args).await,
+                )
+            }
+        }
+        ("DELETE", "/api/v1/autoreply") => tool_result_to_http(
+            tools::execute_tool(
+                runtime,
+                "zalo_configure_autoreply",
+                &json!({ "action": "clear" }),
+            )
+            .await,
+        ),
+        ("DELETE", p) if p.starts_with("/api/v1/autoreply/") => {
+            let raw_id = percent_decode(p.trim_start_matches("/api/v1/autoreply/"));
+            tool_result_to_http(
+                tools::execute_tool(
+                    runtime,
+                    "zalo_configure_autoreply",
+                    &json!({ "action": "remove", "id": raw_id }),
+                )
+                .await,
+            )
+        }
+        ("GET", "/api/v1/export") | ("POST", "/api/v1/export") => {
+            let body_json: Value = if body.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(body).unwrap_or_else(|_| json!({}))
+            };
+            let thread_id = query
+                .get("thread_id")
+                .cloned()
+                .or_else(|| {
+                    body_json
+                        .get("thread_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            if thread_id.trim().is_empty() {
+                let (uin, effective_db) = runtime.resolve_session_context().await;
+                let (threads, scheduled) = match effective_db {
+                    Some(db) => {
+                        let cfg_allow = Arc::clone(&runtime.config);
+                        tokio::task::spawn_blocking(move || {
+                            let mut threads = load_account_threads(&uin, &db, 50);
+                            threads.retain(|t| cfg_allow.is_thread_allowed(&t.id));
+                            let mut sched =
+                                scheduler::list_pending_scheduled(&db, None).unwrap_or_default();
+                            sched.retain(|s| cfg_allow.is_thread_allowed(&s.thread_id));
+                            (threads, sched)
+                        })
+                        .await
+                        .unwrap_or_default()
+                    }
+                    None => (Vec::new(), Vec::new()),
+                };
+                let rules = tokio::task::spawn_blocking(load_autoreply_rules)
+                    .await
+                    .unwrap_or_default();
+                return (
+                    200,
+                    json!({
+                        "exported_at": crate::login::unix_now(),
+                        "threads": threads,
+                        "scheduled_messages": scheduled,
+                        "autoreply_rules": rules,
+                    }),
+                );
+            }
+            if let Err(e) = runtime.config.check_thread_allowed(&thread_id) {
+                return (403, json!({ "error": e }));
+            }
+            let format = query
+                .get("format")
+                .cloned()
+                .or_else(|| {
+                    body_json
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "json".into())
+                .to_ascii_lowercase();
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .or_else(|| {
+                    body_json
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                })
+                .unwrap_or(500)
+                .clamp(1, 5000);
+            let (_, effective_db) = runtime.resolve_session_context().await;
+            let msgs = match effective_db {
+                Some(db) => {
+                    let tid = thread_id.clone();
+                    let msgs_res = tokio::task::spawn_blocking(move || {
+                        let st = MessageStore::open(&db)?;
+                        st.messages_for_window(&tid, None, None, limit)
+                    })
+                    .await;
+                    match msgs_res {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(e)) => return (500, json!({ "error": e.to_string() })),
+                        Err(e) => {
+                            return (500, json!({ "error": format!("Lỗi truy vấn SQLite: {e}") }))
+                        }
+                    }
+                }
+                None => Vec::new(),
+            };
+            match format.as_str() {
+                "md" | "markdown" | "txt" | "text" => {
+                    let mut out = format!("# Lịch sử hội thoại {thread_id}\n\n");
+                    for m in &msgs {
+                        let who = if m.is_outgoing {
+                            "Tôi"
+                        } else if !m.sender_name.is_empty() {
+                            &m.sender_name
+                        } else {
+                            &m.sender_id
+                        };
+                        out.push_str(&format!("- [{}] **{}**: {}\n", m.ts, who, m.text));
+                    }
+                    (
+                        200,
+                        json!({
+                            "ok": true,
+                            "thread_id": thread_id,
+                            "format": format,
+                            "count": msgs.len(),
+                            "content": out,
+                        }),
+                    )
+                }
+                _ => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "thread_id": thread_id,
+                        "format": "json",
+                        "count": msgs.len(),
+                        "messages": msgs,
+                    }),
+                ),
+            }
+        }
+        ("POST", "/api/v1/files/send") => {
+            let Ok(v) = serde_json::from_str::<Value>(body) else {
+                return (400, json!({ "error": "JSON body không hợp lệ" }));
+            };
+            let args = normalize_send_body(v);
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_send_file", &args).await)
+        }
+        ("GET", "/api/v1/attachments") => {
+            let mut args = json!({});
+            if let Some(tid) = query.get("thread_id") {
+                args["thread_id"] = json!(tid);
+            }
+            if let Some(kind) = query.get("kind") {
+                args["kind"] = json!(kind);
+            }
+            if let Some(limit) = query.get("limit").and_then(|s| s.parse::<u64>().ok()) {
+                args["limit"] = json!(limit);
+            }
+            if let Some(offset) = query.get("offset").and_then(|s| s.parse::<u64>().ok()) {
+                args["offset"] = json!(offset);
+            }
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_list_attachments", &args).await)
+        }
+        ("POST", "/api/v1/files/download") => {
+            let Ok(args) = serde_json::from_str::<Value>(body) else {
+                return (400, json!({ "error": "JSON body không hợp lệ" }));
+            };
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_download_file", &args).await)
+        }
+        ("GET", "/api/v1/events") => {
+            let mut args = json!({});
+            if let Some(cur) = query
+                .get("since_cursor")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                args["since_cursor"] = json!(cur);
+            }
+            if let Some(tid) = query.get("thread_id") {
+                args["thread_id"] = json!(tid);
+            }
+            if let Some(limit) = query.get("limit").and_then(|s| s.parse::<u64>().ok()) {
+                args["limit"] = json!(limit);
+            }
+            if let Some(kinds_csv) = query.get("kinds") {
+                let arr: Vec<String> = kinds_csv
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                args["kinds"] = json!(arr);
+            }
+            let timeout_ms = query
+                .get("timeout_ms")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if timeout_ms > 0 {
+                args["timeout_ms"] = json!(timeout_ms);
+                tool_result_to_http(
+                    tools::execute_tool(runtime, "zalo_wait_for_events", &args).await,
+                )
+            } else {
+                tool_result_to_http(tools::execute_tool(runtime, "zalo_get_events", &args).await)
+            }
+        }
+        ("GET", "/api/v1/calls/status") => {
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_call_status", &json!({})).await)
+        }
+        ("POST", "/api/v1/calls/start") => {
+            let Ok(args) = serde_json::from_str::<Value>(body) else {
+                return (400, json!({ "error": "JSON body không hợp lệ" }));
+            };
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_call_start", &args).await)
+        }
+        ("POST", "/api/v1/calls/answer") => {
+            let Ok(args) = serde_json::from_str::<Value>(body) else {
+                return (400, json!({ "error": "JSON body không hợp lệ" }));
+            };
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_call_answer", &args).await)
+        }
+        ("POST", "/api/v1/calls/end") => {
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_call_end", &json!({})).await)
+        }
+        _ => (
+            404,
+            json!({
+                "error": format!("Không tìm thấy endpoint: {method_up} {path}"),
+            }),
+        ),
+    }
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+enum HttpReadError {
+    Closed,
+    Status(u16, String),
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> std::result::Result<ParsedHttpRequest, HttpReadError> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err(HttpReadError::Status(
+                431,
+                "Header HTTP vượt quá giới hạn 64 KiB".into(),
+            ));
+        }
+        let n = match tokio::time::timeout(HTTP_READ_TIMEOUT, stream.read(&mut tmp)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) | Err(_) => {
+                if buf.is_empty() {
+                    return Err(HttpReadError::Closed);
+                }
+                return Err(HttpReadError::Status(
+                    408,
+                    "Hết thời gian đọc HTTP request".into(),
+                ));
+            }
+        };
+        if n == 0 {
+            if buf.is_empty() {
+                return Err(HttpReadError::Closed);
+            }
+            return Err(HttpReadError::Status(
+                400,
+                "HTTP request bị ngắt giữa chừng".into(),
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    if header_end > MAX_HEADER_BYTES {
+        return Err(HttpReadError::Status(
+            431,
+            "Header HTTP vượt quá giới hạn 64 KiB".into(),
+        ));
+    }
+
+    let head_str = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| HttpReadError::Status(400, "Header HTTP không phải UTF-8 hợp lệ".into()))?;
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| HttpReadError::Status(400, "Thiếu HTTP request line".into()))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| HttpReadError::Status(400, "Thiếu HTTP method".into()))?
+        .to_string();
+    let target = parts
+        .next()
+        .ok_or_else(|| HttpReadError::Status(400, "Thiếu HTTP target".into()))?
+        .to_string();
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_length = if let Some(cl_raw) = headers.get("content-length") {
+        let len = cl_raw
+            .parse::<usize>()
+            .map_err(|_| HttpReadError::Status(400, "Content-Length không hợp lệ".into()))?;
+        if len > MAX_BODY_BYTES {
+            return Err(HttpReadError::Status(
+                413,
+                format!("Nội dung vượt quá giới hạn {MAX_BODY_BYTES} byte"),
+            ));
+        }
+        len
+    } else {
+        0
+    };
+
+    let body_start = header_end + 4;
+    let total_needed = body_start + content_length;
+    while buf.len() < total_needed {
+        let remaining_cap = total_needed - buf.len();
+        let read_limit = tmp.len().min(remaining_cap.max(1));
+        let n = match tokio::time::timeout(HTTP_READ_TIMEOUT, stream.read(&mut tmp[..read_limit]))
+            .await
+        {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                return Err(HttpReadError::Status(
+                    400,
+                    "Thiếu dữ liệu body theo Content-Length".into(),
+                ));
+            }
+            Ok(Ok(n)) => n,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+    }
+
+    let body = String::from_utf8(buf[body_start..total_needed].to_vec())
+        .map_err(|_| HttpReadError::Status(400, "Body HTTP không phải UTF-8 hợp lệ".into()))?;
+
+    Ok(ParsedHttpRequest {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+fn is_localhost_host_header(host_val: &str) -> bool {
+    let trimmed = host_val.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let hostname = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once(']').map(|(inside, _)| inside).unwrap_or("")
+    } else {
+        trimmed.split_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+    };
+    matches!(
+        hostname.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn is_bearer_authorized(headers: &HashMap<String, String>, expected_token: &str) -> bool {
+    let Some(auth) = headers.get("authorization") else {
+        return false;
+    };
+    let trimmed = auth.trim();
+    if trimmed.len() < 7 || !trimmed[..6].eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let rest = &trimmed[6..];
+    if !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let provided = rest.trim();
+    constant_time_eq(provided.as_bytes(), expected_token.as_bytes())
+}
+
+fn local_cors_origin(headers: &HashMap<String, String>) -> Option<String> {
+    let origin = headers.get("origin")?.trim();
+    let without_scheme = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))?;
+    let host_part = without_scheme.split('/').next().unwrap_or(without_scheme);
+    if is_localhost_host_header(host_part) {
+        Some(origin.to_string())
+    } else {
+        None
+    }
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        _ => "Internal Server Error",
+    }
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    body_bytes: &[u8],
+    extra_headers: &[(&str, &str)],
+    cors_origin: Option<&str>,
+) {
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
+        reason_phrase(status),
+        body_bytes.len()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(origin) = cors_origin {
+        head.push_str(&format!(
+            "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"
+        ));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes()).await;
+    if !body_bytes.is_empty() {
+        let _ = stream.write_all(body_bytes).await;
+    }
+    let _ = stream.flush().await;
+}
+
+async fn stream_sse_events(
+    mut stream: TcpStream,
+    runtime: Arc<McpRuntime>,
+    session_id: String,
+    cors_origin: Option<String>,
+) {
+    let mut head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nMcp-Session-Id: {session_id}\r\n"
+    );
+    if let Some(ref origin) = cors_origin {
+        head.push_str(&format!(
+            "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"
+        ));
+    }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    let init_frame = ": ctdozlite-mcp stream ready\nevent: endpoint\ndata: /mcp\n\n";
+    if stream.write_all(init_frame.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+        return;
+    }
+
+    let mut ev_rx = runtime.events.subscribe();
+    let mut shut = runtime.subscribe_shutdown();
+    let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = shut.changed() => {
+                if *shut.borrow() {
+                    break;
+                }
+            }
+            _ = keepalive.tick() => {
+                if stream.write_all(b": keepalive\n\n").await.is_err() || stream.flush().await.is_err() {
+                    break;
+                }
+            }
+            recv_res = ev_rx.recv() => {
+                match recv_res {
+                    Ok(ev) => {
+                        if !event_permitted(&runtime, &ev) {
+                            continue;
+                        }
+                        let payload = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/zalo/event",
+                            "params": ev,
+                        });
+                        let data_line = payload.to_string();
+                        let sse = format!("id: {}\nevent: message\ndata: {data_line}\n\n", ev.cursor);
+                        if stream.write_all(sse.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+/// Bind the local HTTP REST + Streamable HTTP (`/mcp`) + SSE server to `127.0.0.1:<port>`
+/// and serve until runtime shutdown.
+///
+/// # Errors
+/// Returns an error if `CTDOZLITE_API_TOKEN` is unset/empty or if binding the TCP socket fails.
+pub async fn run_local_http_server_with_runtime(runtime: Arc<McpRuntime>, port: u16) -> Result<()> {
+    if runtime
+        .config
+        .api_token
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        anyhow::bail!("Cần đặt CTDOZLITE_API_TOKEN để bật REST/MCP HTTP");
+    }
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    serve_http_on_listener(runtime, listener).await
+}
+
+/// Serve HTTP REST + Streamable HTTP + SSE on an already-bound `TcpListener`.
+///
+/// # Errors
+/// Returns an error only on fatal listener accept errors.
+pub async fn serve_http_on_listener(runtime: Arc<McpRuntime>, listener: TcpListener) -> Result<()> {
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let session_id = format!("ctdozlite-mcp-{}-{seq}", std::process::id());
+    let mut shut = runtime.subscribe_shutdown();
+
+    loop {
+        tokio::select! {
+            _ = shut.changed() => {
+                if *shut.borrow() {
+                    break;
+                }
+            }
+            accept_res = listener.accept() => {
+                let (mut stream, _) = match accept_res {
+                    Ok(conn) => conn,
+                    Err(_) => continue,
+                };
+                let rt = Arc::clone(&runtime);
+                let sid = session_id.clone();
+                tokio::spawn(async move {
+                    let req = match read_http_request(&mut stream).await {
+                        Ok(r) => r,
+                        Err(HttpReadError::Closed) => return,
+                        Err(HttpReadError::Status(code, msg)) => {
+                            let body = json!({ "error": msg }).to_string();
+                            write_http_response(&mut stream, code, body.as_bytes(), &[], None).await;
+                            return;
+                        }
+                    };
+
+                    let cors = local_cors_origin(&req.headers);
+
+                    let host_ok = req
+                        .headers
+                        .get("host")
+                        .is_some_and(|h| is_localhost_host_header(h));
+                    if !host_ok {
+                        let body = json!({
+                            "error": "Từ chối Host header không phải localhost (bảo vệ DNS rebinding)"
+                        })
+                        .to_string();
+                        write_http_response(
+                            &mut stream,
+                            403,
+                            body.as_bytes(),
+                            &[],
+                            cors.as_deref(),
+                        )
+                        .await;
+                        return;
+                    }
+
+                    if let Some(ref expected) = rt.config.api_token {
+                        if !is_bearer_authorized(&req.headers, expected) {
+                            let body = json!({ "error": "Thiếu hoặc sai Bearer token" }).to_string();
+                            write_http_response(
+                                &mut stream,
+                                401,
+                                body.as_bytes(),
+                                &[("WWW-Authenticate", "Bearer realm=\"ctdozlite-mcp\"")],
+                                cors.as_deref(),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+
+                    let method_up = req.method.to_ascii_uppercase();
+                    if method_up == "OPTIONS" {
+                        let extra = [
+                            ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
+                            (
+                                "Access-Control-Allow-Headers",
+                                "Content-Type, Authorization, Mcp-Session-Id",
+                            ),
+                            ("Mcp-Session-Id", sid.as_str()),
+                        ];
+                        write_http_response(&mut stream, 204, &[], &extra, cors.as_deref()).await;
+                        return;
+                    }
+
+                    let path = req
+                        .target
+                        .split_once('?')
+                        .map(|(p, _)| p)
+                        .unwrap_or(&req.target)
+                        .trim_end_matches('/');
+                    if method_up == "GET" && matches!(path, "/mcp" | "/api/v1/mcp/events") {
+                        stream_sse_events(stream, rt, sid, cors).await;
+                        return;
+                    }
+
+                    let is_mcp_post =
+                        method_up == "POST" && matches!(path, "/mcp" | "/api/v1/mcp");
+                    let (status, payload) =
+                        handle_rest_request_with_runtime(&rt, &req.method, &req.target, &req.body)
+                            .await;
+
+                    if is_mcp_post && status == 202 {
+                        write_http_response(
+                            &mut stream,
+                            202,
+                            &[],
+                            &[("Mcp-Session-Id", sid.as_str())],
+                            cors.as_deref(),
+                        )
+                        .await;
+                        return;
+                    }
+
+                    let body_bytes = payload.to_string().into_bytes();
+                    if is_mcp_post {
+                        write_http_response(
+                            &mut stream,
+                            status,
+                            &body_bytes,
+                            &[("Mcp-Session-Id", sid.as_str())],
+                            cors.as_deref(),
+                        )
+                        .await;
+                    } else {
+                        write_http_response(&mut stream, status, &body_bytes, &[], cors.as_deref())
+                            .await;
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}

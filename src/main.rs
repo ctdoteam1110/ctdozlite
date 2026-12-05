@@ -343,23 +343,52 @@ fn main() -> Result<()> {
         .unwrap_or("")
         .to_string();
     let cli_db = store::db_path_for_account(&cli_uin);
+    let runtime_db = if cli_uin.is_empty() {
+        String::new()
+    } else {
+        cli_db.clone()
+    };
     if force_mcp {
         account_manager::set_active_uin(&cli_uin);
         let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s));
-        return run_async(api_mcp::run_mcp_stdio_server_bound(shared, &cli_db, thread_arg));
+        let mut cfg = api_mcp::McpConfig::from_cli_and_env(&args);
+        cfg.enable_background_sync = true;
+        if cfg.bound_thread.is_none() {
+            cfg.bound_thread = thread_arg;
+        }
+        return run_async(async move {
+            let runtime = api_mcp::McpRuntime::new(shared, runtime_db, cfg);
+            runtime.start_background_workers();
+            api_mcp::run_mcp_stdio_server_with_runtime(runtime).await
+        });
     }
 
     let launch_gui = force_gui
         || (!force_tui && !force_qr && !args.iter().any(|a| a.starts_with("--phone")));
 
-    // If `--api-port <PORT>` is set without `--gui`/`--tui`, run headless REST + MCP server if `--api-only` is passed;
-    // otherwise spawn the REST server inside the worker (GUI) or TUI async runtime (#35).
     if let Some(port) = api_port {
         account_manager::set_active_uin(&cli_uin);
         if args.iter().any(|a| a == "--api-only") {
+            let mut cfg = api_mcp::McpConfig::from_cli_and_env(&args);
+            cfg.enable_background_sync = true;
+            if cfg
+                .api_token
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                anyhow::bail!("Cần đặt CTDOZLITE_API_TOKEN để bật REST/MCP HTTP");
+            }
             let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s));
-            println!("🌐 REST API & MCP HTTP server đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status");
-            return run_async(api_mcp::run_local_http_server(shared, port, cli_db));
+            println!(
+                "🌐 REST API & MCP HTTP server đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status"
+            );
+            return run_async(async move {
+                let runtime = api_mcp::McpRuntime::new(shared, runtime_db, cfg);
+                runtime.start_background_workers();
+                api_mcp::run_local_http_server_with_runtime(runtime, port).await
+            });
         }
         if launch_gui {
             std::env::set_var("CTDOZLITE_API_PORT", port.to_string());
