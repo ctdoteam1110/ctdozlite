@@ -8278,6 +8278,7 @@ impl ZaloGuiApp {
         self.user_name.clear();
         self.user_uin.clear();
         crate::account_manager::set_active_uin("");
+        self.reset_archived_chat_state(None);
         self.threads.clear();
         self.selected_thread_index = 0;
         self.clear_pending_texture_uploads();

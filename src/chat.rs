@@ -13538,7 +13538,8 @@ pub fn evaluate_archived_resync_snapshot(
 pub struct ArchivedResyncState {
     pending_min_version: Option<i64>,
     activation_gen: u64,
-    retry_task_running: bool,
+    active_retry_id: Option<u64>,
+    next_retry_id: u64,
 }
 
 impl ArchivedResyncState {
@@ -13546,17 +13547,16 @@ impl ArchivedResyncState {
         Self {
             pending_min_version: None,
             activation_gen: 0,
-            retry_task_running: false,
+            active_retry_id: None,
+            next_retry_id: 0,
         }
     }
 
-    /// Mark a resync as pending for `activation_gen` at `required_version`.
-    ///
-    /// Returns `true` when the caller should spawn a coalesced retry loop.
-    pub fn mark_pending(&mut self, required_version: i64, activation_gen: u64) -> bool {
+    /// Record a pending resync requirement for `activation_gen` without spawning a retry loop.
+    pub fn record_pending(&mut self, required_version: i64, activation_gen: u64) {
         if self.activation_gen != activation_gen {
             self.pending_min_version = None;
-            self.retry_task_running = false;
+            self.active_retry_id = None;
             self.activation_gen = activation_gen;
         }
         let req = required_version.max(0);
@@ -13564,11 +13564,21 @@ impl ArchivedResyncState {
             self.pending_min_version
                 .map_or(req, |existing| existing.max(req)),
         );
-        if !self.retry_task_running {
-            self.retry_task_running = true;
-            true
+    }
+
+    /// Mark a resync as pending for `activation_gen` at `required_version`.
+    ///
+    /// Returns `Some(retry_id)` when the caller should spawn a coalesced retry loop, or `None`
+    /// when an active retry loop is already running for this activation.
+    pub fn mark_pending(&mut self, required_version: i64, activation_gen: u64) -> Option<u64> {
+        self.record_pending(required_version, activation_gen);
+        if self.active_retry_id.is_none() {
+            self.next_retry_id = self.next_retry_id.wrapping_add(1).max(1);
+            let retry_id = self.next_retry_id;
+            self.active_retry_id = Some(retry_id);
+            Some(retry_id)
         } else {
-            false
+            None
         }
     }
 
@@ -13579,7 +13589,18 @@ impl ArchivedResyncState {
             .flatten()
     }
 
+    /// Return the active retry loop token if one is running for `activation_gen`.
+    pub fn active_retry_id(&self, activation_gen: u64) -> Option<u64> {
+        (self.activation_gen == activation_gen)
+            .then_some(self.active_retry_id)
+            .flatten()
+    }
+
     /// Clear the pending resync when an item-bearing snapshot satisfies the pending version.
+    ///
+    /// Preserves `active_retry_id` ownership so an uncancelled sleeping loop cannot collide
+    /// with a newly spawned retry; callers that abort the active task should also call
+    /// [`Self::cancel_active_retry`].
     pub fn complete_with_snapshot(
         &mut self,
         activation_gen: u64,
@@ -13593,7 +13614,6 @@ impl ArchivedResyncState {
             Some(required) => {
                 if has_items && should_apply_archived_list_snapshot(required, snapshot_version) {
                     self.pending_min_version = None;
-                    self.retry_task_running = false;
                     true
                 } else {
                     false
@@ -13603,17 +13623,28 @@ impl ArchivedResyncState {
         }
     }
 
-    /// Mark the coalesced retry loop as stopped while preserving any unsatisfied pending version.
-    pub fn finish_retry_loop(&mut self, activation_gen: u64) {
+    /// Release the active retry slot after the caller has cancelled the running retry task.
+    pub fn cancel_active_retry(&mut self, activation_gen: u64) {
         if self.activation_gen == activation_gen {
-            self.retry_task_running = false;
+            self.active_retry_id = None;
+        }
+    }
+
+    /// Mark the coalesced retry loop `retry_id` as stopped while preserving any unsatisfied
+    /// pending version. Ignores stale completions from superseded retry loops.
+    pub fn finish_retry_loop(&mut self, activation_gen: u64, retry_id: u64) -> bool {
+        if self.activation_gen == activation_gen && self.active_retry_id == Some(retry_id) {
+            self.active_retry_id = None;
+            true
+        } else {
+            false
         }
     }
 
     /// Cancel any pending resync and retry loop when the active account activation changes.
     pub fn reset_for_activation(&mut self, activation_gen: u64) {
         self.pending_min_version = None;
-        self.retry_task_running = false;
+        self.active_retry_id = None;
         self.activation_gen = activation_gen;
     }
 }
