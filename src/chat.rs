@@ -13532,6 +13532,24 @@ pub fn evaluate_archived_resync_snapshot(
     }
 }
 
+/// Return whether a background archived-list sync response should advance state and notify GUI.
+///
+/// Suppresses itemless responses while a resync is pending so GUI's snapshot version cannot
+/// advance ahead of the worker's `ARCHIVED_CHAT_VERSION` and reject a subsequent item-bearing
+/// resync snapshot that satisfies `pending_resync_version`.
+pub fn should_emit_archived_list_sync(
+    current_version: i64,
+    pending_resync_version: Option<i64>,
+    incoming_version: i64,
+    has_items: bool,
+) -> bool {
+    if !has_items && pending_resync_version.is_some() {
+        return false;
+    }
+    let min_ver = current_version.max(pending_resync_version.unwrap_or(0));
+    should_apply_archived_list_snapshot(min_ver, incoming_version)
+}
+
 /// Tracks an unfinished server-requested archived-list resync across coalesced retries
 /// and account activation changes.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
