@@ -200,13 +200,13 @@ pub fn osm_tile_url(base: &str, zoom: u8, x: u32, y: u32) -> String {
     format!("{trimmed}/{z}/{x}/{y}.png")
 }
 
-/// Project `(lat, lon)` into continuous Web Mercator world pixel coordinates at `zoom`.
+/// Project `(lat, lon)` into continuous Web Mercator world pixel coordinates at `zoom`,
+/// normalizing longitude into `[-180, 180)` so `+180` maps cleanly without out-of-range tiles.
 pub fn lat_lon_to_world_px(lat: f64, lon: f64, zoom: u8) -> (f64, f64) {
     let z = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
     let n = (1u64 << z) as f64;
     let clamped_lat = lat.clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
     let lat_rad = clamped_lat.to_radians();
-    // Normalize longitude into [-180, 180) so +180 maps cleanly onto tile n-1 or wrapped 0.
     let norm_lon = if (lon - 180.0).abs() < 1e-12 {
         180.0 - 1e-9
     } else {
@@ -723,7 +723,12 @@ pub fn is_location_msg_type(msg_type: &str) -> bool {
 ///
 /// Inspects `raw_content` (including JSON-stringified content and nested `params`)
 /// and `raw_msg` for common coordinate and place-metadata aliases, validating
-/// coordinates strictly before returning.
+/// coordinates strictly before returning:
+/// - Both latitude and longitude must originate from the same JSON object.
+/// - Generic 1-letter (`x`/`y`) and short (`long`) aliases are restricted to
+///   explicit location message types so photo/sticker crop coordinates are ignored.
+/// - Raw `"Tọa độ (...)"` strings are not duplicated into `label`, and text-field
+///   fallback runs only for explicit location message types when numeric keys are absent.
 pub fn extract_location_from_wire(
     raw_content: Option<&Value>,
     raw_msg: &Value,
@@ -765,9 +770,6 @@ pub fn extract_location_from_wire(
         candidates.push(raw_msg);
     }
 
-    // Generic 1-letter ("x"/"y") and short ("long") aliases are only safe on
-    // explicit location message types; non-location payloads (photo/sticker/etc.)
-    // often carry layout or crop coordinates under "x"/"y".
     let lat_keys: &[&str] = if is_loc_type {
         &["lat", "latitude", "y"]
     } else {
@@ -779,7 +781,6 @@ pub fn extract_location_from_wire(
         &["lon", "lng", "longitude"]
     };
 
-    // Require both latitude and longitude to come from the same JSON object.
     let coords = candidates.iter().find_map(|obj| {
         let lat = pick_f64(obj, lat_keys)?;
         let lon = pick_f64(obj, lon_keys)?;
@@ -807,7 +808,6 @@ pub fn extract_location_from_wire(
         .any(|obj| pick_bool(obj, &["isLiveLocation", "is_live", "liveLocation"]));
 
     if let Some((lat, lon)) = coords {
-        // Avoid duplicating a raw "Tọa độ (...)" string as a place label.
         if label
             .as_deref()
             .is_some_and(|l| extract_location_from_text(l).is_some_and(|loc| loc.label.is_none()))
@@ -825,7 +825,6 @@ pub fn extract_location_from_wire(
         });
     }
 
-    // Fallback: inspect text fields inside a location payload when explicit numeric keys are absent.
     if is_loc_type {
         for text_candidate in [label.as_deref(), address.as_deref(), map_url.as_deref()]
             .into_iter()
@@ -883,6 +882,8 @@ pub fn extract_location_from_text(text: &str) -> Option<LocationData> {
     None
 }
 
+/// Parse `"tọa độ (...)"` / `"coordinate(s) (...)"` in linear time by requiring a
+/// non-alphanumeric word boundary and bounding the closing-paren search to 64 bytes.
 fn parse_vietnamese_coord_clause(text: &str) -> Option<LocationData> {
     let (folded, byte_map) = fold_vietnamese_with_byte_map(text);
     for keyword in ["toa do", "coordinates", "coordinate"] {
@@ -893,7 +894,6 @@ fn parse_vietnamese_coord_clause(text: &str) -> Option<LocationData> {
             let orig_kw_start = byte_map[kw_start];
             let orig_kw_end = byte_map[kw_end];
 
-            // Require word boundary before keyword so we don't match inside unrelated words.
             let prev_ok = orig_kw_start == 0
                 || text[..orig_kw_start]
                     .chars()
@@ -904,7 +904,6 @@ fn parse_vietnamese_coord_clause(text: &str) -> Option<LocationData> {
                 let rest = text[orig_kw_end..].trim_start();
                 let after_colon = rest.strip_prefix(':').map(str::trim_start).unwrap_or(rest);
                 if let Some(after_open) = after_colon.strip_prefix('(') {
-                    // Bound closing-paren scan to 64 bytes so unclosed clauses run in O(n).
                     if let Some(close_idx) = after_open.bytes().take(64).position(|b| b == b')') {
                         let inner = &after_open[..close_idx];
                         if let Some((lat, lon)) = parse_coord_pair(inner) {
@@ -928,6 +927,7 @@ fn parse_vietnamese_coord_clause(text: &str) -> Option<LocationData> {
     None
 }
 
+/// Parse `geo:lat,lon` URIs in linear time by bounding each token scan to 64 bytes.
 fn parse_geo_uri(text: &str) -> Option<LocationData> {
     let lower = text.to_ascii_lowercase();
     let mut search_from = 0usize;
@@ -940,7 +940,6 @@ fn parse_geo_uri(text: &str) -> Option<LocationData> {
                 .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '<' | '"'));
         if prev_ok {
             let after = &text[idx + 4..];
-            // Bound token scan to 64 bytes so repeated `geo:` prefixes run in O(n).
             let mut token_end = after.len();
             let mut too_long = false;
             for (byte_i, c) in after.char_indices() {
@@ -974,6 +973,8 @@ fn parse_geo_uri(text: &str) -> Option<LocationData> {
     None
 }
 
+/// Parse an HTTP(S) URL's lowercase host and path while rejecting empty authorities,
+/// invalid ports, and `user@host` authority spoofing.
 fn extract_url_host_and_path(url: &str) -> Option<(String, &str)> {
     let after_scheme = url
         .strip_prefix("https://")
@@ -982,7 +983,6 @@ fn extract_url_host_and_path(url: &str) -> Option<(String, &str)> {
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..delim_idx];
-    // Reject userinfo (`user@host`) and empty authorities to prevent host spoofing.
     if authority.is_empty() || authority.contains('@') {
         return None;
     }
@@ -1156,12 +1156,12 @@ fn clean_prefix_label(prefix: &str) -> Option<String> {
 }
 
 /// Fold Vietnamese diacritics and uppercase letters to lowercase ASCII while tracking
-/// the original UTF-8 byte index for each emitted byte in the folded string.
+/// the original UTF-8 byte index for each emitted byte in the folded string, skipping
+/// Unicode combining diacritical marks (NFD-decomposed Vietnamese text).
 fn fold_vietnamese_with_byte_map(s: &str) -> (String, Vec<usize>) {
     let mut folded = String::with_capacity(s.len());
     let mut byte_map = Vec::with_capacity(s.len() + 1);
     for (byte_idx, ch) in s.char_indices() {
-        // Skip Unicode combining diacritical marks (NFD-decomposed Vietnamese text).
         if ('\u{0300}'..='\u{036F}').contains(&ch) {
             continue;
         }

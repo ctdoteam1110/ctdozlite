@@ -3870,6 +3870,8 @@ pub fn tui_openable_url(m: &chat::ChatMessage) -> Option<String> {
 
 /// Format the visible TUI body for a chat message, shared by `build_chat_lines`
 /// and `recompute_find_hits` so in-chat find only matches rendered text.
+///
+/// Original location message text is preserved unless it already appears verbatim in the badge.
 pub fn format_tui_message_body(m: &chat::ChatMessage) -> String {
     let mut body = if m.sticker_id.unwrap_or(0) > 0 {
         format!("[Nhãn dán #{}]", m.sticker_id.unwrap_or(0))
@@ -3888,7 +3890,6 @@ pub fn format_tui_message_body(m: &chat::ChatMessage) -> String {
             None => format!("[Vị trí] Tọa độ ({coords}) [o: Mở bản đồ]"),
         };
         let orig = tui_safe_text(m.text.trim());
-        // Only suppress the original text when it is already shown verbatim inside `badge`.
         if !orig.is_empty() && !badge.contains(&orig) {
             format!("{orig} {badge}")
         } else {
