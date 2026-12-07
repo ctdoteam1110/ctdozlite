@@ -7,11 +7,14 @@
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::io::{Cursor, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use image::{imageops, Rgba, RgbaImage};
+use image::{imageops, ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -32,6 +35,21 @@ pub const MAX_ZOOM: u8 = 19;
 
 /// Maximum allowed HTTP response size for a single raster map tile (512 KiB).
 pub const MAP_TILE_MAX_BYTES: usize = 512 * 1024;
+
+/// Maximum accepted pixel width or height for a single decoded raster map tile.
+pub const MAP_TILE_MAX_DIM: u32 = 512;
+
+/// Maximum heap allocation allowed while decoding a single raster map tile (4 MiB).
+pub const MAP_TILE_MAX_ALLOC_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum number of cached PNG map tiles retained on disk.
+pub const MAP_TILE_CACHE_MAX_FILES: usize = 512;
+
+/// Maximum total byte size of cached PNG map tiles retained on disk (32 MiB).
+pub const MAP_TILE_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Maximum age in seconds for a cached PNG map tile on disk (7 days).
+pub const MAP_TILE_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// HTTP connect/request timeout in seconds for external map tile requests.
 pub const MAP_HTTP_TIMEOUT_SECS: u64 = 10;
@@ -334,39 +352,264 @@ pub fn tile_cache_path(cache_dir: &Path, zoom: u8, x: u32, y: u32) -> PathBuf {
     cache_dir.join(format!("map_z{z}_x{x}_y{y}.png"))
 }
 
-/// Fetch a single map tile PNG with bounded response size and optional disk caching.
+/// Viewport parameters for fetching and stitching a centered map preview image.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapPreviewRequest {
+    /// Target WGS-84 latitude in degrees (`-90.0..=90.0`).
+    pub lat: f64,
+    /// Target WGS-84 longitude in degrees (`-180.0..=180.0`).
+    pub lon: f64,
+    /// Slippy Map zoom level (`0..=19`).
+    pub zoom: u8,
+    /// Output canvas width in pixels.
+    pub width: u32,
+    /// Output canvas height in pixels.
+    pub height: u32,
+}
+
+/// Decode raw PNG bytes for a single map tile under strict format and allocation limits.
 ///
 /// # Errors
-/// Returns [`MediaError`] on network failure, timeout, non-2xx HTTP status
-/// (`NotFound`, `Http(code)`), response exceeding `MAP_TILE_MAX_BYTES` (`TooLarge`),
-/// or invalid/corrupt image bytes (`Decoder`).
-pub async fn fetch_map_tile_bounded(
+/// Returns [`MediaError::TooLarge`] when `bytes.len() > MAP_TILE_MAX_BYTES`, or
+/// [`MediaError::Decoder`] when the payload is not a valid PNG within `MAP_TILE_MAX_DIM`
+/// and `MAP_TILE_MAX_ALLOC_BYTES`.
+pub fn decode_map_tile_png(bytes: &[u8]) -> Result<RgbaImage, MediaError> {
+    if bytes.len() > MAP_TILE_MAX_BYTES {
+        return Err(MediaError::TooLarge);
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAP_TILE_MAX_DIM);
+    limits.max_image_height = Some(MAP_TILE_MAX_DIM);
+    limits.max_alloc = Some(MAP_TILE_MAX_ALLOC_BYTES);
+
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+    reader.limits(limits);
+    let dyn_img = reader.decode().map_err(|_| MediaError::Decoder)?;
+    if dyn_img.width() == 0
+        || dyn_img.height() == 0
+        || dyn_img.width() > MAP_TILE_MAX_DIM
+        || dyn_img.height() > MAP_TILE_MAX_DIM
+    {
+        return Err(MediaError::Decoder);
+    }
+    Ok(dyn_img.to_rgba8())
+}
+
+/// Enforce file-count, byte-size (LRU by mtime), and TTL bounds on `cache_dir`
+/// while ignoring non-regular files such as symbolic links.
+pub fn prune_map_tile_cache(cache_dir: &Path, max_files: usize, max_bytes: u64, ttl: Duration) {
+    if !std::fs::symlink_metadata(cache_dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(read_dir) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let stale_tmp_ttl = Duration::from_secs(3600);
+    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("map_z") {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if name.ends_with(".tmp") {
+            if now
+                .duration_since(mtime)
+                .is_ok_and(|age| age > stale_tmp_ttl)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if !name.ends_with(".png") {
+            continue;
+        }
+        if now.duration_since(mtime).is_ok_and(|age| age > ttl) {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let len = meta.len();
+        total_bytes = total_bytes.saturating_add(len);
+        entries.push((path, len, mtime));
+    }
+
+    if entries.len() <= max_files && total_bytes <= max_bytes {
+        return;
+    }
+
+    entries.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let mut remaining = entries.len();
+    for (path, len, _) in entries {
+        if remaining <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            && std::fs::remove_file(&path).is_ok()
+        {
+            remaining = remaining.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+fn read_cached_tile_safe(path: &Path, ttl: Duration) -> Option<(Vec<u8>, RgbaImage)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > MAP_TILE_MAX_BYTES as u64 {
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    if let Ok(mtime) = meta.modified() {
+        if SystemTime::now()
+            .duration_since(mtime)
+            .is_ok_and(|age| age > ttl)
+        {
+            let _ = std::fs::remove_file(path);
+            return None;
+        }
+    }
+
+    let bytes = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW);
+        let file = opts.open(path).ok()?;
+        if !file.metadata().ok().is_some_and(|m| m.is_file()) {
+            return None;
+        }
+        let mut buf = Vec::new();
+        file.take((MAP_TILE_MAX_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        buf
+    };
+
+    if bytes.len() > MAP_TILE_MAX_BYTES {
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(path);
+        }
+        return None;
+    }
+
+    match decode_map_tile_png(&bytes) {
+        Ok(rgba) => {
+            if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+                let mut wopts = std::fs::OpenOptions::new();
+                wopts.write(true);
+                #[cfg(unix)]
+                wopts.custom_flags(libc::O_NOFOLLOW);
+                if let Ok(f) = wopts.open(path) {
+                    if f.metadata().ok().is_some_and(|m| m.is_file()) {
+                        let _ = f.set_modified(SystemTime::now());
+                    }
+                }
+            }
+            Some((bytes, rgba))
+        }
+        Err(_) => {
+            if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(path);
+            }
+            None
+        }
+    }
+}
+
+fn write_cached_tile_safe(path: &Path, z: u8, x: u32, y: u32, bytes: &[u8]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::create_dir_all(parent).is_err() {
+                return;
+            }
+            if !std::fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir()) {
+                return;
+            }
+        }
+        Err(_) => return,
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+        return;
+    }
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..8 {
+        let seq = MAP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_file_name(format!("map_z{z}_x{x}_y{y}.{pid}.{seq}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&tmp_path) {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
+        }
+    }
+    let Some((tmp_path, mut file)) = opened else {
+        return;
+    };
+    let write_ok = file.write_all(bytes).is_ok();
+    drop(file);
+    if !write_ok || std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    if std::fs::rename(&tmp_path, path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    prune_map_tile_cache(
+        parent,
+        MAP_TILE_CACHE_MAX_FILES,
+        MAP_TILE_CACHE_MAX_BYTES,
+        Duration::from_secs(MAP_TILE_CACHE_TTL_SECS),
+    );
+}
+
+async fn fetch_map_tile_decoded(
     client: &reqwest::Client,
     base_url: &str,
     zoom: u8,
     x: u32,
     y: u32,
     cache_dir: Option<&Path>,
-) -> Result<Vec<u8>, MediaError> {
+) -> Result<(Vec<u8>, RgbaImage), MediaError> {
     let z = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
     let cache_path = cache_dir.map(|dir| tile_cache_path(dir, z, x, y));
 
     if let Some(ref path) = cache_path {
         let path_clone = path.clone();
-        let cached = tokio::task::spawn_blocking(move || {
-            let bytes = std::fs::read(&path_clone).ok()?;
-            if bytes.len() <= MAP_TILE_MAX_BYTES && image::load_from_memory(&bytes).is_ok() {
-                Some(bytes)
-            } else {
-                let _ = std::fs::remove_file(&path_clone);
-                None
-            }
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(bytes) = cached {
-            return Ok(bytes);
+        let ttl = Duration::from_secs(MAP_TILE_CACHE_TTL_SECS);
+        let cached = tokio::task::spawn_blocking(move || read_cached_tile_safe(&path_clone, ttl))
+            .await
+            .ok()
+            .flatten();
+        if let Some(hit) = cached {
+            return Ok(hit);
         }
     }
 
@@ -386,71 +629,69 @@ pub async fn fetch_map_tile_bounded(
 
     let bytes = read_bounded_response(response, MAP_TILE_MAX_BYTES).await?;
 
-    // Validate image decoding on the blocking pool before caching.
-    let bytes_for_check = bytes.clone();
-    let valid =
-        tokio::task::spawn_blocking(move || image::load_from_memory(&bytes_for_check).is_ok())
-            .await
-            .unwrap_or(false);
-    if !valid {
-        return Err(MediaError::Decoder);
-    }
+    let bytes_for_decode = bytes.clone();
+    let rgba = tokio::task::spawn_blocking(move || decode_map_tile_png(&bytes_for_decode))
+        .await
+        .map_err(|_| MediaError::Decoder)??;
 
     if let Some(path) = cache_path {
         let bytes_to_write = bytes.clone();
-        let seq = MAP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
         let _ = tokio::task::spawn_blocking(move || {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let tmp_path = path.with_file_name(format!("map_z{z}_x{x}_y{y}.{pid}.{seq}.tmp"));
-            if std::fs::write(&tmp_path, &bytes_to_write).is_ok() {
-                if std::fs::rename(&tmp_path, &path).is_err() {
-                    let _ = std::fs::remove_file(&tmp_path);
-                }
-            } else {
-                let _ = std::fs::remove_file(&tmp_path);
-            }
+            write_cached_tile_safe(&path, z, x, y, &bytes_to_write);
         })
         .await;
     }
 
-    Ok(bytes)
+    Ok((bytes, rgba))
 }
 
-/// Fetch all minimal overlapping tiles for `(lat, lon, zoom)` and stitch them
-/// into a `width × height` RGBA image centered precisely on `(lat, lon)`.
+/// Fetch a single map tile PNG with bounded response size and optional disk caching.
+///
+/// # Errors
+/// Returns [`MediaError`] on network failure, timeout, non-2xx HTTP status
+/// (`NotFound`, `Http(code)`), response exceeding `MAP_TILE_MAX_BYTES` (`TooLarge`),
+/// or invalid/corrupt image bytes (`Decoder`).
+pub async fn fetch_map_tile_bounded(
+    client: &reqwest::Client,
+    base_url: &str,
+    zoom: u8,
+    x: u32,
+    y: u32,
+    cache_dir: Option<&Path>,
+) -> Result<Vec<u8>, MediaError> {
+    fetch_map_tile_decoded(client, base_url, zoom, x, y, cache_dir)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+/// Fetch all minimal overlapping tiles for `req` and stitch them
+/// into a `req.width × req.height` RGBA image centered precisely on `(req.lat, req.lon)`.
 ///
 /// # Errors
 /// Returns [`MediaError`] if coordinates are invalid, no tiles could be fetched,
 /// or PNG decoding fails.
-#[allow(clippy::too_many_arguments)]
 pub async fn fetch_and_stitch_map_preview(
     client: &reqwest::Client,
     base_url: &str,
-    lat: f64,
-    lon: f64,
-    zoom: u8,
-    width: u32,
-    height: u32,
+    req: MapPreviewRequest,
     cache_dir: Option<&Path>,
 ) -> Result<RgbaImage, MediaError> {
-    if !is_valid_coords(lat, lon) {
+    if !is_valid_coords(req.lat, req.lon) {
         return Err(MediaError::Decoder);
     }
-    let grid = tile_grid_for_viewport(lat, lon, zoom, width, height);
+    let grid = tile_grid_for_viewport(req.lat, req.lon, req.zoom, req.width, req.height);
     let mut unique_coords: Vec<(u32, u32)> = grid.placements.iter().map(|p| (p.x, p.y)).collect();
     unique_coords.sort_unstable();
     unique_coords.dedup();
 
-    let mut raw_tiles: HashMap<(u32, u32), Vec<u8>> = HashMap::new();
+    let mut decoded_tiles: HashMap<(u32, u32), RgbaImage> =
+        HashMap::with_capacity(unique_coords.len());
     let mut last_err: Option<MediaError> = None;
 
     for (tx, ty) in unique_coords {
-        match fetch_map_tile_bounded(client, base_url, grid.zoom, tx, ty, cache_dir).await {
-            Ok(bytes) => {
-                raw_tiles.insert((tx, ty), bytes);
+        match fetch_map_tile_decoded(client, base_url, grid.zoom, tx, ty, cache_dir).await {
+            Ok((_, rgba)) => {
+                decoded_tiles.insert((tx, ty), rgba);
             }
             Err(err) => {
                 last_err = Some(err);
@@ -461,29 +702,20 @@ pub async fn fetch_and_stitch_map_preview(
     if let Some(err) = last_err {
         return Err(err);
     }
-    if raw_tiles.is_empty() {
+    if decoded_tiles.is_empty() {
         return Err(MediaError::Offline);
     }
 
-    let stitched = tokio::task::spawn_blocking(move || -> Result<RgbaImage, MediaError> {
-        let mut decoded = HashMap::with_capacity(raw_tiles.len());
-        for ((tx, ty), bytes) in raw_tiles {
-            let dyn_img = image::load_from_memory(&bytes).map_err(|_| MediaError::Decoder)?;
-            decoded.insert((tx, ty), dyn_img.to_rgba8());
-        }
-        Ok(stitch_tiles_centered(&grid, &decoded))
-    })
-    .await
-    .map_err(|_| MediaError::Decoder)??;
-
-    Ok(stitched)
+    tokio::task::spawn_blocking(move || stitch_tiles_centered(&grid, &decoded_tiles))
+        .await
+        .map_err(|_| MediaError::Decoder)
 }
 
 /// Check whether a wire `msg_type` string represents a location message.
 pub fn is_location_msg_type(msg_type: &str) -> bool {
     matches!(
         msg_type.trim().to_ascii_lowercase().as_str(),
-        "chat.location" | "chat.location.new" | "location" | "24"
+        "chat.location" | "chat.location.new" | "location" | "17" | "24"
     )
 }
 

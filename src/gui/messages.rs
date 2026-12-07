@@ -2192,18 +2192,29 @@ pub(super) fn paint_map_fallback_grid(painter: &egui::Painter, rect: Rect, is_da
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_location_card(
-    ui: &mut egui::Ui,
-    loc: &crate::location::LocationData,
-    sender_label: &str,
-    time_label: &str,
-    pal: &ThemePalette,
+struct LocationCardStyle<'a> {
+    sender_label: &'a str,
+    time_label: &'a str,
+    pal: &'a ThemePalette,
     text_col: Color32,
     meta_col: Color32,
     max_text_width: f32,
+}
+
+fn render_location_card(
+    ui: &mut egui::Ui,
+    loc: &crate::location::LocationData,
+    style: &LocationCardStyle<'_>,
     map_cache: &mut MapCacheState<'_>,
 ) -> Option<BubbleAction> {
+    let LocationCardStyle {
+        sender_label,
+        time_label,
+        pal,
+        text_col,
+        meta_col,
+        max_text_width,
+    } = *style;
     let mut action = None;
     let map_w = max_text_width.clamp(220.0, 300.0);
     let map_h = (map_w * 0.56).clamp(136.0, 172.0);
@@ -2418,25 +2429,47 @@ fn render_location_card(
     action
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct MessageBodyOpts<'a> {
+    pub thread_name: &'a str,
+    pub pal: &'a ThemePalette,
+    pub outgoing: bool,
+    pub max_text_width: f32,
+    pub preview: Option<&'a str>,
+    pub preview_loading: bool,
+    pub preview_error: Option<&'a str>,
+    pub md: MdOptions,
+}
+
+pub(super) struct MessageBodyMedia<'a, 'b> {
+    pub sticker_textures: &'a HashMap<String, TextureHandle>,
+    pub loading_stickers: &'b mut HashSet<String>,
+    pub failed_stickers: &'a HashMap<String, (u8, std::time::Instant)>,
+    pub emoji_textures: &'a HashMap<String, TextureHandle>,
+    pub album: &'a [(usize, &'a ChatMessage)],
+}
+
 pub(super) fn render_message_body(
     ui: &mut egui::Ui,
     msg: &ChatMessage,
-    thread_name: &str,
-    pal: &ThemePalette,
-    outgoing: bool,
-    max_text_width: f32,
-    sticker_textures: &HashMap<String, TextureHandle>,
-    loading_stickers: &mut HashSet<String>,
+    opts: &MessageBodyOpts<'_>,
+    media: &mut MessageBodyMedia<'_, '_>,
     map_cache: &mut MapCacheState<'_>,
-    emoji_textures: &HashMap<String, TextureHandle>,
-    album: &[(usize, &ChatMessage)],
-    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
-    preview: Option<&str>,
-    preview_loading: bool,
-    preview_error: Option<&str>,
-    md: MdOptions,
 ) -> Option<BubbleAction> {
+    let MessageBodyOpts {
+        thread_name,
+        pal,
+        outgoing,
+        max_text_width,
+        preview,
+        preview_loading,
+        preview_error,
+        md,
+    } = *opts;
+    let sticker_textures = media.sticker_textures;
+    let loading_stickers = &mut *media.loading_stickers;
+    let failed_stickers = media.failed_stickers;
+    let emoji_textures = media.emoji_textures;
+    let album = media.album;
     let mut body_action = None;
     let (text_col, meta_col) = if outgoing {
         (pal.bubble_out_text, pal.bubble_out_meta)
@@ -2837,17 +2870,15 @@ pub(super) fn render_message_body(
         } else {
             thread_name
         };
-        let map_action = render_location_card(
-            ui,
-            &loc,
+        let card_style = LocationCardStyle {
             sender_label,
-            &msg.time,
+            time_label: &msg.time,
             pal,
             text_col,
             meta_col,
             max_text_width,
-            map_cache,
-        );
+        };
+        let map_action = render_location_card(ui, &loc, &card_style, map_cache);
         return map_action.or(mention_action);
     }
     if msg.kind == crate::message_model::MessageKind::Location
@@ -5173,7 +5204,10 @@ fn render_photo_album_grid(
 }
 
 pub(super) fn is_zalo_photo_message(msg: &ChatMessage) -> bool {
-    if is_sticker_message(msg).is_some() || is_zalo_file_or_video_message(msg) {
+    if msg.kind == crate::message_model::MessageKind::Location
+        || is_sticker_message(msg).is_some()
+        || is_zalo_file_or_video_message(msg)
+    {
         return false;
     }
     // msgType photo là authoritative (#118): server đã bảo đây là ảnh thì render
@@ -5785,23 +5819,29 @@ pub(super) fn render_chat_bubble(
                                 loading_stickers,
                                 failed_stickers,
                             ) {
-                                card_action = render_message_body(
-                                    ui,
-                                    msg,
+                                let body_opts = MessageBodyOpts {
                                     thread_name,
                                     pal,
-                                    true,
-                                    content_width,
-                                    sticker_textures,
-                                    loading_stickers,
-                                    map_cache,
-                                    emoji_textures,
-                                    album,
-                                    failed_stickers,
+                                    outgoing: true,
+                                    max_text_width: content_width,
                                     preview,
                                     preview_loading,
                                     preview_error,
                                     md,
+                                };
+                                let mut body_media = MessageBodyMedia {
+                                    sticker_textures,
+                                    loading_stickers,
+                                    failed_stickers,
+                                    emoji_textures,
+                                    album,
+                                };
+                                card_action = render_message_body(
+                                    ui,
+                                    msg,
+                                    &body_opts,
+                                    &mut body_media,
+                                    map_cache,
                                 );
                             }
                             render_translation(ui, msg, pal);
@@ -6020,23 +6060,29 @@ pub(super) fn render_chat_bubble(
                                 loading_stickers,
                                 failed_stickers,
                             ) {
-                                card_action = render_message_body(
-                                    ui,
-                                    msg,
+                                let body_opts = MessageBodyOpts {
                                     thread_name,
                                     pal,
-                                    false,
-                                    content_width,
-                                    sticker_textures,
-                                    loading_stickers,
-                                    map_cache,
-                                    emoji_textures,
-                                    album,
-                                    failed_stickers,
+                                    outgoing: false,
+                                    max_text_width: content_width,
                                     preview,
                                     preview_loading,
                                     preview_error,
                                     md,
+                                };
+                                let mut body_media = MessageBodyMedia {
+                                    sticker_textures,
+                                    loading_stickers,
+                                    failed_stickers,
+                                    emoji_textures,
+                                    album,
+                                };
+                                card_action = render_message_body(
+                                    ui,
+                                    msg,
+                                    &body_opts,
+                                    &mut body_media,
+                                    map_cache,
                                 );
                             }
                             render_translation(ui, msg, pal);

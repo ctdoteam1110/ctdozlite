@@ -10,10 +10,13 @@ use image::{ImageFormat, Rgba, RgbaImage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use zalo_rust::chat::{ChatMessage, Thread};
+use zalo_rust::chat::{
+    apply_vanish_expiry, merge_group_history, ChatMessage, Thread, VANISH_EXPIRED_TEXT,
+};
 use zalo_rust::location::{
-    build_map_http_client, fetch_and_stitch_map_preview, fetch_map_tile_bounded, tile_cache_path,
-    LocationData, MAP_TILE_MAX_BYTES, MAP_USER_AGENT, TILE_SIZE,
+    build_map_http_client, decode_map_tile_png, fetch_and_stitch_map_preview,
+    fetch_map_tile_bounded, prune_map_tile_cache, tile_cache_path, LocationData, MapPreviewRequest,
+    MAP_TILE_MAX_BYTES, MAP_TILE_MAX_DIM, MAP_USER_AGENT, TILE_SIZE,
 };
 use zalo_rust::media_resources::MediaError;
 use zalo_rust::message_model::MessageKind;
@@ -165,10 +168,20 @@ async fn fetch_and_stitch_map_preview_produces_exact_viewport_dimensions() {
     let (base_url, _, _) = spawn_fixture_server("200 OK", png).await;
     let client = build_map_http_client().expect("build cookieless map client");
 
-    let stitched =
-        fetch_and_stitch_map_preview(&client, &base_url, 21.112139, 105.87002, 15, 300, 170, None)
-            .await
-            .expect("stitch preview from local fixture");
+    let stitched = fetch_and_stitch_map_preview(
+        &client,
+        &base_url,
+        MapPreviewRequest {
+            lat: 21.112139,
+            lon: 105.87002,
+            zoom: 15,
+            width: 300,
+            height: 170,
+        },
+        None,
+    )
+    .await
+    .expect("stitch preview from local fixture");
 
     assert_eq!(stitched.dimensions(), (300, 170));
     assert_eq!(*stitched.get_pixel(150, 85), Rgba([120, 190, 140, 255]));
@@ -276,11 +289,13 @@ async fn truncated_png_disk_cache_is_evicted_and_refetched() {
     let stitched = fetch_and_stitch_map_preview(
         &client,
         &base_url,
-        21.112139,
-        105.87002,
-        15,
-        300,
-        170,
+        MapPreviewRequest {
+            lat: 21.112139,
+            lon: 105.87002,
+            zoom: 15,
+            width: 300,
+            height: 170,
+        },
         Some(&unique_dir),
     )
     .await
@@ -889,10 +904,20 @@ async fn partial_tile_failure_returns_error_so_preview_stays_retryable() {
 
     let base_url = format!("http://{addr}");
     let client = build_map_http_client().expect("build map client");
-    let err =
-        fetch_and_stitch_map_preview(&client, &base_url, 21.112139, 105.87002, 15, 300, 170, None)
-            .await
-            .expect_err("partial tile failure must return Err so GUI stays retryable");
+    let err = fetch_and_stitch_map_preview(
+        &client,
+        &base_url,
+        MapPreviewRequest {
+            lat: 21.112139,
+            lon: 105.87002,
+            zoom: 15,
+            width: 300,
+            height: 170,
+        },
+        None,
+    )
+    .await
+    .expect_err("partial tile failure must return Err so GUI stays retryable");
     assert!(matches!(err, MediaError::Http(500)));
     handle.abort();
 }
@@ -971,6 +996,7 @@ fn resolved_location_ignores_vanished_and_deleted_placeholders() {
         "[Tin nhắn đã thu hồi]",
         "[Tin nhắn đã bị xóa]",
         "[Tin nhắn đã tự xóa]",
+        VANISH_EXPIRED_TEXT,
     ] {
         let msg = ChatMessage {
             text: placeholder.to_string(),
@@ -1052,9 +1078,13 @@ fn sqlite_hydration_ignores_deleted_and_vanished_location_tombstones() {
         })
         .expect("upsert thread");
 
-    for (idx, placeholder) in ["[Tin nhắn đã bị xóa]", "[Tin nhắn đã tự xóa]"]
-        .into_iter()
-        .enumerate()
+    for (idx, placeholder) in [
+        "[Tin nhắn đã bị xóa]",
+        "[Tin nhắn đã tự xóa]",
+        VANISH_EXPIRED_TEXT,
+    ]
+    .into_iter()
+    .enumerate()
     {
         store
             .upsert_message(&StoredMessage {
@@ -1078,11 +1108,361 @@ fn sqlite_hydration_ignores_deleted_and_vanished_location_tombstones() {
     store
         .hydrate_single_thread(&mut single, 50)
         .expect("hydrate tombstone thread");
-    assert_eq!(single.messages.len(), 2);
+    assert_eq!(single.messages.len(), 3);
 
     for msg in &single.messages {
         assert_eq!(msg.kind, MessageKind::Text);
         assert_eq!(msg.location, None);
         assert_eq!(msg.resolved_location(), None);
+        assert_eq!(zalo_rust::tui::tui_openable_url(msg), None);
     }
+}
+
+#[test]
+fn decode_map_tile_png_rejects_non_png_formats() {
+    let valid_png = make_synthetic_png([10, 20, 30, 255]);
+    let decoded = decode_map_tile_png(&valid_png).expect("valid 256x256 PNG must decode");
+    assert_eq!(decoded.dimensions(), (TILE_SIZE, TILE_SIZE));
+
+    let rgb = image::DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+        TILE_SIZE,
+        TILE_SIZE,
+        Rgba([10, 20, 30, 255]),
+    ))
+    .into_rgb8();
+
+    let mut jpeg_buf = Cursor::new(Vec::new());
+    rgb.write_to(&mut jpeg_buf, ImageFormat::Jpeg)
+        .expect("encode synthetic JPEG");
+    assert_eq!(
+        decode_map_tile_png(jpeg_buf.get_ref()),
+        Err(MediaError::Decoder),
+        "JPEG payload must be rejected when pinned to ImageFormat::Png"
+    );
+
+    let mut bmp_buf = Cursor::new(Vec::new());
+    rgb.write_to(&mut bmp_buf, ImageFormat::Bmp)
+        .expect("encode synthetic BMP");
+    assert_eq!(
+        decode_map_tile_png(bmp_buf.get_ref()),
+        Err(MediaError::Decoder),
+        "BMP payload must be rejected when pinned to ImageFormat::Png"
+    );
+}
+
+#[tokio::test]
+async fn decode_map_tile_png_rejects_oversized_dimensions_and_decompression_bomb() {
+    // 513x513 solid PNG exceeds MAP_TILE_MAX_DIM (512) while staying tiny compressed.
+    let over_dim_img = RgbaImage::from_pixel(
+        MAP_TILE_MAX_DIM + 1,
+        MAP_TILE_MAX_DIM + 1,
+        Rgba([0, 0, 0, 255]),
+    );
+    let mut over_dim_png = Cursor::new(Vec::new());
+    over_dim_img
+        .write_to(&mut over_dim_png, ImageFormat::Png)
+        .expect("encode 513x513 PNG");
+    assert!(over_dim_png.get_ref().len() < MAP_TILE_MAX_BYTES);
+    assert_eq!(
+        decode_map_tile_png(over_dim_png.get_ref()),
+        Err(MediaError::Decoder)
+    );
+
+    // 1028x1028 solid PNG (~4.23 MiB uncompressed RGBA > 4 MiB limit) compresses far below 512 KiB.
+    let bomb_img = RgbaImage::from_pixel(1028, 1028, Rgba([0, 0, 0, 255]));
+    let mut bomb_png = Cursor::new(Vec::new());
+    bomb_img
+        .write_to(&mut bomb_png, ImageFormat::Png)
+        .expect("encode 1028x1028 PNG bomb");
+    let bomb_bytes = bomb_png.into_inner();
+    assert!(
+        bomb_bytes.len() < MAP_TILE_MAX_BYTES,
+        "bomb PNG compressed size {} must be below MAP_TILE_MAX_BYTES",
+        bomb_bytes.len()
+    );
+    assert_eq!(decode_map_tile_png(&bomb_bytes), Err(MediaError::Decoder));
+
+    let (base_url, _, _) = spawn_fixture_server("200 OK", bomb_bytes).await;
+    let client = build_map_http_client().expect("build cookieless map client");
+    assert_eq!(
+        fetch_map_tile_bounded(&client, &base_url, 15, 1, 2, None).await,
+        Err(MediaError::Decoder)
+    );
+}
+
+#[test]
+fn wire_location_with_thumb_and_href_is_not_misclassified() {
+    let mut thread = Thread {
+        id: "thread-loc-wire".into(),
+        name: "Alice".into(),
+        is_group: false,
+        ..Default::default()
+    };
+
+    let resp = serde_json::json!({
+        "data": [
+            {
+                "msgId": "wire-loc-1",
+                "uidFrom": "1001",
+                "dName": "Alice",
+                "ts": 1700000101000i64,
+                "msgType": "chat.location",
+                "content": {
+                    "title": "Hồ Gươm",
+                    "description": "Hoàn Kiếm, Hà Nội",
+                    "thumb": "https://f64-zpg-r.zdn.vn/map_thumb.jpg",
+                    "lat": 21.028511,
+                    "lon": 105.854165
+                }
+            },
+            {
+                "msgId": "wire-loc-2",
+                "uidFrom": "1001",
+                "dName": "Alice",
+                "ts": 1700000102000i64,
+                "msgType": "chat.location.new",
+                "content": {
+                    "title": "Chợ Bến Thành",
+                    "href": "https://maps.google.com/?q=10.7725,106.698",
+                    "thumb": "https://f64-zpg-r.zdn.vn/map_thumb.jpg",
+                    "lat": 10.7725,
+                    "lon": 106.698
+                }
+            },
+            {
+                "msgId": "wire-loc-3",
+                "uidFrom": "1001",
+                "dName": "Alice",
+                "ts": 1700000103000i64,
+                "msgType": "chat.location",
+                "content": {
+                    "thumb": "https://f64-zpg-r.zdn.vn/map_thumb.jpg",
+                    "params": "{\"lat\":10.7725,\"lon\":106.698}"
+                }
+            },
+            {
+                "msgId": "wire-loc-4",
+                "uidFrom": "1001",
+                "dName": "Alice",
+                "ts": 1700000104000i64,
+                "msgType": "chat.location",
+                "content": {
+                    "href": "https://www.google.com/maps?q=21.112139,105.87002",
+                    "thumb": "https://f64-zpg-r.zdn.vn/map_thumb.jpg"
+                }
+            }
+        ]
+    });
+
+    merge_group_history(&mut thread, &resp);
+    assert_eq!(thread.messages.len(), 4);
+
+    let m1 = &thread.messages[0];
+    assert_eq!(m1.kind, MessageKind::Location);
+    assert!(m1.oa_card.is_none());
+    assert!(m1.link_src.is_none());
+    assert!(m1.link_thumb.is_none());
+    assert_ne!(m1.text, "[Hình ảnh]");
+    assert!(m1.location.is_some());
+
+    let m2 = &thread.messages[1];
+    assert_eq!(m2.kind, MessageKind::Location);
+    assert!(m2.oa_card.is_none());
+    assert!(m2.link_url.is_none());
+    assert!(m2.link_thumb.is_none());
+    let loc2 = m2.location.as_ref().expect("wire-loc-2 location");
+    assert_eq!(
+        loc2.map_url.as_deref(),
+        Some("https://maps.google.com/?q=10.7725,106.698")
+    );
+    assert_eq!(
+        loc2.thumb_url.as_deref(),
+        Some("https://f64-zpg-r.zdn.vn/map_thumb.jpg")
+    );
+
+    let m3 = &thread.messages[2];
+    assert_eq!(m3.kind, MessageKind::Location);
+    assert!(m3.oa_card.is_none());
+    assert!(m3.link_src.is_none());
+    assert_ne!(m3.text, "[Hình ảnh]");
+    let loc3 = m3.location.as_ref().expect("wire-loc-3 location");
+    assert!((loc3.lat - 10.7725).abs() < 1e-6);
+    assert!((loc3.lon - 106.698).abs() < 1e-6);
+
+    let m4 = &thread.messages[3];
+    assert_eq!(m4.kind, MessageKind::Location);
+    assert!(m4.oa_card.is_none());
+    assert!(m4.link_src.is_none());
+    let loc4 = m4.location.as_ref().expect("wire-loc-4 location");
+    assert!((loc4.lat - 21.112139).abs() < 1e-6);
+    assert!((loc4.lon - 105.87002).abs() < 1e-6);
+}
+
+#[test]
+fn vanished_location_message_clears_location_and_is_not_openable_in_tui() {
+    let loc = LocationData {
+        lat: 21.028511,
+        lon: 105.854165,
+        label: Some("Hồ Gươm".into()),
+        address: Some("Hoàn Kiếm, Hà Nội".into()),
+        thumb_url: Some("https://f64-zpg-r.zdn.vn/map_thumb.jpg".into()),
+        map_url: Some("https://maps.google.com/?q=21.028511,105.854165".into()),
+        is_live: false,
+    };
+    let mut msg = ChatMessage {
+        kind: MessageKind::Location,
+        id: "vanish-loc-1".into(),
+        sender: "Alice".into(),
+        text: "Hồ Gươm\nTọa độ (21.028511, 105.854165)".into(),
+        ts: 1_700_000_001_000,
+        link_url: Some("https://maps.google.com/?q=21.028511,105.854165".into()),
+        link_thumb: Some("https://f64-zpg-r.zdn.vn/map_thumb.jpg".into()),
+        link_src: Some("maps.google.com".into()),
+        location: Some(loc.clone()),
+        ..Default::default()
+    };
+
+    assert!(apply_vanish_expiry(&mut msg));
+    assert_eq!(msg.text, VANISH_EXPIRED_TEXT);
+    assert_eq!(msg.kind, MessageKind::Text);
+    assert_eq!(msg.location, None);
+    assert_eq!(msg.resolved_location(), None);
+    assert_eq!(zalo_rust::tui::tui_openable_url(&msg), None);
+    assert_eq!(
+        zalo_rust::tui::format_tui_message_body(&msg),
+        VANISH_EXPIRED_TEXT
+    );
+    assert!(!apply_vanish_expiry(&mut msg));
+
+    // Even if stale location/link metadata remained attached on a vanished message,
+    // it must stay non-openable and merge_message_metadata must not resurrect it.
+    let mut stale_vanished = ChatMessage {
+        kind: MessageKind::Location,
+        id: "vanish-loc-2".into(),
+        sender: "Alice".into(),
+        text: VANISH_EXPIRED_TEXT.into(),
+        link_url: Some("https://maps.google.com/?q=21.028511,105.854165".into()),
+        link_src: Some("maps.google.com".into()),
+        location: Some(loc.clone()),
+        ..Default::default()
+    };
+    assert_eq!(stale_vanished.resolved_location(), None);
+    assert_eq!(zalo_rust::tui::tui_openable_url(&stale_vanished), None);
+    assert_eq!(
+        zalo_rust::tui::format_tui_message_body(&stale_vanished),
+        VANISH_EXPIRED_TEXT
+    );
+
+    assert!(!apply_vanish_expiry(&mut stale_vanished));
+    assert_eq!(stale_vanished.location, None);
+
+    let incoming_loc = ChatMessage {
+        kind: MessageKind::Location,
+        id: "vanish-loc-2".into(),
+        text: "Hồ Gươm\nTọa độ (21.028511, 105.854165)".into(),
+        location: Some(loc),
+        ..Default::default()
+    };
+    stale_vanished.merge_message_metadata(&incoming_loc);
+    assert_eq!(stale_vanished.location, None);
+    assert_eq!(stale_vanished.resolved_location(), None);
+}
+
+#[test]
+fn prune_map_tile_cache_enforces_count_size_and_ttl_and_skips_symlinks() {
+    use std::time::{Duration, SystemTime};
+
+    let base_dir = std::env::current_dir()
+        .expect("cwd")
+        .join("target")
+        .join(format!("test_map_prune_{}", std::process::id()));
+    let cache_dir = base_dir.join("tiles");
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&cache_dir).expect("create prune cache dir");
+
+    let now = SystemTime::now();
+    let write_aged = |name: &str, size: usize, age_secs: u64| {
+        let p = cache_dir.join(name);
+        let f = std::fs::File::create(&p).expect("create tile");
+        use std::io::Write;
+        let mut f = f;
+        f.write_all(&vec![0xAAu8; size]).expect("write tile bytes");
+        f.set_modified(now - Duration::from_secs(age_secs))
+            .expect("set mtime");
+    };
+
+    write_aged("map_z15_x1_y1.png", 100, 7200); // expired (> 3600s)
+    write_aged("map_z15_x2_y1.png", 100, 600); // oldest non-expired
+    write_aged("map_z15_x3_y1.png", 100, 400); // middle
+    write_aged("map_z15_x4_y1.png", 100, 200); // newer
+    write_aged("map_z15_x5_y1.png", 100, 50); // newest
+
+    let outside_target = base_dir.join("outside_keep.png");
+    std::fs::write(&outside_target, b"keep-me").expect("write outside target");
+    #[cfg(unix)]
+    {
+        let link_path = cache_dir.join("map_z15_x99_y99.png");
+        std::os::unix::fs::symlink(&outside_target, &link_path).expect("create symlink");
+    }
+
+    // Enforce max_files = 2 and TTL = 3600s: expired (x1) + LRU oldest (x2, x3) evicted.
+    prune_map_tile_cache(&cache_dir, 2, 10_000, Duration::from_secs(3600));
+    assert!(!cache_dir.join("map_z15_x1_y1.png").exists());
+    assert!(!cache_dir.join("map_z15_x2_y1.png").exists());
+    assert!(!cache_dir.join("map_z15_x3_y1.png").exists());
+    assert!(cache_dir.join("map_z15_x4_y1.png").exists());
+    assert!(cache_dir.join("map_z15_x5_y1.png").exists());
+    assert_eq!(
+        std::fs::read(&outside_target).expect("outside file preserved"),
+        b"keep-me"
+    );
+
+    // Enforce byte cap = 150 bytes: older remaining tile (x4) evicted, x5 survives.
+    prune_map_tile_cache(&cache_dir, 10, 150, Duration::from_secs(3600));
+    assert!(!cache_dir.join("map_z15_x4_y1.png").exists());
+    assert!(cache_dir.join("map_z15_x5_y1.png").exists());
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fetch_map_tile_bounded_ignores_symlink_in_cache_dir() {
+    let server_png = make_synthetic_png([200, 50, 50, 255]);
+    let symlink_target_png = make_synthetic_png([1, 2, 3, 255]);
+    let (base_url, hits, _) = spawn_fixture_server("200 OK", server_png.clone()).await;
+    let client = build_map_http_client().expect("build cookieless map client");
+
+    let base_dir = std::env::current_dir()
+        .expect("cwd")
+        .join("target")
+        .join(format!("test_map_symlink_{}", std::process::id()));
+    let cache_dir = base_dir.join("tiles");
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+    let outside_target = base_dir.join("outside_secret.png");
+    std::fs::write(&outside_target, &symlink_target_png).expect("write outside png");
+    let cached_path = tile_cache_path(&cache_dir, 15, 26019, 14415);
+    std::os::unix::fs::symlink(&outside_target, &cached_path).expect("create cache symlink");
+
+    let fetched = fetch_map_tile_bounded(&client, &base_url, 15, 26019, 14415, Some(&cache_dir))
+        .await
+        .expect("symlink in cache must be ignored and tile fetched from server");
+
+    assert_eq!(fetched, server_png);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read(&outside_target).expect("outside symlink target unchanged"),
+        symlink_target_png
+    );
+    assert!(
+        std::fs::symlink_metadata(&cached_path)
+            .expect("symlink preserved untouched")
+            .file_type()
+            .is_symlink(),
+        "symlink entry must not be overwritten or followed"
+    );
+
+    let _ = std::fs::remove_dir_all(&base_dir);
 }

@@ -5214,15 +5214,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     return;
                                 };
                                 let cache_dir =
-                                    std::path::PathBuf::from("stickers_cache").join("map_tiles");
+                                    crate::storage_manager::cache_root().join("map_tiles");
                                 match crate::location::fetch_and_stitch_map_preview(
                                     &client,
                                     crate::endpoints::OSM_TILE_BASE,
-                                    lat,
-                                    lon,
-                                    zoom,
-                                    width,
-                                    height,
+                                    crate::location::MapPreviewRequest {
+                                        lat,
+                                        lon,
+                                        zoom,
+                                        width,
+                                        height,
+                                    },
                                     Some(cache_dir.as_path()),
                                 )
                                 .await

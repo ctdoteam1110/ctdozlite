@@ -2330,10 +2330,8 @@ impl MessageStore {
                         media_size = val
                             .get("media_size")
                             .and_then(|v| serde_json::from_value(v.clone()).ok());
-                        let is_location_tombstone = matches!(
-                            sm.text.trim(),
-                            "[Tin nhắn đã thu hồi]" | "[Tin nhắn đã bị xóa]" | "[Tin nhắn đã tự xóa]"
-                        );
+                        let is_location_tombstone =
+                            crate::chat::is_location_tombstone_text(&sm.text);
                         if !is_location_tombstone {
                             if let Some(loc_val) = val.get("location") {
                                 if let Ok(parsed_loc) =
@@ -2360,10 +2358,7 @@ impl MessageStore {
                         || l.ends_with(".mp4")
                 });
                 let mut final_text = sm.text;
-                let is_tombstone = matches!(
-                    final_text.trim(),
-                    "[Tin nhắn đã thu hồi]" | "[Tin nhắn đã bị xóa]" | "[Tin nhắn đã tự xóa]"
-                );
+                let is_tombstone = crate::chat::is_location_tombstone_text(&final_text);
                 if !is_tombstone && location.is_none() {
                     location =
                         crate::location::extract_location_from_text(&final_text).or_else(|| {
@@ -2524,7 +2519,10 @@ impl MessageStore {
                             existing.link_desc = cm.link_desc;
                         }
                     }
-                    if existing.location.is_none() && cm.location.is_some() {
+                    if !crate::chat::is_location_tombstone_text(&existing.text)
+                        && existing.location.is_none()
+                        && cm.location.is_some()
+                    {
                         existing.location = cm.location;
                         existing.kind = crate::message_model::MessageKind::Location;
                     }

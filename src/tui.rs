@@ -2023,12 +2023,7 @@ impl<'a> TuiApp<'a> {
             .threads
             .get(self.selected_thread)
             .and_then(|t| t.messages.get(mi))
-            .and_then(|m| {
-                m.resolved_location()
-                    .map(|loc| crate::location::google_maps_url(loc.lat, loc.lon))
-                    .or_else(|| m.link_url.clone())
-                    .or_else(|| m.link_src.clone())
-            });
+            .and_then(tui_openable_url);
         match url {
             Some(u) if !u.is_empty() => {
                 open_external_url(&u);
@@ -3859,6 +3854,20 @@ fn attachment_lines(m: &crate::chat::ChatMessage) -> Vec<(String, Option<String>
     v
 }
 
+/// Resolve the external URL opened when pressing `o` on `m` in the TUI.
+///
+/// Recalled, deleted, and vanished tombstones never expose location or link URLs.
+pub fn tui_openable_url(m: &chat::ChatMessage) -> Option<String> {
+    if chat::is_location_tombstone_text(&m.text) {
+        return None;
+    }
+    m.resolved_location()
+        .map(|loc| crate::location::google_maps_url(loc.lat, loc.lon))
+        .or_else(|| m.link_url.clone())
+        .or_else(|| m.link_src.clone())
+        .filter(|u| !u.is_empty())
+}
+
 /// Format the visible TUI body for a chat message, shared by `build_chat_lines`
 /// and `recompute_find_hits` so in-chat find only matches rendered text.
 pub fn format_tui_message_body(m: &chat::ChatMessage) -> String {
@@ -3888,12 +3897,14 @@ pub fn format_tui_message_body(m: &chat::ChatMessage) -> String {
     } else {
         tui_safe_text(&m.text)
     };
-    if let Some(url) = &m.link_url {
-        if !url.is_empty() && !body.contains(url.as_str()) {
-            if !body.is_empty() {
-                body.push(' ');
+    if !chat::is_location_tombstone_text(&m.text) {
+        if let Some(url) = &m.link_url {
+            if !url.is_empty() && !body.contains(url.as_str()) {
+                if !body.is_empty() {
+                    body.push(' ');
+                }
+                body.push_str(url);
             }
-            body.push_str(url);
         }
     }
     if !m.reactions.is_empty() {
