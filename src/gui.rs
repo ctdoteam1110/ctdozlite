@@ -7556,10 +7556,17 @@ impl eframe::App for ZaloGuiApp {
     }
 }
 
+/// Wait before retrying a Run-entry write that failed (registry locked, policy, AV hook).
+const AUTOSTART_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl ZaloGuiApp {
     /// Pushes `autostart_on_boot` to the Windows Run key at startup and whenever it changes.
-    /// The registry call runs on its own thread so the UI never waits on it.
+    /// The registry call runs on its own thread so the UI never waits on it. A failed write is
+    /// retried after [`AUTOSTART_RETRY_DELAY`] instead of leaving the entry out of sync.
     fn sync_autostart_setting(&mut self) {
+        if crate::autostart::LATEST.retry_due(AUTOSTART_RETRY_DELAY) {
+            self.autostart_synced = None;
+        }
         let enabled = self.settings.autostart_on_boot;
         if self.autostart_synced == Some(enabled) {
             return;
@@ -7573,8 +7580,11 @@ impl ZaloGuiApp {
             .name("autostart-sync".into())
             .spawn(|| {
                 let data_dir = std::env::current_dir().unwrap_or_default();
-                let result = crate::autostart::LATEST
-                    .apply_latest(|latest| crate::autostart::sync_current(latest, &data_dir));
+                let result = crate::autostart::LATEST.apply_latest(|latest| {
+                    let outcome = crate::autostart::sync_current(latest, &data_dir);
+                    crate::autostart::LATEST.record_write(outcome.is_err());
+                    outcome
+                });
                 if let Some(Err(err)) = result {
                     crate::logger::log_error("gui::autostart", &err);
                 }

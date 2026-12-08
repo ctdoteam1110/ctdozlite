@@ -97,3 +97,27 @@ fn latest_setting_applies_newest_request_even_when_an_older_writer_runs_last() {
     slot.request(true);
     assert_eq!(slot.apply_latest(|v| v), Some(true));
 }
+
+#[test]
+fn latest_setting_schedules_one_retry_after_a_failed_write() {
+    use std::time::Duration;
+    let slot = LatestSetting::new();
+    assert!(!slot.retry_due(Duration::ZERO), "no write yet");
+    slot.request(true);
+    slot.apply_latest(|_| slot.record_write(true));
+    assert!(
+        !slot.retry_due(Duration::from_secs(3600)),
+        "waits for the delay"
+    );
+    assert!(slot.retry_due(Duration::ZERO), "failure is retried");
+    assert!(
+        !slot.retry_due(Duration::ZERO),
+        "retried once, not every frame"
+    );
+    slot.apply_latest(|_| slot.record_write(true));
+    slot.apply_latest(|_| slot.record_write(false));
+    assert!(
+        !slot.retry_due(Duration::ZERO),
+        "a later successful write supersedes the failure"
+    );
+}

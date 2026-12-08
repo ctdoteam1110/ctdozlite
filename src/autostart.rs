@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Registry key (under `HKEY_CURRENT_USER`) Windows reads for per-user startup programs.
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -47,6 +48,8 @@ pub fn display_path(path: &Path) -> String {
 pub struct LatestSetting {
     desired: AtomicU8,
     apply_lock: Mutex<()>,
+    /// When the newest write failed (`None` after a success), so the UI thread can retry it.
+    failed_at: Mutex<Option<Instant>>,
 }
 
 impl LatestSetting {
@@ -54,6 +57,7 @@ impl LatestSetting {
         Self {
             desired: AtomicU8::new(0),
             apply_lock: Mutex::new(()),
+            failed_at: Mutex::new(None),
         }
     }
 
@@ -73,6 +77,31 @@ impl LatestSetting {
             0 => None,
             value => Some(apply(value == 2)),
         }
+    }
+
+    /// Records whether the write just applied failed. Call it inside [`Self::apply_latest`]:
+    /// writes are serialised there, so the flag always describes the newest write.
+    pub fn record_write(&self, failed: bool) {
+        *self.failed_at() = failed.then(Instant::now);
+    }
+
+    /// Returns `true` once, `delay` after a failed write, so the caller retries it exactly once
+    /// per failure instead of every frame.
+    pub fn retry_due(&self, delay: Duration) -> bool {
+        let mut failed_at = self.failed_at();
+        match *failed_at {
+            Some(at) if at.elapsed() >= delay => {
+                *failed_at = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn failed_at(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.failed_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
