@@ -2301,7 +2301,7 @@ pub struct ZaloGuiApp {
     friend_status_map: HashMap<String, crate::chat::FriendshipStatus>,
     checking_friend_status: HashSet<String>,
     /// When each `friend_status_map` entry was last confirmed (drives the re-check interval).
-    friend_status_checked_at: HashMap<String, std::time::Instant>,
+    friend_status_checked_at: crate::friend_status::CheckLog,
     /// Last `autostart_on_boot` value pushed to the registry (`None` = not synced yet).
     autostart_synced: Option<bool>,
     /// Friend-accept notice message ids that already triggered a status re-check.
@@ -2787,7 +2787,7 @@ impl ZaloGuiApp {
             dismissed_link_preview_for: String::new(),
             friend_status_map: HashMap::new(),
             checking_friend_status: HashSet::new(),
-            friend_status_checked_at: HashMap::new(),
+            friend_status_checked_at: crate::friend_status::CheckLog::default(),
             autostart_synced: None,
             friend_notice_handled: HashSet::new(),
             group_members_map: HashMap::new(),
@@ -9127,8 +9127,7 @@ impl ZaloGuiApp {
 
     /// Records when the last friendship check for `user_id` ended (success, OA, or failure).
     fn mark_friend_status_checked(&mut self, user_id: &str) {
-        self.friend_status_checked_at
-            .insert(user_id.to_string(), std::time::Instant::now());
+        self.friend_status_checked_at.mark_checked(user_id);
     }
 
     /// Asks the worker for a fresh status unless a check for this user is already in flight.

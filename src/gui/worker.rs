@@ -7626,17 +7626,16 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let progress_tx = gui_tx_clone.clone();
                                 let progress_ctx = ctx_clone.clone();
                                 let progress_id = msg_id.clone();
-                                let mut last_report = std::time::Instant::now();
+                                let mut throttle = crate::file_download::ProgressThrottle::new(
+                                    crate::file_download::PROGRESS_REPORT_INTERVAL,
+                                );
                                 let res = download_attachment_with_original_name(
                                     &client,
                                     &url,
                                     &file_name,
                                     &download_dir,
                                     |received, total| {
-                                        if last_report.elapsed()
-                                            >= std::time::Duration::from_millis(150)
-                                        {
-                                            last_report = std::time::Instant::now();
+                                        if throttle.ready() {
                                             let _ = progress_tx.send(
                                                 GuiEvent::FileDownloadProgress {
                                                     msg_id: progress_id.clone(),

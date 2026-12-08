@@ -1,6 +1,6 @@
 //! Attachment download state and reuse of byte-identical earlier downloads.
 use std::path::PathBuf;
-use zalo_rust::file_download::{find_identical_download, FileDownloadState};
+use zalo_rust::file_download::{find_identical_download, FileDownloadState, ProgressThrottle};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ctdozlite-file-dl-{tag}-{}", std::process::id()));
@@ -73,4 +73,13 @@ fn percent_reports_known_totals_and_clamps() {
         total: None,
     };
     assert_eq!(unknown.percent(), None);
+}
+
+#[test]
+fn progress_throttle_holds_reports_until_the_interval_passes() {
+    let mut slow = ProgressThrottle::new(std::time::Duration::from_secs(3600));
+    assert!(!slow.ready(), "no report before the interval");
+    let mut open = ProgressThrottle::new(std::time::Duration::ZERO);
+    assert!(open.ready());
+    assert!(open.ready());
 }

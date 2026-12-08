@@ -51,3 +51,14 @@ fn failed_check_without_status_waits_for_the_interval() {
     assert!(!needs_refresh(None, fresh));
     assert!(needs_refresh(None, Some(NON_FRIEND_RECHECK_INTERVAL)));
 }
+
+#[test]
+fn check_log_reports_age_only_for_checked_users() {
+    let mut log = zalo_rust::friend_status::CheckLog::default();
+    assert_eq!(log.age("u1"), None);
+    log.mark_checked("u1");
+    assert!(log
+        .age("u1")
+        .is_some_and(|age| age < NON_FRIEND_RECHECK_INTERVAL));
+    assert_eq!(log.age("u2"), None);
+}

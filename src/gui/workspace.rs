@@ -5936,9 +5936,7 @@ impl ZaloGuiApp {
                         && !is_self_thread
                         && crate::friend_status::needs_refresh(
                             self.friend_status_map.get(&thread_id).copied(),
-                            self.friend_status_checked_at
-                                .get(&thread_id)
-                                .map(|at| at.elapsed()),
+                            self.friend_status_checked_at.age(&thread_id),
                         )
                     {
                         self.request_friend_status_check(&thread_id);

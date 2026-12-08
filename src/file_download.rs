@@ -8,6 +8,36 @@
 //! that share a name and size are never confused.
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Minimum gap between two progress events sent to the GUI for one download.
+pub const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Rate limiter for download progress events, so a fast stream does not flood the UI channel.
+#[derive(Debug)]
+pub struct ProgressThrottle {
+    interval: Duration,
+    last_report: Instant,
+}
+
+impl ProgressThrottle {
+    /// Starts the clock now: the first report is allowed once `interval` has passed.
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_report: Instant::now(),
+        }
+    }
+
+    /// Returns `true` (and restarts the clock) when a progress event may be sent now.
+    pub fn ready(&mut self) -> bool {
+        if self.last_report.elapsed() < self.interval {
+            return false;
+        }
+        self.last_report = Instant::now();
+        true
+    }
+}
 
 /// Lifecycle of one attachment download, keyed by message id in the GUI.
 #[derive(Debug, Clone, PartialEq, Eq)]

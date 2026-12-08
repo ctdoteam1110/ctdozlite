@@ -3,7 +3,8 @@
 //! The status is fetched once per conversation, so without an invalidation rule a pending
 //! invitation that the other side accepted would stay "pending" until the app restarts.
 use crate::chat::FriendshipStatus;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// How long a non-friend status stays trusted while its conversation is open.
 pub const NON_FRIEND_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -18,6 +19,24 @@ pub fn needs_refresh(status: Option<FriendshipStatus>, age: Option<Duration>) ->
         (_, None) => true,
         (Some(FriendshipStatus::Friend), _) => false,
         (_, Some(age)) => age >= NON_FRIEND_RECHECK_INTERVAL,
+    }
+}
+
+/// When each user's friendship check last ended (success, OA, or failure).
+#[derive(Debug, Default)]
+pub struct CheckLog {
+    checked_at: HashMap<String, Instant>,
+}
+
+impl CheckLog {
+    /// Records that a check for `user_id` just ended.
+    pub fn mark_checked(&mut self, user_id: &str) {
+        self.checked_at.insert(user_id.to_string(), Instant::now());
+    }
+
+    /// Time since the last check for `user_id`, or `None` if it was never checked.
+    pub fn age(&self, user_id: &str) -> Option<Duration> {
+        self.checked_at.get(user_id).map(Instant::elapsed)
     }
 }
 
