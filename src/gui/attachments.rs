@@ -1,12 +1,255 @@
 //! Composer attachment queue: native multi-file / folder pickers, clipboard file lists and
 //! thumbnail preparation for the pending-attachment strip above the composer.
 
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
 /// Upper bound on queued attachments, matching the official Zalo PC composer limit.
 pub const MAX_PENDING_ATTACHMENTS: usize = 50;
+
+/// Account and composer lifetime that own an asynchronous attachment preparation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerAttachmentScope {
+    pub account_uin: String,
+    pub generation: u64,
+    pub conversation: AttachmentConversation,
+}
+
+impl ComposerAttachmentScope {
+    /// Accept results only while the originating account and composer lifetime are current.
+    pub fn is_current(&self, account_uin: &str, generation: u64) -> bool {
+        !account_uin.is_empty() && self.account_uin == account_uin && self.generation == generation
+    }
+}
+
+/// Conversation that owns queued or asynchronously prepared attachments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AttachmentConversation {
+    pub thread_id: String,
+    pub is_group: bool,
+}
+
+/// Active composer queue and parked queues for other conversations in the same account.
+#[derive(Default)]
+pub struct ConversationAttachmentQueues {
+    active: Vec<PendingAttachment>,
+    active_account: Option<String>,
+    active_conversation: Option<AttachmentConversation>,
+    parked: HashMap<(String, AttachmentConversation), Vec<PendingAttachment>>,
+}
+
+impl ConversationAttachmentQueues {
+    /// Bind an empty composer to its initially selected conversation.
+    pub fn bind_active(&mut self, account_uin: &str, conversation: AttachmentConversation) {
+        if self.active_conversation.is_none() {
+            self.active_account = Some(account_uin.to_string());
+            self.active_conversation = Some(conversation);
+        }
+    }
+
+    /// Keep the active files with their conversation and load the newly selected queue.
+    pub fn switch_to(&mut self, account_uin: &str, conversation: AttachmentConversation) {
+        if self.active_account.as_deref() == Some(account_uin)
+            && self.active_conversation.as_ref() == Some(&conversation)
+        {
+            return;
+        }
+        if let (Some(previous_account), Some(previous)) =
+            (self.active_account.take(), self.active_conversation.take())
+        {
+            if self.active.is_empty() {
+                self.parked.remove(&(previous_account, previous));
+            } else {
+                self.parked.insert(
+                    (previous_account, previous),
+                    std::mem::take(&mut self.active),
+                );
+            }
+        }
+        self.active_account = Some(account_uin.to_string());
+        self.active_conversation = Some(conversation.clone());
+        self.active = self
+            .parked
+            .remove(&(account_uin.to_string(), conversation))
+            .unwrap_or_default();
+    }
+
+    /// Add prepared files to the queue owned by `conversation`, parking it when inactive.
+    pub fn queue_for(
+        &mut self,
+        account_uin: &str,
+        conversation: &AttachmentConversation,
+        items: Vec<PendingAttachment>,
+    ) -> (usize, usize, usize) {
+        let queue = if self.active_account.as_deref() == Some(account_uin)
+            && self.active_conversation.as_ref() == Some(conversation)
+        {
+            &mut self.active
+        } else {
+            self.parked
+                .entry((account_uin.to_string(), conversation.clone()))
+                .or_default()
+        };
+        let mut paths: Vec<PathBuf> = queue.iter().map(|item| item.path.clone()).collect();
+        let mut added = 0;
+        let mut rejected = 0;
+        for item in items {
+            let (new_items, dropped) =
+                merge_into_queue(&mut paths, vec![item.path.clone()], MAX_PENDING_ATTACHMENTS);
+            rejected += dropped;
+            if new_items > 0 {
+                queue.push(item);
+                added += 1;
+            }
+        }
+        (added, rejected, queue.len())
+    }
+
+    /// Whether the active vector belongs to the requested conversation.
+    pub fn active_for(&self, account_uin: &str, conversation: &AttachmentConversation) -> bool {
+        self.active_account.as_deref() == Some(account_uin)
+            && self.active_conversation.as_ref() == Some(conversation)
+    }
+
+    /// Replace active files after restoring a retained batch.
+    pub fn restore_active(
+        &mut self,
+        account_uin: &str,
+        conversation: AttachmentConversation,
+        items: Vec<PendingAttachment>,
+    ) {
+        self.parked
+            .remove(&(account_uin.to_string(), conversation.clone()));
+        if let (Some(previous_account), Some(previous)) =
+            (self.active_account.take(), self.active_conversation.take())
+        {
+            if !self.active.is_empty() {
+                self.parked.insert(
+                    (previous_account, previous),
+                    std::mem::take(&mut self.active),
+                );
+            }
+        }
+        self.active = items;
+        self.active_account = Some(account_uin.to_string());
+        self.active_conversation = Some(conversation);
+    }
+
+    /// Park the active queue before an account transition while retaining its private files.
+    pub fn park_active(&mut self) {
+        if let (Some(account), Some(conversation)) =
+            (self.active_account.take(), self.active_conversation.take())
+        {
+            if self.active.is_empty() {
+                self.parked.remove(&(account, conversation));
+            } else {
+                self.parked
+                    .insert((account, conversation), std::mem::take(&mut self.active));
+            }
+        }
+    }
+
+    /// Forget queued attachment drafts belonging to one deleted account.
+    pub fn clear_account(&mut self, account_uin: &str) {
+        if self.active_account.as_deref() == Some(account_uin) {
+            self.active.clear();
+            self.active_account = None;
+            self.active_conversation = None;
+        }
+        self.parked.retain(|(account, _), _| account != account_uin);
+    }
+
+    /// Clear every in-memory attachment draft when its owning account is left.
+    pub fn clear_all(&mut self) {
+        self.active.clear();
+        self.active_account = None;
+        self.active_conversation = None;
+        self.parked.clear();
+    }
+}
+
+impl Deref for ConversationAttachmentQueues {
+    type Target = Vec<PendingAttachment>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.active
+    }
+}
+
+impl DerefMut for ConversationAttachmentQueues {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.active
+    }
+}
+
+#[cfg(test)]
+mod conversation_queue_tests {
+    use super::{AttachmentConversation, ConversationAttachmentQueues, PendingAttachment};
+    use std::path::PathBuf;
+
+    fn attachment(path: &str) -> PendingAttachment {
+        PendingAttachment {
+            path: PathBuf::from(path),
+            dims: None,
+            thumb: None,
+        }
+    }
+
+    fn paths(queue: &ConversationAttachmentQueues) -> Vec<&str> {
+        queue
+            .iter()
+            .map(|item| item.path.to_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn account_round_trip_restores_only_each_accounts_attachment_queue() {
+        let conversation = AttachmentConversation {
+            thread_id: "same-thread-id".into(),
+            is_group: false,
+        };
+        let mut queues = ConversationAttachmentQueues::default();
+        queues.bind_active("account-a", conversation.clone());
+        queues.push(attachment("a-private.png"));
+
+        queues.switch_to("account-b", conversation.clone());
+        assert!(queues.is_empty());
+        queues.push(attachment("b-private.png"));
+
+        queues.switch_to("account-a", conversation.clone());
+        assert_eq!(paths(&queues), ["a-private.png"]);
+        queues.switch_to("account-b", conversation);
+        assert_eq!(paths(&queues), ["b-private.png"]);
+    }
+
+    #[test]
+    fn prepared_files_stay_with_their_exact_group_conversation() {
+        let direct = AttachmentConversation {
+            thread_id: "same-thread-id".into(),
+            is_group: false,
+        };
+        let group = AttachmentConversation {
+            thread_id: "same-thread-id".into(),
+            is_group: true,
+        };
+        let mut queues = ConversationAttachmentQueues::default();
+        queues.bind_active("account-a", direct.clone());
+
+        assert_eq!(
+            queues.queue_for("account-a", &group, vec![attachment("group-only.png")]),
+            (1, 0, 1)
+        );
+        assert!(queues.active_for("account-a", &direct));
+        assert!(queues.is_empty());
+
+        queues.switch_to("account-a", group.clone());
+        assert!(queues.active_for("account-a", &group));
+        assert_eq!(paths(&queues), ["group-only.png"]);
+    }
+}
 
 /// Longest edge (px) of the decoded preview kept for each queued image.
 const THUMB_EDGE: u32 = 128;

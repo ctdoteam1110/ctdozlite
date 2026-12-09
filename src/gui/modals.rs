@@ -1,5 +1,93 @@
 use super::*;
 
+/// Keep edits to existing schedules separate from the selected chat's composer.
+#[derive(Debug, Default)]
+pub struct ScheduleEditorState {
+    editing: Option<(i64, String)>,
+}
+
+impl ScheduleEditorState {
+    /// Start editing a scheduled item without replacing the ordinary chat draft.
+    pub fn edit(&mut self, item: &crate::scheduler::ScheduledMessage) {
+        self.editing = Some((item.id, item.text.clone()));
+    }
+
+    /// Identify the existing schedule being edited, if any.
+    pub fn editing_id(&self) -> Option<i64> {
+        self.editing.as_ref().map(|(id, _)| *id)
+    }
+
+    /// Read the scheduled edit, or the chat draft when creating a new schedule.
+    pub fn text<'a>(&'a self, composer: &'a str) -> &'a str {
+        self.editing.as_ref().map_or(composer, |(_, text)| text)
+    }
+
+    /// Select the editor's text buffer while keeping existing schedules separate.
+    pub fn text_mut<'a>(&'a mut self, composer: &'a mut String) -> &'a mut String {
+        match self.editing.as_mut() {
+            Some((_, text)) => text,
+            None => composer,
+        }
+    }
+
+    /// Discard a scheduled edit while leaving the chat draft intact.
+    pub fn close(&mut self) {
+        self.editing = None;
+    }
+
+    /// Discard an edit when a refresh removes its sent or cancelled schedule.
+    pub fn discard_missing(&mut self, items: &[crate::scheduler::ScheduledMessage]) -> bool {
+        if self
+            .editing_id()
+            .is_some_and(|id| !items.iter().any(|item| item.id == id))
+        {
+            self.close();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Resolve the recipient displayed and used by the schedule editor.
+/// A missing edited item never falls back to an unrelated selected thread.
+pub fn schedule_editor_target(
+    editing_id: Option<i64>,
+    items: &[crate::scheduler::ScheduledMessage],
+    selected: Option<&Thread>,
+) -> Option<(String, String, bool)> {
+    if let Some(id) = editing_id {
+        items.iter().find(|item| item.id == id).map(|item| {
+            (
+                item.thread_id.clone(),
+                item.thread_name.clone(),
+                item.is_group,
+            )
+        })
+    } else {
+        selected.map(|thread| (thread.id.clone(), thread.name.clone(), thread.is_group))
+    }
+}
+
+/// Apply one wheel zoom step over the map without replaying egui's smoothing tail.
+pub fn map_viewer_wheel_zoom(zoom: u8, input: &egui::InputState, stage: Rect) -> u8 {
+    if !input
+        .pointer
+        .hover_pos()
+        .is_some_and(|pos| stage.contains(pos))
+    {
+        return zoom;
+    }
+    let scroll_y = input.raw_scroll_delta.y;
+    if scroll_y > 0.1 {
+        zoom.saturating_add(1).clamp(3, 18)
+    } else if scroll_y < -0.1 {
+        zoom.saturating_sub(1).clamp(3, 18)
+    } else {
+        zoom
+    }
+}
+
 fn settings_btn_fill_secondary(pal: &ThemePalette) -> Color32 {
     if pal.is_dark {
         pal.bg_hover
@@ -1317,16 +1405,20 @@ impl ZaloGuiApp {
                 self.unread_counts.remove(&tid);
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::SendMessage {
+                        scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                            &self.user_uin,
+                        ),
                         to_id: tid,
                         text,
                         is_group,
+                        from_script: false,
                     });
                 }
                 self.show_toast(format!("{} Đã gửi trả lời nhanh", lucide::CHECK));
             }
             if let Some(tid) = jump_to_tid {
                 if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
-                    self.selected_thread_index = idx;
+                    self.switch_thread_with_draft(idx);
                     self.unread_counts.remove(&tid);
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1732,7 +1824,7 @@ impl ZaloGuiApp {
 
         if let Some(prof) = open_chat_user {
             if let Some(idx) = self.threads.iter().position(|t| t.id == prof.user_id) {
-                self.selected_thread_index = idx;
+                self.switch_thread_with_draft(idx);
             } else {
                 let opened = Thread {
                     presentation: Default::default(),
@@ -1773,8 +1865,11 @@ impl ZaloGuiApp {
                         }
                     }
                 }
+                if !self.threads.is_empty() {
+                    self.selected_thread_index += 1;
+                }
                 self.threads.insert(0, opened);
-                self.selected_thread_index = 0;
+                self.switch_thread_with_draft(0);
                 self.persist_threads_async();
             }
             self.search_query.clear();
@@ -2547,17 +2642,7 @@ impl ZaloGuiApp {
                                             }
 
                                             if let Some(target) = delete_target {
-                                                match crate::account_manager::delete_saved_account(&target) {
-                                                    Ok(()) => {
-                                                        self.show_toast("✅ Đã xóa tài khoản đã lưu khỏi thiết bị.");
-                                                    }
-                                                    Err(e) => {
-                                                        self.show_toast(format!(
-                                                            "⚠️ Không thể xóa hết dữ liệu tài khoản: {e}"
-                                                        ));
-                                                    }
-                                                }
-                                                self.refresh_saved_credentials_cache();
+                                                self.request_saved_account_deletion(target, ctx);
                                             }
 
                                             ui.add_space(14.0);
@@ -5255,11 +5340,7 @@ impl ZaloGuiApp {
         }
         if let Some(target) = switch_to_uin {
             self.settings_modal_open = false;
-            // Lưu note pending của acc A vào đúng DB A trước khi worker snapshot/switch.
-            self.flush_group_note_pending();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SwitchAccount { target_uin: target });
-            }
+            self.switch_to_saved_account(target);
         }
         if add_new_account {
             self.settings_modal_open = false;
@@ -6265,19 +6346,33 @@ impl ZaloGuiApp {
 
     pub(super) fn render_schedule_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.schedule_modal_open {
+            if self.schedule_editor.editing_id().is_some() {
+                self.schedule_custom_input.clear();
+            }
+            self.schedule_editor.close();
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.schedule_modal_open = false;
-            self.schedule_editing_id = None;
+            if self.schedule_editor.editing_id().is_some() {
+                self.schedule_custom_input.clear();
+            }
+            self.schedule_editor.close();
             return;
         }
 
         let mut open = true;
-        let cur_thread = self
-            .threads
-            .get(self.selected_thread_index)
-            .map(|t| (t.id.clone(), t.name.clone(), t.is_group));
+        if self.schedule_editor.discard_missing(&self.scheduled_items) {
+            self.schedule_modal_open = false;
+            self.schedule_custom_input.clear();
+            self.show_toast("Tin nhắn hẹn giờ không còn trong danh sách.");
+            return;
+        }
+        let cur_thread = schedule_editor_target(
+            self.schedule_editor.editing_id(),
+            &self.scheduled_items,
+            self.threads.get(self.selected_thread_index),
+        );
         let now_ts = crate::login::unix_now() as i64;
         let mut schedule_at: Option<i64> = None;
         let mut action_send_now: Option<crate::scheduler::ScheduledMessage> = None;
@@ -6441,13 +6536,15 @@ impl ZaloGuiApp {
                             .inner_margin(Margin::symmetric(10.0, 8.0))
                             .show(ui, |ui| {
                                 ui.add(
-                                    egui::TextEdit::multiline(&mut self.input_message)
-                                        .desired_rows(3)
-                                        .frame(false)
-                                        .desired_width(inner_w - 20.0)
-                                        .hint_text(
-                                            "Nhập nội dung tin nhắn hẹn giờ hoặc lời nhắc...",
-                                        ),
+                                    egui::TextEdit::multiline(
+                                        self.schedule_editor.text_mut(&mut self.input_message),
+                                    )
+                                    .desired_rows(3)
+                                    .frame(false)
+                                    .desired_width(inner_w - 20.0)
+                                    .hint_text(
+                                        "Nhập nội dung tin nhắn hẹn giờ hoặc lời nhắc...",
+                                    ),
                                 );
                             });
 
@@ -6515,7 +6612,7 @@ impl ZaloGuiApp {
                             let enter_custom = te_resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(Key::Enter));
                             let sub_btn = egui::Button::new(
-                                RichText::new(if self.schedule_editing_id.is_some() {
+                                RichText::new(if self.schedule_editor.editing_id().is_some() {
                                     "Cập nhật lịch"
                                 } else {
                                     "🕒 Đặt lịch"
@@ -6624,11 +6721,15 @@ impl ZaloGuiApp {
         }
         let sched_db = crate::store::db_path_for_account(&self.user_uin);
         if let Some(target_ts) = schedule_at {
-            let text = self.input_message.trim().to_string();
+            let text = self
+                .schedule_editor
+                .text(&self.input_message)
+                .trim()
+                .to_string();
             if text.is_empty() {
                 self.show_toast("Vui lòng nhập nội dung tin nhắn trước khi hẹn giờ");
             } else if let Some((tid, tname, is_group)) = cur_thread {
-                if let Some(edit_id) = self.schedule_editing_id.take() {
+                if let Some(edit_id) = self.schedule_editor.editing_id() {
                     match crate::scheduler::update_scheduled_message(
                         &sched_db,
                         edit_id,
@@ -6636,7 +6737,9 @@ impl ZaloGuiApp {
                         target_ts,
                     ) {
                         Ok(true) => {
-                            self.input_message.clear();
+                            self.schedule_editor.close();
+                            self.schedule_custom_input.clear();
+                            open = false;
                             self.refresh_scheduled_items();
                             self.show_toast(format!(
                                 "✅ Đã cập nhật lịch gửi lúc {}",
@@ -6684,25 +6787,30 @@ impl ZaloGuiApp {
             self.show_toast("Đã hủy tin nhắn hẹn giờ");
         }
         if let Some(item) = action_edit {
-            self.input_message = item.text;
-            self.schedule_editing_id = Some(item.id);
+            self.schedule_editor.edit(&item);
             self.schedule_custom_input = crate::scheduler::format_schedule_time(item.deliver_at);
         }
         if let Some(item) = action_send_now {
-            let _ = crate::scheduler::cancel_scheduled_message(&sched_db, item.id);
-            self.refresh_scheduled_items();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SendMessage {
-                    to_id: item.thread_id,
-                    text: item.text,
-                    is_group: item.is_group,
-                });
+            if WORKER_TX.get().is_some_and(|tx| {
+                tx.send(WorkerCmd::ExpediteScheduled {
+                    scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                        &self.user_uin,
+                    ),
+                    id: item.id,
+                })
+                .is_ok()
+            }) {
+                self.show_toast("Đang chuyển lịch sang gửi ngay…");
+            } else {
+                self.show_toast("Không thể gửi ngay: worker chưa sẵn sàng. Lịch gốc được giữ lại.");
             }
-            self.show_toast("Đang gửi ngay tin nhắn hẹn giờ…");
         }
         if !open {
             self.schedule_modal_open = false;
-            self.schedule_editing_id = None;
+            if self.schedule_editor.editing_id().is_some() {
+                self.schedule_custom_input.clear();
+            }
+            self.schedule_editor.close();
         }
     }
     /// Lịch sử sửa tin (WaveA3): các bản text cũ theo thời gian + bản hiện tại.
@@ -7053,7 +7161,7 @@ impl ZaloGuiApp {
             self.show_toast("Đã lưu ghi chú");
         }
         if let Some((idx, mid)) = jump_to {
-            self.selected_thread_index = idx;
+            self.switch_thread_with_draft(idx);
             self.filter_starred_only = false;
             self.in_chat_search_open = false;
             self.in_chat_search_query.clear();
@@ -7742,9 +7850,11 @@ impl ZaloGuiApp {
                                             cam_start_off: false,
                                         });
                                         let _ = tx.send(WorkerCmd::SendMessage {
+                                            scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin),
                                             to_id: call.partner_id.clone(),
                                             text: tpl,
                                             is_group: false,
+                                            from_script: false,
                                         });
                                     }
                                     self.show_toast("Đã từ chối và gửi phản hồi nhanh");
@@ -9485,11 +9595,7 @@ impl ZaloGuiApp {
         }
     }
 
-    pub(super) fn render_saved_accounts_on_login(
-        &mut self,
-        ui: &mut egui::Ui,
-        pal: &ThemePalette,
-    ) {
+    pub(super) fn render_saved_accounts_on_login(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         let saved = crate::account_manager::list_saved_accounts(&self.user_uin);
         if saved.is_empty() {
             return;
@@ -9617,16 +9723,10 @@ impl ZaloGuiApp {
         if let Some(target_uin) = switch_to_uin {
             self.pending_add_account_uin = None;
             self.status_msg = "Đang khôi phục phiên đăng nhập đã lưu…".into();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SwitchAccount { target_uin });
-            }
+            self.switch_to_saved_account(target_uin);
         }
         if let Some(uin) = delete_uin {
-            match crate::account_manager::delete_saved_account(&uin) {
-                Ok(()) => self.show_toast("Đã xóa tài khoản đã lưu khỏi thiết bị"),
-                Err(e) => self.show_toast(format!("⚠️ {e}")),
-            }
-            self.refresh_saved_credentials_cache();
+            self.request_saved_account_deletion(uin, ui.ctx());
         }
     }
 
@@ -10172,11 +10272,14 @@ impl ZaloGuiApp {
                 };
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(sel_cnt > 0, |ui| {
-                            if settings_btn_primary(ui, share_lbl, pal).clicked() {
-                                submit_share = true;
-                            }
-                        });
+                        ui.add_enabled_ui(
+                            sel_cnt > 0 && self.is_logged_in && !self.account_switch_pending,
+                            |ui| {
+                                if settings_btn_primary(ui, share_lbl, pal).clicked() {
+                                    submit_share = true;
+                                }
+                            },
+                        );
                         if settings_btn_secondary(ui, "Huỷ", pal).clicked() {
                             close_modal = true;
                         }
@@ -10184,7 +10287,7 @@ impl ZaloGuiApp {
                 });
             });
 
-        if submit_share {
+        if submit_share && self.is_logged_in && !self.account_switch_pending {
             let selected_targets: Vec<(String, bool, String)> = self
                 .forward_selected_ids
                 .iter()
@@ -10201,6 +10304,9 @@ impl ZaloGuiApp {
                 let single_name = selected_targets.first().map(|(_, _, n)| n.clone());
                 for (target_id, target_is_group, target_name) in selected_targets {
                     let _ = tx.send(WorkerCmd::Forward {
+                        scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                            &self.user_uin,
+                        ),
                         target_id: target_id.clone(),
                         target_is_group,
                         msg: msg.clone(),
@@ -10208,9 +10314,13 @@ impl ZaloGuiApp {
                     });
                     if !note_text.is_empty() {
                         let _ = tx.send(WorkerCmd::SendMessage {
+                            scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                                &self.user_uin,
+                            ),
                             to_id: target_id,
                             text: note_text.clone(),
                             is_group: target_is_group,
+                            from_script: false,
                         });
                     }
                 }
@@ -10415,8 +10525,11 @@ impl ZaloGuiApp {
         } else if action_open_dm {
             let uid = sheet.uid.clone();
             if let Some(idx) = self.threads.iter().position(|t| t.id == uid && !t.is_group) {
-                self.selected_thread_index = idx;
+                self.switch_thread_with_draft(idx);
             } else {
+                if !self.threads.is_empty() {
+                    self.selected_thread_index += 1;
+                }
                 self.threads.insert(
                     0,
                     Thread {
@@ -10432,7 +10545,7 @@ impl ZaloGuiApp {
                         vanish: None,
                     },
                 );
-                self.selected_thread_index = 0;
+                self.switch_thread_with_draft(0);
                 self.persist_threads_async();
             }
             self.show_toast(format!("Đã mở cuộc trò chuyện với {}", sheet.name));
@@ -11204,24 +11317,11 @@ impl ZaloGuiApp {
         );
         let mut should_close = false;
 
-        let scroll_y = ctx.input(|i| {
-            if i.raw_scroll_delta.y.abs() > 0.1 {
-                i.raw_scroll_delta.y
-            } else {
-                i.smooth_scroll_delta.y
-            }
-        });
-        if scroll_y.abs() > 0.1 {
-            if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
-                if stage_area_rect.contains(ptr) {
-                    if scroll_y > 0.0 {
-                        viewer.zoom = (viewer.zoom + 1).clamp(3, 18);
-                    } else {
-                        viewer.zoom = viewer.zoom.saturating_sub(1).clamp(3, 18);
-                    }
-                    viewer.drag_offset = Vec2::ZERO;
-                }
-            }
+        let wheel_zoom =
+            ctx.input(|input| map_viewer_wheel_zoom(viewer.zoom, input, stage_area_rect));
+        if wheel_zoom != viewer.zoom {
+            viewer.zoom = wheel_zoom;
+            viewer.drag_offset = Vec2::ZERO;
         }
 
         let raw_w = (stage_area_rect.width() - 48.0).clamp(320.0, 768.0).round() as u32;
@@ -12726,7 +12826,7 @@ impl ZaloGuiApp {
                 if let Some((tid, is_grp)) = open_thread_id {
                     if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
                         let have = self.threads[idx].messages.len();
-                        self.selected_thread_index = idx;
+                        self.switch_thread_with_draft(idx);
                         self.contacts_view_open = false;
                         self.thread_filter = ThreadFilter::All;
                         if is_grp {

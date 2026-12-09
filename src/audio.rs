@@ -648,3 +648,6 @@ pub fn run_loopback(seconds: u64) -> Result<()> {
     drop(session);
     Ok(())
 }
+
+#[cfg(test)]
+include!("../tests/fixtures/gui_audio.rs.inc");

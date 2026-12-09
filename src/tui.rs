@@ -359,6 +359,7 @@ enum BgEvent {
     ConsoleLine {
         thread_id: String,
         text: String,
+        scope: Option<crate::scheduler::ScheduledDispatchScope>,
     },
     UpdateAvailable(crate::gui::UpdateCheckResult),
     SyncStatus(String),
@@ -1323,10 +1324,20 @@ impl<'a> TuiApp<'a> {
         // c. script names after `/script ` (fuzzy contains)
         if let Some(rest) = after.strip_prefix("script").map(|s| s.trim_start()) {
             if let Some(t) = self.threads.get(self.selected_thread) {
-                if let Ok(db) = crate::store::MessageStore::open(&crate::store::db_path_for_account(
-                    self.session.login.as_ref().map(|l| l.uin.as_str()).unwrap_or(""),
-                )) {
-                    for s in db.list_thread_scripts(&t.id) {
+                let uin = self
+                    .session
+                    .login
+                    .as_ref()
+                    .map(|login| login.uin.clone())
+                    .unwrap_or_default();
+                let scope = crate::scheduler::ScheduledDispatchScope::capture_for_account(&uin);
+                let db = crate::store::db_path_for_account(&uin);
+                let scripts = crate::thread_script::with_current_data_scope(&scope, || {
+                    crate::store::MessageStore::open(&db)
+                        .map(|store| store.list_thread_scripts(&t.id))
+                });
+                if let Some(Ok(scripts)) = scripts {
+                    for s in scripts {
                         if !s.enabled {
                             continue;
                         }
@@ -1426,35 +1437,38 @@ impl<'a> TuiApp<'a> {
             }
             "privacy" => {
                 let sub = arg.trim().to_lowercase();
-                let db = crate::store::db_path_for_account(
-                    self.session.login.as_ref().map(|l| l.uin.as_str()).unwrap_or(""),
-                );
-                match crate::store::MessageStore::open(&db) {
-                    Ok(mut st) => {
-                        if sub == "on" || sub == "off" {
-                            let val = if sub == "on" { "true" } else { "false" };
-                            match st.thread_kv_set(&tid, crate::thread_script::PRIVACY_KEY, val) {
-                                Ok(()) => self.push_console_local(
-                                    &tid,
-                                    &format!(
-                                        "Quyền đọc ảnh/file của thread: {} (mặc định TẮT)",
-                                        if sub == "on" { "BẬT" } else { "TẮT" }
-                                    ),
-                                ),
-                                Err(e) => self.push_console_local(&tid, &format!("Lỗi lưu: {e}")),
-                            }
-                        } else {
-                            let on = crate::thread_script::privacy_allowed(&st, &tid);
-                            self.push_console_local(
-                                &tid,
-                                &format!(
-                                    "Quyền đọc ảnh/file hiện tại: {} — dùng `/privacy on|off`",
-                                    if on { "BẬT" } else { "TẮT (mặc định)" }
-                                ),
-                            );
-                        }
+                let uin = self
+                    .session
+                    .login
+                    .as_ref()
+                    .map(|login| login.uin.clone())
+                    .unwrap_or_default();
+                let scope = crate::scheduler::ScheduledDispatchScope::capture_for_account(&uin);
+                let db = crate::store::db_path_for_account(&uin);
+                let result = crate::thread_script::with_current_data_scope(&scope, || -> anyhow::Result<String> {
+                    let mut store = crate::store::MessageStore::open(&db)?;
+                    if sub == "on" || sub == "off" {
+                        let value = if sub == "on" { "true" } else { "false" };
+                        store.thread_kv_set(&tid, crate::thread_script::PRIVACY_KEY, value)?;
+                        Ok(format!(
+                            "Quyền đọc ảnh/file của thread: {} (mặc định TẮT)",
+                            if sub == "on" { "BẬT" } else { "TẮT" }
+                        ))
+                    } else {
+                        let enabled = crate::thread_script::privacy_allowed(&store, &tid);
+                        Ok(format!(
+                            "Quyền đọc ảnh/file hiện tại: {} — dùng `/privacy on|off`",
+                            if enabled { "BẬT" } else { "TẮT (mặc định)" }
+                        ))
                     }
-                    Err(e) => self.push_console_local(&tid, &format!("Lỗi DB: {e}")),
+                });
+                match result {
+                    Some(Ok(line)) => self.push_console_local(&tid, &line),
+                    Some(Err(e)) => self.push_console_local(&tid, &format!("Lỗi DB: {e}")),
+                    None => self.push_console_local(
+                        &tid,
+                        "Dữ liệu tài khoản đã thay đổi; lệnh quyền riêng tư bị bỏ.",
+                    ),
                 }
             }
             "model" => {
@@ -1578,7 +1592,11 @@ impl<'a> TuiApp<'a> {
                             Ok(()) => format!("Đã lưu ghi chú [{tname}]"),
                             Err(e) => format!("Lỗi lưu ghi chú: {e}"),
                         };
-                        let _ = tx.send(BgEvent::ConsoleLine { thread_id: tid, text: line });
+                        let _ = tx.send(BgEvent::ConsoleLine {
+                            thread_id: tid,
+                            text: line,
+                            scope: None,
+                        });
                     });
                     self.busy = true;
                     self.status = "Đang lưu ghi chú...".into();
@@ -1626,7 +1644,11 @@ impl<'a> TuiApp<'a> {
                         Ok(s) => s,
                         Err(e) => format!("Lỗi watch: {e}"),
                     };
-                    let _ = tx.send(BgEvent::ConsoleLine { thread_id: tid, text });
+                    let _ = tx.send(BgEvent::ConsoleLine {
+                        thread_id: tid,
+                        text,
+                        scope: None,
+                    });
                 });
                 self.busy = true;
                     self.status = "Đang xử lý watch...".into();
@@ -1668,17 +1690,31 @@ impl<'a> TuiApp<'a> {
                 let list_only = arg_s.is_empty();
                 if list_only {
                     // list scripts
-                    let db = crate::store::db_path_for_account(
-                        self.session.login.as_ref().map(|l| l.uin.as_str()).unwrap_or(""),
-                    );
-                    let names = crate::store::MessageStore::open(&db)
-                        .map(|st| {
-                            st.list_thread_scripts(&tid)
-                                .iter()
-                                .map(|s| format!("{}{}", s.name, if s.enabled { "" } else { " (tắt)" }))
-                                .collect::<Vec<_>>()
-                        })
+                    let uin = self
+                        .session
+                        .login
+                        .as_ref()
+                        .map(|l| l.uin.clone())
                         .unwrap_or_default();
+                    let scope = crate::scheduler::ScheduledDispatchScope::capture_for_account(&uin);
+                    let db = crate::store::db_path_for_account(&uin);
+                    let names = crate::thread_script::with_current_data_scope(&scope, || {
+                        crate::store::MessageStore::open(&db)
+                            .map(|st| {
+                                st.list_thread_scripts(&tid)
+                                    .iter()
+                                    .map(|s| {
+                                        format!(
+                                            "{}{}",
+                                            s.name,
+                                            if s.enabled { "" } else { " (tắt)" }
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
                     let shown = if names.is_empty() {
                         "(chưa có script — tạo trong GUI tab Scripts)".to_string()
                     } else {
@@ -1696,18 +1732,25 @@ impl<'a> TuiApp<'a> {
                         .as_ref()
                         .map(|l| l.uin.clone())
                         .unwrap_or_default();
+                    let scope = crate::scheduler::ScheduledDispatchScope::capture_for_account(&uin);
                     tokio::spawn(async move {
                         let db = crate::store::db_path_for_account(&uin);
+                        let scripts = crate::thread_script::with_current_data_scope(&scope, || {
+                            crate::store::MessageStore::open(&db)
+                                .map(|store| store.list_thread_scripts(&tid))
+                        });
                         let line = (|| -> anyhow::Result<String> {
-                            let st = crate::store::MessageStore::open(&db)?;
-                            let scripts = st.list_thread_scripts(&tid);
+                            let scripts = scripts.ok_or_else(|| {
+                                anyhow::anyhow!("dữ liệu tài khoản đã thay đổi")
+                            })??;
                             let s = scripts
                                 .iter()
                                 .find(|s| s.name == arg_run && s.enabled)
                                 .ok_or_else(|| anyhow::anyhow!("không thấy script '{arg_run}'"))?;
                             let ev = crate::thread_script::ScriptEvent::manual();
-                            let out =
-                                crate::thread_script::run_script(&db, &threads, &tid, s, &ev)?;
+                            let out = crate::thread_script::run_script_scoped(
+                                &scope, &db, &threads, &tid, s, &ev,
+                            )?;
                             let mut shown = out.output.clone();
                             for o in &out.outbox {
                                 shown.push_str(&format!("\n[queued → {}] {}", o.thread_id, o.text));
@@ -1724,7 +1767,11 @@ impl<'a> TuiApp<'a> {
                             Ok(s) => s,
                             Err(e) => format!("Lỗi script: {e}"),
                         };
-                        let _ = tx.send(BgEvent::ConsoleLine { thread_id: tid, text });
+                        let _ = tx.send(BgEvent::ConsoleLine {
+                            thread_id: tid,
+                            text,
+                            scope: Some(scope),
+                        });
                     });
                     self.busy = true;
                     self.status = format!("Đang chạy script '{arg_s}'...");
@@ -1764,7 +1811,11 @@ impl<'a> TuiApp<'a> {
                     }
                     .await
                     .unwrap_or_else(|e| format!("{e}"));
-                    let _ = tx.send(BgEvent::ConsoleLine { thread_id: tid, text });
+                    let _ = tx.send(BgEvent::ConsoleLine {
+                        thread_id: tid,
+                        text,
+                        scope: None,
+                    });
                 });
                 self.busy = true;
                     self.status = "Đang tóm tắt...".into();
@@ -2932,7 +2983,15 @@ impl<'a> TuiApp<'a> {
                     self.sticker.stage = 0;
                     self.status = format!("Kho nhãn dán: {} bộ", self.sticker.packs.len());
                 }
-                BgEvent::ConsoleLine { thread_id, text } => {
+                BgEvent::ConsoleLine {
+                    thread_id,
+                    text,
+                    scope,
+                } => {
+                    if scope.as_ref().is_some_and(|scope| !scope.is_current_data()) {
+                        self.busy = false;
+                        continue;
+                    }
                     self.busy = false;
                     let now = crate::ui::clock();
                     let ts = unix_now_ms();

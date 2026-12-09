@@ -11,6 +11,221 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_DB_PATH: &str = "zalo_history.db";
 
+/// Maximum claim/database attempts in one best-effort deferred release pass.
+pub const MAX_DEFERRED_RELEASE_ATTEMPTS_PER_PASS: usize = 8;
+
+/// The account generation that owns a submitted send or claimed scheduled-message batch.
+#[derive(Clone, Debug)]
+pub struct ScheduledDispatchScope {
+    uin: String,
+    epoch: u64,
+    data_wipe_epoch: u64,
+}
+
+impl ScheduledDispatchScope {
+    /// Capture account ownership before selecting the scheduler database.
+    pub fn capture() -> Self {
+        let epoch = crate::account_manager::account_epoch();
+        let uin = crate::account_manager::active_uin();
+        let data_wipe_epoch = crate::account_manager::local_data_wipe_epoch(&uin);
+        Self { uin, epoch, data_wipe_epoch }
+    }
+
+    /// Bind a queued send to the submitting account before the worker can be delayed.
+    pub fn capture_for_account(account_uin: &str) -> Self {
+        Self {
+            uin: account_uin.to_string(),
+            epoch: crate::account_manager::account_epoch(),
+            data_wipe_epoch: crate::account_manager::local_data_wipe_epoch(account_uin),
+        }
+    }
+
+    /// Account that owns this submitted send or scheduler batch.
+    pub fn account_uin(&self) -> &str {
+        &self.uin
+    }
+
+    /// Whether this account activation still owns delayed work.
+    ///
+    /// # Invariants
+    /// Both the account identity and its activation epoch must still match. Returning
+    /// to the same account after an intervening switch does not revive old work.
+    pub fn is_current(&self) -> bool {
+        !self.uin.is_empty()
+            && crate::account_manager::active_uin() == self.uin
+            && crate::account_manager::account_epoch() == self.epoch
+    }
+
+    /// Whether this activation still owns account data that has not been wiped.
+    pub fn is_current_data(&self) -> bool {
+        self.is_current()
+            && (self.data_wipe_epoch & 1) == 0
+            && crate::account_manager::local_data_wipe_epoch(&self.uin) == self.data_wipe_epoch
+    }
+
+    /// Whether this activation still owns the account displayed by the GUI.
+    ///
+    /// # Invariants
+    /// The supplied account and the active account must match the captured activation.
+    pub fn matches_account(&self, account_uin: &str) -> bool {
+        self.uin == account_uin && self.is_current()
+    }
+
+    /// Reject a replacement session and any switch away from this batch's generation.
+    pub fn matches_session(&self, session: &crate::session::Session) -> bool {
+        self.is_current_data()
+            && session
+                .login
+                .as_ref()
+                .is_some_and(|login| login.uin == self.uin)
+    }
+}
+
+/// Release retries for claims whose dispatch was rejected before any network send.
+/// The worker retains original database paths so retries survive account transitions.
+#[derive(Clone, Default)]
+pub struct ScheduledClaimReleases {
+    pending: std::collections::BTreeSet<DeferredScheduledClaim>,
+    retry_after: Option<DeferredScheduledClaim>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DeferredScheduledClaim {
+    db_path: String,
+    id: i64,
+    thread_id: String,
+    is_group: bool,
+    text: String,
+    deliver_at: i64,
+    created_at: i64,
+}
+
+impl DeferredScheduledClaim {
+    fn release_if_unchanged(&self) -> Result<bool> {
+        let conn = match Connection::open_with_flags(
+            &self.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        ) {
+            Ok(conn) => conn,
+            Err(_)
+                if std::fs::metadata(&self.db_path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        // Deferred releases run before active-account polling. A locked database yields
+        // immediately; the retained claim gets another attempt on a later two-second tick.
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        let has_scheduler: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scheduled_messages')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_scheduler {
+            return Ok(false);
+        }
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
+        )?;
+        let updated = conn.execute(
+            "UPDATE scheduled_messages SET status = 'pending'
+             WHERE id = ?1 AND status = 'sending' AND thread_id = ?2 AND is_group = ?3
+               AND text = ?4 AND deliver_at = ?5 AND created_at = ?6",
+            params![
+                self.id,
+                self.thread_id,
+                self.is_group,
+                self.text,
+                self.deliver_at,
+                self.created_at,
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+}
+
+impl ScheduledClaimReleases {
+    /// Queue only a claim known not to have started sending; repeated requests coalesce.
+    /// Retain its original contents so a replaced database cannot reuse its identifier.
+    pub fn defer_unstarted(&mut self, db_path: &str, item: &ScheduledMessage) {
+        self.pending.insert(DeferredScheduledClaim {
+            db_path: db_path.to_string(),
+            id: item.id,
+            thread_id: item.thread_id.clone(),
+            is_group: item.is_group,
+            text: item.text.clone(),
+            deliver_at: item.deliver_at,
+            created_at: item.created_at,
+        });
+    }
+
+    /// Whether all deferred claims have been released or removed from the scheduler.
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Number of claims retained for another release attempt.
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Retry at most [`MAX_DEFERRED_RELEASE_ATTEMPTS_PER_PASS`] claims and return the
+    /// number restored to `pending`. A failed database is skipped for the rest of this pass;
+    /// a rotating cursor lets later databases progress despite persistent failures.
+    /// Failed updates remain queued; removed databases and changed, canceled, completed
+    /// or already-released claims leave the queue. Never creates a database or schema.
+    /// Call from a blocking worker.
+    pub fn retry_pending(&mut self) -> usize {
+        let mut released = 0;
+        let mut attempts = 0;
+        let mut failed_dbs = std::collections::BTreeSet::new();
+        let mut finished = Vec::new();
+        let mut retry_after = None;
+        let ordered = self
+            .pending
+            .iter()
+            .filter(|claim| match self.retry_after.as_ref() {
+                Some(after) => *claim > after,
+                None => true,
+            })
+            .chain(self.pending.iter().filter(|claim| {
+                self.retry_after
+                    .as_ref()
+                    .is_some_and(|after| *claim <= after)
+            }));
+        for claim in ordered {
+            if attempts == MAX_DEFERRED_RELEASE_ATTEMPTS_PER_PASS {
+                break;
+            }
+            if failed_dbs.contains(&claim.db_path) {
+                continue;
+            }
+            attempts += 1;
+            retry_after = Some(claim.clone());
+            match claim.release_if_unchanged() {
+                Ok(changed) => {
+                    released += usize::from(changed);
+                    finished.push(claim.clone());
+                }
+                Err(_) => {
+                    failed_dbs.insert(claim.db_path.clone());
+                }
+            }
+        }
+        for claim in finished {
+            self.pending.remove(&claim);
+        }
+        self.retry_after = if self.pending.is_empty() {
+            None
+        } else {
+            retry_after
+        };
+        released
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulePreset {
     In15Minutes,
@@ -463,6 +678,23 @@ pub fn cancel_scheduled_message(db_path: &str, id: i64) -> Result<bool> {
     cancel_scheduled_message_on(&conn, id)
 }
 
+/// Request immediate delivery while retaining the scheduler's single-dispatch ownership.
+///
+/// # Errors
+/// Returns an error if opening or updating the existing scheduler database fails.
+pub fn expedite_scheduled_message(db_path: &str, id: i64, now_ts: i64) -> Result<bool> {
+    // This is an existing-row operation: a deleted account must not recreate a database.
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let updated = conn.execute(
+        "UPDATE scheduled_messages
+         SET deliver_at = MIN(deliver_at, ?1), status = 'pending', error_msg = ''
+         WHERE id = ?2 AND status IN ('pending', 'failed')",
+        params![now_ts, id],
+    )?;
+    Ok(updated > 0)
+}
+
 pub(crate) fn cancel_scheduled_message_on(conn: &Connection, id: i64) -> Result<bool> {
     let changed = conn.execute(
         "DELETE FROM scheduled_messages WHERE id = ?1 AND status != 'sent'",
@@ -512,6 +744,19 @@ pub fn mark_scheduled_sent(db_path: &str, id: i64) -> Result<()> {
     let conn = open_scheduler_db(db_path)?;
     conn.execute("DELETE FROM scheduled_messages WHERE id = ?1", params![id])?;
     Ok(())
+}
+
+/// Return an unstarted claim to the pending queue after an account switch.
+///
+/// # Errors
+/// Returns an error if opening or updating the scheduler database fails.
+pub fn release_claimed_scheduled_message(db_path: &str, id: i64) -> Result<bool> {
+    let conn = open_scheduler_db(db_path)?;
+    let updated = conn.execute(
+        "UPDATE scheduled_messages SET status = 'pending' WHERE id = ?1 AND status = 'sending'",
+        params![id],
+    )?;
+    Ok(updated > 0)
 }
 
 /// Record failure on a scheduled message so the user can see the error and retry or edit.

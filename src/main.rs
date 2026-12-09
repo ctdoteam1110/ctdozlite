@@ -303,6 +303,12 @@ fn main() -> Result<()> {
 
     // `--agent --thread <id>`: per-thread autonomous loop (dry-run unless --agent-send).
     if agent_mode {
+        let agent_uin = s
+            .login
+            .as_ref()
+            .map(|login| login.uin.as_str())
+            .unwrap_or("");
+        account_manager::set_active_uin(agent_uin);
         let Some(tid) = thread_arg.clone() else {
             anyhow::bail!("--agent yêu cầu --thread <id>");
         };

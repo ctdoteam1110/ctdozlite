@@ -16,6 +16,20 @@ fn message(id: &str, thread_id: &str) -> StoredMessage {
     }
 }
 
+fn outgoing_message(id: &str, thread_id: &str, client_id: &str, delivery: &str) -> StoredMessage {
+    StoredMessage {
+        msg_id: id.into(),
+        thread_id: thread_id.into(),
+        sender_id: "self".into(),
+        sender_name: "Me".into(),
+        text: "Outgoing".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_793_425_680_000,
+        is_outgoing: true,
+        raw_json: format!(r#"{{"client_message_id":"{client_id}","local_delivery":"{delivery}"}}"#),
+    }
+}
+
 #[test]
 fn delete_for_me_limits_id_deletion_to_one_conversation_and_message() {
     let mut store = MessageStore::open(":memory:").unwrap();
@@ -48,6 +62,99 @@ fn delete_for_me_resolves_a_restored_storage_alias_within_its_conversation() {
         .unwrap();
     assert_eq!(store.count_messages("thread-a").unwrap(), 0);
     assert_eq!(store.messages_for("thread-b", 10).unwrap(), [live]);
+}
+
+#[test]
+fn delete_for_me_removes_the_unique_failed_send_alias_in_its_conversation() {
+    let mut store = MessageStore::open(":memory:").unwrap();
+    let failed = outgoing_message("out_12345", "thread-a", "12345", "failed");
+    let server = outgoing_message("server-123", "thread-a", "12345", "server_accepted");
+    let same_client_other_thread =
+        outgoing_message("out_other_thread", "thread-b", "12345", "failed");
+    let incoming = StoredMessage {
+        msg_id: "incoming".into(),
+        thread_id: "thread-a".into(),
+        sender_id: "sender".into(),
+        sender_name: "Sender".into(),
+        text: "Incoming".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_793_425_680_000,
+        is_outgoing: false,
+        raw_json: String::new(),
+    };
+    for message in [&failed, &server, &same_client_other_thread, &incoming] {
+        store.upsert_message(message).unwrap();
+    }
+
+    store.delete_message("thread-a", "server-123", 0).unwrap();
+
+    let mut thread_a_ids: Vec<_> = store
+        .messages_for("thread-a", 10)
+        .unwrap()
+        .into_iter()
+        .map(|message| message.msg_id)
+        .collect();
+    thread_a_ids.sort();
+    assert_eq!(thread_a_ids, ["incoming"]); // (INV-4)
+    assert_eq!(
+        store.messages_for("thread-b", 10).unwrap(),
+        [same_client_other_thread]
+    );
+}
+
+#[test]
+fn delete_for_me_keeps_exact_id_semantics_for_ambiguous_client_aliases() {
+    let mut store = MessageStore::open(":memory:").unwrap();
+    for id in ["out_12345", "server-123", "server-456"] {
+        store
+            .upsert_message(&StoredMessage {
+                msg_id: id.into(),
+                thread_id: "thread-a".into(),
+                ..outgoing_message(id, "thread-a", "12345", "failed")
+            })
+            .unwrap();
+    }
+
+    store.delete_message("thread-a", "server-123", 0).unwrap();
+
+    let mut ids: Vec<_> = store
+        .messages_for("thread-a", 10)
+        .unwrap()
+        .into_iter()
+        .map(|message| message.msg_id)
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["out_12345", "server-456"]);
+}
+
+#[test]
+fn delete_for_me_rolls_back_server_row_when_failed_alias_cleanup_fails() {
+    let mut store = MessageStore::open(":memory:").unwrap();
+    for message in [
+        outgoing_message("out_12345", "thread-a", "12345", "failed"),
+        outgoing_message("server-123", "thread-a", "12345", "server_accepted"),
+    ] {
+        store.upsert_message(&message).unwrap();
+    }
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER reject_alias_delete BEFORE DELETE ON messages
+         WHEN OLD.msg_id = 'out_12345'
+         BEGIN SELECT RAISE(ABORT, 'injected failed-alias cleanup failure'); END;",
+        )
+        .unwrap();
+
+    assert!(store.delete_message("thread-a", "server-123", 0).is_err());
+
+    let mut ids: Vec<_> = store
+        .messages_for("thread-a", 10)
+        .unwrap()
+        .into_iter()
+        .map(|message| message.msg_id)
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["out_12345", "server-123"]);
 }
 
 #[test]

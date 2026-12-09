@@ -21,6 +21,7 @@ use crate::logger::{self, FindingLevel, LogEntry, ScanFinding};
 use crate::qr::QrLogin;
 use crate::session::Session;
 
+mod account_send;
 mod app_lock_ui;
 pub(crate) mod attachments;
 mod color_emoji;
@@ -28,33 +29,53 @@ pub(crate) mod messages;
 mod modals;
 mod poll_card;
 mod reactions_dialog;
+mod script_dispatch;
 mod stickers;
 mod theme;
 #[cfg(target_os = "linux")]
 mod tray;
+mod voice_send;
 #[cfg(windows)]
 mod windows_tray;
 pub(crate) mod worker;
 pub(crate) mod workspace;
+pub use script_dispatch::script_send_command;
 
+mod attachment_send;
+pub use crate::media::run_bounded_pipe_command;
+use account_send::finish_account_send;
+pub use account_send::{
+    dispatch_account_send_with, expire_account_session_with, failed_text_message,
+    persist_failed_text_draft, retain_failed_text_at, retain_failed_text_with_history,
+    sticker_send_result, AccountSendResult, FailedTextHistory,
+};
+pub use attachment_send::{
+    discard_recoveries_for_account, dispatch_attachment_send_with, revoke_account_attachment_sends,
+    revoke_all_attachment_sends, try_reserve_attachment_send, AttachmentSendLifetime,
+    AttachmentSendRequest, AttachmentUpload, MAX_ATTACHMENT_SEND_BATCHES,
+};
+pub use attachments::{AttachmentConversation, ComposerAttachmentScope};
+use messages::*;
 pub use messages::{
     compute_video_thumb_size, cover_uv_for, image_file_preview_size, media_source_size,
     parse_inline_md_runs, parse_inline_md_runs_for_message, photo_display_size, InlineMdRun,
 };
-use messages::*;
+pub use modals::{clamp_progress_fraction, image_viewer_fetch_exhausted, toast_has_leading_icon};
+pub use modals::{map_viewer_wheel_zoom, schedule_editor_target, ScheduleEditorState};
 use poll_card::*;
 use stickers::*;
+pub use theme::clickable_row_with_bg;
 use theme::*;
-pub use crate::media::run_bounded_pipe_command;
-pub use modals::{clamp_progress_fraction, image_viewer_fetch_exhausted, toast_has_leading_icon};
-pub use theme::{clickable_row_with_bg, emoji_to_tex_key, load_app_icon, lucide, REACTION_LIST};
+pub use theme::{emoji_to_tex_key, load_app_icon, lucide, REACTION_LIST};
+pub use voice_send::{dispatch_voice_send_with, VoiceSendRequest};
+pub use worker::load_account_switch_snapshot_with;
 pub use worker::WorkerCmd;
+use worker::*;
 #[cfg(windows)]
 pub use worker::{
     flush_app_settings_with, save_app_settings_with, start_settings_writer_with,
     write_app_settings, SettingsRequest,
 };
-use worker::*;
 
 fn merge_sent_message(thread: &mut Thread, message: ChatMessage) {
     crate::chat::merge_sent_message(thread, message);
@@ -801,6 +822,30 @@ pub fn startup_selected_thread_index(threads: &[Thread], hidden: &HashSet<String
 }
 
 pub enum GuiEvent {
+    /// Script completions retain their data generation until the GUI consumes them.
+    ScriptMessageSent {
+        scope: crate::scheduler::ScheduledDispatchScope,
+        thread_id: String,
+        msg: ChatMessage,
+    },
+    ScriptSendFailed {
+        scope: crate::scheduler::ScheduledDispatchScope,
+        error: String,
+    },
+    SavedAccountDeleted {
+        uin: String,
+        result: Result<(), String>,
+    },
+    /// Authentication failure restricted to the account whose request failed.
+    AccountSessionExpired {
+        account_uin: String,
+        reason: String,
+    },
+    /// A quote, sticker, or edit completion owned by the submitting account.
+    AccountSendFinished {
+        account_uin: String,
+        result: AccountSendResult,
+    },
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
         request_id: u64,
@@ -843,6 +888,11 @@ pub enum GuiEvent {
     },
     LoginFailed(String),
     ThreadsUpdated(Vec<Thread>),
+    /// A refresh snapshot that is still owned by its submitting account generation.
+    ScopedThreadsUpdated {
+        scope: crate::scheduler::ScheduledDispatchScope,
+        threads: Vec<Thread>,
+    },
     StartupThreadsLoaded {
         account: String,
         epoch: u64,
@@ -871,6 +921,22 @@ pub enum GuiEvent {
         text: String,
         msg_id: String,
     },
+    /// A text completion bound to the account that submitted it.
+    AccountMessageSent {
+        account_uin: String,
+        client_message_id: String,
+        thread_id: String,
+        text: String,
+        msg_id: String,
+    },
+    /// A completed scheduled send, bound to the account that dispatched it.
+    ScheduledMessageSent {
+        account_uin: String,
+        client_message_id: String,
+        thread_id: String,
+        text: String,
+        msg_id: String,
+    },
     StickerSent {
         client_message_id: String,
         thread_id: String,
@@ -883,8 +949,28 @@ pub enum GuiEvent {
         thread_id: String,
         msg: ChatMessage,
     },
+    /// A completed attachment send, bound to the account that dispatched it.
+    AccountAttachmentSent {
+        account_uin: String,
+        thread_id: String,
+        msg: ChatMessage,
+    },
+    /// An attachment failure that can restore a draft only for its original account.
+    AccountAttachmentSendFailed {
+        account_uin: String,
+        thread_id: String,
+        text: String,
+        error: String,
+    },
+    /// Definitely unstarted work retained for explicit recovery in the originating chat.
+    AttachmentBatchInterrupted {
+        request: AttachmentSendRequest,
+    },
     /// Files resolved by a picker, paste or drop, ready to join the composer queue.
-    AttachmentsPrepared(attachments::PreparedBatch),
+    AttachmentsPrepared {
+        scope: ComposerAttachmentScope,
+        batch: attachments::PreparedBatch,
+    },
     StickerImageReady {
         key: String,
         image: egui::ColorImage,
@@ -993,11 +1079,18 @@ pub enum GuiEvent {
         duration_sec: i64,
         started_at_sec: i64,
     },
+    /// A forward result belongs only to the account that submitted it.
+    AccountForwardFinished {
+        account_uin: String,
+        target_name: String,
+        error: Option<String>,
+    },
     ForwardFinished {
         target_name: String,
         error: Option<String>,
     },
     ScreenshotCaptured {
+        scope: ComposerAttachmentScope,
         path: std::path::PathBuf,
         width: u32,
         height: u32,
@@ -1008,6 +1101,13 @@ pub enum GuiEvent {
     SendFailed {
         thread_id: String,
         text: String,
+        history: Option<FailedTextHistory>,
+        error: String,
+    },
+    TextSendFailed {
+        thread_id: String,
+        msg: ChatMessage,
+        history: Option<FailedTextHistory>,
         error: String,
     },
     SessionExpired(String),
@@ -1175,11 +1275,33 @@ pub enum GuiEvent {
     },
     /// An account that is signed in but not shown received new messages.
     BackgroundAccountActivity(crate::background_accounts::BackgroundActivity),
+    /// The switch was rejected; the previous account and its composer remain active.
+    AccountSwitchFailed(String),
+    LocalDataWipeFailed(String),
+    /// Ordered background persistence of an account-owned composer snapshot.
+    DraftSaved {
+        account_uin: String,
+        result: Result<(), String>,
+    },
+    FailedTextDraftSaved(Result<bool, String>),
+    ScriptPrivacyLoaded {
+        scope: crate::scheduler::ScheduledDispatchScope,
+        request_id: u64,
+        thread_id: String,
+        result: Result<bool, String>,
+    },
+    /// Draft and session snapshot preparation before opening the add-account login screen.
+    AddAccountPrepared {
+        account_uin: String,
+        generation: u64,
+        result: Result<(), String>,
+    },
     AccountSwitched {
         uin: String,
         name: String,
         avatar: Option<String>,
         threads: Vec<Thread>,
+        drafts: Vec<crate::store::DraftEntry>,
     },
     /// Worker thread đã nạp xong note + watch của 1 nhóm (DB off UI thread).
     /// `note: None` = DB lỗi → disable editor, hiện retry.
@@ -1205,10 +1327,13 @@ pub enum GuiEvent {
     /// 1..n reminder tới giờ (worker tick claim) → toast + click nhảy tới tin (WaveA1).
     ReminderDue(Vec<crate::store::ReminderItem>),
     /// Danh sách reminder thay đổi (thêm/xoá) → refresh modal (WaveA1).
-
     ReminderListUpdated,
     /// Script per-thread chạy xong → toast output (worker tick / on_message / chạy thử).
-    ScriptToast { thread_id: String, message: String },
+    ScriptToast {
+        scope: crate::scheduler::ScheduledDispatchScope,
+        thread_id: String,
+        message: String,
+    },
     /// Kết quả rời nhóm gửi từ worker thread
     GroupLeft {
         uin: String,
@@ -1218,17 +1343,25 @@ pub enum GuiEvent {
         error: Option<String>,
     },
     /// Log script của thread đang mở thay đổi → drawer Scripts refresh.
-    ScriptLogsUpdated { thread_id: String },
+    ScriptLogsUpdated {
+        scope: crate::scheduler::ScheduledDispatchScope,
+        thread_id: String,
+    },
     /// Kết quả tóm tắt nhóm chạy off-UI-thread (`INV-3`).
-    GroupSummaryReady { message: String },
+    GroupSummaryReady {
+        message: String,
+    },
     /// Danh sách script của thread đã nạp từ SQLite off-UI-thread (`INV-3`).
     ThreadScriptsLoaded {
+        scope: crate::scheduler::ScheduledDispatchScope,
+        request_id: u64,
         thread_id: String,
         scripts: Vec<crate::thread_script::ThreadScript>,
         logs: Vec<crate::thread_script::ScriptLog>,
     },
     /// Kết quả lưu / xoá / bật-tắt script trong SQLite off-UI-thread (`INV-3`).
     ThreadScriptSaved {
+        scope: crate::scheduler::ScheduledDispatchScope,
         thread_id: String,
         close_editor: bool,
         ok: bool,
@@ -1237,6 +1370,7 @@ pub enum GuiEvent {
     },
     /// Kết quả chạy thử script Rhai off-UI-thread (`INV-3`).
     ThreadScriptRunResult {
+        scope: crate::scheduler::ScheduledDispatchScope,
         thread_id: String,
         output: String,
         outbox: Vec<crate::thread_script::OutboxMsg>,
@@ -1245,7 +1379,9 @@ pub enum GuiEvent {
         logs: Vec<crate::thread_script::ScriptLog>,
     },
     /// Worker detected an OS sleep/hibernate wall-clock jump exceeding the threshold.
-    SystemWakeDetected { jump_secs: i64 },
+    SystemWakeDetected {
+        jump_secs: i64,
+    },
     /// Periodic 5-second watchdog heartbeat emitted only when idle auto-lock is active.
     LockWatchdogTick,
     /// Worker completed credential wipe and session teardown after forgot-passcode sign-out.
@@ -1506,7 +1642,7 @@ impl ChatFolder {
     }
 }
 
-/// Tin đang sửa (WaveA3): editor mở với text cũ; Enter = recall cũ + gửi mới.
+/// Original message and suspended composer draft while an edit is active.
 #[derive(Debug, Clone)]
 pub(crate) struct EditingMessage {
     pub thread_id: String,
@@ -1515,6 +1651,29 @@ pub(crate) struct EditingMessage {
     pub msg_ts: i64,
     pub old_text: String,
     pub draft: String,
+}
+
+/// Build a replacement only for a changed, nonempty edit in its original thread.
+/// Unchanged or stale edits never become ordinary message sends.
+pub fn edit_message_command(
+    account_uin: &str,
+    thread_id: &str,
+    edited_thread_id: &str,
+    is_group: bool,
+    old_msg: ChatMessage,
+    new_text: &str,
+) -> Option<WorkerCmd> {
+    let new_text = new_text.trim();
+    if thread_id != edited_thread_id || new_text.is_empty() || new_text == old_msg.text.trim() {
+        return None;
+    }
+    Some(WorkerCmd::EditMessageCommit {
+        scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(account_uin),
+        to_id: thread_id.to_string(),
+        is_group,
+        old_msg,
+        new_text: new_text.to_string(),
+    })
 }
 /// Display mode for the floating notification bubble near the system tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -2151,6 +2310,8 @@ pub struct ZaloGuiApp {
     /// UIN tài khoản đang dùng trước khi bấm "Thêm tài khoản mới" (#103):
     /// login screen hiện nút quay lại, Hủy → SwitchAccount về uin này.
     pub(crate) pending_add_account_uin: Option<String>,
+    /// Keep the current draft inert until the worker confirms or rejects an account switch.
+    account_switch_pending: bool,
     /// New incoming messages per inactive account, shown as badges in the account menu.
     pub(crate) background_unread: HashMap<String, usize>,
     /// Saved accounts listed in the account menu; refreshed when the menu opens so the
@@ -2177,6 +2338,7 @@ pub struct ZaloGuiApp {
     input_message: String,
     status_msg: String,
     pub(crate) voice_recorder: Option<crate::audio::VoiceRecorder>,
+    interrupted_attachment_sends: std::collections::VecDeque<AttachmentSendRequest>,
 
     replying_to: Option<ChatMessage>,
     forward_msg: Option<ChatMessage>,
@@ -2268,7 +2430,9 @@ pub struct ZaloGuiApp {
     composer_focus_pending: bool,
     /// Composer attachment queue (paste, drop, pickers, screenshots), capped at
     /// [`attachments::MAX_PENDING_ATTACHMENTS`].
-    pending_attachments: Vec<attachments::PendingAttachment>,
+    pending_attachments: attachments::ConversationAttachmentQueues,
+    /// Invalidates picker, drop, paste and screenshot work after an account transition.
+    composer_attachment_generation: u64,
     unread_counts: HashMap<String, usize>,
     reaction_unread_counts: HashMap<String, usize>,
     /// Message IDs that have already triggered an unread bump/notification in this session (#146).
@@ -2318,7 +2482,11 @@ pub struct ZaloGuiApp {
     script_tab: usize,
     script_list_cache: HashMap<String, Vec<crate::thread_script::ThreadScript>>,
     script_logs_cache: HashMap<String, Vec<crate::thread_script::ScriptLog>>,
-    script_loading_threads: HashSet<String>,
+    script_loading_threads: HashMap<String, u64>,
+    script_privacy_cache: HashMap<String, bool>,
+    script_privacy_pending: HashMap<String, u64>,
+    script_request_sequence: u64,
+    deleting_accounts: HashSet<String>,
     script_editing_id: Option<i64>,
     script_name_draft: String,
     script_trigger_draft: String,
@@ -2394,7 +2562,7 @@ pub struct ZaloGuiApp {
     contacts_search_query: String,
     schedule_modal_open: bool,
     schedule_custom_input: String,
-    schedule_editing_id: Option<i64>,
+    schedule_editor: ScheduleEditorState,
     scheduled_items: Vec<crate::scheduler::ScheduledMessage>,
     phone_sync_progress: f32,
     phone_sync_status: String,
@@ -2405,6 +2573,8 @@ pub struct ZaloGuiApp {
     pub(crate) saved_due_drafts: std::collections::HashMap<String, String>,
     /// Nháp composer theo hội thoại (WaveA1): thread_id → text. Persist SQLite bảng `drafts`.
     draft_map: HashMap<String, String>,
+    /// Thread whose saved draft was actually loaded into the composer.
+    composer_draft_loaded_for: Option<String>,
     /// reply_to đang treo theo hội thoại (WaveA1): thread_id → msg_id được trả lời.
     draft_reply_map: HashMap<String, String>,
     /// Thread đang có nháp (cache từ `list_draft_threads`, để vẽ badge "nháp") (WaveA1).
@@ -2526,17 +2696,56 @@ fn thread_texts(threads: &[Thread]) -> impl Iterator<Item = &str> {
     })
 }
 
+/// An empty composer can delete persisted data only after that conversation's draft was loaded.
+pub fn should_snapshot_composer_draft(
+    loaded_thread_id: Option<&str>,
+    thread_id: &str,
+    text: &str,
+    has_reply_or_edit: bool,
+) -> bool {
+    match loaded_thread_id {
+        Some(loaded) => loaded == thread_id,
+        None => !text.is_empty() || has_reply_or_edit,
+    }
+}
+
 impl ZaloGuiApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        mut session: Session,
+        session: Session,
         dev_mode: bool,
         initial_threads: Vec<Thread>,
     ) -> Self {
+        Self::new_with_context(
+            cc.egui_ctx.clone(),
+            session,
+            dev_mode,
+            initial_threads,
+            true,
+        )
+    }
+
+    #[cfg(test)]
+    fn new_for_test(
+        ctx: egui::Context,
+        session: Session,
+        dev_mode: bool,
+        initial_threads: Vec<Thread>,
+    ) -> Self {
+        Self::new_with_context(ctx, session, dev_mode, initial_threads, false)
+    }
+
+    fn new_with_context(
+        ctx: egui::Context,
+        mut session: Session,
+        dev_mode: bool,
+        initial_threads: Vec<Thread>,
+        start_services: bool,
+    ) -> Self {
         let mut loaded_settings = AppSettings::load();
-        setup_custom_fonts_with_choice(&cc.egui_ctx, &loaded_settings.font_family);
+        setup_custom_fonts_with_choice(&ctx, &loaded_settings.font_family);
         let safe_scale = loaded_settings.normalized_font_scale();
-        cc.egui_ctx.set_zoom_factor(safe_scale);
+        ctx.set_zoom_factor(safe_scale);
         if session.proxy_url.is_none() && !loaded_settings.proxy_url.trim().is_empty() {
             let _ = session.set_proxy(Some(&loaded_settings.proxy_url));
         } else if let Some(ref p) = session.proxy_url {
@@ -2552,7 +2761,7 @@ impl ZaloGuiApp {
             loaded_settings.block_delivered,
             loaded_settings.block_seen,
         );
-        let dark_mode = resolve_dark_mode(&loaded_settings.theme_mode, &cc.egui_ctx);
+        let dark_mode = resolve_dark_mode(&loaded_settings.theme_mode, &ctx);
         let mut initial_palette = ThemePalette::load_with_custom_override(dark_mode);
         initial_palette.apply_custom_colors(
             loaded_settings.custom_primary_color.as_deref(),
@@ -2561,7 +2770,7 @@ impl ZaloGuiApp {
             loaded_settings.custom_bubble_in_bg.as_deref(),
         );
         initial_palette.apply_to_ctx_with_anim(
-            &cc.egui_ctx,
+            &ctx,
             loaded_settings.animations_enabled,
             loaded_settings.normalized_animation_speed(),
         );
@@ -2651,6 +2860,7 @@ impl ZaloGuiApp {
             user_uin,
             user_avatar,
             pending_add_account_uin: None,
+            account_switch_pending: false,
             background_unread: HashMap::new(),
             account_menu_accounts: Vec::new(),
             has_saved_credentials_cached: has_creds,
@@ -2668,6 +2878,7 @@ impl ZaloGuiApp {
             search_query: String::new(),
             input_message: String::new(),
             voice_recorder: None,
+            interrupted_attachment_sends: Default::default(),
             replying_to: None,
             forward_msg: None,
             forward_filter: String::new(),
@@ -2718,8 +2929,8 @@ impl ZaloGuiApp {
             loading_maps: HashSet::new(),
             failed_maps: HashMap::new(),
             pending_texture_uploads: VecDeque::new(),
-            emoji_textures: load_default_emoji_textures(&cc.egui_ctx),
-            app_logo_texture: load_app_logo_texture(&cc.egui_ctx),
+            emoji_textures: load_default_emoji_textures(&ctx),
+            app_logo_texture: load_app_logo_texture(&ctx),
             sticker_store_packs: Vec::new(),
             sticker_store_loading: false,
             sticker_store_attempted: false,
@@ -2749,7 +2960,8 @@ impl ZaloGuiApp {
             composer_mention_selected: 0,
             dismissed_mention_suggest_for: String::new(),
             composer_focus_pending: false,
-            pending_attachments: Vec::new(),
+            pending_attachments: attachments::ConversationAttachmentQueues::default(),
+            composer_attachment_generation: 0,
             unread_counts: HashMap::new(),
             reaction_unread_counts: HashMap::new(),
             notified_msg_ids: HashSet::new(),
@@ -2780,7 +2992,11 @@ impl ZaloGuiApp {
             script_tab: 0,
             script_list_cache: HashMap::new(),
             script_logs_cache: HashMap::new(),
-            script_loading_threads: HashSet::new(),
+            script_loading_threads: HashMap::new(),
+            script_privacy_cache: HashMap::new(),
+            script_privacy_pending: HashMap::new(),
+            script_request_sequence: 0,
+            deleting_accounts: HashSet::new(),
             script_editing_id: None,
             script_name_draft: String::new(),
             script_trigger_draft: "manual".to_string(),
@@ -2848,7 +3064,7 @@ impl ZaloGuiApp {
             contacts_search_query: String::new(),
             schedule_modal_open: false,
             schedule_custom_input: String::new(),
-            schedule_editing_id: None,
+            schedule_editor: ScheduleEditorState::default(),
             scheduled_items: crate::scheduler::list_pending_scheduled(&startup_sched_db, None)
                 .unwrap_or_default(),
             phone_sync_progress: 0.0,
@@ -2858,6 +3074,7 @@ impl ZaloGuiApp {
             saved_note_drafts: std::collections::HashMap::new(),
             saved_due_drafts: std::collections::HashMap::new(),
             draft_map: HashMap::new(),
+            composer_draft_loaded_for: None,
             draft_reply_map: HashMap::new(),
             draft_threads: HashSet::new(),
             reminder_modal_open: false,
@@ -2873,7 +3090,11 @@ impl ZaloGuiApp {
             last_typing_sent_at: None,
             last_synced_icon_unread: None,
             #[cfg(target_os = "linux")]
-            tray: tray::spawn(cc.egui_ctx.clone()),
+            tray: if start_services {
+                tray::spawn(ctx.clone())
+            } else {
+                None
+            },
             event_rx: rx,
             event_tx: tx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
@@ -2891,10 +3112,12 @@ impl ZaloGuiApp {
             vanish_user_disabled: HashSet::new(),
             force_scroll_to_bottom: false,
             #[cfg(target_os = "windows")]
-            win_hwnd: {
+            win_hwnd: if start_services {
                 let hwnd = win32_frameless::find_window_hwnd();
                 let _ = win32_frameless::install_frameless_subclass(hwnd);
                 hwnd
+            } else {
+                0
             },
             #[cfg(target_os = "windows")]
             win_maximized: false,
@@ -2917,25 +3140,40 @@ impl ZaloGuiApp {
             split_priority_state: crate::chat::SplitPriorityOptimisticState::default(),
         };
         let mut app = app;
+        if let Some(thread) = app.threads.get(app.selected_thread_index) {
+            app.pending_attachments.bind_active(
+                &app.user_uin,
+                attachments::AttachmentConversation {
+                    thread_id: thread.id.clone(),
+                    is_group: thread.is_group,
+                },
+            );
+        }
         let _ = app.reload_custom_sticker_packs();
 
         // Clean up any leftover `.old` executable from a previous in-place self-update
-        if let Ok(exe_path) = std::env::current_exe() {
-            let old_path = exe_path.with_extension("exe.old");
-            let _ = std::fs::remove_file(&old_path);
-            let old_unix = exe_path.with_extension("old");
-            let _ = std::fs::remove_file(&old_unix);
+        if start_services {
+            if let Ok(exe_path) = std::env::current_exe() {
+                let old_path = exe_path.with_extension("exe.old");
+                let _ = std::fs::remove_file(&old_path);
+                let old_unix = exe_path.with_extension("old");
+                let _ = std::fs::remove_file(&old_unix);
+            }
         }
 
         app.publish_known_threads();
         let gui_tx = GuiTx {
             tx,
-            ctx: cc.egui_ctx.clone(),
+            ctx: ctx.clone(),
         };
         #[cfg(windows)]
-        worker::start_settings_writer(&gui_tx);
-        spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
-        ensure_cjk_font(&cc.egui_ctx, thread_texts(&app.threads));
+        if start_services {
+            worker::start_settings_writer(&gui_tx);
+        }
+        if start_services {
+            spawn_session_worker(session, gui_tx, ctx.clone());
+        }
+        ensure_cjk_font(&ctx, thread_texts(&app.threads));
 
         if let Some(wtx) = WORKER_TX.get() {
             if is_logged_in {
@@ -3641,8 +3879,12 @@ impl ZaloGuiApp {
 
     pub(super) fn refresh_scheduled_items(&mut self) {
         let db = crate::store::db_path_for_account(&self.user_uin);
-        self.scheduled_items =
-            crate::scheduler::list_pending_scheduled(&db, None).unwrap_or_default();
+        match crate::scheduler::list_pending_scheduled(&db, None) {
+            Ok(items) => self.scheduled_items = items,
+            Err(_) => {
+                self.show_toast("Không thể làm mới lịch gửi. Nội dung đang sửa được giữ lại.");
+            }
+        }
     }
     /// Tải lại hộp Đã lưu từ DB acc hiện tại (WaveA2).
     pub(super) fn refresh_saved_items(&mut self) {
@@ -3677,19 +3919,120 @@ impl ZaloGuiApp {
             self.show_toast(format!("⏰ Đã lưu tới hạn ({}): {}", crate::scheduler::format_schedule_time(s.due_at), s.text.chars().take(60).collect::<String>()));
         }
     }
-    /// Lưu nháp composer hiện tại của thread cũ vào RAM + SQLite (WaveA1).
-    /// Gọi trước mọi đổi thread. Text rỗng + không reply → xoá row.
-    pub(super) fn save_current_draft(&mut self) {
-        let old_tid = match self.threads.get(self.selected_thread_index) {
-            Some(t) => t.id.clone(),
-            None => return,
-        };
-        let text = self.input_message.clone();
-        let reply_ref = self
-            .replying_to
+    /// Capture the ordinary draft, including one suspended behind a message edit.
+    fn current_account_draft(&self) -> Option<(String, crate::store::DraftEntry)> {
+        if !self.is_logged_in || !crate::account_manager::is_safe_uin(&self.user_uin) {
+            return None;
+        }
+        let thread = self.threads.get(self.selected_thread_index)?;
+        if !should_snapshot_composer_draft(
+            self.composer_draft_loaded_for.as_deref(),
+            &thread.id,
+            &self.input_message,
+            self.replying_to.is_some() || self.editing_message.is_some(),
+        ) {
+            return None;
+        }
+        let text = self
+            .editing_message
             .as_ref()
-            .map(|m| m.id.clone())
-            .unwrap_or_default();
+            .filter(|editing| editing.thread_id == thread.id)
+            .map_or_else(
+                || self.input_message.clone(),
+                |editing| editing.draft.clone(),
+            );
+        Some((
+            self.user_uin.clone(),
+            crate::store::DraftEntry {
+                thread_id: thread.id.clone(),
+                text,
+                reply_ref: self
+                    .replying_to
+                    .as_ref()
+                    .map(|message| message.id.clone())
+                    .unwrap_or_default(),
+                updated_at: crate::login::unix_now(),
+            },
+        ))
+    }
+
+    /// Load or persist script privacy off the render thread, using the script/wipe gate.
+    fn request_script_privacy(
+        &mut self,
+        thread_id: &str,
+        write: Option<bool>,
+        ctx: &egui::Context,
+    ) {
+        if self.script_privacy_pending.contains_key(thread_id) {
+            return;
+        }
+        self.script_request_sequence += 1;
+        let request_id = self.script_request_sequence;
+        self.script_privacy_pending
+            .insert(thread_id.to_string(), request_id);
+        let scope = crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin);
+        let thread_id = thread_id.to_string();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let db = crate::store::db_path_for_account(scope.account_uin());
+            let result = crate::thread_script::with_current_data_scope(
+                &scope,
+                || -> anyhow::Result<bool> {
+                    let mut store = crate::store::MessageStore::open(&db)?;
+                    if let Some(allowed) = write {
+                        store.thread_kv_set(
+                            &thread_id,
+                            crate::thread_script::PRIVACY_KEY,
+                            if allowed { "true" } else { "false" },
+                        )?;
+                    }
+                    Ok(crate::thread_script::privacy_allowed(&store, &thread_id))
+                },
+            )
+            .unwrap_or_else(|| Err(anyhow::anyhow!("Dữ liệu tài khoản đã thay đổi")))
+            .map_err(|error| error.to_string());
+            let _ = tx.send(GuiEvent::ScriptPrivacyLoaded {
+                scope,
+                request_id,
+                thread_id,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn reset_script_privacy(&mut self) {
+        self.script_privacy_cache.clear();
+        self.script_privacy_pending.clear();
+    }
+
+    fn request_saved_account_deletion(&mut self, uin: String, ctx: &egui::Context) {
+        if self.account_switch_pending
+            || uin == self.user_uin
+            || !self.deleting_accounts.insert(uin.clone())
+        {
+            return;
+        }
+        self.discard_account_attachment_recovery(&uin);
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::account_manager::delete_saved_account(&uin)
+                .map_err(|error| error.to_string());
+            let _ = tx.send(GuiEvent::SavedAccountDeleted { uin, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Save a departing thread's draft in RAM and in the worker's ordered write queue.
+    pub(super) fn save_current_draft(&mut self) {
+        let Some((account_uin, draft)) = self.current_account_draft() else {
+            return;
+        };
+        let old_tid = draft.thread_id.clone();
+        let text = &draft.text;
+        let reply_ref = &draft.reply_ref;
         if text.trim().is_empty() && reply_ref.trim().is_empty() {
             self.draft_map.remove(&old_tid);
             self.draft_reply_map.remove(&old_tid);
@@ -3701,23 +4044,24 @@ impl ZaloGuiApp {
                 self.draft_map.remove(&old_tid);
             }
             if !reply_ref.trim().is_empty() {
-                self.draft_reply_map.insert(old_tid.clone(), reply_ref.clone());
+                self.draft_reply_map
+                    .insert(old_tid.clone(), reply_ref.clone());
             } else {
                 self.draft_reply_map.remove(&old_tid);
             }
             self.draft_threads.insert(old_tid.clone());
         }
-        let db = crate::store::db_path_for_account(&self.user_uin);
-        let now = crate::login::unix_now() as i64;
-        std::thread::spawn(move || {
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                let _ = st.set_draft(&old_tid, &text, &reply_ref, now);
-            }
-        });
+        if !WORKER_TX
+            .get()
+            .is_some_and(|tx| tx.send(WorkerCmd::SaveDraft { account_uin, draft }).is_ok())
+        {
+            self.show_toast("Chưa thể lưu bản nháp. Nội dung vẫn được giữ trong phiên hiện tại.");
+        }
     }
 
     /// Nạp nháp của thread mới vào composer + reply banner (WaveA1).
     pub(super) fn load_draft_for(&mut self, thread_id: &str) {
+        self.composer_draft_loaded_for = Some(thread_id.to_string());
         if let Some(text) = self.draft_map.get(thread_id).cloned() {
             self.input_message = text;
         } else {
@@ -3765,6 +4109,14 @@ impl ZaloGuiApp {
         }
         self.save_current_draft();
         self.selected_thread_index = new_index;
+        let new_thread = &self.threads[new_index];
+        self.pending_attachments.switch_to(
+            &self.user_uin,
+            attachments::AttachmentConversation {
+                thread_id: new_thread.id.clone(),
+                is_group: new_thread.is_group,
+            },
+        );
         self.load_draft_for(&new_tid);
         self.filter_starred_only = false;
         self.force_scroll_to_bottom = true;
@@ -3895,6 +4247,12 @@ impl ZaloGuiApp {
     fn maybe_refresh_board_pins(&mut self) {}
 
     fn persist_threads_async(&self) {
+        self.persist_threads_scoped(
+            crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin),
+        );
+    }
+
+    fn persist_threads_scoped(&self, scope: crate::scheduler::ScheduledDispatchScope) {
         self.publish_known_threads();
         if self.user_uin.is_empty() {
             return;
@@ -3902,7 +4260,7 @@ impl ZaloGuiApp {
         let snapshot = self.threads.clone();
         if let Some(wtx) = WORKER_TX.get() {
             let _ = wtx.send(WorkerCmd::PersistThreads {
-                uin: self.user_uin.clone(),
+                scope,
                 threads: snapshot,
             });
         }
@@ -3911,17 +4269,21 @@ impl ZaloGuiApp {
     /// Chỉ script đúng thread + đúng trigger mới chạy; outbox drain qua WorkerCmd::SendMessage.
     fn run_message_scripts(
         db: &str,
-        _uin: &str,
+        scope: &crate::scheduler::ScheduledDispatchScope,
         thread_id: &str,
         snapshot: &[Thread],
         fresh: &[ChatMessage],
         tx: &std::sync::mpsc::Sender<GuiEvent>,
     ) {
-        let store = match crate::store::MessageStore::open(db) {
-            Ok(s) => s,
-            Err(_) => return,
+        if !scope.is_current() {
+            return;
+        }
+        let scripts = match crate::thread_script::with_current_data_scope(scope, || {
+            crate::store::MessageStore::open(db).map(|store| store.list_thread_scripts(thread_id))
+        }) {
+            Some(Ok(scripts)) => scripts,
+            _ => return,
         };
-        let scripts = store.list_thread_scripts(thread_id);
         if scripts.is_empty() {
             return;
         }
@@ -3931,9 +4293,17 @@ impl ZaloGuiApp {
                 if !crate::thread_script::trigger_fires_on_message(&kind, &m.text) {
                     continue;
                 }
+                if !scope.is_current() {
+                    return;
+                }
                 let ev = crate::thread_script::ScriptEvent::message(&m.text, &m.sender);
-                match crate::thread_script::run_script(db, snapshot, thread_id, s, &ev) {
+                match crate::thread_script::run_script_scoped(
+                    scope, db, snapshot, thread_id, s, &ev,
+                ) {
                     Ok(out) => {
+                        if !scope.is_current() {
+                            return;
+                        }
                         for o in out.outbox {
                             if let Some(wtx) = WORKER_TX.get() {
                                 // Tái dùng SendMessage có sẵn; is_group suy từ snapshot.
@@ -3942,32 +4312,43 @@ impl ZaloGuiApp {
                                     .find(|t| t.id == o.thread_id)
                                     .map(|t| t.is_group)
                                     .unwrap_or(false);
-                                let _ = wtx.send(WorkerCmd::SendMessage {
-                                    to_id: o.thread_id.clone(),
-                                    text: o.text.clone(),
-                                    is_group,
-                                });
+                                if let Some(command) = script_send_command(scope, o, is_group) {
+                                    let _ = wtx.send(command);
+                                }
                             }
                         }
                         for t in out.toasts {
                             let _ = tx.send(GuiEvent::ScriptToast {
+                                scope: scope.clone(),
                                 thread_id: thread_id.to_string(),
                                 message: t,
                             });
                         }
                         if !out.output.is_empty() {
                             let _ = tx.send(GuiEvent::ScriptToast {
+                                scope: scope.clone(),
                                 thread_id: thread_id.to_string(),
                                 message: format!("⚙️ {}: {}", s.name, out.output),
                             });
                         }
                         let _ = tx.send(GuiEvent::ScriptLogsUpdated {
+                            scope: scope.clone(),
                             thread_id: thread_id.to_string(),
                         });
                     }
                     Err(e) => {
-                        crate::thread_script::persist_error_log(db, thread_id, &s.name, &e.to_string());
+                        if !scope.is_current() {
+                            return;
+                        }
+                        crate::thread_script::persist_error_log_scoped(
+                            scope,
+                            db,
+                            thread_id,
+                            &s.name,
+                            &e.to_string(),
+                        );
                         let _ = tx.send(GuiEvent::ScriptLogsUpdated {
+                            scope: scope.clone(),
                             thread_id: thread_id.to_string(),
                         });
                     }
@@ -4296,8 +4677,84 @@ impl ZaloGuiApp {
         self.backup_status.clear();
     }
 
+    /// Reject attachment preparation started before an account switch was requested.
+    fn invalidate_composer_attachment_work(&mut self) {
+        self.composer_attachment_generation = self.composer_attachment_generation.wrapping_add(1);
+    }
+
+    /// Discard transient composer content after a confirmed account transition.
+    fn reset_account_composer(&mut self) {
+        self.account_switch_pending = false;
+        self.invalidate_composer_attachment_work();
+        self.input_message.clear();
+        self.composer_draft_loaded_for = None;
+        self.replying_to = None;
+        self.editing_message = None;
+        self.edit_history_open = None;
+        self.pending_attachments.park_active();
+        self.forward_msg = None;
+        self.forward_selected_ids.clear();
+        self.forward_note.clear();
+        self.forward_filter.clear();
+        self.forward_category = None;
+        self.forward_tab = 0;
+        if let Some(recorder) = self.voice_recorder.take() {
+            recorder.cancel();
+        }
+        self.schedule_modal_open = false;
+        self.schedule_editor.close();
+        self.schedule_custom_input.clear();
+        self.scheduled_items.clear();
+        self.composer_sticker_selected = None;
+        self.composer_mention_selected = 0;
+        self.dismissed_sticker_suggest_for.clear();
+        self.dismissed_mention_suggest_for.clear();
+        self.composer_focus_pending = false;
+    }
+
+    /// Identify work started by the current account's composer.
+    pub(super) fn composer_attachment_scope(&self) -> ComposerAttachmentScope {
+        ComposerAttachmentScope {
+            account_uin: self.user_uin.clone(),
+            generation: self.composer_attachment_generation,
+            conversation: self.selected_attachment_conversation(),
+        }
+    }
+
+    pub(super) fn selected_attachment_conversation(&self) -> attachments::AttachmentConversation {
+        self.threads
+            .get(self.selected_thread_index)
+            .map(|thread| attachments::AttachmentConversation {
+                thread_id: thread.id.clone(),
+                is_group: thread.is_group,
+            })
+            .unwrap_or(attachments::AttachmentConversation {
+                thread_id: String::new(),
+                is_group: false,
+            })
+    }
+
+    pub(super) fn sync_attachment_queue_to_selected_thread(&mut self) {
+        if self.selected_thread_index < self.threads.len() {
+            self.pending_attachments
+                .switch_to(&self.user_uin, self.selected_attachment_conversation());
+        }
+    }
+
+    /// Forget recovery for explicitly deleted account data, including events still in flight.
+    fn discard_account_attachment_recovery(&mut self, account_uin: &str) {
+        attachment_send::revoke_account_attachment_sends(account_uin);
+        self.pending_attachments.clear_account(account_uin);
+        self.interrupted_attachment_sends
+            .retain(|request| request.scope.account_uin() != account_uin);
+    }
+
     /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
     fn reset_session_ui_after_logout(&mut self) {
+        attachment_send::revoke_all_attachment_sends();
+        self.interrupted_attachment_sends.clear();
+        self.pending_attachments.clear_all();
+        self.reset_account_composer();
         self.reset_backup_ui();
         set_backup_media_scope("");
         self.image_viewer = None;
@@ -4334,6 +4791,9 @@ impl ZaloGuiApp {
         self.group_watch_cache.clear();
         self.group_stats_cache.clear();
         self.script_list_cache.clear();
+        self.script_logs_cache.clear();
+        self.script_loading_threads.clear();
+        self.reset_script_privacy();
         self.script_editing_id = None;
         self.script_output.clear();
         self.group_note_loading.clear();
@@ -4438,7 +4898,10 @@ impl ZaloGuiApp {
             MAX_TEXTURE_UPLOADS_PER_FRAME,
         );
         for (key, PendingTextureUpload { image, backup }) in batch {
-            if backup.as_ref().is_some_and(|(scope, _)| !scope.is_current()) {
+            if backup
+                .as_ref()
+                .is_some_and(|(scope, _)| !scope.is_current())
+            {
                 self.loading_stickers.remove(&key);
                 continue;
             }
@@ -4466,6 +4929,133 @@ impl ZaloGuiApp {
             {
                 continue;
             }
+            let event = match event {
+                GuiEvent::ScriptMessageSent { scope, thread_id, msg }
+                    if self.is_logged_in && scope.matches_account(&self.user_uin) && scope.is_current_data() => {
+                    if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == thread_id) {
+                        thread.preview = msg.text.clone();
+                        thread.time = msg.time.clone();
+                        merge_sent_message(thread, msg);
+                        self.persist_threads_scoped(scope);
+                    }
+                    continue;
+                }
+                GuiEvent::ScriptSendFailed { scope, error }
+                    if self.is_logged_in && scope.matches_account(&self.user_uin) && scope.is_current_data() => {
+                    self.show_toast(format!("⚠️ Script không gửi được tin nhắn: {error}"));
+                    continue;
+                }
+                GuiEvent::ScriptMessageSent { .. } | GuiEvent::ScriptSendFailed { .. } => continue,
+                GuiEvent::SavedAccountDeleted { uin, result } => {
+                    self.deleting_accounts.remove(&uin);
+                    match result {
+                        Ok(()) => self.show_toast("Đã xóa tài khoản đã lưu khỏi thiết bị"),
+                        Err(error) => self.show_toast(format!("⚠️ Không thể xóa hết dữ liệu tài khoản: {error}")),
+                    }
+                    self.refresh_saved_credentials_cache();
+                    continue;
+                }
+                GuiEvent::AccountSessionExpired { account_uin, reason }
+                    if self.is_logged_in && account_uin == self.user_uin => GuiEvent::SessionExpired(reason),
+                GuiEvent::AccountSessionExpired { .. } => continue,
+                GuiEvent::AccountSendFinished { account_uin, result }
+                    if self.is_logged_in && account_uin == self.user_uin => result.into(),
+                GuiEvent::AccountSendFinished { .. } => continue,
+                GuiEvent::AccountForwardFinished { account_uin, target_name, error }
+                    if self.is_logged_in && account_uin == self.user_uin => GuiEvent::ForwardFinished { target_name, error },
+                GuiEvent::AccountForwardFinished { .. } => continue,
+                GuiEvent::AccountMessageSent {
+                    account_uin,
+                    client_message_id,
+                    thread_id,
+                    text,
+                    msg_id,
+                } if self.is_logged_in && account_uin == self.user_uin => {
+                    GuiEvent::MessageSent {
+                        client_message_id,
+                        thread_id,
+                        text,
+                        msg_id,
+                    }
+                }
+                GuiEvent::AccountMessageSent { .. } => continue,
+                GuiEvent::AccountAttachmentSent {
+                    account_uin,
+                    thread_id,
+                    msg,
+                } if self.is_logged_in && account_uin == self.user_uin => {
+                    GuiEvent::AttachmentSent { thread_id, msg }
+                }
+                GuiEvent::AccountAttachmentSendFailed {
+                    account_uin,
+                    thread_id,
+                    text,
+                    error,
+                } if self.is_logged_in && account_uin == self.user_uin => GuiEvent::SendFailed {
+                    thread_id,
+                    text,
+                    history: None,
+                    error,
+                },
+                GuiEvent::AccountAttachmentSent { .. }
+                | GuiEvent::AccountAttachmentSendFailed { .. } => continue,
+                GuiEvent::ScheduledMessageSent {
+                    account_uin,
+                    client_message_id,
+                    thread_id,
+                    text,
+                    msg_id,
+                } if self.is_logged_in && account_uin == self.user_uin => GuiEvent::MessageSent {
+                    client_message_id,
+                    thread_id,
+                    text,
+                    msg_id,
+                },
+                GuiEvent::ScheduledMessageSent { .. } => continue,
+                event => event,
+            };
+            let event = match event {
+                GuiEvent::TextSendFailed {
+                    thread_id,
+                    msg,
+                    history,
+                    error,
+                } => {
+                    let mut text = msg.text.clone();
+                    let history_current = history
+                        .as_ref()
+                        .is_none_or(FailedTextHistory::is_current);
+                    if history_current {
+                        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        let client_id = msg.client_message_id.clone();
+                        merge_sent_message(thread, msg);
+                        if thread.messages.iter().any(|message| {
+                            !client_id.is_empty()
+                                && message.client_message_id == client_id
+                                && matches!(
+                                    message.delivery,
+                                    crate::message_model::DeliveryState::ServerAccepted
+                                        | crate::message_model::DeliveryState::Delivered
+                                        | crate::message_model::DeliveryState::Read
+                                )
+                        }) {
+                            // A server echo is stronger evidence than an ambiguous request error.
+                            text.clear();
+                        }
+                        if let Some(last) = thread.messages.last() {
+                            thread.preview = last.text.clone();
+                        }
+                        }
+                    }
+                    GuiEvent::SendFailed {
+                        thread_id,
+                        text,
+                        history,
+                        error,
+                    }
+                }
+                event => event,
+            };
             let startup_summaries = matches!(&event, GuiEvent::StartupThreadsLoaded { .. });
             let live_delivery = matches!(&event, GuiEvent::LiveThreadsUpdated(_));
             let is_history_delivery = matches!(&event, GuiEvent::HistoryThreadsLoaded { .. });
@@ -4488,6 +5078,18 @@ impl ZaloGuiApp {
                     }
                     GuiEvent::ThreadsUpdated(threads)
                 }
+                event => event,
+            };
+            let scoped_threads_scope = match &event {
+                GuiEvent::ScopedThreadsUpdated { scope, .. }
+                    if self.is_logged_in
+                        && scope.matches_account(&self.user_uin)
+                        && scope.is_current_data() => Some(scope.clone()),
+                GuiEvent::ScopedThreadsUpdated { .. } => continue,
+                _ => None,
+            };
+            let event = match event {
+                GuiEvent::ScopedThreadsUpdated { threads, .. } => GuiEvent::ThreadsUpdated(threads),
                 event => event,
             };
             match event {
@@ -4562,6 +5164,9 @@ impl ZaloGuiApp {
                         format!("Đã quét bởi {name} — Vui lòng bấm 'Đăng nhập' trên điện thoại…");
                 }
                 GuiEvent::LoginSuccess { name, uin, avatar } => {
+                    if self.user_uin != uin {
+                        self.reset_account_composer();
+                    }
                     // Đổi acc: flush note pending của acc cũ TRƯỚC khi đổi identity,
                     // rồi clear cache workspace để acc mới không thấy/đè state cũ.
                     if self.user_uin != uin {
@@ -4578,6 +5183,9 @@ impl ZaloGuiApp {
                         self.group_watch_cache.clear();
                         self.group_stats_cache.clear();
                         self.script_list_cache.clear();
+                        self.script_logs_cache.clear();
+                        self.script_loading_threads.clear();
+                        self.reset_script_privacy();
                         self.script_editing_id = None;
                         self.script_output.clear();
                         self.group_note_loading.clear();
@@ -4593,9 +5201,9 @@ impl ZaloGuiApp {
                     } else if !self.split_priority_state.has_in_flight() {
                         self.restore_split_priority_inbox_for_uin(Some(&uin));
                     }
-                    // Refresh (đã login ĐÚNG cùng tài khoản) thì merge, KHÔNG clear —
-                    // đổi sang tài khoản khác PHẢI clear sạch state cũ (#119).
-                    let is_refresh = self.is_logged_in && self.user_uin == uin;
+                    // Reauthentication for the same identity retains its history and composer;
+                    // a different identity must start with isolated state.
+                    let is_refresh = !self.user_uin.is_empty() && self.user_uin == uin;
                     self.is_logged_in = true;
                     self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
@@ -5126,32 +5734,42 @@ impl ZaloGuiApp {
                         }
                         self.refresh_vanish_watch();
                         if !is_history_delivery && !startup_summaries {
-                            self.persist_threads_async();
+                            if let Some(scope) = scoped_threads_scope {
+                                if scope.is_current_data() {
+                                    self.persist_threads_scoped(scope);
+                                }
+                            } else {
+                                self.persist_threads_async();
+                            }
                         }
                         // Script on_message/on_keyword: gate rẻ theo DB rồi chạy trên RAM snapshot.
                         if !script_msg_pending.is_empty() {
-                            let db = crate::store::db_path_for_account(&self.user_uin);
-                            let gated: Vec<(String, Vec<ChatMessage>)> =
-                                crate::store::MessageStore::open(&db)
-                                    .map(|s| {
-                                        script_msg_pending
-                                            .into_iter()
-                                            .filter(|(tid, _)| s.thread_has_message_scripts(tid))
-                                            .collect()
+                            let scope =
+                                crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                                    &self.user_uin,
+                                );
+                            let db = crate::store::db_path_for_account(scope.account_uin());
+                            let snapshot = self.threads.clone();
+                            let tx = self.event_tx.clone();
+                            std::thread::spawn(move || {
+                                let gated: Vec<(String, Vec<ChatMessage>)> =
+                                    crate::thread_script::with_current_data_scope(&scope, || {
+                                        crate::store::MessageStore::open(&db)
+                                            .map(|s| {
+                                                script_msg_pending
+                                                    .into_iter()
+                                                    .filter(|(tid, _)| s.thread_has_message_scripts(tid))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default()
                                     })
                                     .unwrap_or_default();
-                            if !gated.is_empty() {
-                                let snapshot = self.threads.clone();
-                                let tx = self.event_tx.clone();
-                                let uin = self.user_uin.clone();
-                                std::thread::spawn(move || {
-                                    for (tid, fresh) in &gated {
-                                        Self::run_message_scripts(
-                                            &db, &uin, tid, &snapshot, fresh, &tx,
-                                        );
-                                    }
-                                });
-                            }
+                                for (tid, fresh) in &gated {
+                                    Self::run_message_scripts(
+                                        &db, &scope, tid, &snapshot, fresh, &tx,
+                                    );
+                                }
+                            });
                         }
                         // A pin/unpin from another device arrives only as an event message, so the
                         // board has to be re-read before the banner/chips can match the server.
@@ -5160,7 +5778,16 @@ impl ZaloGuiApp {
                     self.status_msg = format!("Trực tuyến · Cập nhật {}", crate::ui::clock());
                 }
                 GuiEvent::SessionExpired(reason) => {
+                    self.invalidate_composer_attachment_work();
+                    // An in-flight add-account preparation cannot safely open QR login after
+                    // this session has expired. Release its UI gate; its late result is stale.
+                    self.account_switch_pending = false;
+                    if let Some(recorder) = self.voice_recorder.take() {
+                        recorder.cancel();
+                    }
                     self.reset_backup_ui();
+                    self.script_loading_threads.clear();
+                    self.reset_script_privacy();
                     let was_logged_in = self.is_logged_in;
                     self.is_logged_in = false;
                     self.map_viewer = None;
@@ -5177,6 +5804,8 @@ impl ZaloGuiApp {
                     self.status_msg = format!("⚠️ {reason} — đang thử lại…");
                 }
                 GuiEvent::LocalDataWiped => {
+                    let account_uin = self.user_uin.clone();
+                    self.discard_account_attachment_recovery(&account_uin);
                     self.clear_map_cache_and_viewer();
                     self.reset_backup_ui();
                     set_backup_media_scope(&self.user_uin);
@@ -5207,6 +5836,9 @@ impl ZaloGuiApp {
                     self.group_watch_cache.clear();
                     self.group_stats_cache.clear();
                     self.script_list_cache.clear();
+                    self.script_logs_cache.clear();
+                    self.script_loading_threads.clear();
+                    self.reset_script_privacy();
                     self.script_editing_id = None;
                     self.script_output.clear();
                     self.group_note_loading.clear();
@@ -5215,6 +5847,10 @@ impl ZaloGuiApp {
                     self.group_summary_pending = None;
                     self.group_jump_pending = None;
                 }
+                GuiEvent::LocalDataWipeFailed(error) => {
+                    crate::logger::log_error("gui::wipe_local_data", &error);
+                    self.show_toast(format!("Không thể xóa dữ liệu cục bộ: {error}"));
+                }
                 GuiEvent::BackgroundAccountActivity(activity) => {
                     self.handle_background_account_activity(activity);
                 }
@@ -5222,12 +5858,88 @@ impl ZaloGuiApp {
                     self.reset_session_ui_after_logout();
                     self.refresh_saved_credentials_cache();
                 }
+                GuiEvent::AttachmentBatchInterrupted { request } => {
+                    if !request.lifetime.is_current() {
+                        continue;
+                    }
+                    // Keep account and recipient ownership even while another account is active.
+                    if request.scope.account_uin() == self.user_uin {
+                        self.show_toast(
+                            "Đã giữ lại phần đính kèm chưa gửi. Mở hội thoại gốc để khôi phục.",
+                        );
+                    }
+                    self.interrupted_attachment_sends.push_back(request);
+                }
+                GuiEvent::AccountSwitchFailed(error) => {
+                    self.account_switch_pending = false;
+                    self.show_toast(error);
+                }
+                GuiEvent::DraftSaved {
+                    account_uin,
+                    result,
+                } => {
+                    if let Err(error) = result {
+                        crate::logger::log_error("gui::save_draft", &error);
+                        if self.is_logged_in && account_uin == self.user_uin {
+                            self.show_toast("Không lưu được bản nháp. Nội dung vẫn được giữ trong phiên hiện tại.");
+                        }
+                    }
+                }
+                GuiEvent::FailedTextDraftSaved(result) => {
+                    match result {
+                        Ok(true) => {}
+                        Ok(false) => self.show_toast("Không thể lưu nội dung gửi lỗi vì lịch sử đã thay đổi."),
+                        Err(error) => {
+                            crate::logger::log_error("gui::save_failed_text_draft", &error);
+                            self.show_toast("Không lưu được bản nháp gửi lỗi. Nội dung vẫn được giữ trong phiên hiện tại.");
+                        }
+                    }
+                }
+                GuiEvent::ScriptPrivacyLoaded { scope, request_id, thread_id, result } => {
+                    if self.script_privacy_pending.get(&thread_id) != Some(&request_id) {
+                        continue;
+                    }
+                    self.script_privacy_pending.remove(&thread_id);
+                    if !self.is_logged_in || !scope.matches_account(&self.user_uin) || !scope.is_current_data() {
+                        continue;
+                    }
+                    match result {
+                        Ok(allowed) => { self.script_privacy_cache.insert(thread_id, allowed); }
+                        Err(error) => {
+                            self.script_privacy_cache.entry(thread_id).or_insert(false);
+                            self.show_toast(format!("Không tải/lưu được quyền riêng tư: {error}"));
+                        }
+                    }
+                }
+                GuiEvent::AddAccountPrepared {
+                    account_uin,
+                    generation,
+                    result,
+                } => {
+                    if !self.is_logged_in
+                        || !self.account_switch_pending
+                        || account_uin != self.user_uin
+                        || generation != self.composer_attachment_generation
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => self.open_add_account_login(),
+                        Err(error) => {
+                            self.account_switch_pending = false;
+                            crate::logger::log_error("gui::prepare_add_account", &error);
+                            self.show_toast("Không lưu được phiên hoặc bản nháp. Tài khoản hiện tại được giữ lại.");
+                        }
+                    }
+                }
                 GuiEvent::AccountSwitched {
                     uin,
                     name,
                     avatar,
                     threads,
+                    drafts,
                 } => {
+                    self.reset_account_composer();
                     // Worker đã snapshot DB acc cũ trước khi switch — flush pending
                     // ở đây phòng trường hợp GUI còn draft treo chưa kịp lưu.
                     self.flush_group_note_pending();
@@ -5273,6 +5985,9 @@ impl ZaloGuiApp {
                     self.group_watch_cache.clear();
                     self.group_stats_cache.clear();
                     self.script_list_cache.clear();
+                    self.script_logs_cache.clear();
+                    self.script_loading_threads.clear();
+                    self.reset_script_privacy();
                     self.script_editing_id = None;
                     self.script_output.clear();
                     self.group_note_loading.clear();
@@ -5291,6 +6006,19 @@ impl ZaloGuiApp {
                     self.remind_custom_input.clear();
                     self.input_message.clear();
                     self.replying_to = None;
+                    for draft in drafts {
+                        self.draft_threads.insert(draft.thread_id.clone());
+                        if !draft.text.is_empty() {
+                            self.draft_map.insert(draft.thread_id.clone(), draft.text);
+                        }
+                        if !draft.reply_ref.is_empty() {
+                            self.draft_reply_map
+                                .insert(draft.thread_id, draft.reply_ref);
+                        }
+                    }
+                    if let Some(thread_id) = self.threads.first().map(|thread| thread.id.clone()) {
+                        self.load_draft_for(&thread_id);
+                    }
                     self.incoming_popup = None;
                     self.reaction_inbox = crate::reactions::ReactionInbox::default();
                     let switched_uin = self.user_uin.clone();
@@ -5305,6 +6033,17 @@ impl ZaloGuiApp {
                         self.app_lock_ui.last_activity_ui_time = ctx.input(|i| i.time);
                     }
                 }
+                GuiEvent::AccountForwardFinished { .. }
+                | GuiEvent::ScheduledMessageSent { .. }
+                | GuiEvent::AccountSessionExpired { .. }
+                | GuiEvent::AccountSendFinished { .. }
+                | GuiEvent::ScriptMessageSent { .. }
+                | GuiEvent::ScriptSendFailed { .. }
+                | GuiEvent::SavedAccountDeleted { .. }
+                | GuiEvent::AccountMessageSent { .. }
+                | GuiEvent::AccountAttachmentSent { .. }
+                | GuiEvent::AccountAttachmentSendFailed { .. }
+                | GuiEvent::TextSendFailed { .. } => continue,
                 GuiEvent::MessageSent {
                     client_message_id,
                     thread_id,
@@ -5334,16 +6073,6 @@ impl ZaloGuiApp {
                             },
                         );
                         self.persist_threads_async();
-                    }
-                    // Gửi xong → xoá nháp thread này (RAM + SQLite).
-                    self.draft_map.remove(&thread_id);
-                    self.draft_reply_map.remove(&thread_id);
-                    self.draft_threads.remove(&thread_id);
-                    {
-                        let db = crate::store::db_path_for_account(&self.user_uin);
-                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                            let _ = st.delete_draft(&thread_id);
-                        }
                     }
                     self.status_msg = format!("Đã gửi tin nhắn lúc {}", crate::ui::clock());
                 }
@@ -5445,15 +6174,6 @@ impl ZaloGuiApp {
                             },
                         );
                         self.persist_threads_async();
-                    }
-                    self.draft_map.remove(&thread_id);
-                    self.draft_reply_map.remove(&thread_id);
-                    self.draft_threads.remove(&thread_id);
-                    {
-                        let db = crate::store::db_path_for_account(&self.user_uin);
-                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                            let _ = st.delete_draft(&thread_id);
-                        }
                     }
                     self.status_msg = format!("Đã gửi trả lời lúc {}", crate::ui::clock());
                 }
@@ -5901,16 +6621,39 @@ impl ZaloGuiApp {
                     }
                 },
                 GuiEvent::ScreenshotCaptured {
+                    scope,
                     path,
                     width,
                     height,
                     image,
                 } => {
-                    self.queue_decoded_image(ctx, path, width, height, image);
+                    if !self.is_logged_in
+                        || !scope.is_current(&self.user_uin, self.composer_attachment_generation)
+                    {
+                        continue;
+                    }
+                    self.queue_decoded_image_for(
+                        ctx,
+                        scope.conversation,
+                        path,
+                        width,
+                        height,
+                        image,
+                    );
                     self.status_msg = format!("Đã chụp ảnh màn hình ({width}×{height} px)");
                 }
-                GuiEvent::AttachmentsPrepared(batch) => {
-                    self.queue_attachments(ctx, batch.items, batch.truncated);
+                GuiEvent::AttachmentsPrepared { scope, batch } => {
+                    if !self.is_logged_in
+                        || !scope.is_current(&self.user_uin, self.composer_attachment_generation)
+                    {
+                        continue;
+                    }
+                    self.queue_attachments_for(
+                        ctx,
+                        scope.conversation,
+                        batch.items,
+                        batch.truncated,
+                    );
                 }
                 GuiEvent::TypingEventsReceived(evs) => {
                     for ev in evs {
@@ -5952,7 +6695,10 @@ impl ZaloGuiApp {
                 GuiEvent::SeenEventsReceived(evs) => {
                     for ev in evs {
                         if let Some(t) = self.threads.iter_mut().find(|t| t.id == ev.thread_id) {
-                            for m in t.messages.iter_mut().filter(|m| m.is_outgoing) {
+                            for m in t.messages.iter_mut().filter(|m| {
+                                m.is_outgoing
+                                    && m.delivery != crate::message_model::DeliveryState::Failed
+                            }) {
                                 if ev.seen_ts == 0 || m.ts <= ev.seen_ts * 1000 + 5000 {
                                     m.delivery = crate::message_model::DeliveryState::Read;
                                 }
@@ -5969,7 +6715,10 @@ impl ZaloGuiApp {
                         push_pending_texture_upload(
                             &mut self.pending_texture_uploads,
                             key,
-                            PendingTextureUpload { image, backup: None },
+                            PendingTextureUpload {
+                                image,
+                                backup: None,
+                            },
                         );
                     }
                 }
@@ -6259,12 +7008,45 @@ impl ZaloGuiApp {
                     self.phone_lookup_error = Some(err);
                 }
                 GuiEvent::SendFailed {
-                    thread_id: _,
+                    thread_id,
                     text,
+                    history,
                     error,
                 } => {
-                    if self.input_message.is_empty() && !text.is_empty() {
-                        self.input_message = text;
+                    let is_selected = self
+                        .threads
+                        .get(self.selected_thread_index)
+                        .is_some_and(|thread| thread.id == thread_id);
+                    // Late failures belong to their original recipient and must not
+                    // replace a newer draft or the ordinary draft behind an edit.
+                    let can_restore = !text.is_empty()
+                        && history.as_ref().is_some_and(FailedTextHistory::is_current)
+                        && !self.draft_map.contains_key(&thread_id)
+                        && !self.draft_reply_map.contains_key(&thread_id)
+                        && (!is_selected
+                            || (self.input_message.is_empty()
+                                && self.editing_message.is_none()
+                                && self.replying_to.is_none()));
+                    if can_restore {
+                        self.draft_map.insert(thread_id.clone(), text.clone());
+                        self.draft_threads.insert(thread_id.clone());
+                        if is_selected {
+                            self.input_message = text.clone();
+                        }
+                        if let Some(history) = history {
+                            let draft = crate::store::DraftEntry {
+                                thread_id,
+                                text,
+                                reply_ref: String::new(),
+                                updated_at: crate::login::unix_now(),
+                            };
+                            if !WORKER_TX.get().is_some_and(|tx| {
+                                tx.send(WorkerCmd::SaveFailedTextDraft { history, draft })
+                                    .is_ok()
+                            }) {
+                                self.show_toast("Chưa thể lưu bản nháp đã gửi lỗi.");
+                            }
+                        }
                     }
                     self.status_msg = format!("Không gửi được: {error}");
                 }
@@ -6364,7 +7146,13 @@ impl ZaloGuiApp {
                 GuiEvent::StatusUpdate(msg) => {
                     self.status_msg = msg;
                 }
-                GuiEvent::ScriptToast { message, .. } => {
+                GuiEvent::ScriptToast { scope, message, .. } => {
+                    if !self.is_logged_in
+                        || !scope.matches_account(&self.user_uin)
+                        || !scope.is_current_data()
+                    {
+                        continue;
+                    }
                     self.show_toast(self.mask_toast_if_locked("Thông báo mới", message));
                 }
                 GuiEvent::GroupLeft {
@@ -6392,7 +7180,13 @@ impl ZaloGuiApp {
                         self.show_toast(format!("Rời nhóm thất bại: {err}"));
                     }
                 }
-                GuiEvent::ScriptLogsUpdated { .. } => {
+                GuiEvent::ScriptLogsUpdated { scope, .. } => {
+                    if !self.is_logged_in
+                        || !scope.matches_account(&self.user_uin)
+                        || !scope.is_current_data()
+                    {
+                        continue;
+                    }
                     // Drawer Scripts đọc log trực tiếp từ DB khi render nên chỉ cần repaint.
                     ctx.request_repaint();
                 }
@@ -7107,21 +7901,39 @@ impl ZaloGuiApp {
                     self.show_toast(message);
                 }
                 GuiEvent::ThreadScriptsLoaded {
+                    scope,
+                    request_id,
                     thread_id,
                     scripts,
                     logs,
                 } => {
+                    if self.script_loading_threads.get(&thread_id) != Some(&request_id) {
+                        continue;
+                    }
                     self.script_loading_threads.remove(&thread_id);
+                    if !self.is_logged_in
+                        || !scope.matches_account(&self.user_uin)
+                        || !scope.is_current_data()
+                    {
+                        continue;
+                    }
                     self.script_list_cache.insert(thread_id.clone(), scripts);
                     self.script_logs_cache.insert(thread_id, logs);
                 }
                 GuiEvent::ThreadScriptSaved {
+                    scope,
                     thread_id,
                     close_editor,
                     ok,
                     toast,
                     logs,
                 } => {
+                    if !self.is_logged_in
+                        || !scope.matches_account(&self.user_uin)
+                        || !scope.is_current_data()
+                    {
+                        continue;
+                    }
                     self.script_loading_threads.remove(&thread_id);
                     self.script_list_cache.remove(&thread_id);
                     if let Some(updated_logs) = logs {
@@ -7136,6 +7948,7 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::ThreadScriptRunResult {
+                    scope,
                     thread_id,
                     output,
                     outbox,
@@ -7143,13 +7956,17 @@ impl ZaloGuiApp {
                     is_group,
                     logs,
                 } => {
-                    for o in &outbox {
+                    if !self.is_logged_in
+                        || !scope.matches_account(&self.user_uin)
+                        || !scope.is_current_data()
+                    {
+                        continue;
+                    }
+                    for o in outbox {
                         if let Some(wtx) = WORKER_TX.get() {
-                            let _ = wtx.send(WorkerCmd::SendMessage {
-                                to_id: o.thread_id.clone(),
-                                text: o.text.clone(),
-                                is_group,
-                            });
+                            if let Some(command) = script_send_command(&scope, o, is_group) {
+                                let _ = wtx.send(command);
+                            }
                         }
                     }
                     for t in toasts {
@@ -7198,6 +8015,7 @@ impl ZaloGuiApp {
                         let _ = tx.send(WorkerCmd::RequestQr);
                     }
                 }
+                GuiEvent::ScopedThreadsUpdated { .. } => continue,
             }
         }
     }
@@ -8751,24 +9569,54 @@ impl ZaloGuiApp {
 
     /// Switch the UI to another saved account without scanning a QR code again.
     pub(crate) fn switch_to_saved_account(&mut self, target_uin: String) {
+        if self.deleting_accounts.contains(&target_uin) {
+            self.show_toast("Tài khoản đang được xóa khỏi thiết bị.");
+            return;
+        }
+        if self.account_switch_pending {
+            return;
+        }
+        let outgoing_draft = self.current_account_draft();
         // Pending notes belong to the current account's database; flush before the switch.
         self.flush_group_note_pending();
+        // A rejected switch keeps this account active, so its draft remains recoverable.
+        self.invalidate_composer_attachment_work();
+        self.account_switch_pending = true;
         self.status_msg = "Đang chuyển tài khoản…".into();
-        if let Some(tx) = WORKER_TX.get() {
-            let _ = tx.send(WorkerCmd::SwitchAccount { target_uin });
+        if !WORKER_TX
+            .get()
+            .is_some_and(|tx| {
+                tx.send(WorkerCmd::SwitchAccount { target_uin, outgoing_draft }).is_ok()
+            })
+        {
+            self.account_switch_pending = false;
+            self.show_toast("Không thể khởi động chuyển tài khoản. Vui lòng thử lại.");
         }
     }
 
     /// Open the login screen to sign in one more account while keeping the current one.
     pub(crate) fn begin_add_account(&mut self) {
-        self.flush_group_note_pending();
-        if let Err(e) = crate::account_manager::save_current_account_snapshot(&self.user_uin) {
-            // Without a snapshot the current account could not be restored afterwards.
-            self.show_toast(format!("⚠️ Không lưu được phiên hiện tại: {e}"));
-            self.pending_add_account_uin = None;
+        if self.account_switch_pending || !self.is_logged_in {
             return;
         }
+        self.flush_group_note_pending();
+        let account_uin = self.user_uin.clone();
+        let outgoing_draft = self.current_account_draft().map(|(_, draft)| draft);
+        self.invalidate_composer_attachment_work();
+        let generation = self.composer_attachment_generation;
+        self.account_switch_pending = true;
+        if !WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::PrepareAddAccount { account_uin, generation, outgoing_draft }).is_ok()
+        }) {
+            self.account_switch_pending = false;
+            self.show_toast("Không thể chuẩn bị thêm tài khoản. Nội dung hiện tại được giữ lại.");
+        }
+    }
+
+    /// Clear the departing UI only after its draft and session snapshot are durable.
+    fn open_add_account_login(&mut self) {
         self.has_saved_credentials_cached = true;
+        self.reset_account_composer();
         // Remember the current account so "Thoát thêm tài khoản" can return to it. No
         // Logout is sent (#103): `RequestQr` signs the worker session out in memory only,
         // and the saved snapshot keeps the account listening in the background.
@@ -8814,6 +9662,7 @@ impl ZaloGuiApp {
         if let Some(tx) = WORKER_TX.get() {
             let _ = tx.send(WorkerCmd::SwitchAccount {
                 target_uin: prev_uin,
+                outgoing_draft: None,
             });
         }
     }
@@ -8848,27 +9697,15 @@ impl ZaloGuiApp {
 
     /// Append files to the composer queue, skipping duplicates and anything past the cap,
     /// then toast a summary. `truncated` counts files already dropped upstream.
-    fn queue_attachments(
+    fn queue_attachments_for(
         &mut self,
         ctx: &egui::Context,
+        conversation: attachments::AttachmentConversation,
         items: Vec<attachments::PreparedAttachment>,
         truncated: usize,
     ) {
-        let mut queued_paths: Vec<std::path::PathBuf> =
-            self.pending_attachments.iter().map(|a| a.path.clone()).collect();
-        let mut rejected = truncated;
-        let mut added = 0usize;
+        let mut pending = Vec::with_capacity(items.len());
         for item in items {
-            let (n_added, n_rejected) = attachments::merge_into_queue(
-                &mut queued_paths,
-                vec![item.path.clone()],
-                attachments::MAX_PENDING_ATTACHMENTS,
-            );
-            rejected += n_rejected;
-            if n_added == 0 {
-                continue;
-            }
-            added += 1;
             let (dims, thumb) = match item.preview {
                 Some((w, h, col)) => {
                     let tex = ctx.load_texture(
@@ -8880,19 +9717,33 @@ impl ZaloGuiApp {
                 }
                 None => (None, None),
             };
-            self.pending_attachments.push(attachments::PendingAttachment {
+            pending.push(attachments::PendingAttachment {
                 path: item.path,
                 dims,
                 thumb,
             });
         }
-        if added > 0 {
+        let (added, rejected_from_limit, total) =
+            self.pending_attachments
+                .queue_for(&self.user_uin, &conversation, pending);
+        let rejected = truncated + rejected_from_limit;
+        if added > 0
+            && self
+                .pending_attachments
+                .active_for(&self.user_uin, &conversation)
+        {
             self.composer_focus_pending = true;
         }
-        let total = self.pending_attachments.len();
         let msg = match (added, rejected) {
             (0, 0) => "Không có tập tin mới để đính kèm".to_string(),
-            (a, 0) => format!("Đã thêm {a} tệp ({total} đang chờ) — nhấn Enter để gửi"),
+            (a, 0)
+                if self
+                    .pending_attachments
+                    .active_for(&self.user_uin, &conversation) =>
+            {
+                format!("Đã thêm {a} tệp ({total} đang chờ) — nhấn Enter để gửi")
+            }
+            (a, 0) => format!("Đã thêm {a} tệp vào bản nháp hội thoại ({total} đang chờ)"),
             (a, r) => format!(
                 "Đã thêm {a} tệp, bỏ qua {r} tệp vì vượt giới hạn {} tệp",
                 attachments::MAX_PENDING_ATTACHMENTS
@@ -8904,16 +9755,29 @@ impl ZaloGuiApp {
     /// Queue whatever the clipboard holds: copied files first (decoded on the worker),
     /// otherwise a raw bitmap. Returns `false` when there is nothing attachable.
     fn paste_clipboard_attachments(&mut self, ctx: &egui::Context) -> bool {
+        if self.account_switch_pending {
+            return false;
+        }
         let files = attachments::read_clipboard_file_list();
         if !files.is_empty() {
             if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::PrepareAttachments { paths: files });
+                let _ = tx.send(WorkerCmd::PrepareAttachments {
+                    paths: files,
+                    scope: self.composer_attachment_scope(),
+                });
             }
             return true;
         }
         match read_clipboard_image_to_png() {
             Some((path, w, h, image)) => {
-                self.queue_decoded_image(ctx, path, w, h, image);
+                self.queue_decoded_image_for(
+                    ctx,
+                    self.composer_attachment_scope().conversation,
+                    path,
+                    w,
+                    h,
+                    image,
+                );
                 true
             }
             None => false,
@@ -8921,16 +9785,18 @@ impl ZaloGuiApp {
     }
 
     /// Queue an image already decoded on the UI thread (raw clipboard bitmap, screenshot).
-    fn queue_decoded_image(
+    fn queue_decoded_image_for(
         &mut self,
         ctx: &egui::Context,
+        conversation: attachments::AttachmentConversation,
         path: std::path::PathBuf,
         width: u32,
         height: u32,
         image: egui::ColorImage,
     ) {
-        self.queue_attachments(
+        self.queue_attachments_for(
             ctx,
+            conversation,
             vec![attachments::PreparedAttachment {
                 path,
                 preview: Some((width, height, image)),
@@ -9356,7 +10222,11 @@ pub enum WindowsCloseAction {
 }
 
 #[cfg(any(windows, test))]
-pub fn windows_close_action(quit: bool, close_to_tray: bool, active_call: bool) -> WindowsCloseAction {
+pub fn windows_close_action(
+    quit: bool,
+    close_to_tray: bool,
+    active_call: bool,
+) -> WindowsCloseAction {
     if quit || !close_to_tray {
         WindowsCloseAction::Quit
     } else if active_call {
@@ -9364,6 +10234,39 @@ pub fn windows_close_action(quit: bool, close_to_tray: bool, active_call: bool) 
     } else {
         WindowsCloseAction::Park
     }
+}
+
+#[cfg(test)]
+include!("../tests/fixtures/gui_flows.rs.inc");
+
+/// Run the GUI event-loop cases in their own test process because the production
+/// data-dir selector changes the process-wide current directory.
+#[cfg(test)]
+#[test]
+fn gui_flow_regressions_are_cargo_discovered() {
+    let scratch = tempfile::tempdir().expect("create isolated GUI flow data directory");
+    let output = std::process::Command::new(
+        std::env::current_exe().expect("locate the Cargo unit-test executable"),
+    )
+    .args([
+        "gui::gui_flow_regressions::",
+        "--ignored",
+        "--test-threads=1",
+        "--nocapture",
+    ])
+    .env("CTDOZ_GUI_FLOW_DATA", scratch.path())
+    .output()
+    .expect("run isolated GUI flow cases");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "isolated GUI flow cases failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("running 40 tests"),
+        "Cargo did not discover all 40 GUI flow cases\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
 }
 
 #[cfg(test)]

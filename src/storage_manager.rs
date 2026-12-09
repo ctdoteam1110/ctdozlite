@@ -130,6 +130,25 @@ pub fn ensure_media_account_dir(uin: &str) -> PathBuf {
     media_account_dir(uin)
 }
 
+/// Resolve the chosen download destination while keeping different accounts isolated.
+///
+/// # Errors
+/// Returns an error when the account cannot safely name a download subdirectory.
+pub fn attachment_download_dir(download_dir: &str, account_uin: &str) -> Result<PathBuf, String> {
+    if !crate::account_manager::is_safe_uin(account_uin) {
+        return Err("Chưa xác định được tài khoản tải tập tin".into());
+    }
+    let base = if download_dir.trim().is_empty() {
+        crate::account_manager::os_downloads_dir()
+    } else {
+        PathBuf::from(download_dir)
+    };
+    Ok(crate::account_manager::account_download_dir(
+        &base,
+        account_uin,
+    ))
+}
+
 /// Root folder holding temporary caches (`<storage_root>/cache`).
 pub fn cache_root() -> PathBuf {
     storage_root().join("cache")

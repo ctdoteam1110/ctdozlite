@@ -366,7 +366,7 @@ fn build_engine(
 
 /// Chạy 1 script với sandbox (timeout 5 s, ~100k ops). Log persist vào DB.
 /// Trả `output` = giá trị biểu thức cuối (rỗng nếu không có).
-pub fn run_script(
+fn run_script(
     db_path: &str,
     threads: &[crate::chat::Thread],
     thread_id: &str,
@@ -429,11 +429,63 @@ pub fn run_script(
     Ok(out)
 }
 
+/// Run a GUI script only while its original account activation and history generation remain
+/// current. The lifecycle lock keeps a concurrent history wipe from deleting a DB that the
+/// script has open or can reopen through its Rhai callbacks.
+pub fn run_script_scoped(
+    scope: &crate::scheduler::ScheduledDispatchScope,
+    db_path: &str,
+    threads: &[crate::chat::Thread],
+    thread_id: &str,
+    script: &ThreadScript,
+    event: &ScriptEvent,
+) -> anyhow::Result<ScriptRunOutput> {
+    with_current_data_scope(scope, || {
+        run_script(db_path, threads, thread_id, script, event)
+    })
+    .ok_or_else(|| anyhow::anyhow!("account data changed while script was queued"))?
+}
+
+/// Run a synchronous account-data operation under the same gate used by a local history wipe.
+pub fn with_current_data_scope<T>(
+    scope: &crate::scheduler::ScheduledDispatchScope,
+    operation: impl FnOnce() -> T,
+) -> Option<T> {
+    let _guard = crate::account_manager::lock_local_data_lifecycle(scope.account_uin()).ok()?;
+    scope.is_current_data().then(operation)
+}
+
 /// Persist 1 dòng log lỗi khi script fail (gọi từ worker/UI trước khi hiện lỗi).
 pub fn persist_error_log(db_path: &str, thread_id: &str, name: &str, err: &str) {
     if let Ok(mut store) = crate::store::MessageStore::open(db_path) {
         let _ = store.push_script_log(thread_id, name, "error", err);
     }
+}
+
+/// Persist an error log only while the script's account history still exists.
+pub fn persist_error_log_scoped(
+    scope: &crate::scheduler::ScheduledDispatchScope,
+    db_path: &str,
+    thread_id: &str,
+    name: &str,
+    err: &str,
+) -> bool {
+    with_current_data_scope(scope, || persist_error_log(db_path, thread_id, name, err)).is_some()
+}
+
+/// Read script logs without recreating history after a wipe.
+pub fn list_script_logs_scoped(
+    scope: &crate::scheduler::ScheduledDispatchScope,
+    db_path: &str,
+    thread_id: &str,
+    limit: usize,
+) -> Vec<ScriptLog> {
+    with_current_data_scope(scope, || {
+        crate::store::MessageStore::open(db_path)
+            .map(|store| store.list_script_logs(thread_id, limit))
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
 // ── Template kèm sẵn ─────────────────────────────────────────────

@@ -160,10 +160,18 @@ fn short(s: &str) -> String {
     }
 }
 
-fn trace(db_path: &str, thread_id: &str, name: &str, msg: &str) -> Result<()> {
-    if let Ok(mut st) = crate::store::MessageStore::open(db_path) {
-        let _ = st.push_script_log(thread_id, name, "info", msg);
-    }
+fn trace(
+    scope: &crate::scheduler::ScheduledDispatchScope,
+    db_path: &str,
+    thread_id: &str,
+    name: &str,
+    msg: &str,
+) -> Result<()> {
+    let _ = crate::thread_script::with_current_data_scope(scope, || {
+        if let Ok(mut st) = crate::store::MessageStore::open(db_path) {
+            let _ = st.push_script_log(thread_id, name, "info", msg);
+        }
+    });
     println!("[agent:{thread_id}] {msg}");
     Ok(())
 }
@@ -178,6 +186,26 @@ pub async fn run_cycle(
     seen: &mut HashSet<String>,
     can_send: bool,
 ) -> Result<AgentDecision> {
+    let data_scope = crate::scheduler::ScheduledDispatchScope::capture();
+    run_cycle_scoped(
+        data_scope, session, db_path, threads, thread_id, seen, can_send,
+    )
+    .await
+}
+
+async fn run_cycle_scoped(
+    data_scope: crate::scheduler::ScheduledDispatchScope,
+    session: &crate::session::Session,
+    db_path: &str,
+    threads: &[crate::chat::Thread],
+    thread_id: &str,
+    seen: &mut HashSet<String>,
+    can_send: bool,
+) -> Result<AgentDecision> {
+    anyhow::ensure!(
+        data_scope.matches_session(session),
+        "account data changed before agent cycle"
+    );
     // 1. Fresh messages since last cycle (track outgoing for operator gate).
     let fresh: Vec<(String, String, String, bool)> = threads
         .iter()
@@ -214,25 +242,34 @@ pub async fn run_cycle(
     // Operator's own messages are the only in-band instructions.
     let has_operator_msg = fresh.iter().any(|(_, _, _, o)| *o);
 
-    let store = crate::store::MessageStore::open(db_path)?;
-    let gctx = crate::group_llm::build_group_context(&store, threads, thread_id);
-    if crate::thread_script::privacy_allowed(&store, thread_id) {
+    let (gctx, privacy_allowed, scripts) =
+        crate::thread_script::with_current_data_scope(&data_scope, || -> Result<_> {
+            let store = crate::store::MessageStore::open(db_path)?;
+            let gctx = crate::group_llm::build_group_context(&store, threads, thread_id);
+            let privacy_allowed = crate::thread_script::privacy_allowed(&store, thread_id);
+            let scripts: Vec<String> = store
+                .list_thread_scripts(thread_id)
+                .iter()
+                .filter(|script| script.enabled)
+                .map(|script| script.name.clone())
+                .collect();
+            Ok((gctx, privacy_allowed, scripts))
+        })
+        .ok_or_else(|| anyhow::anyhow!("account data changed while agent cycle was queued"))??;
+    if privacy_allowed {
         trace(
+            &data_scope,
             db_path,
             thread_id,
             "privacy",
             "context built WITH attachments (consent on)",
         )?;
     }
-    let scripts: Vec<String> = store
-        .list_thread_scripts(thread_id)
-        .iter()
-        .filter(|s| s.enabled)
-        .map(|s| s.name.clone())
-        .collect();
-
     let prompt = build_agent_prompt(&gctx, &fresh_texts, &scripts);
     let raw = llm_ask(AGENT_SYSTEM, &prompt).await;
+    if !data_scope.is_current_data() {
+        anyhow::bail!("account data changed while agent cycle was running");
+    }
     let mut decision = if raw.trim().is_empty() {
         let mut d = rule_fallback(&fresh_texts);
         d.reason = format!("{} (llm unreachable)", d.reason);
@@ -247,6 +284,7 @@ pub async fn run_cycle(
         "reply" if !decision.arg.trim().is_empty() => {
             if !has_operator_msg && !dry {
                 trace(
+                    &data_scope,
                     db_path,
                     thread_id,
                     "agent",
@@ -255,7 +293,13 @@ pub async fn run_cycle(
                 decision.action = "silence".into();
                 decision.reason = "blocked: reply without operator trigger".into();
             } else if dry {
-                trace(db_path, thread_id, "agent", &format!("[dry-run] reply: {}", decision.arg))?;
+                trace(
+                    &data_scope,
+                    db_path,
+                    thread_id,
+                    "agent",
+                    &format!("[dry-run] reply: {}", decision.arg),
+                )?;
             } else {
                 let is_group = threads
                     .iter()
@@ -268,9 +312,21 @@ pub async fn run_cycle(
                     crate::chat::send_message(session, thread_id, &decision.arg).await
                 };
                 match res {
-                    Ok(_) => trace(db_path, thread_id, "agent", &format!("replied: {}", short(&decision.arg)))?,
+                    Ok(_) => trace(
+                        &data_scope,
+                        db_path,
+                        thread_id,
+                        "agent",
+                        &format!("replied: {}", short(&decision.arg)),
+                    )?,
                     Err(e) => {
-                        trace(db_path, thread_id, "agent", &format!("reply FAILED: {e}"))?;
+                        trace(
+                            &data_scope,
+                            db_path,
+                            thread_id,
+                            "agent",
+                            &format!("reply FAILED: {e}"),
+                        )?;
                         decision.action = "silence".into();
                         decision.reason = format!("send failed: {e}");
                     }
@@ -279,32 +335,67 @@ pub async fn run_cycle(
         }
         "note" if !decision.arg.trim().is_empty() => {
             if dry {
-                trace(db_path, thread_id, "agent", &format!("[dry-run] note (not saved): {}", short(&decision.arg)))?;
+                trace(
+                    &data_scope,
+                    db_path,
+                    thread_id,
+                    "agent",
+                    &format!("[dry-run] note (not saved): {}", short(&decision.arg)),
+                )?;
             } else {
-                let mut st = crate::store::MessageStore::open(db_path)?;
-                let prev = st.get_group_note(thread_id);
-                let merged = if prev.trim().is_empty() {
-                    decision.arg.clone()
-                } else {
-                    format!("{prev}\n---\n{}", decision.arg)
-                };
-                st.set_group_note(thread_id, &merged, chrono::Local::now().timestamp())?;
-                trace(db_path, thread_id, "agent", &format!("noted: {}", short(&decision.arg)))?;
+                let saved = crate::thread_script::with_current_data_scope(&data_scope, || {
+                    let mut st = crate::store::MessageStore::open(db_path)?;
+                    let prev = st.get_group_note(thread_id);
+                    let merged = if prev.trim().is_empty() {
+                        decision.arg.clone()
+                    } else {
+                        format!("{prev}\n---\n{}", decision.arg)
+                    };
+                    st.set_group_note(thread_id, &merged, chrono::Local::now().timestamp())
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("account data changed while agent cycle was queued")
+                })?;
+                saved?;
+                trace(
+                    &data_scope,
+                    db_path,
+                    thread_id,
+                    "agent",
+                    &format!("noted: {}", short(&decision.arg)),
+                )?;
             }
         }
         "script" if dry && !decision.arg.trim().is_empty() => {
-            trace(db_path, thread_id, "agent", &format!("[dry-run] script (not executed): {}", decision.arg.lines().next().unwrap_or("").trim()))?;
+            trace(
+                &data_scope,
+                db_path,
+                thread_id,
+                "agent",
+                &format!(
+                    "[dry-run] script (not executed): {}",
+                    decision.arg.lines().next().unwrap_or("").trim()
+                ),
+            )?;
         }
         "script" if !decision.arg.trim().is_empty() => {
             let name = decision.arg.lines().next().unwrap_or("").trim().to_string();
-            let st = crate::store::MessageStore::open(db_path)?;
-            let scripts = st.list_thread_scripts(thread_id);
+            let scripts = crate::thread_script::with_current_data_scope(&data_scope, || {
+                crate::store::MessageStore::open(db_path)
+                    .map(|st| st.list_thread_scripts(thread_id))
+            })
+            .ok_or_else(|| anyhow::anyhow!("account data changed while script was queued"))??;
             if let Some(s) = scripts.iter().find(|s| s.name == name && s.enabled) {
-                let ev = crate::thread_script::ScriptEvent::message(
-                    &fresh_texts.join("\n"),
-                    "agent",
-                );
-                match crate::thread_script::run_script(db_path, threads, thread_id, s, &ev) {
+                let ev =
+                    crate::thread_script::ScriptEvent::message(&fresh_texts.join("\n"), "agent");
+                match crate::thread_script::run_script_scoped(
+                    &data_scope,
+                    db_path,
+                    threads,
+                    thread_id,
+                    s,
+                    &ev,
+                ) {
                     Ok(out) => {
                         let mut msg = format!("script '{name}' ok");
                         if !out.output.is_empty() {
@@ -321,8 +412,12 @@ pub async fn run_cycle(
                                     .find(|t| t.id == o.thread_id)
                                     .map(|t| t.is_group)
                                     .unwrap_or(false);
+                                if !data_scope.is_current_data() {
+                                    break;
+                                }
                                 let r = if is_group {
-                                    crate::chat::send_group_message(session, &o.thread_id, &o.text).await
+                                    crate::chat::send_group_message(session, &o.thread_id, &o.text)
+                                        .await
                                 } else {
                                     crate::chat::send_message(session, &o.thread_id, &o.text).await
                                 };
@@ -331,18 +426,38 @@ pub async fn run_cycle(
                                 }
                             }
                         }
-                        trace(db_path, thread_id, "agent", &msg)?;
+                        trace(&data_scope, db_path, thread_id, "agent", &msg)?;
                     }
-                    Err(e) => trace(db_path, thread_id, "agent", &format!("script '{name}' FAILED: {e}"))?,
+                    Err(e) => trace(
+                        &data_scope,
+                        db_path,
+                        thread_id,
+                        "agent",
+                        &format!("script '{name}' FAILED: {e}"),
+                    )?,
                 }
             } else {
-                trace(db_path, thread_id, "agent", &format!("script '{name}' not found/disabled → silence"))?;
+                trace(
+                    &data_scope,
+                    db_path,
+                    thread_id,
+                    "agent",
+                    &format!("script '{name}' not found/disabled → silence"),
+                )?;
                 decision.action = "silence".into();
             }
         }
         "schedule" if !decision.arg.trim().is_empty() => {
-            trace(db_path, thread_id, "agent", &format!("[deferred] schedule: {}", short(&decision.arg)))?;
-            decision.reason.push_str(" (schedule hậu kỳ — hiện chỉ log)");
+            trace(
+                &data_scope,
+                db_path,
+                thread_id,
+                "agent",
+                &format!("[deferred] schedule: {}", short(&decision.arg)),
+            )?;
+            decision
+                .reason
+                .push_str(" (schedule hậu kỳ — hiện chỉ log)");
         }
         _ => {
             decision.action = "silence".into();
@@ -364,10 +479,20 @@ pub async fn run_agent_loop(
 ) -> Result<()> {
     println!(
         "🤖 agent start thread={thread_id} poll={poll_secs}s {}",
-        if can_send { "[SEND ENABLED]" } else { "[dry-run]" }
+        if can_send {
+            "[SEND ENABLED]"
+        } else {
+            "[dry-run]"
+        }
     );
-    let mut threads = crate::chat::load_threads_cache();
-    crate::store::load_history_into_threads(&db_path, &mut threads, 50);
+    // This generation owns the entire RAM context; never recapture it over stale history.
+    let data_scope = crate::scheduler::ScheduledDispatchScope::capture();
+    let mut threads = crate::thread_script::with_current_data_scope(&data_scope, || {
+        let mut threads = crate::chat::load_threads_cache_for(data_scope.account_uin());
+        crate::store::load_history_into_threads(&db_path, &mut threads, 50);
+        threads
+    })
+    .ok_or_else(|| anyhow::anyhow!("account data changed before agent startup"))?;
     let mut state = crate::chat::PollState::default();
     let mut seen: HashSet<String> = HashSet::new();
     if let Some(t) = threads.iter().find(|t| t.id == thread_id) {
@@ -376,9 +501,13 @@ pub async fn run_agent_loop(
         }
     }
     loop {
+        anyhow::ensure!(
+            data_scope.matches_session(&session),
+            "account data changed; restart agent with fresh context"
+        );
         let mut st = state.clone();
         let mut th = threads.clone();
-        match crate::chat::poll_new_messages(&session, &mut st, &mut th).await {
+        match crate::chat::poll_agent_messages(&session, &mut st, &mut th, &data_scope).await {
             Ok(()) => {
                 state = st;
                 let before: HashSet<String> = threads
@@ -395,15 +524,19 @@ pub async fn run_agent_loop(
                         .map(|m| m.id.clone())
                         .collect();
                     if !fresh_ids.is_empty() {
-                        match run_cycle(&session, &db_path, &threads, &thread_id, &mut seen, can_send).await {
+                        match run_cycle_scoped(data_scope.clone(), &session, &db_path, &threads, &thread_id, &mut seen, can_send).await {
                             Ok(d) => println!("[agent] decision: {} — {}", d.action, d.reason),
                             Err(e) => eprintln!("[agent] cycle error: {e}"),
                         }
-                        crate::chat::save_threads_cache(&threads);
                     }
                 }
             }
-            Err(e) => eprintln!("[agent] poll error: {e}"),
+            Err(e) => {
+                if !data_scope.is_current_data() {
+                    return Err(e);
+                }
+                eprintln!("[agent] poll error: {e}");
+            }
         }
         tokio::time::sleep(Duration::from_secs(poll_secs.max(5))).await;
     }

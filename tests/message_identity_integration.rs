@@ -405,6 +405,117 @@ fn legacy_stored_client_id_reconciles_without_changing_canonical_id() {
 }
 
 #[test]
+fn hydration_does_not_mark_unrelated_failed_sends_read() {
+    use zalo_rust::chat::merge_thread_into;
+    use zalo_rust::message_model::DeliveryState;
+    use zalo_rust::store::{persist_threads, MessageStore};
+
+    let failed = ChatMessage {
+        id: "out_failed".into(),
+        client_message_id: "failed-client".into(),
+        text: "Failed before delivery".into(),
+        ts: 1_000,
+        is_outgoing: true,
+        delivery: DeliveryState::Failed,
+        ..Default::default()
+    };
+    let incoming = ChatMessage {
+        id: "incoming".into(),
+        text: "Later incoming message".into(),
+        ts: 2_000,
+        ..Default::default()
+    };
+    let later_outgoing = ChatMessage {
+        id: "server-later".into(),
+        client_message_id: "later-client".into(),
+        text: "Later outgoing message".into(),
+        ts: 3_000,
+        is_outgoing: true,
+        delivery: DeliveryState::ServerAccepted,
+        ..Default::default()
+    };
+    let source = thread(vec![failed, incoming, later_outgoing]);
+    let mut store = MessageStore::open(":memory:").unwrap();
+    persist_threads(&mut store, &[source]).unwrap();
+
+    let mut hydrated = vec![thread(Vec::new())];
+    store.hydrate_threads(&mut hydrated, 10).unwrap();
+
+    let failed = hydrated[0]
+        .messages
+        .iter()
+        .find(|message| message.client_message_id == "failed-client")
+        .unwrap();
+    assert_eq!(failed.delivery, DeliveryState::Failed); // (INV-4)
+    assert_eq!(
+        hydrated[0]
+            .messages
+            .iter()
+            .find(|message| message.client_message_id == "later-client")
+            .unwrap()
+            .delivery,
+        DeliveryState::ServerAccepted
+    );
+
+    let echo = ChatMessage {
+        id: "server-failed".into(),
+        client_message_id: "failed-client".into(),
+        text: "Failed before delivery".into(),
+        ts: 1_500,
+        is_outgoing: true,
+        delivery: DeliveryState::ServerAccepted,
+        ..Default::default()
+    };
+    merge_thread_into(&mut hydrated[0], thread(vec![echo]), false);
+    let reconciled = hydrated[0]
+        .messages
+        .iter()
+        .find(|message| message.client_message_id == "failed-client")
+        .unwrap();
+    assert_ne!(reconciled.delivery, DeliveryState::Failed);
+}
+
+#[test]
+fn server_echo_preserves_stronger_delivery_receipt_for_failed_send() {
+    use zalo_rust::chat::merge_thread_into;
+    use zalo_rust::message_model::DeliveryState;
+
+    for receipt in [DeliveryState::Delivered, DeliveryState::Read] {
+        let mut failed = message("out_failed", "failed-client");
+        failed.delivery = DeliveryState::Failed;
+        let mut echo = message("server-failed", "failed-client");
+        echo.delivery = receipt;
+        echo.wire_ref = WireMessageRef::from_raw(&json!({"msgId":"server-failed"}));
+
+        let mut target = thread(vec![failed]);
+        merge_thread_into(&mut target, thread(vec![echo]), false);
+
+        assert_eq!(target.messages.len(), 1);
+        assert_eq!(target.messages[0].delivery, receipt);
+    }
+}
+
+#[test]
+fn live_incoming_messages_do_not_upgrade_failed_delivery_receipts() {
+    use zalo_rust::message_model::DeliveryState;
+
+    let mut failed = message("out_failed", "failed-client");
+    failed.delivery = DeliveryState::Failed;
+    let incoming = ChatMessage {
+        id: "incoming".into(),
+        text: "Later incoming message".into(),
+        ts: failed.ts + 1,
+        ..Default::default()
+    };
+    let mut target = thread(vec![failed, incoming]);
+
+    // Re-running live inference must leave failed local sends visibly failed.
+    merge_thread_into(&mut target, thread(Vec::new()), false);
+
+    assert_eq!(target.messages[0].delivery, DeliveryState::Failed);
+}
+
+#[test]
 fn distinct_wire_server_ids_survive_when_legacy_client_alias_collides() {
     let mut threads = vec![thread(Vec::new())];
     let response = json!({"error_code":0,"data":[{"messages":[

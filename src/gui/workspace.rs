@@ -224,6 +224,47 @@ pub(crate) fn replace_active_mention_in_text(
 pub(crate) type ThreadListCache = Option<(String, String, usize, u64, usize, Vec<usize>, std::time::Instant)>;
 
 impl ZaloGuiApp {
+    fn render_account_switch_wait(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(pal.bg_chat_canvas))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(80.0);
+                    ui.spinner();
+                    ui.label("Đang chuyển tài khoản…");
+                    if let Some(recorder) = self.voice_recorder.as_ref() {
+                        let elapsed_s = recorder.elapsed().as_secs();
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "🔴 Đang ghi âm {:02}:{:02}",
+                                elapsed_s / 60,
+                                elapsed_s % 60
+                            ))
+                            .color(pal.danger)
+                            .strong(),
+                        );
+                        // A switch may fail, so keep the recording visible and cancellable.
+                        if ui.button("Hủy ghi âm").clicked() {
+                            self.cancel_voice_recording();
+                        }
+                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    }
+                    if !self.input_message.is_empty() {
+                        ui.add_space(12.0);
+                        ui.label("Bản nháp hiện tại");
+                        ui.add_enabled(
+                            false,
+                            egui::TextEdit::multiline(&mut self.input_message)
+                                .desired_width(420.0)
+                                .desired_rows(3),
+                        );
+                    }
+                });
+            });
+        self.render_toast_overlay(ctx, pal);
+    }
+
     /// Start loading the full-resolution texture the image viewer shows. Message bubbles and
     /// the media grid keep a 480 px copy; the `hd_` key keeps this one (and its disk cache) apart.
     pub(super) fn request_hd_texture(&mut self, full_url: &str) -> Option<String> {
@@ -240,6 +281,13 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_chat_workspace(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        self.interrupted_attachment_sends
+            .retain(|request| request.lifetime.is_current());
+        if self.account_switch_pending {
+            self.render_account_switch_wait(ctx, pal);
+            return;
+        }
+        self.sync_attachment_queue_to_selected_thread();
         self.load_selected_local_history();
         // Responsive breakpoints based on live viewport width
         let screen_rect = ctx.screen_rect();
@@ -2570,7 +2618,7 @@ impl ZaloGuiApp {
                     });
 
                 if let Some((idx, q_str)) = clicked_msg_hit {
-                    self.selected_thread_index = idx;
+                    self.switch_thread_with_draft(idx);
                     self.in_chat_search_open = true;
                     self.in_chat_search_focus_pending = true;
                     self.in_chat_search_query = q_str;
@@ -2846,7 +2894,7 @@ impl ZaloGuiApp {
                             }
                         }
                         ThreadCtxAction::OpenSchedule(idx) => {
-                            self.selected_thread_index = idx;
+                            self.switch_thread_with_draft(idx);
                             self.schedule_modal_open = true;
                         }
                         ThreadCtxAction::DeleteConv(idx, tid, tname, is_group, last_msg_id) => {
@@ -4202,45 +4250,17 @@ impl ZaloGuiApp {
                                                 .color(pal.text_primary)
                                                 .strong(),
                                         );
-                                        // Privacy toggle: LLM đọc ảnh/file (mặc định TẮT).
-                                        // Ghi DB trước, chỉ lật UI khi thành công —
-                                        // fail mà vẫn hiện BẬT là mở toang quyền đọc.
-                                        let dbp = crate::store::db_path_for_account(&self.user_uin);
-                                        let stored = crate::store::MessageStore::open(&dbp)
-                                            .map(|st| crate::thread_script::privacy_allowed(&st, &ws_id))
-                                            .unwrap_or(false);
+                                        // Render the last persisted value while the scoped background operation waits.
+                                        if !self.script_privacy_cache.contains_key(&ws_id) {
+                                            self.request_script_privacy(&ws_id, None, ctx);
+                                        }
+                                        let stored = self.script_privacy_cache.get(&ws_id).copied().unwrap_or(false);
                                         let mut cur = stored;
-                                        let tog = ui.checkbox(
-                                            &mut cur,
-                                            RichText::new("LLM đọc ảnh/file").size(10.5),
-                                        );
+                                        let tog = ui.add_enabled(!self.script_privacy_pending.contains_key(&ws_id), egui::Checkbox::new(
+                                            &mut cur, RichText::new("LLM đọc ảnh/file").size(10.5),
+                                        ));
                                         if tog.changed() {
-                                            // Revert UI ngay nếu không persist được —
-                                            // checkbox đã lật `cur` nhưng DB vẫn là `stored`.
-                                            let mut ok = false;
-                                            if let Ok(mut st) = crate::store::MessageStore::open(&dbp) {
-                                                let val = if cur { "true" } else { "false" };
-                                                match st.thread_kv_set(&ws_id, crate::thread_script::PRIVACY_KEY, val) {
-                                                    Ok(()) => {
-                                                        let _ = st.push_script_log(
-                                                            &ws_id,
-                                                            "privacy",
-                                                            "info",
-                                                            &format!("GUI set llm_read_attachments={cur}"),
-                                                        );
-                                                        ok = true;
-                                                    }
-                                                    Err(e) => {
-                                                        self.show_toast(format!("Lỗi lưu quyền riêng tư: {e}"));
-                                                    }
-                                                }
-                                            } else {
-                                                self.show_toast("Lỗi mở DB — quyền giữ nguyên");
-                                            }
-                                            if !ok {
-                                                // Ép frame sau đọc lại từ DB (stored), không giữ giá trị lật lỗi.
-                                                self.show_toast("Không đổi được quyền — giữ nguyên");
-                                            }
+                                            self.request_script_privacy(&ws_id, Some(cur), ctx);
                                         }
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -5700,8 +5720,11 @@ impl ZaloGuiApp {
 
         if let Some(m) = open_chat_member {
             if let Some(idx) = self.threads.iter().position(|t| t.id == m.id) {
-                self.selected_thread_index = idx;
+                self.switch_thread_with_draft(idx);
             } else {
+                if !self.threads.is_empty() {
+                    self.selected_thread_index += 1;
+                }
                 self.threads.insert(
                     0,
                     Thread {
@@ -5717,7 +5740,7 @@ impl ZaloGuiApp {
                         vanish: None,
                     },
                 );
-                self.selected_thread_index = 0;
+                self.switch_thread_with_draft(0);
                 self.persist_threads_async();
             }
             self.show_toast(format!("Đã mở cuộc trò chuyện với {}", m.name));
@@ -5736,6 +5759,12 @@ impl ZaloGuiApp {
         }
 
         // 4. CENTRAL CHAT AREA (Clean Header, Messages Stream, Icon Toolbar)
+        // The account menu can request a switch earlier in this same frame.
+        if self.account_switch_pending {
+            self.render_account_switch_wait(ctx, pal);
+            return;
+        }
+        self.sync_attachment_queue_to_selected_thread();
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(pal.bg_chat_canvas))
             .show(ctx, |ui| {
@@ -5744,6 +5773,7 @@ impl ZaloGuiApp {
                 ui.set_max_width(central_rect.width());
                 let header_narrow = central_rect.width() < 460.0;
                 let header_compact = central_rect.width() < 560.0;
+                self.render_orphaned_attachment_recovery(ui);
                 if let Some((thread_id, thread_name, thread_avatar, is_group, _msg_count, thread_vanish)) =
                     thread_meta
                 {
@@ -6980,6 +7010,40 @@ impl ZaloGuiApp {
 
                     let posting_restricted = self.threads.get(self.selected_thread_index)
                         .is_some_and(|thread| thread.is_group && thread.presentation.posting_restricted == Some(true));
+                    self.sync_attachment_queue_to_selected_thread();
+
+                    if let Some(index) = self.interrupted_attachment_sends.iter().position(|request| {
+                        request.scope.account_uin() == self.user_uin
+                            && request.to_id == thread_id
+                            && request.is_group == is_group
+                    }) {
+                        let count = self.interrupted_attachment_sends[index].paths.len();
+                        let conversation = attachments::AttachmentConversation {
+                            thread_id: thread_id.clone(),
+                            is_group,
+                        };
+                        let can_restore = !posting_restricted
+                            && self.input_message.is_empty()
+                            && self.pending_attachments.active_for(&self.user_uin, &conversation)
+                            && self.pending_attachments.is_empty()
+                            && self.editing_message.is_none()
+                            && self.replying_to.is_none()
+                            && !self.account_switch_pending;
+                        let mut restore = false;
+                        let mut discard = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("Có {count} tệp hoặc chú thích chưa gửi."));
+                            restore = ui.add_enabled(can_restore, egui::Button::new("Khôi phục"))
+                                .on_disabled_hover_text("Bản nháp này chỉ khôi phục được vào hội thoại gốc.")
+                                .clicked();
+                            discard = ui.button("Bỏ phần chưa gửi").clicked();
+                        });
+                        if restore {
+                            self.restore_interrupted_attachments(index);
+                        } else if discard {
+                            self.interrupted_attachment_sends.remove(index);
+                        }
+                    }
 
                     let composer_id = Id::new(("chat_composer_input", &thread_id));
                     let composer_cursor_char =
@@ -7118,6 +7182,9 @@ impl ZaloGuiApp {
                             + (if self.replying_to.is_some() { 52.0 } else { 0.0 })
                             + (if self.editing_message.is_some() { 52.0 } else { 0.0 })
                             + (if self.voice_recorder.is_some() { 46.0 } else { 0.0 })
+                            + (if self.interrupted_attachment_sends.iter().any(|request| {
+                                request.scope.account_uin() == self.user_uin && request.to_id == thread_id
+                            }) { 44.0 } else { 0.0 })
                             + (if has_typing_banner { 36.0 } else { 0.0 })
                             + (if self.pending_attachments.is_empty() {
                                 0.0
@@ -7900,7 +7967,7 @@ impl ZaloGuiApp {
                                     } else if self.input_message.trim().is_empty() {
                                         self.input_message = "⏰ [Nhắc hẹn] Kiểm tra lại tin nhắn".into();
                                     }
-                                    self.schedule_editing_id = None;
+                                    self.schedule_editor.close();
                                     self.schedule_modal_open = true;
                                     self.refresh_scheduled_items();
                                     self.show_toast("🕒 Chọn mốc thời gian để đặt nhắc hẹn");
@@ -8436,10 +8503,7 @@ impl ZaloGuiApp {
                                 });
                             });
                         if voice_cancel {
-                            if let Some(rec) = self.voice_recorder.take() {
-                                rec.cancel();
-                            }
-                            self.show_toast("Đã hủy ghi âm");
+                            self.cancel_voice_recording();
                         }
                         if voice_send {
                             self.finish_voice_recording(&thread_id, is_group);
@@ -8822,17 +8886,32 @@ impl ZaloGuiApp {
                                     if let (Some((tid, is_grp)), Some(tx)) =
                                         (active_tid, WORKER_TX.get())
                                     {
-                                        let _ = tx.send(WorkerCmd::SendAttachments {
-                                            to_id: tid,
-                                            is_group: is_grp,
-                                            paths: dropped,
-                                            caption: String::new(),
-                                            original_hd: self.send_hd_original,
-                                        });
-                                        self.show_toast("Đang tải lên và gửi nhanh…");
+                                        if dropped.len() > attachments::MAX_PENDING_ATTACHMENTS {
+                                            self.show_toast("Chưa gửi: mỗi lô tối đa 50 tệp. Vui lòng chọn lại.");
+                                        } else if let Some(admission) = try_reserve_attachment_send() {
+                                            if tx.send(WorkerCmd::SendAttachments {
+                                                admission,
+                                                lifetime: AttachmentSendLifetime::capture(&self.user_uin),
+                                                scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin),
+                                                to_id: tid,
+                                                is_group: is_grp,
+                                                paths: dropped,
+                                                caption: String::new(),
+                                                original_hd: self.send_hd_original,
+                                            }).is_ok() {
+                                                self.show_toast("Đang tải lên và gửi nhanh…");
+                                            } else {
+                                                self.show_toast("Chưa gửi: kết nối xử lý đã đóng. Vui lòng thử lại.");
+                                            }
+                                        } else {
+                                            self.show_toast("Chưa gửi: hãy xử lý các lô đính kèm đang chờ rồi thử lại.");
+                                        }
                                     }
                                 } else if let Some(tx) = WORKER_TX.get() {
-                                    let _ = tx.send(WorkerCmd::PrepareAttachments { paths: dropped });
+                                    let _ = tx.send(WorkerCmd::PrepareAttachments {
+                                        paths: dropped,
+                                        scope: self.composer_attachment_scope(),
+                                    });
                                 }
                             }
 
@@ -8844,7 +8923,9 @@ impl ZaloGuiApp {
                             });
                             if trigger_screenshot_hotkey {
                                 if let Some(tx) = WORKER_TX.get() {
-                                    let _ = tx.send(WorkerCmd::TriggerScreenshot);
+                                    let _ = tx.send(WorkerCmd::TriggerScreenshot {
+                                        scope: self.composer_attachment_scope(),
+                                    });
                                     self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");
                                 }
                             }
@@ -8943,6 +9024,7 @@ impl ZaloGuiApp {
                                     if let Some(tx) = WORKER_TX.get() {
                                         let _ = tx.send(WorkerCmd::PickAttachments {
                                             mode: super::attachments::PickMode::Images,
+                                            scope: self.composer_attachment_scope(),
                                         });
                                     }
                                 }
@@ -9059,7 +9141,10 @@ impl ZaloGuiApp {
                                 );
                                 if let Some(mode) = pick_mode {
                                     if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::PickAttachments { mode });
+                                        let _ = tx.send(WorkerCmd::PickAttachments {
+                                            mode,
+                                            scope: self.composer_attachment_scope(),
+                                        });
                                     }
                                 }
 
@@ -9090,7 +9175,9 @@ impl ZaloGuiApp {
                                     .clicked()
                                 {
                                     if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::TriggerScreenshot);
+                                        let _ = tx.send(WorkerCmd::TriggerScreenshot {
+                                            scope: self.composer_attachment_scope(),
+                                        });
                                         self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");
                                     }
                                 }
@@ -9534,6 +9621,7 @@ impl ZaloGuiApp {
                                         response.request_focus();
                                         if let Some(tx) = WORKER_TX.get() {
                                             let _ = tx.send(WorkerCmd::SendSticker {
+                                                scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin),
                                                 to_id: thread_id.clone(),
                                                 sticker_id: chosen.sticker_id,
                                                 cate_id: chosen.cate_id,
@@ -9544,83 +9632,16 @@ impl ZaloGuiApp {
                                     } else if (send_clicked || enter_pressed)
                                         && !self.pending_attachments.is_empty()
                                     {
-                                        let paths: Vec<std::path::PathBuf> = self
-                                            .pending_attachments
-                                            .drain(..)
-                                            .map(|a| a.path)
-                                            .collect();
-                                        let cap = self.input_message.trim().to_string();
-                                        self.input_message.clear();
-                                        self.dismissed_sticker_suggest_for.clear();
-                                        self.composer_sticker_selected = None;
-                                        response.request_focus();
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            let _ = tx.send(WorkerCmd::SendAttachments {
-                                                to_id: thread_id.clone(),
-                                                is_group,
-                                                paths,
-                                                caption: cap,
-                                                original_hd: self.send_hd_original,
-                                            });
+                                        if self.submit_composer_attachments(&thread_id, is_group) {
+                                            self.dismissed_sticker_suggest_for.clear();
+                                            self.composer_sticker_selected = None;
+                                            response.request_focus();
                                         }
                                     } else if (send_clicked || enter_pressed) && can_send {
-                                        let text = self.input_message.trim().to_string();
-                                        self.input_message.clear();
-                                        self.dismissed_sticker_suggest_for.clear();
-                                        self.composer_sticker_selected = None;
-                                        response.request_focus();
-                                        // WaveA3: đang sửa → recall cũ + gửi mới.
-                                        // Hết hạn/khác text rỗng → hủy sửa, gửi như thường.
-                                        let editing = self.editing_message.take();
-                                        let quoted = self.replying_to.take();
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            if let Some(em) = editing {
-                                                if em.thread_id == thread_id && text != em.old_text && !text.is_empty() {
-                                                    let old_msg = self
-                                                        .threads
-                                                        .iter()
-                                                        .find(|t| t.id == em.thread_id)
-                                                        .and_then(|t| {
-                                                            t.messages.iter().find(|m| {
-                                                                m.id == em.msg_id
-                                                            })
-                                                        })
-                                                        .cloned()
-                                                        .unwrap_or(crate::chat::ChatMessage {
-                                                            id: em.msg_id.clone(),
-                                                            text: em.old_text.clone(),
-                                                            ts: em.msg_ts,
-                                                            is_outgoing: true,
-                                                            ..Default::default()
-                                                        });
-                                                    let _ = tx.send(WorkerCmd::EditMessageCommit {
-                                                        to_id: thread_id.clone(),
-                                                        is_group: em.is_group,
-                                                        old_msg,
-                                                        new_text: text,
-                                                    });
-                                                    self.show_toast("⏳ Đang lưu sửa đổi… (bên kia thấy thu hồi + tin mới)");
-                                                } else if !text.is_empty() {
-                                                    let _ = tx.send(WorkerCmd::SendMessage {
-                                                        to_id: thread_id.clone(),
-                                                        text,
-                                                        is_group,
-                                                    });
-                                                }
-                                            } else if let Some(quoted) = quoted {
-                                                let _ = tx.send(WorkerCmd::SendQuote {
-                                                    to_id: thread_id.clone(),
-                                                    text,
-                                                    quoted,
-                                                    is_group,
-                                                });
-                                            } else {
-                                                let _ = tx.send(WorkerCmd::SendMessage {
-                                                    to_id: thread_id.clone(),
-                                                    text,
-                                                    is_group,
-                                                });
-                                            }
+                                        if self.submit_composer_text(&thread_id, is_group) {
+                                            self.dismissed_sticker_suggest_for.clear();
+                                            self.composer_sticker_selected = None;
+                                            response.request_focus();
                                         }
                                     } else if enter_pressed {
                                         response.request_focus();
@@ -10004,24 +10025,44 @@ impl ZaloGuiApp {
             return;
         }
         // ── List scripts của thread (nạp off-UI-thread qua GuiEvent, cache theo thread) ──
-        if !self.script_list_cache.contains_key(&tid) && !self.script_loading_threads.contains(&tid) {
-            self.script_loading_threads.insert(tid.clone());
+        if !self.script_list_cache.contains_key(&tid)
+            && !self.script_loading_threads.contains_key(&tid)
+        {
+            self.script_request_sequence += 1;
+            let request_id = self.script_request_sequence;
+            self.script_loading_threads.insert(tid.clone(), request_id);
             let tid_bg = tid.clone();
-            let uin_bg = self.user_uin.clone();
+            let scope =
+                crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin);
+            let uin_bg = scope.account_uin().to_string();
             let tx_bg = self.event_tx.clone();
             std::thread::spawn(move || {
                 let db = crate::store::db_path_for_account(&uin_bg);
-                let (scripts, logs) = crate::store::MessageStore::open(&db)
-                    .map(|s| (s.list_thread_scripts(&tid_bg), s.list_script_logs(&tid_bg, 30)))
-                    .unwrap_or_default();
+                let (scripts, logs) = crate::thread_script::with_current_data_scope(&scope, || {
+                    crate::store::MessageStore::open(&db)
+                        .map(|s| {
+                            (
+                                s.list_thread_scripts(&tid_bg),
+                                s.list_script_logs(&tid_bg, 30),
+                            )
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
                 let _ = tx_bg.send(crate::gui::GuiEvent::ThreadScriptsLoaded {
+                    scope,
+                    request_id,
                     thread_id: tid_bg,
                     scripts,
                     logs,
                 });
             });
         }
-        let scripts = self.script_list_cache.get(&tid).cloned().unwrap_or_default();
+        let scripts = self
+            .script_list_cache
+            .get(&tid)
+            .cloned()
+            .unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("{} script", scripts.len()))
@@ -10029,24 +10070,25 @@ impl ZaloGuiApp {
                     .color(pal.text_muted),
             );
             for (tpl_id, tpl_label, _, _) in crate::thread_script::builtin_templates() {
-                let b = egui::Button::new(
-                    RichText::new(tpl_label).size(10.0).color(pal.primary_hover),
-                )
-                .fill(pal.soft_tint(pal.primary))
-                .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.primary)))
-                .rounding(Rounding::same(6.0));
+                let b =
+                    egui::Button::new(RichText::new(tpl_label).size(10.0).color(pal.primary_hover))
+                        .fill(pal.soft_tint(pal.primary))
+                        .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.primary)))
+                        .rounding(Rounding::same(6.0));
                 if ui
                     .add(b)
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(format!("Tạo script từ mẫu {tpl_id}"))
                     .clicked()
                 {
-                    if let Some((code, trig)) =
-                        crate::thread_script::builtin_template_code(tpl_id)
+                    if let Some((code, trig)) = crate::thread_script::builtin_template_code(tpl_id)
                     {
                         let name = tpl_label.to_string();
                         let tid_bg = tid.clone();
-                        let uin_bg = self.user_uin.clone();
+                        let scope = crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                            &self.user_uin,
+                        );
+                        let uin_bg = scope.account_uin().to_string();
                         let tx_bg = self.event_tx.clone();
                         let code_bg = code.to_string();
                         let trig_str = trig.to_string();
@@ -10059,15 +10101,19 @@ impl ZaloGuiApp {
                                 } else {
                                     (trig_str, String::new())
                                 };
-                            let ok = crate::store::MessageStore::open(&db)
-                                .and_then(|mut store| {
-                                    store.save_thread_script(
-                                        &tid_bg, &name, &code_bg, &trig_main, &trig_arg, true,
-                                    )
-                                })
-                                .map(|id| id > 0)
-                                .unwrap_or(false);
+                            let ok = crate::thread_script::with_current_data_scope(&scope, || {
+                                crate::store::MessageStore::open(&db)
+                                    .and_then(|mut store| {
+                                        store.save_thread_script(
+                                            &tid_bg, &name, &code_bg, &trig_main, &trig_arg, true,
+                                        )
+                                    })
+                                    .map(|id| id > 0)
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
                             let _ = tx_bg.send(crate::gui::GuiEvent::ThreadScriptSaved {
+                                scope,
                                 thread_id: tid_bg,
                                 close_editor: false,
                                 ok,
@@ -10084,7 +10130,7 @@ impl ZaloGuiApp {
             }
         });
         ui.add_space(4.0);
-        if self.script_loading_threads.contains(&tid) && scripts.is_empty() {
+        if self.script_loading_threads.contains_key(&tid) && scripts.is_empty() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(
@@ -10171,14 +10217,20 @@ impl ZaloGuiApp {
         }
         if let Some((id, on)) = toggle_req {
             let tid_bg = tid.clone();
-            let uin_bg = self.user_uin.clone();
+            let scope =
+                crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin);
+            let uin_bg = scope.account_uin().to_string();
             let tx_bg = self.event_tx.clone();
             std::thread::spawn(move || {
                 let db = crate::store::db_path_for_account(&uin_bg);
-                let ok = crate::store::MessageStore::open(&db)
-                    .and_then(|mut store| store.set_thread_script_enabled(id, on))
-                    .is_ok();
+                let ok = crate::thread_script::with_current_data_scope(&scope, || {
+                    crate::store::MessageStore::open(&db)
+                        .and_then(|mut store| store.set_thread_script_enabled(id, on))
+                        .is_ok()
+                })
+                .unwrap_or(false);
                 let _ = tx_bg.send(crate::gui::GuiEvent::ThreadScriptSaved {
+                    scope,
                     thread_id: tid_bg,
                     close_editor: false,
                     ok,
@@ -10198,14 +10250,20 @@ impl ZaloGuiApp {
         }
         if let Some(id) = del_req {
             let tid_bg = tid.clone();
-            let uin_bg = self.user_uin.clone();
+            let scope =
+                crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin);
+            let uin_bg = scope.account_uin().to_string();
             let tx_bg = self.event_tx.clone();
             std::thread::spawn(move || {
                 let db = crate::store::db_path_for_account(&uin_bg);
-                let ok = crate::store::MessageStore::open(&db)
-                    .and_then(|mut store| store.delete_thread_script(id, &tid_bg))
-                    .is_ok();
+                let ok = crate::thread_script::with_current_data_scope(&scope, || {
+                    crate::store::MessageStore::open(&db)
+                        .and_then(|mut store| store.delete_thread_script(id, &tid_bg))
+                        .is_ok()
+                })
+                .unwrap_or(false);
                 let _ = tx_bg.send(crate::gui::GuiEvent::ThreadScriptSaved {
+                    scope,
                     thread_id: tid_bg,
                     close_editor: false,
                     ok,
@@ -10219,7 +10277,9 @@ impl ZaloGuiApp {
             });
         }
         if let Some(s) = run_req {
-            let uin_bg = self.user_uin.clone();
+            let scope =
+                crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin);
+            let uin_bg = scope.account_uin().to_string();
             let snapshot = self.threads.clone();
             let tid_bg = tid.clone();
             let tx_bg = self.event_tx.clone();
@@ -10228,7 +10288,9 @@ impl ZaloGuiApp {
                 let db = crate::store::db_path_for_account(&uin_bg);
                 let ev = crate::thread_script::ScriptEvent::test();
                 let (output, outbox, toasts, is_group) =
-                    match crate::thread_script::run_script(&db, &snapshot, &tid_bg, &s, &ev) {
+                    match crate::thread_script::run_script_scoped(
+                        &scope, &db, &snapshot, &tid_bg, &s, &ev,
+                    ) {
                         Ok(out) => {
                             let is_group = snapshot
                                 .iter()
@@ -10248,7 +10310,8 @@ impl ZaloGuiApp {
                             (shown, out.outbox, out.toasts, is_group)
                         }
                         Err(e) => {
-                            crate::thread_script::persist_error_log(
+                            crate::thread_script::persist_error_log_scoped(
+                                &scope,
                                 &db,
                                 &tid_bg,
                                 &s.name,
@@ -10257,10 +10320,11 @@ impl ZaloGuiApp {
                             (format!("❌ {e}"), Vec::new(), Vec::new(), false)
                         }
                     };
-                let logs = crate::store::MessageStore::open(&db)
-                    .map(|st| st.list_script_logs(&tid_bg, 30))
-                    .unwrap_or_default();
+                let logs = crate::thread_script::list_script_logs_scoped(
+                    &scope, &db, &tid_bg, 30,
+                );
                 let _ = tx_bg.send(crate::gui::GuiEvent::ThreadScriptRunResult {
+                    scope,
                     thread_id: tid_bg,
                     output,
                     outbox,
@@ -10273,7 +10337,10 @@ impl ZaloGuiApp {
         if !self.script_output.trim().is_empty() {
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Output").size(11.0).color(pal.text_primary).strong(),
+                RichText::new("Output")
+                    .size(11.0)
+                    .color(pal.text_primary)
+                    .strong(),
             );
             ui.label(
                 RichText::new(self.script_output.clone())
@@ -10284,7 +10351,10 @@ impl ZaloGuiApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Log chạy").size(11.0).color(pal.text_primary).strong(),
+                RichText::new("Log chạy")
+                    .size(11.0)
+                    .color(pal.text_primary)
+                    .strong(),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -10299,14 +10369,21 @@ impl ZaloGuiApp {
                     .clicked()
                 {
                     let tid_bg = tid.clone();
-                    let uin_bg = self.user_uin.clone();
+                    let scope = crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                        &self.user_uin,
+                    );
+                    let uin_bg = scope.account_uin().to_string();
                     let tx_bg = self.event_tx.clone();
                     std::thread::spawn(move || {
                         let db = crate::store::db_path_for_account(&uin_bg);
-                        let ok = crate::store::MessageStore::open(&db)
-                            .and_then(|mut store| store.clear_script_logs(&tid_bg))
-                            .is_ok();
+                        let ok = crate::thread_script::with_current_data_scope(&scope, || {
+                            crate::store::MessageStore::open(&db)
+                                .and_then(|mut store| store.clear_script_logs(&tid_bg))
+                                .is_ok()
+                        })
+                        .unwrap_or(false);
                         let _ = tx_bg.send(crate::gui::GuiEvent::ThreadScriptSaved {
+                            scope,
                             thread_id: tid_bg,
                             close_editor: false,
                             ok,
@@ -10317,10 +10394,16 @@ impl ZaloGuiApp {
                 }
             });
         });
-        let logs = self.script_logs_cache.get(&tid).cloned().unwrap_or_default();
+        let logs = self
+            .script_logs_cache
+            .get(&tid)
+            .cloned()
+            .unwrap_or_default();
         if logs.is_empty() {
             ui.label(
-                RichText::new("Chưa có log.").size(11.0).color(pal.text_muted),
+                RichText::new("Chưa có log.")
+                    .size(11.0)
+                    .color(pal.text_muted),
             );
         } else {
             for l in logs.iter().take(30) {
@@ -10328,11 +10411,13 @@ impl ZaloGuiApp {
                 let line = format!("{} [{}] {}", icon, l.name, l.msg);
                 let preview: String = line.chars().take(120).collect();
                 ui.label(
-                    RichText::new(preview).size(10.5).color(if l.level == "error" {
-                        Color32::from_rgb(200, 90, 90)
-                    } else {
-                        pal.text_muted
-                    }),
+                    RichText::new(preview)
+                        .size(10.5)
+                        .color(if l.level == "error" {
+                            Color32::from_rgb(200, 90, 90)
+                        } else {
+                            pal.text_muted
+                        }),
                 );
             }
         }
@@ -10442,25 +10527,30 @@ impl ZaloGuiApp {
             if self.script_editing_id.is_some()
                 && ui
                     .add(
-                        egui::Button::new(
-                            RichText::new("✕ Xóa").size(11.0).color(pal.text_muted),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .frame(false),
+                        egui::Button::new(RichText::new("✕ Xóa").size(11.0).color(pal.text_muted))
+                            .fill(Color32::TRANSPARENT)
+                            .frame(false),
                     )
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .clicked()
             {
                 if let Some(id) = self.script_editing_id {
                     let tid_bg = tid.clone();
-                    let uin_bg = self.user_uin.clone();
+                    let scope = crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                        &self.user_uin,
+                    );
+                    let uin_bg = scope.account_uin().to_string();
                     let tx_bg = self.event_tx.clone();
                     std::thread::spawn(move || {
                         let db = crate::store::db_path_for_account(&uin_bg);
-                        let ok = crate::store::MessageStore::open(&db)
-                            .and_then(|mut store| store.delete_thread_script(id, &tid_bg))
-                            .is_ok();
+                        let ok = crate::thread_script::with_current_data_scope(&scope, || {
+                            crate::store::MessageStore::open(&db)
+                                .and_then(|mut store| store.delete_thread_script(id, &tid_bg))
+                                .is_ok()
+                        })
+                        .unwrap_or(false);
                         let _ = tx_bg.send(crate::gui::GuiEvent::ThreadScriptSaved {
+                            scope,
                             thread_id: tid_bg,
                             close_editor: true,
                             ok,
@@ -10476,7 +10566,9 @@ impl ZaloGuiApp {
             if ui
                 .add(
                     egui::Button::new(
-                        RichText::new("← Danh sách").size(11.0).color(pal.text_muted),
+                        RichText::new("← Danh sách")
+                            .size(11.0)
+                            .color(pal.text_muted),
                     )
                     .fill(Color32::TRANSPARENT)
                     .frame(false),
@@ -10494,7 +10586,9 @@ impl ZaloGuiApp {
             } else if self.script_code_draft.trim().is_empty() {
                 self.show_toast("⚠️ Script rỗng — chưa lưu");
             } else {
-                let uin_bg = self.user_uin.clone();
+                let scope =
+                    crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin);
+                let uin_bg = scope.account_uin().to_string();
                 let tid_bg = tid.clone();
                 let edit_id = self.script_editing_id;
                 let s_name = self.script_name_draft.clone();
@@ -10504,25 +10598,29 @@ impl ZaloGuiApp {
                 let tx_bg = self.event_tx.clone();
                 std::thread::spawn(move || {
                     let db = crate::store::db_path_for_account(&uin_bg);
-                    let ok = crate::store::MessageStore::open(&db)
-                        .map(|mut store| {
-                            if let Some(id) = edit_id {
-                                store
-                                    .update_thread_script(
-                                        id, &tid_bg, &s_name, &s_code, &s_trig, &s_arg, true,
-                                    )
-                                    .unwrap_or(false)
-                            } else {
-                                store
-                                    .save_thread_script(
-                                        &tid_bg, &s_name, &s_code, &s_trig, &s_arg, true,
-                                    )
-                                    .map(|new_id| new_id > 0)
-                                    .unwrap_or(false)
-                            }
-                        })
-                        .unwrap_or(false);
+                    let ok = crate::thread_script::with_current_data_scope(&scope, || {
+                        crate::store::MessageStore::open(&db)
+                            .map(|mut store| {
+                                if let Some(id) = edit_id {
+                                    store
+                                        .update_thread_script(
+                                            id, &tid_bg, &s_name, &s_code, &s_trig, &s_arg, true,
+                                        )
+                                        .unwrap_or(false)
+                                } else {
+                                    store
+                                        .save_thread_script(
+                                            &tid_bg, &s_name, &s_code, &s_trig, &s_arg, true,
+                                        )
+                                        .map(|new_id| new_id > 0)
+                                        .unwrap_or(false)
+                                }
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
                     let _ = tx_bg.send(crate::gui::GuiEvent::ThreadScriptSaved {
+                        scope,
                         thread_id: tid_bg,
                         close_editor: ok,
                         ok,
@@ -10537,7 +10635,9 @@ impl ZaloGuiApp {
             }
         }
         if test_req {
-            let uin_bg = self.user_uin.clone();
+            let scope =
+                crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin);
+            let uin_bg = scope.account_uin().to_string();
             let snapshot = self.threads.clone();
             let tid_bg = tid.clone();
             let tx_bg = self.event_tx.clone();
@@ -10561,7 +10661,9 @@ impl ZaloGuiApp {
                 let db = crate::store::db_path_for_account(&uin_bg);
                 let ev = crate::thread_script::ScriptEvent::test();
                 let (output, outbox, toasts, is_group) =
-                    match crate::thread_script::run_script(&db, &snapshot, &tid_bg, &probe, &ev) {
+                    match crate::thread_script::run_script_scoped(
+                        &scope, &db, &snapshot, &tid_bg, &probe, &ev,
+                    ) {
                         Ok(out) => {
                             let is_group = snapshot
                                 .iter()
@@ -10581,7 +10683,8 @@ impl ZaloGuiApp {
                             (shown, out.outbox, out.toasts, is_group)
                         }
                         Err(e) => {
-                            crate::thread_script::persist_error_log(
+                            crate::thread_script::persist_error_log_scoped(
+                                &scope,
                                 &db,
                                 &tid_bg,
                                 &probe.name,
@@ -10590,10 +10693,11 @@ impl ZaloGuiApp {
                             (format!("❌ {e}"), Vec::new(), Vec::new(), false)
                         }
                     };
-                let logs = crate::store::MessageStore::open(&db)
-                    .map(|st| st.list_script_logs(&tid_bg, 30))
-                    .unwrap_or_default();
+                let logs = crate::thread_script::list_script_logs_scoped(
+                    &scope, &db, &tid_bg, 30,
+                );
                 let _ = tx_bg.send(crate::gui::GuiEvent::ThreadScriptRunResult {
+                    scope,
                     thread_id: tid_bg,
                     output,
                     outbox,
@@ -10606,7 +10710,10 @@ impl ZaloGuiApp {
         if !self.script_output.trim().is_empty() {
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Output").size(11.0).color(pal.text_primary).strong(),
+                RichText::new("Output")
+                    .size(11.0)
+                    .color(pal.text_primary)
+                    .strong(),
             );
             ui.label(
                 RichText::new(self.script_output.clone())
@@ -10615,7 +10722,6 @@ impl ZaloGuiApp {
             );
         }
     }
-
 }
 
 /// Highlight the exact resolved row and optionally center it in the message viewport.
@@ -10753,9 +10859,242 @@ pub(crate) fn extract_active_mention_query(text: &str) -> Option<(usize, &str)> 
 }
 
 impl ZaloGuiApp {
+    /// Expose account labels and batch counts so retained permits can be released safely.
+    pub(super) fn render_orphaned_attachment_recovery(&mut self, ui: &mut egui::Ui) {
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for request in &self.interrupted_attachment_sends {
+            *counts
+                .entry(request.scope.account_uin().to_string())
+                .or_default() += 1;
+        }
+        if counts.is_empty() {
+            return;
+        }
+        ui.group(|ui| {
+            ui.label("Các lô đính kèm chưa gửi đang giữ chỗ trong hàng đợi:");
+            for (account_uin, count) in counts {
+                let label = if account_uin == self.user_uin {
+                    if self.user_name.trim().is_empty()
+                        || self.user_name.trim() == account_uin.as_str()
+                    {
+                        "Tài khoản hiện tại".to_string()
+                    } else {
+                        self.user_name.clone()
+                    }
+                } else {
+                    self.account_menu_accounts
+                        .iter()
+                        .find(|account| account.uin == account_uin)
+                        .map(|account| account.display_name.clone())
+                        .filter(|name| !name.trim().is_empty() && name != &account_uin)
+                        .unwrap_or_else(|| "Tài khoản khác".to_string())
+                };
+                let mut discard = false;
+                ui.horizontal(|ui| {
+                    ui.label(format!("{label} · {count} lô"));
+                    discard = ui.button("Bỏ các lô chưa gửi").clicked();
+                });
+                if discard {
+                    super::discard_recoveries_for_account(
+                        &mut self.interrupted_attachment_sends,
+                        &account_uin,
+                    );
+                }
+            }
+        });
+        ui.separator();
+    }
+
+    /// Admit a bounded attachment batch before consuming any composer state.
+    pub(super) fn submit_composer_attachments(&mut self, thread_id: &str, is_group: bool) -> bool {
+        let conversation = attachments::AttachmentConversation {
+            thread_id: thread_id.to_string(),
+            is_group,
+        };
+        if self.account_switch_pending
+            || !self
+                .pending_attachments
+                .active_for(&self.user_uin, &conversation)
+            || self.pending_attachments.is_empty()
+        {
+            if !self.pending_attachments.is_empty() {
+                self.show_toast("Tệp đang chờ thuộc hội thoại khác. Hãy mở hội thoại gốc để gửi.");
+            }
+            return false;
+        }
+        let Some(admission) = try_reserve_attachment_send() else {
+            self.show_toast("Hãy xử lý các lô đính kèm đang chờ. Bản nháp được giữ lại.");
+            return false;
+        };
+        let command = WorkerCmd::SendAttachments {
+            admission,
+            lifetime: AttachmentSendLifetime::capture(&self.user_uin),
+            scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin),
+            to_id: thread_id.to_string(),
+            is_group,
+            paths: self
+                .pending_attachments
+                .iter()
+                .map(|file| file.path.clone())
+                .collect(),
+            caption: self.input_message.trim().to_string(),
+            original_hd: self.send_hd_original,
+        };
+        if !WORKER_TX.get().is_some_and(|tx| tx.send(command).is_ok()) {
+            self.show_toast("Không gửi được lệnh. Tệp và bản nháp hiện tại được giữ lại.");
+            return false;
+        }
+        self.pending_attachments.clear();
+        self.input_message.clear();
+        self.save_current_draft();
+        true
+    }
+
+    /// Restore only definitely unstarted work into its original account and recipient.
+    pub(super) fn restore_interrupted_attachments(&mut self, index: usize) -> bool {
+        let Some(request) = self.interrupted_attachment_sends.get(index) else {
+            return false;
+        };
+        if self.account_switch_pending
+            || !self.is_logged_in
+            || !request.lifetime.is_current()
+            || request.scope.account_uin() != self.user_uin
+            || !self
+                .threads
+                .get(self.selected_thread_index)
+                .is_some_and(|thread| {
+                    thread.id == request.to_id && thread.is_group == request.is_group
+                })
+            || !self.input_message.is_empty()
+            || !self.pending_attachments.active_for(
+                &self.user_uin,
+                &attachments::AttachmentConversation {
+                    thread_id: request.to_id.clone(),
+                    is_group: request.is_group,
+                },
+            )
+            || !self.pending_attachments.is_empty()
+            || self.editing_message.is_some()
+            || self.replying_to.is_some()
+        {
+            return false;
+        }
+        let Some(request) = self.interrupted_attachment_sends.remove(index) else {
+            return false;
+        };
+        self.input_message = request.caption;
+        self.send_hd_original = request.original_hd;
+        // The files were already prepared before submission. Preview textures are optional;
+        // restoring paths directly also avoids starting another cancellable preparation job.
+        self.pending_attachments.restore_active(
+            &self.user_uin,
+            attachments::AttachmentConversation {
+                thread_id: request.to_id,
+                is_group: request.is_group,
+            },
+            request
+                .paths
+                .into_iter()
+                .map(|path| attachments::PendingAttachment {
+                    path,
+                    dims: None,
+                    thumb: None,
+                })
+                .collect(),
+        );
+        true
+    }
+
+    /// Submit the current text intent without discarding it when the worker is unavailable.
+    pub(super) fn submit_composer_text(&mut self, thread_id: &str, is_group: bool) -> bool {
+        if self.account_switch_pending {
+            return false;
+        }
+        let text = self.input_message.trim().to_string();
+        if let Some(editing) = self.editing_message.as_ref() {
+            let old_msg = self
+                .threads
+                .iter()
+                .find(|thread| thread.id == editing.thread_id)
+                .and_then(|thread| {
+                    thread
+                        .messages
+                        .iter()
+                        .find(|message| message.id == editing.msg_id)
+                })
+                .cloned()
+                .unwrap_or(crate::chat::ChatMessage {
+                    id: editing.msg_id.clone(),
+                    text: editing.old_text.clone(),
+                    ts: editing.msg_ts,
+                    is_outgoing: true,
+                    ..Default::default()
+                });
+            if let Some(command) = edit_message_command(
+                &self.user_uin,
+                thread_id,
+                &editing.thread_id,
+                editing.is_group,
+                old_msg,
+                &text,
+            ) {
+                if !WORKER_TX.get().is_some_and(|tx| tx.send(command).is_ok()) {
+                    self.show_toast("Không gửi được lệnh sửa. Nội dung đang sửa được giữ lại.");
+                    return false;
+                }
+                self.show_toast("⏳ Đang lưu sửa đổi… (bên kia thấy thu hồi + tin mới)");
+            }
+            if let Some(editing) = self.editing_message.take() {
+                self.input_message = editing.draft;
+            }
+            return true;
+        }
+        if text.is_empty() {
+            return false;
+        }
+        let command = if let Some(quoted) = self.replying_to.clone() {
+            WorkerCmd::SendQuote {
+                scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                    &self.user_uin,
+                ),
+                to_id: thread_id.to_string(),
+                text,
+                quoted,
+                is_group,
+            }
+        } else {
+            WorkerCmd::SendMessage {
+                scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                    &self.user_uin,
+                ),
+                to_id: thread_id.to_string(),
+                text,
+                is_group,
+                from_script: false,
+            }
+        };
+        if !WORKER_TX.get().is_some_and(|tx| tx.send(command).is_ok()) {
+            self.show_toast("Không gửi được tin nhắn. Bản nháp hiện tại được giữ lại.");
+            return false;
+        }
+        // Consume this draft at submission. A late completion must never delete
+        // a different draft typed or saved while the network request is pending.
+        self.input_message.clear();
+        self.replying_to = None;
+        self.save_current_draft();
+        true
+    }
+
+    fn cancel_voice_recording(&mut self) {
+        if let Some(recorder) = self.voice_recorder.take() {
+            recorder.cancel();
+            self.show_toast("Đã hủy ghi âm");
+        }
+    }
+
     /// Bắt đầu thu mic (nút 🎤). Lỗi mic/quyền → toast thân thiện, không crash.
     pub(super) fn toggle_voice_recording(&mut self) {
-        if self.voice_recorder.is_some() {
+        if self.account_switch_pending || self.voice_recorder.is_some() {
             return;
         }
         match crate::audio::VoiceRecorder::start() {
@@ -10769,8 +11108,11 @@ impl ZaloGuiApp {
         }
     }
 
-    /// Dừng thu, encode MP3 rồi gửi qua worker (nút Gửi thoại / bấm mic lần nữa).
+    /// Stop and encode the recording before submitting it to its account's worker.
     pub(super) fn finish_voice_recording(&mut self, thread_id: &str, is_group: bool) {
+        if self.account_switch_pending {
+            return;
+        }
         let Some(rec) = self.voice_recorder.take() else {
             return;
         };
@@ -10782,19 +11124,20 @@ impl ZaloGuiApp {
                 ));
                 match WORKER_TX.get() {
                     Some(tx) => {
-                        // Gửi thất bại (kênh đóng) → dọn ngay, không để file mồ côi.
+                        // The command owns cleanup even if the channel is closed or discarded.
                         if tx
                             .send(WorkerCmd::SendVoice {
-                                to_id: thread_id.to_string(),
-                                is_group,
-                                voice_path: record.path.clone(),
-                                voice_dir: record.dir.clone(),
-                                mime: record.mime.clone(),
-                                duration_secs: record.duration_secs,
+                                request: VoiceSendRequest {
+                                    scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                                        &self.user_uin,
+                                    ),
+                                    to_id: thread_id.to_string(),
+                                    is_group,
+                                    record,
+                                },
                             })
                             .is_err()
                         {
-                            record.cleanup();
                             self.show_toast("Không gửi được thoại: kênh worker đã đóng");
                         }
                     }
