@@ -190,6 +190,37 @@ pub fn album_folder_name(chat_name: &str, now: chrono::NaiveDateTime) -> String 
     format!("{chat} {}", now.format("%Y-%m-%d %H-%M-%S"))
 }
 
+/// Create a new, empty folder named `name` inside `parent`, adding ` (2)`, ` (3)`… when that
+/// name is taken, so every caller gets a folder of its own. `create_dir` is atomic, so two
+/// concurrent callers never share one.
+///
+/// # Errors
+/// Returns a Vietnamese error message when the folder cannot be created or every candidate
+/// name is taken.
+pub fn create_unique_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    for n in 1..=999u32 {
+        let candidate = if n == 1 {
+            parent.join(name)
+        } else {
+            parent.join(format!("{name} ({n})"))
+        };
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Không thể tạo thư mục {}: {e}",
+                    candidate.display()
+                ))
+            }
+        }
+    }
+    Err(format!(
+        "Không còn tên trống cho thư mục {}",
+        parent.join(name).display()
+    ))
+}
+
 /// Pick a safe flat file name for saved media: uses `hint` when it already carries a known media
 /// extension, else the URL's last path segment, else `zalo_<ts>.<ext>` derived from `content_type`.
 pub fn sanitize_media_file_name(hint: &str, url: &str, content_type: &str, ts: i64) -> String {

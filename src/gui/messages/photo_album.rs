@@ -4,109 +4,19 @@
 
 use super::*;
 
-/// Gap between tiles, in points.
-const ALBUM_GAP: f32 = 3.0;
-/// Widest a small album grows, in points; large albums take the whole bubble width.
-const SMALL_ALBUM_MAX_W: f32 = 360.0;
-/// Albums with at least this many photos use the large layout: full width, more columns.
-const LARGE_ALBUM_MIN_PHOTOS: usize = 10;
-/// Columns of a large album.
-const LARGE_ALBUM_COLS: usize = 4;
-/// Columns of a small album.
-const SMALL_ALBUM_COLS: usize = 3;
-/// Rows a large album shows while collapsed; the last tile carries the "+N" counter.
-const COLLAPSED_ROWS: usize = 4;
+use crate::photo_album_layout::{
+    album_columns, album_grid_width, album_row_plan, collapse_limit, row_height, row_tile_widths,
+    visible_tiles, ALBUM_GAP,
+};
+
 /// Height of the header row above the mosaic.
 const HEADER_H: f32 = 26.0;
 /// Corner radius of each tile.
 const TILE_ROUNDING: f32 = 6.0;
 
-fn is_large_album(count: usize) -> bool {
-    count >= LARGE_ALBUM_MIN_PHOTOS
-}
-
-/// Columns of the regular rows for an album of `count` photos.
-fn album_columns(count: usize) -> usize {
-    if is_large_album(count) {
-        LARGE_ALBUM_COLS
-    } else {
-        SMALL_ALBUM_COLS
-    }
-}
-
-/// Width of an album of `count` photos: large albums fill the bubble's text area so more of
-/// them fits on screen, small ones stay at most [`SMALL_ALBUM_MAX_W`].
-fn album_grid_width(count: usize, max_text_width: f32) -> f32 {
-    if is_large_album(count) {
-        max_text_width.floor()
-    } else {
-        max_text_width.min(SMALL_ALBUM_MAX_W).floor()
-    }
-}
-
 /// Rendered width of an album bubble. Every mosaic row fills the full grid width.
 pub(super) fn album_rendered_width(count: usize, max_text_width: f32) -> f32 {
     album_grid_width(count, max_text_width)
-}
-
-/// Tiles per row for `n` photos laid out in rows of `cols`. The remainder goes into wider rows
-/// at the top so the album opens on its largest photos instead of ending on an orphan tile.
-fn album_row_plan(n: usize, cols: usize) -> Vec<usize> {
-    let cols = cols.max(2);
-    let mut rows = match n {
-        0 => return Vec::new(),
-        1 => return vec![1],
-        2 => return vec![2],
-        3 => return vec![1, 2],
-        4 => return vec![2, 2],
-        _ => match (cols, n % cols) {
-            (_, 0) => Vec::new(),
-            (3, 1) => vec![2, 2],
-            (_, 1) => vec![2, cols - 1],
-            (_, r) => vec![r],
-        },
-    };
-    let used: usize = rows.iter().sum();
-    rows.extend(std::iter::repeat_n(cols, (n - used) / cols));
-    rows
-}
-
-/// Tile widths for one row of `cols` tiles across `row_w`; the last tile absorbs the rounding
-/// remainder so every row ends on the same edge.
-fn row_tile_widths(cols: usize, row_w: f32) -> Vec<f32> {
-    if cols == 0 {
-        return Vec::new();
-    }
-    let gaps = ALBUM_GAP * (cols as f32 - 1.0);
-    let tile = ((row_w - gaps) / cols as f32).floor();
-    let mut widths = vec![tile; cols];
-    widths[cols - 1] = row_w - gaps - tile * (cols as f32 - 1.0);
-    widths
-}
-
-/// Row height for `cols` tiles across `row_w`: a single photo is a wide banner, pairs are
-/// slightly landscape, rows of three or more are square.
-fn row_height(cols: usize, row_w: f32) -> f32 {
-    let tile = (row_w - ALBUM_GAP * (cols as f32 - 1.0)) / cols.max(1) as f32;
-    match cols {
-        1 => (row_w * 0.62).round(),
-        2 => (tile * 0.8).round(),
-        _ => tile.floor(),
-    }
-}
-
-/// Tiles a collapsed album shows, or `None` when the album never collapses.
-fn collapse_limit(total: usize) -> Option<usize> {
-    let limit = LARGE_ALBUM_COLS * COLLAPSED_ROWS;
-    (is_large_album(total) && total > limit).then_some(limit)
-}
-
-/// Number of tiles to draw and how many photos the last of them hides.
-fn visible_tiles(total: usize, expanded: bool) -> (usize, usize) {
-    match collapse_limit(total) {
-        Some(limit) if !expanded => (limit, total - limit + 1),
-        _ => (total, 0),
-    }
 }
 
 /// `(position of the photo's Zalo album in the run, slot inside that album)`.
@@ -395,17 +305,34 @@ fn paint_header_pill(
     );
 }
 
+/// URL that "save all" downloads for one photo: the local backup copy when the photo came
+/// from a backup, else the original-resolution photo when Zalo sent a safe one, else the same
+/// target the viewer opens.
+fn album_download_url(msg: &ChatMessage, thumb_url: &str) -> String {
+    if msg.backup_media_ref.is_some() {
+        return photo_open_target(msg, thumb_url);
+    }
+    msg.photo_original_url
+        .as_deref()
+        .filter(|u| !u.is_empty() && crate::chat::is_safe_external_image_url(u))
+        .map(str::to_string)
+        .unwrap_or_else(|| photo_open_target(msg, thumb_url))
+}
+
 /// Full-size URL and file-name hint for every photo in the album, in album order.
 fn save_album_action(
     members: &[(usize, &ChatMessage)],
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
 ) -> BubbleAction {
+    // A photo without any usable URL stays in the list with an empty URL so the save result
+    // counts it as failed instead of silently dropping it.
     let items = members
         .iter()
-        .filter_map(|(_, m)| {
-            let thumb = photo_effective_url(m, failed_stickers)?;
-            let name = m.link_title.clone().unwrap_or_default();
-            Some((photo_open_target(m, thumb), name))
+        .map(|(_, m)| {
+            let url = photo_effective_url(m, failed_stickers)
+                .map(|thumb| album_download_url(m, thumb))
+                .unwrap_or_default();
+            (url, m.link_title.clone().unwrap_or_default())
         })
         .collect();
     BubbleAction::SaveAlbum {
@@ -415,6 +342,23 @@ fn save_album_action(
             .unwrap_or_default(),
         items,
     }
+}
+
+/// Dim a tile under the "+N" counter of photos hidden while the album is collapsed.
+fn paint_overflow_counter(ui: &egui::Ui, resp: &egui::Response, more: usize, size: Vec2) {
+    let alpha = if resp.hovered() { 120 } else { 150 };
+    ui.painter().rect_filled(
+        resp.rect,
+        Rounding::same(TILE_ROUNDING),
+        Color32::from_rgba_unmultiplied(8, 12, 20, alpha),
+    );
+    ui.painter().text(
+        resp.rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("+{more}"),
+        FontId::proportional((size.y * 0.24).clamp(18.0, 30.0)),
+        Color32::WHITE,
+    );
 }
 
 /// Draw one tile: the cropped thumbnail (or a placeholder), hover ring, per-photo save button
@@ -435,14 +379,26 @@ fn render_album_tile(
     let m = tile.msg;
     let size = tile.size;
     let Some(thumb_url) = photo_effective_url(m, failed_stickers) else {
-        // Keep the mosaic aligned even when a photo has no usable URL.
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        // Keep the mosaic aligned even when a photo has no usable URL; in the "+N" slot it
+        // still has to expand the album, or the hidden photos become unreachable.
+        let sense = if tile.overflow.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, resp) = ui.allocate_exact_size(size, sense);
         ui.painter().rect_filled(
             rect,
             Rounding::same(TILE_ROUNDING),
             text_col.linear_multiply(0.06),
         );
-        return None;
+        let more = tile.overflow?;
+        paint_overflow_counter(ui, &resp, more, size);
+        return resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("Xem thêm {more} ảnh"))
+            .clicked()
+            .then_some(TileClick::Expand);
     };
     let key = crate::gui::thumb_cache_key(thumb_url);
     crate::gui::queue_sticker_fetch(
@@ -497,19 +453,7 @@ fn render_album_tile(
     };
 
     if let Some(more) = tile.overflow {
-        let alpha = if resp.hovered() { 120 } else { 150 };
-        ui.painter().rect_filled(
-            resp.rect,
-            Rounding::same(TILE_ROUNDING),
-            Color32::from_rgba_unmultiplied(8, 12, 20, alpha),
-        );
-        ui.painter().text(
-            resp.rect.center(),
-            egui::Align2::CENTER_CENTER,
-            format!("+{more}"),
-            FontId::proportional((size.y * 0.24).clamp(18.0, 30.0)),
-            Color32::WHITE,
-        );
+        paint_overflow_counter(ui, &resp, more, size);
     } else if resp.hovered() {
         ui.painter().rect_stroke(
             resp.rect,
@@ -573,55 +517,4 @@ fn render_album_tile(
         }));
     }
     menu_action.map(TileClick::Action)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn row_plan_covers_every_photo_and_tops_out_at_the_column_count() {
-        for n in 1..=120 {
-            let cols = album_columns(n);
-            let plan = album_row_plan(n, cols);
-            assert_eq!(plan.iter().sum::<usize>(), n, "n = {n}");
-            assert!(plan.iter().all(|&c| (1..=cols).contains(&c)), "n = {n}");
-            // Wider rows only ever sit above the full rows.
-            assert!(plan.windows(2).all(|w| w[0] <= w[1]), "n = {n}: {plan:?}");
-        }
-    }
-
-    #[test]
-    fn row_plan_shapes_small_and_large_albums() {
-        assert_eq!(album_row_plan(3, 3), vec![1, 2]);
-        assert_eq!(album_row_plan(5, 3), vec![2, 3]);
-        assert_eq!(album_row_plan(7, 3), vec![2, 2, 3]);
-        assert_eq!(album_row_plan(9, 3), vec![3, 3, 3]);
-        assert_eq!(album_row_plan(16, 4), vec![4, 4, 4, 4]);
-        assert_eq!(album_row_plan(57, 4)[..3], [2, 3, 4]);
-    }
-
-    #[test]
-    fn tile_widths_fill_the_row_exactly() {
-        for cols in 1..=4 {
-            let widths = row_tile_widths(cols, 495.0);
-            let total: f32 = widths.iter().sum::<f32>() + ALBUM_GAP * (cols as f32 - 1.0);
-            assert!((total - 495.0).abs() < 0.01, "cols = {cols}");
-        }
-    }
-
-    #[test]
-    fn large_albums_take_the_full_width() {
-        assert_eq!(album_rendered_width(9, 496.0), SMALL_ALBUM_MAX_W);
-        assert_eq!(album_rendered_width(10, 496.0), 496.0);
-    }
-
-    #[test]
-    fn long_albums_collapse_to_four_rows_behind_a_counter_tile() {
-        assert_eq!(visible_tiles(9, false), (9, 0));
-        assert_eq!(visible_tiles(16, false), (16, 0));
-        // 57 photos: sixteen tiles, the sixteenth hides itself plus the 41 after it.
-        assert_eq!(visible_tiles(57, false), (16, 42));
-        assert_eq!(visible_tiles(57, true), (57, 0));
-    }
 }

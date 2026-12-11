@@ -8447,9 +8447,9 @@ async fn save_media_to_downloads(
     save_media_to_dir(client, url, hint, target_dir).await
 }
 
-/// Save every album photo into `<download_dir>/<folder>`, one after another so a large album
-/// does not flood the CDN. Returns `(saved, failed, folder path)`; fails only when nothing
-/// could be saved.
+/// Save every album photo into a new folder `<download_dir>/<folder>` (suffixed when that name
+/// is taken), one after another so a large album does not flood the CDN. An empty URL counts as
+/// a failed photo. Returns `(saved, failed, folder path)`; fails only when nothing was saved.
 async fn save_album_to_folder(
     client: &reqwest::Client,
     items: Vec<(String, String)>,
@@ -8463,17 +8463,17 @@ async fn save_album_to_folder(
     let dl_dir = download_dir.to_owned();
     let folder = folder.to_owned();
     let dir = tokio::task::spawn_blocking(move || {
-        let dir = crate::storage_manager::ensure_writable_download_dir(&dl_dir)?.join(folder);
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("Không thể tạo thư mục {}: {e}", dir.display()))?;
-        Ok::<_, String>(dir)
+        let base = crate::storage_manager::ensure_writable_download_dir(&dl_dir)?;
+        crate::storage_manager::create_unique_dir(&base, &folder)
     })
     .await
     .map_err(|e| format!("Lỗi tác vụ tạo thư mục: {e}"))??;
     let (mut saved, mut failed) = (0usize, 0usize);
     let mut last_err = String::new();
     for (url, hint) in items {
-        let result = if let Some(id) = url.strip_prefix("backup-media:").map(str::to_owned) {
+        let result = if url.is_empty() {
+            Err("Ảnh không có đường dẫn để tải".to_string())
+        } else if let Some(id) = url.strip_prefix("backup-media:").map(str::to_owned) {
             let scope = backup_scope.clone();
             let dir = dir.clone();
             tokio::task::spawn_blocking(move || save_backup_media(&scope, &id, &hint, &dir))
@@ -8491,6 +8491,8 @@ async fn save_album_to_folder(
         }
     }
     if saved == 0 {
+        // Nothing landed in the new folder; `remove_dir` only removes it while empty.
+        let _ = std::fs::remove_dir(&dir);
         return Err(last_err);
     }
     Ok((saved, failed, dir.display().to_string()))

@@ -5049,87 +5049,17 @@ pub(super) fn photo_effective_url<'a>(
     Some(current)
 }
 
-/// Longest gap between two Zalo albums from the same sender that still shows them as one.
-/// Zalo splits a large send into albums of at most 50 photos, each with its own group id.
-const ALBUM_SPLIT_GAP_MS: i64 = 60_000;
-
-/// For each message in display order: the album run length when it starts a run of two or
-/// more consecutive photos from the same side and sender sharing a `media_group` id (or sent
-/// consecutively within a short burst when `media_group` is absent), `0` when it belongs to a
-/// run started earlier (not drawn on its own), and `1` otherwise. Back-to-back albums from the
-/// same sender less than [`ALBUM_SPLIT_GAP_MS`] apart form one run, since Zalo splits large
-/// sends into several albums.
+/// Album run length per message in display order; see
+/// [`crate::photo_album_layout::album_run_lengths`]. Recalled photos never join an album.
 pub(crate) fn album_run_lengths(msgs: &[&ChatMessage]) -> Vec<usize> {
-    let is_eligible_photo = |m: &ChatMessage| -> bool {
+    let is_photo = |m: &ChatMessage| -> bool {
         let text = m.text.trim();
         let recalled = text == "[Tin nhắn đã thu hồi]" || text.starts_with("[Đã thu hồi]");
         !recalled && is_zalo_photo_message(m)
     };
-    let album_key = |m: &ChatMessage| -> Option<(String, bool, String)> {
-        let group = m.media_group.as_ref()?;
-        let sender_key = if m.is_outgoing {
-            String::new()
-        } else {
-            m.sender.clone()
-        };
-        is_eligible_photo(m).then(|| (group.id.clone(), m.is_outgoing, sender_key))
-    };
-    let mut out = vec![1usize; msgs.len()];
-    let mut i = 0;
-    while i < msgs.len() {
-        if let Some(key) = album_key(msgs[i]) {
-            let mut key = key;
-            let mut end = i + 1;
-            while end < msgs.len() {
-                let Some(next) = album_key(msgs[end]) else {
-                    break;
-                };
-                let (prev, cur) = (msgs[end - 1], msgs[end]);
-                let continues_split_send = next.1 == key.1
-                    && next.2 == key.2
-                    && prev.ts > 0
-                    && cur.ts > 0
-                    && (cur.ts - prev.ts).abs() <= ALBUM_SPLIT_GAP_MS;
-                if next != key && !continues_split_send {
-                    break;
-                }
-                key = next;
-                end += 1;
-            }
-            if end - i >= 2 {
-                out[i] = end - i;
-                for slot in &mut out[i + 1..end] {
-                    *slot = 0;
-                }
-            }
-            i = end;
-            continue;
-        }
-        if is_eligible_photo(msgs[i]) && msgs[i].media_group.is_none() && msgs[i].ts > 0 {
-            let mut end = i + 1;
-            while end < msgs.len()
-                && end - i < 9
-                && is_eligible_photo(msgs[end])
-                && msgs[end].media_group.is_none()
-                && msgs[end].ts > 0
-                && msgs[end].is_outgoing == msgs[i].is_outgoing
-                && (msgs[end].is_outgoing || msgs[end].sender == msgs[i].sender)
-                && (msgs[end].ts - msgs[end - 1].ts).abs() <= 15_000
-            {
-                end += 1;
-            }
-            if end - i >= 2 {
-                out[i] = end - i;
-                for slot in &mut out[i + 1..end] {
-                    *slot = 0;
-                }
-            }
-            i = end;
-            continue;
-        }
-        i += 1;
-    }
-    out
+    crate::photo_album_layout::album_run_lengths(msgs, is_photo, |m| {
+        extract_photo_user_caption(m).is_some()
+    })
 }
 
 /// On-screen size of a single photo whose source is `src` pixels: at most 360 pt wide (never
@@ -7791,37 +7721,6 @@ pub(super) fn render_reactions(
 #[cfg(test)]
 mod preview_tests {
     use super::*;
-
-    fn album_photo(group: &str, index: u32, total: u32, ts: i64) -> ChatMessage {
-        ChatMessage {
-            id: format!("{group}-{index}"),
-            sender: "Trần Hùng".to_string(),
-            text: "[Hình ảnh]".to_string(),
-            ts,
-            media_group: Some(crate::chat::MediaGroupLayout {
-                id: group.to_string(),
-                index,
-                total,
-            }),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn albums_zalo_split_from_one_send_render_as_one_run() {
-        let mut msgs: Vec<ChatMessage> = (0..3).map(|i| album_photo("a", i, 3, 1_000)).collect();
-        msgs.extend((0..2).map(|i| album_photo("b", i, 2, 5_000)));
-        let refs: Vec<&ChatMessage> = msgs.iter().collect();
-        assert_eq!(album_run_lengths(&refs), vec![5, 0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn albums_sent_minutes_apart_stay_separate() {
-        let mut msgs: Vec<ChatMessage> = (0..2).map(|i| album_photo("a", i, 2, 1_000)).collect();
-        msgs.extend((0..2).map(|i| album_photo("b", i, 2, 1_000 + ALBUM_SPLIT_GAP_MS + 1)));
-        let refs: Vec<&ChatMessage> = msgs.iter().collect();
-        assert_eq!(album_run_lengths(&refs), vec![2, 0, 2, 0]);
-    }
 
     #[test]
     fn doc_preview_card_shows_limit_error_and_opens_next_document() {
