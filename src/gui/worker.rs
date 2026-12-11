@@ -3107,15 +3107,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             let db_path = crate::store::db_path_for_account(&uin);
+                            let tx = gui_tx.clone();
                             tokio::task::spawn_blocking(move || {
                                 if uin != crate::account_manager::active_uin() {
                                     return;
                                 }
                                 if let Ok(mut store) = crate::store::MessageStore::open(&db_path) {
-                                    let _ = crate::store::persist_threads(
-                                        &mut store,
-                                        &threads_snapshot,
-                                    );
+                                    if crate::store::persist_threads(&mut store, &threads_snapshot)
+                                        .is_ok()
+                                    {
+                                        // Rows are in SQLite now: a shown sidebar search re-reads.
+                                        let _ = tx.send(GuiEvent::ThreadsPersisted {
+                                            uin: uin.clone(),
+                                        });
+                                    }
                                 }
                                 crate::chat::save_threads_cache_for(&uin, &threads_snapshot);
                             });

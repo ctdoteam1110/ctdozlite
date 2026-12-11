@@ -267,3 +267,79 @@ fn persisting_restored_file_keeps_its_kind_even_with_a_generic_snapshot() {
         "chat.file"
     );
 }
+
+#[test]
+fn importing_a_sqlite_history_commits_every_row_across_chunks() {
+    // The import commits every 500 rows; rows past a chunk edge must not be lost or doubled.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.db");
+    let dst = dir.path().join("dst.db");
+    {
+        let mut store = MessageStore::open(src.to_str().unwrap()).unwrap();
+        for i in 0..1201 {
+            store
+                .upsert_message(&message(&format!("m{i}"), "t1"))
+                .unwrap();
+        }
+    }
+    let dst_path = dst.to_str().unwrap();
+    let report = zalo_rust::store::import_history_from_path(&src, dst_path).unwrap();
+    assert_eq!(report.messages_imported, 1201);
+    assert_eq!(
+        MessageStore::open(dst_path)
+            .unwrap()
+            .count_messages("t1")
+            .unwrap(),
+        1201
+    );
+    // Upserts are idempotent: running the import again adds nothing.
+    let again = zalo_rust::store::import_history_from_path(&src, dst_path).unwrap();
+    assert_eq!(again.messages_imported, 0);
+}
+
+#[test]
+fn a_failed_sqlite_import_keeps_whole_chunks_and_no_thread_row_until_rerun() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.db");
+    let dst = dir.path().join("dst.db");
+    let src_path = src.to_str().unwrap();
+    let dst_path = dst.to_str().unwrap();
+    {
+        let mut store = MessageStore::open(src_path).unwrap();
+        store
+            .upsert_thread(&StoredThread {
+                thread_id: "t1".into(),
+                name: "Thread".into(),
+                is_group: false,
+                last_ts: 1_793_425_690_000,
+                ..Default::default()
+            })
+            .unwrap();
+        for i in 0..600 {
+            store
+                .upsert_message(&message(&format!("m{i}"), "t1"))
+                .unwrap();
+        }
+    }
+    // A BLOB msg_id, sorted last, fails to decode as text: row 601 errors.
+    let conn = Connection::open(src_path).unwrap();
+    conn.execute(
+        "INSERT INTO messages (msg_id, thread_id, ts) VALUES (X'00', 't1', 1793425690000)",
+        [],
+    )
+    .unwrap();
+    assert!(zalo_rust::store::import_history_from_path(&src, dst_path).is_err());
+    let after_fail = MessageStore::open(dst_path).unwrap();
+    // Only the first full chunk survives, and no thread row claims the missing history.
+    assert_eq!(after_fail.count_messages("t1").unwrap(), 500);
+    assert!(after_fail.all_threads().unwrap().is_empty());
+    drop(after_fail);
+    // Repair the source; a rerun completes the import.
+    conn.execute("DELETE FROM messages WHERE msg_id = X'00'", [])
+        .unwrap();
+    let report = zalo_rust::store::import_history_from_path(&src, dst_path).unwrap();
+    assert_eq!(report.messages_imported, 100);
+    let done = MessageStore::open(dst_path).unwrap();
+    assert_eq!(done.count_messages("t1").unwrap(), 600);
+    assert_eq!(done.all_threads().unwrap().len(), 1);
+}

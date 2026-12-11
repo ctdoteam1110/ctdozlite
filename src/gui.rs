@@ -1198,6 +1198,22 @@ pub enum GuiEvent {
         saved_at_label: String,
         error: Option<String>,
     },
+    /// SQLite hits for the sidebar search `query`, run off the UI thread.
+    SearchDbHits {
+        uin: String,
+        query: String,
+        hits: Vec<crate::store::StoredMessage>,
+    },
+    /// A `PersistThreads` snapshot of account `uin` was committed to SQLite.
+    ThreadsPersisted {
+        uin: String,
+    },
+    /// A history import picked in settings finished on its own thread.
+    HistoryImported {
+        uin: String,
+        db_path: String,
+        result: Result<crate::store::ImportReport, String>,
+    },
     /// Worker thread đã tính xong stats nhóm (DB + RAM snapshot).
     GroupStatsReady {
         thread_id: String,
@@ -1823,6 +1839,43 @@ impl QuoteJump {
 /// Bubbles rendered per step in the chat view; "Tải thêm tin nhắn cũ" adds another step.
 const CHAT_RENDER_STEP: usize = 150;
 
+type SearchReq = (String, String, GuiTx);
+static SEARCH_QUEUE: std::sync::OnceLock<Sender<SearchReq>> = std::sync::OnceLock::new();
+
+/// Run sidebar SQLite searches on one thread. Keystrokes typed while a scan runs queue up and
+/// only the newest is searched next, so typing never starts one scan per character.
+pub(super) fn queue_db_search(uin: String, query: String, tx: GuiTx) {
+    fn run((uin, query, tx): SearchReq) {
+        // Always reply, even if the scan panics: a search without a reply is never re-sent.
+        let hits = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let pq = crate::store::parse_search_query(&query);
+            let db = crate::store::db_path_for_account(&uin);
+            crate::store::MessageStore::open_no_migrate(&db)
+                .and_then(|st| st.search_messages_advanced(&pq, 25))
+                .unwrap_or_default()
+        }))
+        .unwrap_or_default();
+        let _ = tx.send(GuiEvent::SearchDbHits { uin, query, hits });
+    }
+    let queue = SEARCH_QUEUE.get_or_init(|| {
+        let (tx, rx) = channel::<SearchReq>();
+        let _ = std::thread::Builder::new()
+            .name("gui-search".into())
+            .spawn(move || {
+                while let Ok(mut req) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        req = newer;
+                    }
+                    run(req);
+                }
+            });
+        tx
+    });
+    if let Err(std::sync::mpsc::SendError(req)) = queue.send((uin, query, tx)) {
+        std::thread::spawn(move || run(req));
+    }
+}
+
 /// Worker → GUI channel that wakes the UI on every send. The GUI no longer repaints on a
 /// 1.2 s timer, so an event sent without a repaint would sit unseen until the next mouse move.
 #[derive(Clone)]
@@ -2206,6 +2259,12 @@ pub struct ZaloGuiApp {
     /// Sidebar list cache (query, filter, len, fingerprint, selected, indices, at).
     /// Avoids re-filter+sort (~1300 threads) every repaint (#135).
     thread_list_cache: crate::gui::workspace::ThreadListCache,
+    /// A settings history import is running; a second one waits for it to finish.
+    history_import_running: bool,
+    /// Sidebar search (account, query) sent to SQLite and its hits (`None` until they arrive).
+    search_db_hits: (String, String, Option<Vec<crate::store::StoredMessage>>),
+    /// Rows that search may match changed since it was sent: run it again, keep old hits.
+    search_db_dirty: bool,
     /// LLM connection test result (transient, not persisted).
     llm_test_result: Option<String>,
     llm_test_pending: bool,
@@ -2696,6 +2755,9 @@ impl ZaloGuiApp {
             sidebar_collapsed: false,
             last_sidebar_rail: false,
             thread_list_cache: None,
+            history_import_running: false,
+            search_db_hits: Default::default(),
+            search_db_dirty: false,
             llm_test_result: None,
             llm_test_pending: false,
             profile_menu_open: false,
@@ -3686,6 +3748,31 @@ impl ZaloGuiApp {
         self.scheduled_items =
             crate::scheduler::list_pending_scheduled(&db, None).unwrap_or_default();
     }
+    /// Import history off the UI thread; `HistoryImported` reloads the list and toasts.
+    pub(super) fn start_history_import(&mut self, ctx: &egui::Context, src: std::path::PathBuf) {
+        if self.history_import_running {
+            self.show_toast("⏳ Đang nhập lịch sử, vui lòng chờ xong rồi nhập tiếp");
+            return;
+        }
+        self.history_import_running = true;
+        let uin = self.user_uin.clone();
+        let db_path = crate::store::db_path_for_account(&uin);
+        let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
+        self.show_toast("⏳ Đang nhập lịch sử…");
+        std::thread::spawn(move || {
+            // Always answer, or `history_import_running` stays set and imports stay blocked.
+            let result = std::panic::catch_unwind(|| {
+                crate::store::import_history_from_path(&src, &db_path).map_err(|e| e.to_string())
+            })
+            .unwrap_or_else(|_| Err("lỗi không mong muốn khi nhập".to_string()));
+            let _ = tx.send(GuiEvent::HistoryImported {
+                uin,
+                db_path,
+                result,
+            });
+        });
+    }
+
     /// Tải lại hộp Đã lưu từ DB acc hiện tại (WaveA2).
     pub(super) fn refresh_saved_items(&mut self) {
         let db = crate::store::db_path_for_account(&self.user_uin);
@@ -4598,6 +4685,23 @@ impl ZaloGuiApp {
                 }
                 event => event,
             };
+            // Rows a shown search may match changed: run it again (its old hits stay meanwhile).
+            self.search_db_dirty |= matches!(
+                &event,
+                GuiEvent::ThreadsUpdated(_)
+                    | GuiEvent::LiveThreadsUpdated(_)
+                    | GuiEvent::HistoryThreadsLoaded { .. }
+                    | GuiEvent::MessageSent { .. }
+                    | GuiEvent::MessageDeleted { .. }
+                    | GuiEvent::MessageRecalled { .. }
+                    | GuiEvent::MessageEdited { .. }
+                    | GuiEvent::VanishExpired { .. }
+                    | GuiEvent::HistoryImported { .. }
+                    | GuiEvent::ThreadsPersisted { .. }
+                    | GuiEvent::BackupImportFinished { .. }
+                    | GuiEvent::PhoneSyncFinished { .. }
+                    | GuiEvent::LocalDataWiped
+            );
             match event {
                 GuiEvent::NotificationAuthorization { request_id, result } => {
                     self.notification_authorization.finish(request_id, result);
@@ -6602,6 +6706,42 @@ impl ZaloGuiApp {
                                 .insert(thread_id.clone(), std::time::Instant::now());
                             let _ = e;
                         }
+                    }
+                }
+                GuiEvent::SearchDbHits { uin, query, hits } => {
+                    // A reply for an older query or account is dropped; the newest one wins.
+                    if uin == self.search_db_hits.0 && query == self.search_db_hits.1 {
+                        self.search_db_hits.2 = Some(hits);
+                    }
+                }
+                GuiEvent::ThreadsPersisted { .. } => {}
+                GuiEvent::HistoryImported {
+                    uin,
+                    db_path,
+                    result,
+                } => {
+                    self.history_import_running = false;
+                    // Reload on failure too: chunks committed before the error are saved.
+                    // Switched account meanwhile: the rows are saved, but this list is
+                    // another account's.
+                    // shortcut: this reload still reads SQLite on the UI thread, once per
+                    // import as before; move it to the import thread if it shows.
+                    if uin == self.user_uin {
+                        crate::store::load_history_into_threads(
+                            &db_path,
+                            &mut self.threads,
+                            crate::store::MessageStore::PRELOAD_MSGS,
+                        );
+                        self.persist_threads_async();
+                    }
+                    match result {
+                        Ok(summary) => self.show_toast(format!(
+                            "✅ Đã nhập {} tin nhắn từ {} hội thoại vào {db_path}",
+                            summary.messages_imported, summary.threads_imported
+                        )),
+                        Err(e) => self.show_toast(format!(
+                            "⚠️ Lỗi nhập lịch sử: {e}. Phần đã nhập trước lỗi vẫn được lưu, nhập lại để hoàn tất."
+                        )),
                     }
                 }
                 GuiEvent::GroupStatsReady { thread_id, uin, stats } => {
