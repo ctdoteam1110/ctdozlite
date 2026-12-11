@@ -1468,7 +1468,7 @@ impl ZaloGuiApp {
                             reveal_clicked = ui
                                 .add(btn)
                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Mở thư mục chứa tập tin vừa lưu")
+                                .on_hover_text("Mở thư mục vừa lưu")
                                 .clicked();
                         }
                     });
@@ -1480,7 +1480,13 @@ impl ZaloGuiApp {
         }
         if let Some(path) = reveal_path {
             if reveal_clicked {
-                super::reveal_in_file_manager(&path);
+                // A saved folder (a whole album) opens itself; a saved file is selected inside
+                // its parent folder. Checked on click only, never per frame.
+                if std::path::Path::new(&path).is_dir() {
+                    crate::storage_manager::open_in_file_manager(std::path::Path::new(&path));
+                } else {
+                    super::reveal_in_file_manager(&path);
+                }
                 self.toast_notice = None;
                 self.toast_reveal_path = None;
                 return;

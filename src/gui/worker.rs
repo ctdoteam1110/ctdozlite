@@ -786,6 +786,17 @@ pub enum WorkerCmd {
         cached_path: Option<std::path::PathBuf>,
         backup_scope: std::sync::Arc<BackupMediaScope>,
     },
+    /// Save every photo of an album into a new `<download_dir>/<chat> <YYYY-MM-DD HH-MM-SS>`
+    /// folder; answered with `GuiEvent::AlbumSaved`.
+    SaveAlbum {
+        album_key: String,
+        /// Name of the conversation the album came from.
+        chat_name: String,
+        download_dir: String,
+        /// `(url, file-name hint)` per photo; `backup-media:<msg_id>` urls read the local backup.
+        items: Vec<(String, String)>,
+        backup_scope: std::sync::Arc<BackupMediaScope>,
+    },
     /// Tải bytes tài liệu (giới hạn 10MB) + trích text xem trước trong app.
     FetchDocPreview {
         msg_id: String,
@@ -7752,6 +7763,35 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
+                        WorkerCmd::SaveAlbum {
+                            album_key,
+                            chat_name,
+                            download_dir,
+                            items,
+                            backup_scope,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let client = session_clone.lock().await.http.clone();
+                                let folder = crate::storage_manager::album_folder_name(
+                                    &chat_name,
+                                    chrono::Local::now().naive_local(),
+                                );
+                                let result = save_album_to_folder(
+                                    &client,
+                                    items,
+                                    backup_scope,
+                                    &download_dir,
+                                    &folder,
+                                )
+                                .await;
+                                let _ =
+                                    gui_tx_clone.send(GuiEvent::AlbumSaved { album_key, result });
+                                ctx_clone.request_repaint();
+                            });
+                        }
                         WorkerCmd::FetchDocPreview {
                             msg_id,
                             url,
@@ -8404,7 +8444,65 @@ async fn save_media_to_downloads(
     })
     .await
     .map_err(|e| format!("Lỗi tác vụ kiểm tra thư mục tải về: {e}"))??;
+    save_media_to_dir(client, url, hint, target_dir).await
+}
 
+/// Save every album photo into `<download_dir>/<folder>`, one after another so a large album
+/// does not flood the CDN. Returns `(saved, failed, folder path)`; fails only when nothing
+/// could be saved.
+async fn save_album_to_folder(
+    client: &reqwest::Client,
+    items: Vec<(String, String)>,
+    backup_scope: std::sync::Arc<BackupMediaScope>,
+    download_dir: &str,
+    folder: &str,
+) -> Result<(usize, usize, String), String> {
+    if items.is_empty() {
+        return Err("Album không có ảnh nào để tải".into());
+    }
+    let dl_dir = download_dir.to_owned();
+    let folder = folder.to_owned();
+    let dir = tokio::task::spawn_blocking(move || {
+        let dir = crate::storage_manager::ensure_writable_download_dir(&dl_dir)?.join(folder);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Không thể tạo thư mục {}: {e}", dir.display()))?;
+        Ok::<_, String>(dir)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ tạo thư mục: {e}"))??;
+    let (mut saved, mut failed) = (0usize, 0usize);
+    let mut last_err = String::new();
+    for (url, hint) in items {
+        let result = if let Some(id) = url.strip_prefix("backup-media:").map(str::to_owned) {
+            let scope = backup_scope.clone();
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || save_backup_media(&scope, &id, &hint, &dir))
+                .await
+                .unwrap_or_else(|e| Err(format!("Lỗi tác vụ lưu ảnh: {e}")))
+        } else {
+            save_media_to_dir(client, &url, &hint, dir.clone()).await
+        };
+        match result {
+            Ok(_) => saved += 1,
+            Err(e) => {
+                failed += 1;
+                last_err = e;
+            }
+        }
+    }
+    if saved == 0 {
+        return Err(last_err);
+    }
+    Ok((saved, failed, dir.display().to_string()))
+}
+
+/// Download a photo or video into `target_dir` under a unique name, streaming to disk.
+async fn save_media_to_dir(
+    client: &reqwest::Client,
+    url: &str,
+    hint: &str,
+    target_dir: std::path::PathBuf,
+) -> Result<(String, String), String> {
     let mut resp = client
         .get(url)
         .send()
