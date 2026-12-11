@@ -5,10 +5,10 @@ use tempfile::tempdir;
 use zalo_rust::account_manager::os_downloads_dir;
 use zalo_rust::chat::resolve_attachment_file_name;
 use zalo_rust::storage_manager::{
-    album_folder_name, cache_dir_for, copy_file_to_user_download_dir, create_unique_file_atomic,
-    ensure_media_category_dir, ensure_user_download_dir, ensure_writable_download_dir,
-    resolve_user_download_dir_path, sanitize_media_file_name, set_storage_root,
-    windows_explorer_select_arg, MediaCategory, ALBUM_FOLDER_CHAT_MAX,
+    album_folder_name, cache_dir_for, copy_file_to_user_download_dir, create_unique_dir,
+    create_unique_file_atomic, ensure_media_category_dir, ensure_user_download_dir,
+    ensure_writable_download_dir, resolve_user_download_dir_path, sanitize_media_file_name,
+    set_storage_root, windows_explorer_select_arg, MediaCategory, ALBUM_FOLDER_CHAT_MAX,
 };
 
 struct StorageRootReset;
@@ -244,7 +244,7 @@ fn album_saved_at(h: u32, m: u32, s: u32) -> chrono::NaiveDateTime {
 }
 
 #[test]
-fn album_folder_names_the_chat_and_download_time() {
+fn names_album_folder_after_chat_and_save_time_when_chat_name_is_plain() {
     assert_eq!(
         album_folder_name("Trần Hùng", album_saved_at(9, 5, 7)),
         "Trần Hùng 2026-12-01 09-05-07"
@@ -252,7 +252,7 @@ fn album_folder_names_the_chat_and_download_time() {
 }
 
 #[test]
-fn album_folder_strips_characters_windows_forbids() {
+fn replaces_forbidden_characters_when_chat_name_has_them() {
     assert_eq!(
         album_folder_name(" Nhóm: A/B? ", album_saved_at(23, 59, 0)),
         "Nhóm_ A_B_ 2026-12-01 23-59-00"
@@ -260,14 +260,28 @@ fn album_folder_strips_characters_windows_forbids() {
 }
 
 #[test]
-fn album_folder_falls_back_when_the_chat_has_no_usable_name() {
+fn falls_back_to_zalo_when_chat_name_is_unusable() {
     assert_eq!(
         album_folder_name("  ...  ", album_saved_at(0, 0, 1)),
         "Zalo 2026-12-01 00-00-01"
     );
+}
+
+#[test]
+fn truncates_chat_name_when_it_is_longer_than_the_limit() {
     let long = "x".repeat(200);
     assert_eq!(
         album_folder_name(&long, album_saved_at(0, 0, 1)).len(),
         ALBUM_FOLDER_CHAT_MAX + " 2026-12-01 00-00-01".len()
     );
+}
+
+#[test]
+fn creates_a_distinct_folder_when_album_folder_name_is_taken() {
+    let tmp = tempdir().unwrap();
+    let first = create_unique_dir(tmp.path(), "Trần Hùng 2026-12-01 09-05-07").unwrap();
+    let second = create_unique_dir(tmp.path(), "Trần Hùng 2026-12-01 09-05-07").unwrap();
+    assert_eq!(first, tmp.path().join("Trần Hùng 2026-12-01 09-05-07"));
+    assert_eq!(second, tmp.path().join("Trần Hùng 2026-12-01 09-05-07 (2)"));
+    assert!(first.is_dir() && second.is_dir());
 }
