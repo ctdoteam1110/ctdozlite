@@ -8214,6 +8214,19 @@ impl ZaloGuiApp {
                                         }
                                     }
                                 }
+                                BubbleAction::OpenSavedFile {
+                                    msg_id,
+                                    path,
+                                    reveal,
+                                } => {
+                                    if let Some(tx) = WORKER_TX.get() {
+                                        let _ = tx.send(WorkerCmd::OpenSavedFile {
+                                            msg_id,
+                                            path,
+                                            reveal,
+                                        });
+                                    }
+                                }
                                 BubbleAction::SaveMedia { url, file_name } => {
                                     self.save_media(url, file_name);
                                 }
@@ -9471,6 +9484,23 @@ impl ZaloGuiApp {
                                                 .inner
                                             }
                                             }).inner;
+                                            // egui drops focus on Escape at the start of the next frame unless the
+                                            // focused widget's filter claims it, which would hide the key from the
+                                            // mention popup. Set after the TextEdit (it writes its own filter), so
+                                            // this applies to both editor layouts; arrows still reach the editor.
+                                            if !mention_candidates.is_empty() && resp.has_focus() {
+                                                ui.memory_mut(|m| {
+                                                    m.set_focus_lock_filter(
+                                                        composer_id,
+                                                        egui::EventFilter {
+                                                            tab: true,
+                                                            horizontal_arrows: true,
+                                                            vertical_arrows: true,
+                                                            escape: true,
+                                                        },
+                                                    )
+                                                });
+                                            }
                                             if resp.changed()
                                                 && !self.input_message.trim().is_empty()
                                                 && !self.settings.block_typing
