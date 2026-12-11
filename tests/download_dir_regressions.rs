@@ -5,10 +5,10 @@ use tempfile::tempdir;
 use zalo_rust::account_manager::os_downloads_dir;
 use zalo_rust::chat::resolve_attachment_file_name;
 use zalo_rust::storage_manager::{
-    cache_dir_for, copy_file_to_user_download_dir, create_unique_file_atomic,
+    album_folder_name, cache_dir_for, copy_file_to_user_download_dir, create_unique_file_atomic,
     ensure_media_category_dir, ensure_user_download_dir, ensure_writable_download_dir,
     resolve_user_download_dir_path, sanitize_media_file_name, set_storage_root,
-    windows_explorer_select_arg, MediaCategory,
+    windows_explorer_select_arg, MediaCategory, ALBUM_FOLDER_CHAT_MAX,
 };
 
 struct StorageRootReset;
@@ -235,4 +235,39 @@ fn formats_explorer_select_arg_when_path_has_spaces_slashes_or_verbatim_prefix()
 fn rejects_explorer_select_arg_when_path_empty_or_contains_quote() {
     assert_eq!(windows_explorer_select_arg("   "), None);
     assert_eq!(windows_explorer_select_arg(r#"D:\bad"path\a.txt"#), None);
+}
+
+fn album_saved_at(h: u32, m: u32, s: u32) -> chrono::NaiveDateTime {
+    chrono::NaiveDate::from_ymd_opt(2026, 12, 1)
+        .and_then(|d| d.and_hms_opt(h, m, s))
+        .unwrap_or_default()
+}
+
+#[test]
+fn album_folder_names_the_chat_and_download_time() {
+    assert_eq!(
+        album_folder_name("Trần Hùng", album_saved_at(9, 5, 7)),
+        "Trần Hùng 2026-12-01 09-05-07"
+    );
+}
+
+#[test]
+fn album_folder_strips_characters_windows_forbids() {
+    assert_eq!(
+        album_folder_name(" Nhóm: A/B? ", album_saved_at(23, 59, 0)),
+        "Nhóm_ A_B_ 2026-12-01 23-59-00"
+    );
+}
+
+#[test]
+fn album_folder_falls_back_when_the_chat_has_no_usable_name() {
+    assert_eq!(
+        album_folder_name("  ...  ", album_saved_at(0, 0, 1)),
+        "Zalo 2026-12-01 00-00-01"
+    );
+    let long = "x".repeat(200);
+    assert_eq!(
+        album_folder_name(&long, album_saved_at(0, 0, 1)).len(),
+        ALBUM_FOLDER_CHAT_MAX + " 2026-12-01 00-00-01".len()
+    );
 }
