@@ -1150,6 +1150,10 @@ pub enum GuiEvent {
         /// `(file_name, full_path)` on success.
         result: Result<(String, String), String>,
     },
+    /// A file saved from this message's card was moved or deleted outside the app.
+    SavedFileMissing {
+        msg_id: String,
+    },
     /// Throttled byte counter for an in-flight attachment download.
     FileDownloadProgress {
         msg_id: String,
@@ -7262,6 +7266,13 @@ impl ZaloGuiApp {
                         self.show_toast(msg);
                     }
                 },
+                GuiEvent::SavedFileMissing { msg_id } => {
+                    // Drop the stale "saved" state so the card offers to download again.
+                    set_file_download_state(ctx, &msg_id, None);
+                    self.show_toast(
+                        "⚠️ Tập tin đã lưu không còn trên máy, hãy tải lại.".to_string(),
+                    );
+                }
                 GuiEvent::MediaSaved { url, result } => {
                     self.saving_media.remove(&url);
                     match result {

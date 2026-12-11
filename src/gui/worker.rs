@@ -777,6 +777,13 @@ pub enum WorkerCmd {
         /// Message whose card shows this download's progress and result.
         msg_id: String,
     },
+    /// Open (or reveal) a file saved from a message card; answered with
+    /// `GuiEvent::SavedFileMissing` when the file is gone.
+    OpenSavedFile {
+        msg_id: String,
+        path: String,
+        reveal: bool,
+    },
     /// Save a photo or video into the configured user download directory
     /// (falling back to [`crate::account_manager::os_downloads_dir`]);
     /// answered with `GuiEvent::MediaSaved`.
@@ -7655,6 +7662,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
+                        WorkerCmd::OpenSavedFile {
+                            msg_id,
+                            path,
+                            reveal,
+                        } => {
+                            let tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                if !std::path::Path::new(&path).exists() {
+                                    let _ = tx.send(GuiEvent::SavedFileMissing { msg_id });
+                                    ctx.request_repaint();
+                                } else if reveal {
+                                    crate::gui::reveal_in_file_manager(&path);
+                                } else {
+                                    let _ = super::messages::open_external_url(&path);
+                                }
+                            });
+                        }
                         WorkerCmd::SaveMedia {
                             url,
                             file_name,
@@ -8315,7 +8340,9 @@ pub(crate) async fn stream_response_to_unique_file(
     target_dir: std::path::PathBuf,
     file_name: String,
 ) -> Result<(String, std::path::PathBuf), String> {
-    stream_response_to_unique_file_with_progress(resp, target_dir, file_name, |_| {}).await
+    let (name, download) =
+        stream_response_to_unique_file_with_progress(resp, target_dir, file_name, |_| {}).await?;
+    Ok((name, download.path().to_path_buf()))
 }
 
 /// Same as [`stream_response_to_unique_file`], reporting the cumulative number of bytes
@@ -8325,12 +8352,21 @@ pub(crate) async fn stream_response_to_unique_file_with_progress(
     target_dir: std::path::PathBuf,
     file_name: String,
     mut on_progress: impl FnMut(u64),
-) -> Result<(String, std::path::PathBuf), String> {
-    let (file, final_name, dest_path) = tokio::task::spawn_blocking(move || {
-        crate::storage_manager::create_unique_file_atomic(&target_dir, &file_name)
+) -> Result<(String, crate::file_download::ActiveDownload), String> {
+    let (file, final_name, download) = tokio::task::spawn_blocking(move || {
+        crate::storage_manager::create_unique_file_atomic(&target_dir, &file_name).map(
+            |(file, name, path)| {
+                (
+                    file,
+                    name,
+                    crate::file_download::ActiveDownload::register(path),
+                )
+            },
+        )
     })
     .await
     .map_err(|e| format!("Lỗi tác vụ tạo file: {e}"))??;
+    let dest_path = download.path().to_path_buf();
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<Vec<u8>>>(4);
     let writer_path = dest_path.clone();
@@ -8397,7 +8433,7 @@ pub(crate) async fn stream_response_to_unique_file_with_progress(
         return Err(err);
     }
     writer_res??;
-    Ok((final_name, dest_path))
+    Ok((final_name, download))
 }
 
 /// Download a Zalo file attachment (`share.file` / `chat.file` / `/renewMedia`) and save it
@@ -8430,29 +8466,23 @@ async fn download_attachment_with_original_name(
     }
 
     let total = resp.content_length();
-    let (final_name, dest_path) = stream_response_to_unique_file_with_progress(
+    let (final_name, download) = stream_response_to_unique_file_with_progress(
         &mut resp,
         target_dir,
         clean_name.clone(),
         |received| on_progress(received, total),
     )
     .await?;
-    let new_path = dest_path.clone();
-    let earlier = tokio::task::spawn_blocking(move || {
-        let found = crate::file_download::find_identical_download(&new_path, &clean_name)?;
-        std::fs::remove_file(&new_path).ok()?;
-        Some(found)
+    let path = tokio::task::spawn_blocking(move || {
+        crate::file_download::settle_download(download, &clean_name)
     })
     .await
     .map_err(|e| format!("Lỗi tác vụ kiểm tra tập tin: {e}"))?;
-    if let Some(path) = earlier {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or(final_name);
-        return Ok((name, path.display().to_string()));
-    }
-    Ok((final_name, dest_path.display().to_string()))
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(final_name);
+    Ok((name, path.display().to_string()))
 }
 
 /// Download a photo or video and save it directly into the resolved user download directory,

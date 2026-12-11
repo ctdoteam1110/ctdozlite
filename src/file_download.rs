@@ -6,8 +6,10 @@
 //! repeated clicks and app restarts never keep `name (1).zip` copies of the same file. Name and
 //! size only narrow the candidates; reuse requires equal content, so two different attachments
 //! that share a name and size are never confused.
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Minimum gap between two progress events sent to the GUI for one download.
@@ -106,6 +108,14 @@ fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
 /// ` (N)` variants) and whose content equals `new_file`. The caller then deletes `new_file`
 /// and keeps the earlier copy. Blocking file I/O: call it off the UI thread.
 pub fn find_identical_download(new_file: &Path, file_name: &str) -> Option<PathBuf> {
+    find_identical_download_excluding(new_file, file_name, &HashSet::new())
+}
+
+fn find_identical_download_excluding(
+    new_file: &Path,
+    file_name: &str,
+    exclude: &HashSet<PathBuf>,
+) -> Option<PathBuf> {
     let dir = new_file.parent()?;
     let new_len = std::fs::metadata(new_file).ok()?.len();
     let mut candidates: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -118,7 +128,7 @@ pub fn find_identical_download(new_file: &Path, file_name: &str) -> Option<PathB
                 .is_some_and(|name| is_name_variant(name, file_name))
         })
         .map(|entry| entry.path())
-        .filter(|path| path != new_file)
+        .filter(|path| path != new_file && !exclude.contains(path))
         .filter(|path| {
             std::fs::metadata(path)
                 .map(|meta| meta.is_file() && meta.len() == new_len)
@@ -129,4 +139,59 @@ pub fn find_identical_download(new_file: &Path, file_name: &str) -> Option<PathB
     candidates
         .into_iter()
         .find(|path| same_content(path, new_file).unwrap_or(false))
+}
+
+/// Files that a download is still writing or has not yet checked for duplicates. They are never
+/// picked as the "earlier copy" of another download, so two downloads of the same attachment
+/// cannot each select the other and delete both files.
+static ACTIVE_DOWNLOADS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Serialises [`settle_download`]: the duplicate check and the delete it decides on run as one
+/// step, so a copy chosen as the earlier download still exists when it is reported.
+static SETTLE_LOCK: Mutex<()> = Mutex::new(());
+
+fn active_downloads() -> MutexGuard<'static, Vec<PathBuf>> {
+    ACTIVE_DOWNLOADS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Marks a newly created download file as active until the guard is dropped.
+#[derive(Debug)]
+pub struct ActiveDownload {
+    path: PathBuf,
+}
+
+impl ActiveDownload {
+    /// Registers `path`; call it as soon as the file exists, before any bytes are written.
+    pub fn register(path: PathBuf) -> Self {
+        active_downloads().push(path.clone());
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ActiveDownload {
+    fn drop(&mut self) {
+        let mut active = active_downloads();
+        if let Some(i) = active.iter().position(|p| p == &self.path) {
+            active.swap_remove(i);
+        }
+    }
+}
+
+/// Finishes a completed download: when an earlier, settled download in the same folder has
+/// identical content, deletes the new file and returns the earlier path; otherwise returns the
+/// new file's path. Files of other active downloads are never reused. Blocking file I/O: call
+/// it off the UI thread.
+pub fn settle_download(download: ActiveDownload, file_name: &str) -> PathBuf {
+    let _settle = SETTLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let exclude: HashSet<PathBuf> = active_downloads().iter().cloned().collect();
+    let new_file = download.path().to_path_buf();
+    let earlier = find_identical_download_excluding(&new_file, file_name, &exclude)
+        .filter(|_| std::fs::remove_file(&new_file).is_ok());
+    drop(download);
+    earlier.unwrap_or(new_file)
 }

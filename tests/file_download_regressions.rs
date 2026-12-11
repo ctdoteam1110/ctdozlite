@@ -1,6 +1,8 @@
 //! Attachment download state and reuse of byte-identical earlier downloads.
 use std::path::PathBuf;
-use zalo_rust::file_download::{find_identical_download, FileDownloadState, ProgressThrottle};
+use zalo_rust::file_download::{
+    find_identical_download, settle_download, ActiveDownload, FileDownloadState, ProgressThrottle,
+};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ctdozlite-file-dl-{tag}-{}", std::process::id()));
@@ -82,4 +84,22 @@ fn progress_throttle_holds_reports_until_the_interval_passes() {
     let mut open = ProgressThrottle::new(std::time::Duration::ZERO);
     assert!(open.ready());
     assert!(open.ready());
+}
+
+#[test]
+fn concurrent_identical_downloads_never_delete_each_other() {
+    let dir = temp_dir("concurrent");
+    let first = ActiveDownload::register(dir.join("hathanh.zip"));
+    let second = ActiveDownload::register(dir.join("hathanh (1).zip"));
+    std::fs::write(first.path(), b"abc").unwrap();
+    std::fs::write(second.path(), b"abc").unwrap();
+    // The second download is still active, so the first keeps its own file.
+    let kept = settle_download(first, "hathanh.zip");
+    assert_eq!(kept, dir.join("hathanh.zip"));
+    // The first is settled now, so the second reuses it and removes its own copy.
+    let reused = settle_download(second, "hathanh.zip");
+    assert_eq!(reused, dir.join("hathanh.zip"));
+    assert!(reused.exists());
+    assert!(!dir.join("hathanh (1).zip").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
