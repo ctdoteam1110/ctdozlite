@@ -42,6 +42,18 @@ pub fn normalize_message_text(message: &mut ChatMessage) {
     nfc_opt_in_place(&mut message.reply_to_text);
     nfc_opt_in_place(&mut message.link_title);
     nfc_opt_in_place(&mut message.link_desc);
+    if let Some(card) = message.oa_card.as_mut() {
+        nfc_opt_in_place(&mut card.title);
+        nfc_opt_in_place(&mut card.description);
+        nfc_opt_in_place(&mut card.source_label);
+        for item in &mut card.items {
+            nfc_in_place(&mut item.title);
+            nfc_in_place(&mut item.description);
+        }
+        for button in &mut card.buttons {
+            nfc_in_place(&mut button.label);
+        }
+    }
 }
 
 /// Normalises thread name, preview and all contained messages before they reach the UI model.

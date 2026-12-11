@@ -4667,7 +4667,8 @@ impl ZaloGuiApp {
                     self.backup_operation = None;
                     self.backup_status = match result {
                         Ok((report, updates, refreshed)) => {
-                            for incoming in updates {
+                            for mut incoming in updates {
+                                crate::text_normalize::normalize_thread_text(&mut incoming);
                                 if let Some(existing) =
                                     self.threads.iter_mut().find(|t| t.id == incoming.id)
                                 {
@@ -5375,8 +5376,11 @@ impl ZaloGuiApp {
                     uin,
                     name,
                     avatar,
-                    threads,
+                    mut threads,
                 } => {
+                    for thread in &mut threads {
+                        crate::text_normalize::normalize_thread_text(thread);
+                    }
                     // Worker đã snapshot DB acc cũ trước khi switch — flush pending
                     // ở đây phòng trường hợp GUI còn draft treo chưa kịp lưu.
                     self.flush_group_note_pending();
@@ -7043,7 +7047,8 @@ impl ZaloGuiApp {
                         self.hydrating_threads.clear();
                     }
                     if !threads.is_empty() {
-                        for nt in threads {
+                        for mut nt in threads {
+                            crate::text_normalize::normalize_thread_text(&mut nt);
                             let is_pinned = nt.presentation.pinned
                                 || self.settings.pinned_threads.contains(&nt.id)
                                 || crate::chat::is_pinned_in_list(

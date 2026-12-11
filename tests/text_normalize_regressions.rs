@@ -1,5 +1,5 @@
 //! NFC normalisation of display/composer text (egui draws combining marks detached).
-use zalo_rust::chat::{ChatMessage, Thread};
+use zalo_rust::chat::{ChatMessage, OaCardButton, OaCardItem, OaRichCard, Thread};
 use zalo_rust::text_normalize::{normalize_message_text, normalize_thread_text, to_nfc};
 
 const NFD_E_ACUTE: &str = "e\u{0301}";
@@ -51,4 +51,30 @@ fn normalize_thread_text_composes_name_and_nested_messages() {
     normalize_thread_text(&mut thread);
     assert_eq!(thread.name, format!("Nh{NFC_E_ACUTE}m"));
     assert_eq!(thread.messages[0].text, format!("x{NFC_E_ACUTE}"));
+}
+
+#[test]
+fn normalize_message_text_composes_rich_card_display_text_but_not_urls() {
+    let mut message = ChatMessage {
+        oa_card: Some(OaRichCard {
+            title: Some(format!("caf{NFD_E_ACUTE}")),
+            url: Some(format!("https://x/{NFD_E_ACUTE}")),
+            items: vec![OaCardItem {
+                title: format!("m{NFD_E_ACUTE}"),
+                ..Default::default()
+            }],
+            buttons: vec![OaCardButton {
+                label: format!("Xem th{NFD_E_ACUTE}m"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    normalize_message_text(&mut message);
+    let card = message.oa_card.unwrap();
+    assert_eq!(card.title, Some(format!("caf{NFC_E_ACUTE}")));
+    assert_eq!(card.items[0].title, format!("m{NFC_E_ACUTE}"));
+    assert_eq!(card.buttons[0].label, format!("Xem th{NFC_E_ACUTE}m"));
+    assert_eq!(card.url, Some(format!("https://x/{NFD_E_ACUTE}")));
 }
