@@ -46,7 +46,10 @@ use poll_card::*;
 use stickers::*;
 use theme::*;
 pub use crate::media::run_bounded_pipe_command;
-pub use modals::{clamp_progress_fraction, image_viewer_fetch_exhausted, toast_has_leading_icon};
+pub use modals::{
+    clamp_progress_fraction, image_viewer_fetch_exhausted, image_viewer_wheel_zoom,
+    toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
+};
 pub use theme::{clickable_row_with_bg, emoji_to_tex_key, load_app_icon, lucide, REACTION_LIST};
 pub use worker::WorkerCmd;
 #[cfg(windows)]
