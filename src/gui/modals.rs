@@ -10854,7 +10854,16 @@ impl ZaloGuiApp {
                 .min(gallery_len.saturating_sub(half * 2 + 1));
             let end = (start + half * 2 + 1).min(gallery_len);
             (start..end)
-                .map(|i| (i, self.sticker_textures.get(&viewer.gallery[i].tex_key).cloned()))
+                .map(|i| {
+                    let key = &viewer.gallery[i].tex_key;
+                    let tex = self.sticker_textures.get(key).cloned();
+                    // Strip thumbnails on screen must count as used, or the cache evicts them
+                    // the moment another image loads and they reload every frame.
+                    if tex.is_some() {
+                        crate::gui::mark_texture_used(key);
+                    }
+                    (i, tex)
+                })
                 .collect()
         } else {
             Vec::new()
