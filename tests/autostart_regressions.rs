@@ -121,3 +121,19 @@ fn latest_setting_schedules_one_retry_after_a_failed_write() {
         "a later successful write supersedes the failure"
     );
 }
+
+#[test]
+fn run_command_doubles_trailing_backslash_before_closing_quote() {
+    // A drive root keeps its separator after canonicalize; `"D:\"` would escape the quote.
+    let cmd = run_command(Path::new(EXE), Path::new(r"D:\"));
+    assert_eq!(
+        cmd,
+        format!("\"{EXE}\" --gui --minimized --data-dir \"D:\\\\\"")
+    );
+    // Paths without a trailing separator are quoted as before.
+    let cmd = run_command(Path::new(EXE), Path::new(r"D:\account"));
+    assert_eq!(
+        cmd,
+        format!("\"{EXE}\" --gui --minimized --data-dir \"D:\\account\"")
+    );
+}

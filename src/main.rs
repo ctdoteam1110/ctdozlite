@@ -115,7 +115,8 @@ fn main() -> Result<()> {
     let force_qr = args.iter().any(|a| a == "--qr");
     let force_logout = args.iter().any(|a| a == "--logout");
     let force_mcp = args.iter().any(|a| a == "--mcp");
-    if args.iter().any(|a| a == "--minimized") {
+    let start_minimized = args.iter().any(|a| a == "--minimized");
+    if start_minimized {
         gui::START_MINIMIZED.store(true, std::sync::atomic::Ordering::Release);
     }
     // --auth status|set <key>|clear : manage the LLM API key (own auth, never opencode's).
@@ -242,6 +243,11 @@ fn main() -> Result<()> {
             Ok(single_instance::Acquired::AlreadyRunning) => {
                 if plain_launch {
                     single_instance::notify_other_instances(here);
+                }
+                // A `--minimized` launch (the Run entry at login) must leave a running
+                // window where it is instead of restoring it.
+                if start_minimized {
+                    return Ok(());
                 }
                 // This process exits right away, so the in-memory log would lose it.
                 match single_instance::notify_running(here) {

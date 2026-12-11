@@ -142,12 +142,19 @@ pub fn run_value_name(exe: &Path, data_dir: &Path) -> String {
     }
 }
 
+/// Wrap `text` in double quotes for a Windows command line. Backslashes before the closing
+/// quote are doubled so a drive root such as `D:\` is not read as an escaped `"`.
+fn quote_arg(text: &str) -> String {
+    let trailing = text.len() - text.trim_end_matches('\\').len();
+    format!("\"{text}{}\"", "\\".repeat(trailing))
+}
+
 /// Command line stored in the Run entry.
 pub fn run_command(exe: &Path, data_dir: &Path) -> String {
     format!(
-        "\"{}\" --gui --minimized --data-dir \"{}\"",
-        display_path(exe),
-        display_path(data_dir)
+        "{} --gui --minimized --data-dir {}",
+        quote_arg(&display_path(exe)),
+        quote_arg(&display_path(data_dir))
     )
 }
 
