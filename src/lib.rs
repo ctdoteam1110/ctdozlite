@@ -1,6 +1,8 @@
 pub mod account_manager;
 /// Application passcode lock config, PBKDF2-HMAC-SHA256 verification, and sleep/idle policy.
 pub mod app_lock;
+/// Start-with-Windows registration (one `Run` entry per data folder).
+pub mod autostart;
 pub mod audio;
 pub mod background_accounts;
 /// Compatibility helpers for Zalo Desktop backup files.
@@ -14,6 +16,10 @@ pub mod crypto;
 pub mod doc_preview;
 pub mod endpoints;
 pub mod feed;
+/// Attachment download state and reuse of already-saved files.
+pub mod file_download;
+/// Refresh policy for the cached friendship status of a conversation.
+pub mod friend_status;
 pub mod gui;
 pub mod history_sync;
 /// Location parsing, Web Mercator tile math, stitching, and cookieless tile fetching.
@@ -22,6 +28,8 @@ pub mod logger;
 pub mod login;
 pub mod media;
 pub mod message_model;
+/// Keyboard handling for the `@mention` suggestion popup.
+pub mod mention_keys;
 /// Exact quoted-message references in loaded conversations.
 pub mod message_navigation;
 pub mod param_cipher;
@@ -35,6 +43,8 @@ pub mod session_vault;
 /// One GUI process per data folder: instance lock and "show window" requests.
 pub mod single_instance;
 pub mod socket;
+/// NFC normalisation of display and composer text (egui does not shape combining marks).
+pub mod text_normalize;
 pub mod storage_manager;
 pub mod store;
 pub mod group_llm;

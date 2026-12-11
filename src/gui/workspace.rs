@@ -5076,7 +5076,7 @@ impl ZaloGuiApp {
                                             );
                                         } else {
                                             let limit = if show_all_files { 30 } else { 3 };
-                                            for (_fmid, fname, furl, badge, bcol, sub_lbl, ftime) in
+                                            for (fmid, fname, furl, badge, bcol, sub_lbl, ftime) in
                                                 shared_files.iter().take(limit)
                                             {
                                                 let row_resp = clickable_full_row(ui, pal, |ui| {
@@ -5159,10 +5159,22 @@ impl ZaloGuiApp {
                                                         );
                                                 })
                                                 .on_hover_text(format!("Tải tập tin: {fname}"));
-                                                if row_resp.clicked() && !furl.is_empty() {
+                                                let drawer_in_flight = matches!(
+                                                    crate::gui::file_download_state(ctx, fmid),
+                                                    Some(crate::file_download::FileDownloadState::Downloading { .. })
+                                                );
+                                                if row_resp.clicked() && !furl.is_empty() && !drawer_in_flight {
                                                     self.show_toast(format!(
                                                         "⏳ Đang tải tập tin \"{fname}\"…"
                                                     ));
+                                                    crate::gui::set_file_download_state(
+                                                        ctx,
+                                                        fmid,
+                                                        Some(crate::file_download::FileDownloadState::Downloading {
+                                                            received: 0,
+                                                            total: None,
+                                                        }),
+                                                    );
                                                     if let Some(tx) = WORKER_TX.get() {
                                                         let _ = tx.send(WorkerCmd::DownloadFile {
                                                             url: furl.clone(),
@@ -5172,6 +5184,7 @@ impl ZaloGuiApp {
                                                                 .download_dir
                                                                 .clone(),
                                                             backup_scope: backup_media_scope(),
+                                                            msg_id: fmid.clone(),
                                                         });
                                                     }
                                                 }
@@ -5921,14 +5934,12 @@ impl ZaloGuiApp {
                         && !is_cloud_thread
                         && !is_system_thread
                         && !is_self_thread
-                        && !self.friend_status_map.contains_key(&thread_id)
-                        && self.checking_friend_status.insert(thread_id.clone())
+                        && crate::friend_status::needs_refresh(
+                            self.friend_status_map.get(&thread_id).copied(),
+                            self.friend_status_checked_at.age(&thread_id),
+                        )
                     {
-                        if let Some(tx) = WORKER_TX.get() {
-                            let _ = tx.send(WorkerCmd::CheckFriendStatus {
-                                user_id: thread_id.clone(),
-                            });
-                        }
+                        self.request_friend_status_check(&thread_id);
                     }
                     if is_group
                         && !self.group_members_map.contains_key(&thread_id)
@@ -8174,16 +8185,45 @@ impl ZaloGuiApp {
                                         });
                                     }
                                 }
-                                BubbleAction::DownloadFile { url, file_name } => {
-                                    self.show_toast(format!(
-                                        "⏳ Đang tải tập tin \"{file_name}\"…"
-                                    ));
+                                BubbleAction::DownloadFile {
+                                    url,
+                                    file_name,
+                                    msg_id,
+                                } => {
+                                    let in_flight = matches!(
+                                        crate::gui::file_download_state(ctx, &msg_id),
+                                        Some(crate::file_download::FileDownloadState::Downloading { .. })
+                                    );
+                                    if !in_flight {
+                                        crate::gui::set_file_download_state(
+                                            ctx,
+                                            &msg_id,
+                                            Some(crate::file_download::FileDownloadState::Downloading {
+                                                received: 0,
+                                                total: None,
+                                            }),
+                                        );
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::DownloadFile {
+                                                url,
+                                                file_name,
+                                                download_dir: self.settings.download_dir.clone(),
+                                                msg_id,
+                                                backup_scope: backup_media_scope(),
+                                            });
+                                        }
+                                    }
+                                }
+                                BubbleAction::OpenSavedFile {
+                                    msg_id,
+                                    path,
+                                    reveal,
+                                } => {
                                     if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::DownloadFile {
-                                            url,
-                                            file_name,
-                                            download_dir: self.settings.download_dir.clone(),
-                                            backup_scope: backup_media_scope(),
+                                        let _ = tx.send(WorkerCmd::OpenSavedFile {
+                                            msg_id,
+                                            path,
+                                            reveal,
                                         });
                                     }
                                 }
@@ -9013,6 +9053,17 @@ impl ZaloGuiApp {
                                 });
                             }
 
+                            // The mention popup claims Tab/arrows/Esc before the TextEdit is added;
+                            // afterwards the editor has already inserted `\t` or moved the caret.
+                            let mention_nav = if !mention_candidates.is_empty()
+                                && composer_has_focus
+                                && !is_ime_busy
+                            {
+                                ui.input_mut(crate::mention_keys::consume_mention_nav_keys)
+                            } else {
+                                crate::mention_keys::MentionNavKeys::default()
+                            };
+
                             // Row 1: Zalo PC Icon Toolbar Strip (never crowds the text box)
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -9384,6 +9435,9 @@ impl ZaloGuiApp {
                                                     egui::TextEdit::multiline(&mut self.input_message)
                                                         .id(composer_id)
                                                         .desired_rows(1)
+                                                        // Keep focus on Tab while the mention popup is open (egui otherwise
+                                                        // turns Tab into focus traversal before we can read it).
+                                                        .lock_focus(!mention_candidates.is_empty())
                                                         .frame(false)
                                                         .hint_text(hint_str)
                                                         .margin(Margin::symmetric(4.0, 9.0))
@@ -9412,6 +9466,7 @@ impl ZaloGuiApp {
                                                                     )
                                                                     .id(composer_id)
                                                                     .desired_rows(vis_lines)
+                                                                    .lock_focus(!mention_candidates.is_empty())
                                                                     .frame(false)
                                                                     .hint_text(hint_str)
                                                                     .margin(Margin::symmetric(
@@ -9429,6 +9484,23 @@ impl ZaloGuiApp {
                                                 .inner
                                             }
                                             }).inner;
+                                            // egui drops focus on Escape at the start of the next frame unless the
+                                            // focused widget's filter claims it, which would hide the key from the
+                                            // mention popup. Set after the TextEdit (it writes its own filter), so
+                                            // this applies to both editor layouts; arrows still reach the editor.
+                                            if !mention_candidates.is_empty() && resp.has_focus() {
+                                                ui.memory_mut(|m| {
+                                                    m.set_focus_lock_filter(
+                                                        composer_id,
+                                                        egui::EventFilter {
+                                                            tab: true,
+                                                            horizontal_arrows: true,
+                                                            vertical_arrows: true,
+                                                            escape: true,
+                                                        },
+                                                    )
+                                                });
+                                            }
                                             if resp.changed()
                                                 && !self.input_message.trim().is_empty()
                                                 && !self.settings.block_typing
@@ -9597,17 +9669,17 @@ impl ZaloGuiApp {
                                         if self.composer_mention_selected >= len {
                                             self.composer_mention_selected = 0;
                                         }
-                                        if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                                        if mention_nav.up {
                                             self.composer_mention_selected =
                                                 (self.composer_mention_selected + len - 1) % len;
-                                        } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                                        } else if mention_nav.down {
                                             self.composer_mention_selected =
                                                 (self.composer_mention_selected + 1) % len;
-                                        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                        } else if mention_nav.escape {
                                             if let Some((_, ref q)) = active_mention_info {
                                                 self.dismissed_mention_suggest_for = q.clone();
                                             }
-                                        } else if ui.input(|i| i.key_pressed(Key::Tab))
+                                        } else if mention_nav.tab
                                             || (send_via_enter
                                                 && !is_ime_busy
                                                 && (response.has_focus() || response.lost_focus()))
@@ -9703,7 +9775,8 @@ impl ZaloGuiApp {
                                             .drain(..)
                                             .map(|a| a.path)
                                             .collect();
-                                        let cap = self.input_message.trim().to_string();
+                                        let mut cap = self.input_message.trim().to_string();
+                                        crate::text_normalize::nfc_in_place(&mut cap);
                                         self.input_message.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
@@ -9718,7 +9791,8 @@ impl ZaloGuiApp {
                                             });
                                         }
                                     } else if (send_clicked || enter_pressed) && can_send {
-                                        let text = self.input_message.trim().to_string();
+                                        let mut text = self.input_message.trim().to_string();
+                                        crate::text_normalize::nfc_in_place(&mut text);
                                         self.input_message.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
