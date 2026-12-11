@@ -8190,6 +8190,14 @@ impl ZaloGuiApp {
                                 BubbleAction::SaveMedia { url, file_name } => {
                                     self.save_media(url, file_name);
                                 }
+                                BubbleAction::SaveAlbum { album_key, items } => {
+                                    let chat_name = self
+                                        .threads
+                                        .get(self.selected_thread_index)
+                                        .map(|t| t.name.clone())
+                                        .unwrap_or_default();
+                                    self.save_album(album_key, chat_name, items);
+                                }
                                 BubbleAction::RetryMediaFetch { key, url } => {
                                     self.failed_stickers.remove(&key);
                                     self.loading_stickers.remove(&key);

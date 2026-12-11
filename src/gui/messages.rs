@@ -1,5 +1,8 @@
 use super::*;
 
+mod photo_album;
+use photo_album::{album_rendered_width, render_photo_album_grid};
+
 // Chat Bubble & Sticker Widget Rendering
 
 pub(super) fn strip_recall_prefix(s: &str) -> &str {
@@ -5046,67 +5049,17 @@ pub(super) fn photo_effective_url<'a>(
     Some(current)
 }
 
-/// For each message in display order: the album run length when it starts a run of two or
-/// more consecutive photos from the same side and sender sharing a `media_group` id (or sent
-/// consecutively within a short burst when `media_group` is absent), `0` when it belongs to a
-/// run started earlier (not drawn on its own), and `1` otherwise.
+/// Album run length per message in display order; see
+/// [`crate::photo_album_layout::album_run_lengths`]. Recalled photos never join an album.
 pub(crate) fn album_run_lengths(msgs: &[&ChatMessage]) -> Vec<usize> {
-    let is_eligible_photo = |m: &ChatMessage| -> bool {
+    let is_photo = |m: &ChatMessage| -> bool {
         let text = m.text.trim();
         let recalled = text == "[Tin nhắn đã thu hồi]" || text.starts_with("[Đã thu hồi]");
         !recalled && is_zalo_photo_message(m)
     };
-    let album_key = |m: &ChatMessage| -> Option<(String, bool, String)> {
-        let group = m.media_group.as_ref()?;
-        let sender_key = if m.is_outgoing {
-            String::new()
-        } else {
-            m.sender.clone()
-        };
-        is_eligible_photo(m).then(|| (group.id.clone(), m.is_outgoing, sender_key))
-    };
-    let mut out = vec![1usize; msgs.len()];
-    let mut i = 0;
-    while i < msgs.len() {
-        if let Some(key) = album_key(msgs[i]) {
-            let mut end = i + 1;
-            while end < msgs.len() && album_key(msgs[end]).as_ref() == Some(&key) {
-                end += 1;
-            }
-            if end - i >= 2 {
-                out[i] = end - i;
-                for slot in &mut out[i + 1..end] {
-                    *slot = 0;
-                }
-            }
-            i = end;
-            continue;
-        }
-        if is_eligible_photo(msgs[i]) && msgs[i].media_group.is_none() && msgs[i].ts > 0 {
-            let mut end = i + 1;
-            while end < msgs.len()
-                && end - i < 9
-                && is_eligible_photo(msgs[end])
-                && msgs[end].media_group.is_none()
-                && msgs[end].ts > 0
-                && msgs[end].is_outgoing == msgs[i].is_outgoing
-                && (msgs[end].is_outgoing || msgs[end].sender == msgs[i].sender)
-                && (msgs[end].ts - msgs[end - 1].ts).abs() <= 15_000
-            {
-                end += 1;
-            }
-            if end - i >= 2 {
-                out[i] = end - i;
-                for slot in &mut out[i + 1..end] {
-                    *slot = 0;
-                }
-            }
-            i = end;
-            continue;
-        }
-        i += 1;
-    }
-    out
+    crate::photo_album_layout::album_run_lengths(msgs, is_photo, |m| {
+        extract_photo_user_caption(m).is_some()
+    })
 }
 
 /// On-screen size of a single photo whose source is `src` pixels: at most 360 pt wide (never
@@ -5144,29 +5097,6 @@ pub fn media_source_size(msg: &ChatMessage, texture: Option<[usize; 2]>) -> Opti
     }
 }
 
-/// Width of an album grid: up to 360 pt, never wider than the bubble's text area.
-fn album_grid_width(max_text_width: f32) -> f32 {
-    max_text_width.min(360.0).floor()
-}
-
-/// Pre-measure exact rendered width of an album grid: sum of tile widths plus gaps.
-pub(super) fn album_rendered_width(count: usize, max_text_width: f32) -> f32 {
-    let cols = album_columns(count);
-    let gap = 3.0_f32;
-    let grid_w = album_grid_width(max_text_width);
-    let tile = ((grid_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-    let actual_cols = count.min(cols);
-    (tile * actual_cols as f32 + gap * (actual_cols.saturating_sub(1) as f32)).min(grid_w)
-}
-
-/// Columns for an album grid: pairs and quads read best two-wide, everything else three-wide.
-fn album_columns(count: usize) -> usize {
-    match count {
-        0..=2 | 4 => 2,
-        _ => 3,
-    }
-}
-
 /// UV sub-rectangle that center-crops a `tw`×`th` texture to a square tile ("cover").
 fn cover_uv(tw: f32, th: f32) -> Rect {
     cover_uv_for(tw, th, 1.0)
@@ -5200,155 +5130,6 @@ fn link_thumb_box_size(max_text_width: f32) -> Vec2 {
 /// Size of an image file's preview: a fixed 4:3 box, since files carry no image size.
 pub fn image_file_preview_size(max_text_width: f32) -> (f32, f32) {
     compute_video_thumb_size(4, 3, max_text_width)
-}
-
-/// Draw an album as a grid of square, center-cropped thumbnails; clicking a tile opens it.
-#[allow(clippy::too_many_arguments)]
-fn render_photo_album_grid(
-    ui: &mut egui::Ui,
-    album: &[(usize, &ChatMessage)],
-    sender_label: &str,
-    pal: &ThemePalette,
-    text_col: Color32,
-    max_text_width: f32,
-    sticker_textures: &HashMap<String, TextureHandle>,
-    loading_stickers: &mut HashSet<String>,
-    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
-    emoji_textures: &HashMap<String, TextureHandle>,
-) -> Option<BubbleAction> {
-    let mut action = None;
-    let mut members: Vec<(usize, &ChatMessage)> = album.to_vec();
-    members.sort_by_key(|(_, m)| m.media_group.as_ref().map(|g| g.index).unwrap_or(0));
-    let cols = album_columns(members.len());
-    let gap = 3.0_f32;
-    let grid_w = album_grid_width(max_text_width);
-    let tile = ((grid_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-
-    ui.spacing_mut().item_spacing = Vec2::splat(gap);
-    for row in members.chunks(cols) {
-        ui.horizontal(|ui| {
-            for &(member_idx, m) in row {
-                let Some(thumb_url) = photo_effective_url(m, failed_stickers) else {
-                    continue;
-                };
-                let key = crate::gui::thumb_cache_key(thumb_url);
-                crate::gui::queue_sticker_fetch(
-                    sticker_textures,
-                    loading_stickers,
-                    failed_stickers,
-                    key.clone(),
-                    thumb_url.to_string(),
-                );
-                let open_target = photo_open_target(m, thumb_url);
-                let size = Vec2::splat(tile);
-                let is_exhausted = !sticker_textures.contains_key(&key)
-                    && crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key);
-                let resp = match sticker_textures.get(&key) {
-                    Some(tex) => {
-                        crate::gui::mark_texture_used(&key);
-                        let [tw, th] = tex.size();
-                        ui.add(
-                            egui::Image::new(tex)
-                                .uv(cover_uv(tw as f32, th as f32))
-                                .fit_to_exact_size(size)
-                                .maintain_aspect_ratio(false)
-                                .rounding(Rounding::same(6.0))
-                                .sense(Sense::click()),
-                        )
-                    }
-                    None => {
-                        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                        ui.painter().rect_filled(
-                            rect,
-                            Rounding::same(6.0),
-                            text_col.linear_multiply(0.06),
-                        );
-                        draw_icon_image(
-                            ui.painter(),
-                            rect.center() - Vec2::new(0.0, if is_exhausted { 8.0 } else { 0.0 }),
-                            20.0,
-                            text_col.linear_multiply(0.4),
-                        );
-                        if is_exhausted {
-                            ui.painter().text(
-                                rect.center() + Vec2::new(0.0, 14.0),
-                                egui::Align2::CENTER_CENTER,
-                                "Lỗi ảnh",
-                                FontId::proportional(10.5),
-                                text_col.linear_multiply(0.65),
-                            );
-                        }
-                        resp
-                    }
-                };
-                if resp.hovered() {
-                    ui.painter().rect_stroke(
-                        resp.rect,
-                        Rounding::same(6.0),
-                        Stroke::new(1.6_f32, pal.primary),
-                    );
-                }
-                let save_clicked =
-                    media_save_overlay(ui, resp.rect, Id::new(("album_save", &m.id, m.ts)));
-                // Each tile has its own menu so reply / delete / recall hit this photo,
-                // not the album's first one.
-                if let Some(tile_action) = bubble_context_menu(
-                    ui,
-                    &resp,
-                    m,
-                    member_idx,
-                    pal,
-                    emoji_textures,
-                    true,
-                    sender_label,
-                    false,
-                ) {
-                    action = Some(BubbleAction::AlbumMember {
-                        idx: member_idx,
-                        action: Box::new(tile_action),
-                    });
-                }
-                let open_clicked = resp
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(if is_exhausted {
-                        "Ảnh không khả dụng · Nhấn để thử tải lại"
-                    } else {
-                        "Bấm để xem ảnh phóng to trong ứng dụng"
-                    })
-                    .clicked();
-                if save_clicked {
-                    action = Some(BubbleAction::SaveMedia {
-                        url: open_target,
-                        file_name: m.link_title.clone().unwrap_or_else(|| "Hình ảnh".into()),
-                    });
-                } else if open_clicked {
-                    if is_exhausted {
-                        action = Some(BubbleAction::RetryMediaFetch {
-                            key,
-                            url: thumb_url.to_string(),
-                        });
-                    } else {
-                        action = Some(BubbleAction::OpenImagePopup {
-                            tex_key: key,
-                            full_url: open_target,
-                            title: "Hình ảnh".to_string(),
-                            sender: sender_label.to_string(),
-                            time: m.time.clone(),
-                        });
-                    }
-                }
-            }
-        });
-    }
-    if let Some(cap) = members.iter().find_map(|(_, m)| extract_photo_user_caption(m)) {
-        ui.add_space(5.0);
-        if let Some(name) = render_chat_markdown_block(ui, cap, text_col, pal) {
-            if action.is_none() {
-                action = Some(BubbleAction::OpenMentionProfile { name });
-            }
-        }
-    }
-    action
 }
 
 pub(super) fn is_zalo_photo_message(msg: &ChatMessage) -> bool {
@@ -6349,6 +6130,13 @@ pub(super) enum BubbleAction {
     SaveMedia {
         url: String,
         file_name: String,
+    },
+    /// Save every photo of an album into a new Downloads subfolder named after today's date.
+    SaveAlbum {
+        /// Identifies the album so repeat clicks are ignored while it is still saving.
+        album_key: String,
+        /// `(full-size url, file-name hint)` per photo, in album order.
+        items: Vec<(String, String)>,
     },
     RetryMediaFetch {
         key: String,
