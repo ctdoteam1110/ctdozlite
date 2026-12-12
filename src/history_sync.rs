@@ -314,6 +314,34 @@ pub fn compute_local_db_window(have: usize, min_window: usize) -> usize {
     have.saturating_add(300).max(min_window).max(500)
 }
 
+/// Oldest timestamp (ms) a history load may keep the GUI thread down to, or `None` to keep all.
+///
+/// A load reads the newest `load_limit` stored rows. Rows the GUI holds below that window
+/// need not connect to it: a poll can add a days-old block beside the newest page
+/// (`re-notes/02_chat_data.md` §2), and keeping it hid every stored row in between. Only a
+/// full, successful read proves older rows are stored, so only then is the thread trimmed;
+/// "Tải thêm" reads them back in order.
+pub fn history_window_edge(
+    db_read_ok: bool,
+    raw_db_rows: usize,
+    load_limit: usize,
+    delivered: &[chat::ChatMessage],
+) -> Option<i64> {
+    if !db_read_ok || raw_db_rows < load_limit {
+        return None;
+    }
+    delivered
+        .iter()
+        .map(|m| crate::clock::normalize_ts_ms(m.ts))
+        .filter(|&ts| ts > 0)
+        .min()
+}
+
+/// Drop rows older than `edge_ts` (from [`history_window_edge`]); rows without a time stay.
+pub fn trim_below_window(messages: &mut Vec<chat::ChatMessage>, edge_ts: i64) {
+    messages.retain(|m| m.ts <= 0 || crate::clock::normalize_ts_ms(m.ts) >= edge_ts);
+}
+
 /// Compute the escalated minimum SQLite window for the next click when a full raw window
 /// (`raw_db_rows >= load_limit`) yielded no additional deduplicated messages (`loaded_len <= have`).
 /// Returns `None` when the window should reset (more messages were delivered or DB is exhausted).
