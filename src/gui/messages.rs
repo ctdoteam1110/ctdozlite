@@ -487,27 +487,7 @@ pub(super) fn open_external_url_with_monitor(
 pub(super) fn pick_native_folder_dialog(title: &str) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        // IFileDialog với FOS_PICKFOLDERS qua PowerShell (tránh COM-FFI tay):
-        // mở dialog chọn thư mục, in ra FullName khi OK.
-        let title_esc = title.replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-             $d.Description = '{title_esc}'; $d.ShowNewFolderButton = $true; \
-             if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }}"
-        );
-        if let Ok(out) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return Some(std::path::PathBuf::from(s));
-                }
-            }
-        }
-        None
+        super::attachments::win::browse_for_folder(title)
     }
     #[cfg(target_os = "macos")]
     {
@@ -553,23 +533,29 @@ pub(super) fn pick_native_folder_dialog(title: &str) -> Option<std::path::PathBu
     }
 }
 
-/// Kết quả folder picker: phân biệt user cancel với launch fail (#3609).
-pub(super) enum FolderPick {
+/// Folder picker outcome distinguishing user cancellation from helper launch failure (#3609).
+pub enum FolderPick {
     Picked(std::path::PathBuf),
     Cancelled,
     LaunchFailed(String),
+}
+
+/// Which Settings action a background picker result belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickPurpose {
+    DownloadDir,
+    StorageRoot,
+    MigrateDir,
+    MigrateFile,
 }
 
 pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
     match pick_native_folder_dialog(title) {
         Some(p) => FolderPick::Picked(p),
         None => {
-            // Thiếu helper → launch fail có hướng dẫn; user bấm Cancel vẫn là Cancel.
+            // Missing helper yields a launch-failure hint; explicit user cancellation stays Cancelled.
             #[cfg(target_os = "windows")]
-            let missing = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", "exit 0"])
-                .output()
-                .is_err();
+            let missing = false;
             #[cfg(target_os = "macos")]
             let missing = std::process::Command::new("osascript")
                 .args(["-e", "return 1"])
@@ -589,7 +575,7 @@ pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
             #[cfg(target_os = "macos")]
             let hint = "Không mở được hộp chọn thư mục (osascript lỗi)";
             #[cfg(target_os = "windows")]
-            let hint = "Không mở được hộp chọn thư mục (thiếu PowerShell)";
+            let hint = "Không mở được hộp chọn thư mục";
             if missing {
                 return FolderPick::LaunchFailed(hint.into());
             }

@@ -26,6 +26,7 @@ pub(crate) mod attachments;
 mod color_emoji;
 pub(crate) mod messages;
 mod modals;
+pub mod relocate;
 mod poll_card;
 mod reactions_dialog;
 mod stickers;
@@ -808,6 +809,20 @@ pub fn startup_selected_thread_index(threads: &[Thread], hidden: &HashSet<String
 }
 
 pub enum GuiEvent {
+    /// Progress or result of the storage relocation flow (Settings > Quản lý dữ liệu).
+    Relocate {
+        uin: String,
+        epoch: u64,
+        seq: u64,
+        kind: relocate::RelocateEventKind,
+    },
+    /// Result of a Settings folder/file picker run on a background thread.
+    SettingsPathPicked {
+        uin: String,
+        epoch: u64,
+        purpose: PickPurpose,
+        pick: FolderPick,
+    },
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
         request_id: u64,
@@ -2604,6 +2619,8 @@ pub struct ZaloGuiApp {
     user_name: String,
     user_uin: String,
     active_account_epoch: u64,
+    settings_pick_in_flight: bool,
+    relocate_modal: Option<relocate::RelocateModal>,
     account_switch_in_flight: bool,
     user_avatar: Option<String>,
     /// UIN tài khoản đang dùng trước khi bấm "Thêm tài khoản mới" (#103):
@@ -3136,6 +3153,8 @@ impl ZaloGuiApp {
             user_name,
             user_uin,
             active_account_epoch,
+            settings_pick_in_flight: false,
+            relocate_modal: None,
             account_switch_in_flight: false,
             user_avatar,
             pending_add_account_uin: None,
@@ -5332,6 +5351,42 @@ impl ZaloGuiApp {
                         }
                         Ok(_) => self.backup_status = "Đã hủy tìm khóa".into(),
                         Err(error) => self.backup_status = error,
+                    }
+                }
+                GuiEvent::Relocate {
+                    uin,
+                    epoch,
+                    seq,
+                    kind,
+                } => {
+                    // Files are already moved when `Finished` arrives, so the new root must be
+                    // persisted even if the account changed meanwhile (the root is global).
+                    let always_apply = matches!(kind, relocate::RelocateEventKind::Finished { .. });
+                    if always_apply
+                        || crate::chat::matches_account_activation(
+                            &uin,
+                            epoch,
+                            &self.user_uin,
+                            crate::account_manager::account_epoch(),
+                        )
+                    {
+                        self.apply_relocate_event(seq, kind);
+                    }
+                }
+                GuiEvent::SettingsPathPicked {
+                    uin,
+                    epoch,
+                    purpose,
+                    pick,
+                } => {
+                    self.settings_pick_in_flight = false;
+                    if crate::chat::matches_account_activation(
+                        &uin,
+                        epoch,
+                        &self.user_uin,
+                        crate::account_manager::account_epoch(),
+                    ) {
+                        self.apply_settings_pick(ctx, purpose, pick);
                     }
                 }
                 GuiEvent::BackupFileSelected { operation, path } => {

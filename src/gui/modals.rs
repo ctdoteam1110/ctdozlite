@@ -8,7 +8,7 @@ fn settings_btn_fill_secondary(pal: &ThemePalette) -> Color32 {
     }
 }
 
-fn settings_btn_primary(
+pub(super) fn settings_btn_primary(
     ui: &mut egui::Ui,
     label: impl Into<String>,
     pal: &ThemePalette,
@@ -27,7 +27,7 @@ fn settings_btn_primary(
     ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn settings_btn_secondary(
+pub(super) fn settings_btn_secondary(
     ui: &mut egui::Ui,
     label: impl Into<String>,
     pal: &ThemePalette,
@@ -2505,12 +2505,62 @@ impl ZaloGuiApp {
             self.phone_modal_open = false;
         }
     }
+    /// Apply a background Settings picker result to the active session.
+    ///
+    /// Callers must verify `(uin, account_epoch)` via `matches_account_activation` before
+    /// invoking this method because migration branches write into `self.user_uin`'s store.
+    pub(super) fn apply_settings_pick(
+        &mut self,
+        ctx: &egui::Context,
+        purpose: PickPurpose,
+        pick: FolderPick,
+    ) {
+        let dir_path = match pick {
+            FolderPick::Picked(p) => p,
+            FolderPick::LaunchFailed(e) => {
+                self.show_toast(format!("⚠️ {e}"));
+                return;
+            }
+            FolderPick::Cancelled => return,
+        };
+        match purpose {
+            PickPurpose::DownloadDir => {
+                self.settings.download_dir = dir_path.display().to_string();
+                self.settings.save();
+                self.show_toast(format!(
+                    "Đã đổi thư mục lưu file: {}",
+                    self.settings.download_dir
+                ));
+            }
+            PickPurpose::StorageRoot => self.relocate_set_custom_target(ctx, dir_path),
+            PickPurpose::MigrateDir | PickPurpose::MigrateFile => {
+                let db_path = crate::store::db_path_for_account(&self.user_uin);
+                match crate::store::import_history_from_path(&dir_path, &db_path) {
+                    Ok(summary) => {
+                        let t_cnt = summary.threads_imported;
+                        let m_cnt = summary.messages_imported;
+                        crate::store::load_history_into_threads(
+                            &db_path,
+                            &mut self.threads,
+                            crate::store::MessageStore::PRELOAD_MSGS,
+                        );
+                        self.persist_threads_async();
+                        self.show_toast(format!(
+                            "✅ Đã nhập {m_cnt} tin nhắn từ {t_cnt} hội thoại vào {db_path}"
+                        ));
+                    }
+                    Err(e) => self.show_toast(format!("⚠️ Lỗi nhập lịch sử: {e}")),
+                }
+            }
+        }
+    }
+
     pub(super) fn render_settings_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.settings_modal_open {
             self.app_lock_ui.reset_settings_drafts();
             return;
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) && self.relocate_modal.is_none() {
             self.settings_modal_open = false;
             self.app_lock_ui.reset_settings_drafts();
             self.settings.save();
@@ -2518,6 +2568,7 @@ impl ZaloGuiApp {
         }
 
         let mut open = true;
+        let relocate_active = self.relocate_modal.is_some();
         let screen = ctx.screen_rect();
         let win_w = (screen.width() * 0.90)
             .min(screen.width() - 16.0)
@@ -2545,7 +2596,7 @@ impl ZaloGuiApp {
                         Color32::from_rgba_unmultiplied(15, 23, 42, 132)
                     },
                 );
-                if bg_resp.clicked() {
+                if bg_resp.clicked() && !relocate_active {
                     if let Some(pos) = bg_resp.interact_pointer_pos() {
                         if !modal_rect.contains(pos) {
                             open = false;
@@ -2563,7 +2614,7 @@ impl ZaloGuiApp {
         let mut spawn_multi_zalo = false;
         let mut pick_dl_dir = false;
         let mut open_dl_dir = false;
-        let mut pick_storage_root = false;
+        let mut open_relocate_modal = false;
         let mut clear_cache_now = false;
         let mut open_storage_dir: Option<std::path::PathBuf> = None;
         let mut pick_migrate_file = false;
@@ -3674,7 +3725,7 @@ impl ZaloGuiApp {
                                                             .on_hover_text("Đổi ổ đĩa / thư mục lưu trữ Media và Bộ nhớ đệm")
                                                             .clicked()
                                                         {
-                                                            pick_storage_root = true;
+                                                            open_relocate_modal = true;
                                                         }
                                                     },
                                                 );
@@ -6065,19 +6116,20 @@ impl ZaloGuiApp {
                 }
             }
         }
-        if pick_dl_dir {
-            match pick_native_folder_dialog_result("Chọn thư mục lưu file tải về") {
-                FolderPick::Picked(dir_path) => {
-                    self.settings.download_dir = dir_path.display().to_string();
-                    self.settings.save();
-                    self.show_toast(format!(
-                        "Đã đổi thư mục lưu file: {}",
-                        self.settings.download_dir
-                    ));
-                }
-                FolderPick::LaunchFailed(e) => self.show_toast(format!("⚠️ {e}")),
-                FolderPick::Cancelled => {}
-            }
+        if pick_dl_dir && !self.settings_pick_in_flight {
+            self.settings_pick_in_flight = true;
+            let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
+            let uin = self.user_uin.clone();
+            let epoch = crate::account_manager::account_epoch();
+            std::thread::spawn(move || {
+                let pick = pick_native_folder_dialog_result("Chọn thư mục lưu file tải về");
+                let _ = tx.send(GuiEvent::SettingsPathPicked {
+                    uin,
+                    epoch,
+                    purpose: PickPurpose::DownloadDir,
+                    pick,
+                });
+            });
         }
         if open_dl_dir {
             match crate::storage_manager::ensure_user_download_dir(&self.settings.download_dir)
@@ -6087,25 +6139,8 @@ impl ZaloGuiApp {
                 Err(e) => self.show_toast(e),
             }
         }
-        if pick_storage_root {
-            match pick_native_folder_dialog_result("Chọn vị trí lưu trữ dữ liệu Zalo (Media & Bộ nhớ đệm)") {
-                FolderPick::Picked(dir_path) => {
-                    match crate::storage_manager::relocate_storage_root(&dir_path) {
-                        Ok(()) => {
-                            self.settings.storage_root = dir_path.display().to_string();
-                            self.settings.save();
-                            crate::storage_manager::trigger_scan();
-                            self.show_toast(format!(
-                                "✅ Đã chuyển vị trí lưu trữ sang: {}",
-                                dir_path.display()
-                            ));
-                        }
-                        Err(e) => self.show_toast(format!("⚠️ {e}")),
-                    }
-                }
-                FolderPick::LaunchFailed(e) => self.show_toast(format!("⚠️ {e}")),
-                FolderPick::Cancelled => {}
-            }
+        if open_relocate_modal {
+            self.open_relocate_modal(ctx);
         }
         if clear_cache_now {
             let freed = crate::storage_manager::clear_all_caches();
@@ -6119,56 +6154,39 @@ impl ZaloGuiApp {
             crate::storage_manager::open_in_file_manager(&dir);
         }
 
-        if pick_migrate_file {
-            if let Some(src_path) = super::attachments::pick_single_file() {
-                let db_path = crate::store::db_path_for_account(&self.user_uin);
-                match crate::store::import_history_from_path(&src_path, &db_path) {
-                    Ok(summary) => {
-                        let t_cnt = summary.threads_imported;
-                        let m_cnt = summary.messages_imported;
-                        crate::store::load_history_into_threads(
-                            &db_path,
-                            &mut self.threads,
-                            crate::store::MessageStore::PRELOAD_MSGS,
-                        );
-                        self.persist_threads_async();
-                        self.show_toast(format!(
-                            "✅ Đã nhập {m_cnt} tin nhắn từ {t_cnt} hội thoại vào {db_path}"
-                        ));
-                    }
-                    Err(e) => {
-                        self.show_toast(format!("⚠️ Lỗi nhập lịch sử: {e}"));
-                    }
-                }
-            }
+        if pick_migrate_file && !self.settings_pick_in_flight {
+            self.settings_pick_in_flight = true;
+            let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
+            let uin = self.user_uin.clone();
+            let epoch = crate::account_manager::account_epoch();
+            std::thread::spawn(move || {
+                let pick = match super::attachments::pick_single_file() {
+                    Some(p) => FolderPick::Picked(p),
+                    None => FolderPick::Cancelled,
+                };
+                let _ = tx.send(GuiEvent::SettingsPathPicked {
+                    uin,
+                    epoch,
+                    purpose: PickPurpose::MigrateFile,
+                    pick,
+                });
+            });
         }
 
-        if pick_migrate_dir {
-            match pick_native_folder_dialog_result("Chọn thư mục dữ liệu Zalo để nhập") {
-                FolderPick::Picked(src_dir) => {
-                    let db_path = crate::store::db_path_for_account(&self.user_uin);
-                    match crate::store::import_history_from_path(&src_dir, &db_path) {
-                        Ok(summary) => {
-                            let t_cnt = summary.threads_imported;
-                            let m_cnt = summary.messages_imported;
-                            crate::store::load_history_into_threads(
-                                &db_path,
-                                &mut self.threads,
-                                crate::store::MessageStore::PRELOAD_MSGS,
-                            );
-                            self.persist_threads_async();
-                            self.show_toast(format!(
-                                "✅ Đã nhập {m_cnt} tin nhắn từ {t_cnt} hội thoại vào {db_path}"
-                            ));
-                        }
-                        Err(e) => {
-                            self.show_toast(format!("⚠️ Lỗi nhập lịch sử: {e}"));
-                        }
-                    }
-                }
-                FolderPick::LaunchFailed(e) => self.show_toast(format!("⚠️ {e}")),
-                FolderPick::Cancelled => {}
-            }
+        if pick_migrate_dir && !self.settings_pick_in_flight {
+            self.settings_pick_in_flight = true;
+            let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
+            let uin = self.user_uin.clone();
+            let epoch = crate::account_manager::account_epoch();
+            std::thread::spawn(move || {
+                let pick = pick_native_folder_dialog_result("Chọn thư mục dữ liệu Zalo để nhập");
+                let _ = tx.send(GuiEvent::SettingsPathPicked {
+                    uin,
+                    epoch,
+                    purpose: PickPurpose::MigrateDir,
+                    pick,
+                });
+            });
         }
         if export_theme_tpl {
             match ThemePalette::export_template("theme.json") {
@@ -6215,6 +6233,7 @@ impl ZaloGuiApp {
         if !self.settings_modal_open || self.settings_tab != SettingsTab::Privacy {
             self.app_lock_ui.reset_settings_drafts();
         }
+        self.render_relocate_modal(ctx, pal);
     }
 
     pub(super) fn render_hidden_pin_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
