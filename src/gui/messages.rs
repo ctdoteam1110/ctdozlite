@@ -533,7 +533,7 @@ pub(super) fn pick_native_folder_dialog(title: &str) -> Option<std::path::PathBu
     }
 }
 
-/// Kết quả folder picker: phân biệt user cancel với launch fail (#3609).
+/// Folder picker outcome distinguishing user cancellation from helper launch failure (#3609).
 pub enum FolderPick {
     Picked(std::path::PathBuf),
     Cancelled,
@@ -553,7 +553,7 @@ pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
     match pick_native_folder_dialog(title) {
         Some(p) => FolderPick::Picked(p),
         None => {
-            // Thiếu helper → launch fail có hướng dẫn; user bấm Cancel vẫn là Cancel.
+            // Missing helper yields a launch-failure hint; explicit user cancellation stays Cancelled.
             #[cfg(target_os = "windows")]
             let missing = false;
             #[cfg(target_os = "macos")]

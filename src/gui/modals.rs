@@ -2505,6 +2505,10 @@ impl ZaloGuiApp {
             self.phone_modal_open = false;
         }
     }
+    /// Apply a background Settings picker result to the active session.
+    ///
+    /// Callers must verify `(uin, account_epoch)` via `matches_account_activation` before
+    /// invoking this method because migration branches write into `self.user_uin`'s store.
     pub(super) fn apply_settings_pick(&mut self, purpose: PickPurpose, pick: FolderPick) {
         let dir_path = match pick {
             FolderPick::Picked(p) => p,
@@ -6109,7 +6113,7 @@ impl ZaloGuiApp {
         }
         if pick_dl_dir && !self.settings_pick_in_flight {
             self.settings_pick_in_flight = true;
-            let tx = self.event_tx.clone();
+            let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
             let uin = self.user_uin.clone();
             let epoch = crate::account_manager::account_epoch();
             std::thread::spawn(move || {
@@ -6147,7 +6151,7 @@ impl ZaloGuiApp {
 
         if pick_migrate_file && !self.settings_pick_in_flight {
             self.settings_pick_in_flight = true;
-            let tx = self.event_tx.clone();
+            let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
             let uin = self.user_uin.clone();
             let epoch = crate::account_manager::account_epoch();
             std::thread::spawn(move || {
@@ -6166,7 +6170,7 @@ impl ZaloGuiApp {
 
         if pick_migrate_dir && !self.settings_pick_in_flight {
             self.settings_pick_in_flight = true;
-            let tx = self.event_tx.clone();
+            let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
             let uin = self.user_uin.clone();
             let epoch = crate::account_manager::account_epoch();
             std::thread::spawn(move || {
