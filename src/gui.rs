@@ -886,6 +886,8 @@ pub enum GuiEvent {
         threads: Vec<Thread>,
         account_uin: String,
         epoch: u64,
+        /// Trim the thread below this (`history_sync::history_window_edge`); `None` keeps all.
+        window_edge_ts: Option<i64>,
     },
     /// The Windows settings worker completed the queued write.
     #[cfg(windows)]
@@ -4226,6 +4228,31 @@ impl ZaloGuiApp {
         self.composer_focus_pending = false;
     }
 
+    /// Background `LoadGroupHistory` for the selected thread unless one is already running.
+    fn reload_selected_history(&mut self) {
+        let Some(t) = self.threads.get(self.selected_thread_index) else {
+            return;
+        };
+        if t.id.is_empty()
+            || self.hydrating_threads.contains(&t.id)
+            || self.history_reached_start.contains(&t.id)
+        {
+            return;
+        }
+        let Some(tx) = WORKER_TX.get() else {
+            return;
+        };
+        let sent = tx.send(WorkerCmd::LoadGroupHistory {
+            group_id: t.id.clone(),
+            is_group: t.is_group,
+            have: t.messages.len(),
+            user_initiated: false,
+        });
+        if sent.is_ok() {
+            self.hydrating_threads.insert(t.id.clone());
+        }
+    }
+
     /// Đổi thread có giữ nháp: lưu cũ → đổi index → nạp mới (WaveA1).
     pub(super) fn switch_thread_with_draft(&mut self, new_index: usize) {
         if new_index >= self.threads.len() {
@@ -5046,6 +5073,10 @@ impl ZaloGuiApp {
             let startup_summaries = matches!(&event, GuiEvent::StartupThreadsLoaded { .. });
             let live_delivery = matches!(&event, GuiEvent::LiveThreadsUpdated { .. });
             let is_history_delivery = matches!(&event, GuiEvent::HistoryThreadsLoaded { .. });
+            let history_window_edge = match &event {
+                GuiEvent::HistoryThreadsLoaded { window_edge_ts, .. } => *window_edge_ts,
+                _ => None,
+            };
             let cur_epoch = crate::account_manager::account_epoch();
             let event_matches_active = !self.account_switch_in_flight && !self.user_uin.is_empty();
             let event = match event {
@@ -5112,6 +5143,7 @@ impl ZaloGuiApp {
                     threads,
                     account_uin,
                     epoch,
+                    window_edge_ts,
                 } => {
                     if !event_matches_active
                         || self.user_uin != account_uin
@@ -5124,6 +5156,7 @@ impl ZaloGuiApp {
                         threads,
                         account_uin,
                         epoch,
+                        window_edge_ts,
                     }
                 }
                 GuiEvent::FriendsLoaded {
@@ -5541,6 +5574,12 @@ impl ZaloGuiApp {
                                     nt.vanish = None;
                                 }
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                if let Some(edge) = history_window_edge {
+                                    crate::history_sync::trim_below_window(
+                                        &mut existing.messages,
+                                        edge,
+                                    );
+                                }
                                 if let Some(until) = settings_muted_until {
                                     existing.presentation.muted = true;
                                     existing.unread.muted = true;
@@ -7323,6 +7362,12 @@ impl ZaloGuiApp {
                     errors,
                     manual,
                 } => {
+                    // A refresh can merge a stale get-last-msgs block into a thread already
+                    // hydrated this session: read and trim the open one now, the rest on open.
+                    if messages > 0 {
+                        self.hydrated_threads.clear();
+                        self.reload_selected_history();
+                    }
                     let msg = if errors.is_empty() {
                         format!("✅ Đã làm mới {threads} hội thoại ({messages} tin nhắn)")
                     } else {
