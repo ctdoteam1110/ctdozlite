@@ -1,7 +1,10 @@
 //! Plan and execute moving `media/` and `cache/` between storage roots.
 
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -9,6 +12,7 @@ use crate::storage_manager::{canonicalize_for_compare, format_bytes};
 
 const SUBDIRS: [&str; 2] = ["media", "cache"];
 const FREE_SPACE_MARGIN_PERCENT: u64 = 5;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryState {
@@ -110,13 +114,72 @@ fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
-fn classify(src: &Path, dst: &Path, size: u64) -> Result<(EntryState, Option<u64>), String> {
+fn same_dir_identity(a: &Path, b: &Path) -> bool {
+    if canonicalize_for_compare(a) == canonicalize_for_compare(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return (ma.dev(), ma.ino()) == (mb.dev(), mb.ino());
+        }
+    }
+    false
+}
+
+fn reject_symlink_ancestors(root: &Path, path: &Path) -> Result<(), String> {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if let Ok(meta) = dir.symlink_metadata() {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Không hỗ trợ liên kết tượng trưng tại đích: {}",
+                    dir.display()
+                ));
+            }
+        }
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+fn classify(
+    new_root: &Path,
+    src: &Path,
+    dst: &Path,
+    size: u64,
+) -> Result<(EntryState, Option<u64>), String> {
+    reject_symlink_ancestors(new_root, dst)?;
+    if let (Some(sp), Some(dp)) = (src.parent(), dst.parent()) {
+        if sp.exists() && dp.exists() && same_dir_identity(sp, dp) {
+            return Err(format!(
+                "Thư mục đích trỏ tới cùng vị trí với nguồn: {}",
+                dp.display()
+            ));
+        }
+    }
     let Ok(meta) = dst.symlink_metadata() else {
         return Ok((EntryState::New, None));
     };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Không hỗ trợ liên kết tượng trưng tại đích: {}",
+            dst.display()
+        ));
+    }
     if !meta.is_file() {
         return Err(format!(
             "Đích đã tồn tại và không phải tập tin: {}",
+            dst.display()
+        ));
+    }
+    if canonicalize_for_compare(src) == canonicalize_for_compare(dst) {
+        return Err(format!(
+            "Đích trỏ tới cùng tập tin với nguồn: {}",
             dst.display()
         ));
     }
@@ -149,6 +212,33 @@ pub fn plan_relocation(
         );
     }
 
+    for sub in SUBDIRS {
+        let old_sub = old_root.join(sub);
+        let new_sub = new_root.join(sub);
+        if new_sub
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(format!(
+                "Không hỗ trợ liên kết tượng trưng tại đích: {}",
+                new_sub.display()
+            ));
+        }
+        if old_sub.exists() && new_sub.exists() {
+            let old_sub_c = canonicalize_for_compare(&old_sub);
+            let new_sub_c = canonicalize_for_compare(&new_sub);
+            if old_sub_c == new_sub_c
+                || new_sub_c.starts_with(&old_sub_c)
+                || old_sub_c.starts_with(&new_sub_c)
+                || same_dir_identity(&old_sub, &new_sub)
+            {
+                return Err(format!(
+                    "Thư mục {sub} đích trỏ tới hoặc lồng với thư mục nguồn."
+                ));
+            }
+        }
+    }
+
     let mut files = Vec::new();
     for sub in SUBDIRS {
         let dir = old_root.join(sub);
@@ -161,7 +251,8 @@ pub fn plan_relocation(
     let mut total_bytes = 0u64;
     let mut write_bytes = 0u64;
     for (rel, size) in files {
-        let (state, dst_size) = classify(&old_root.join(&rel), &new_root.join(&rel), size)?;
+        let (state, dst_size) =
+            classify(new_root, &old_root.join(&rel), &new_root.join(&rel), size)?;
         total_bytes += size;
         if state != EntryState::Identical {
             write_bytes += size;
@@ -197,61 +288,141 @@ pub fn plan_relocation(
 fn prepare_target(new_root: &Path) -> Result<(), RelocateError> {
     std::fs::create_dir_all(new_root)
         .map_err(|e| RelocateError::Failed(format!("Không thể tạo thư mục lưu trữ mới: {e}")))?;
-    let probe = new_root.join(".zalo_storage_probe");
+    let probe = new_root.join(format!(".zalo_storage_probe_{}", std::process::id()));
     std::fs::write(&probe, b"ok")
         .map_err(|e| RelocateError::Failed(format!("Thư mục mới không có quyền ghi: {e}")))?;
     let _ = std::fs::remove_file(&probe);
     Ok(())
 }
 
-fn unique_sibling(dst: &Path) -> PathBuf {
+fn reserve_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(path.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+fn unique_sibling(dst: &Path, reserved: &mut HashSet<PathBuf>) -> PathBuf {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     let stem = dst
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let ext = dst.extension().map(|e| e.to_string_lossy().into_owned());
-    (1u32..)
+    let chosen = (1u32..)
         .map(|n| match &ext {
             Some(ext) => parent.join(format!("{stem} ({n}).{ext}")),
             None => parent.join(format!("{stem} ({n})")),
         })
-        .find(|p| p.symlink_metadata().is_err())
-        .expect("unbounded counter yields a free name")
+        .find(|p| !reserved.contains(&reserve_key(p)) && p.symlink_metadata().is_err())
+        .expect("unbounded counter yields a free name");
+    reserved.insert(reserve_key(&chosen));
+    chosen
 }
 
-fn move_file_verified(src: &Path, dst: &Path) -> Result<(), String> {
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    if std::fs::rename(src, dst).is_ok() {
-        return Ok(());
-    }
-    let mut tmp_name = dst.as_os_str().to_os_string();
-    tmp_name.push(".part");
-    let tmp = PathBuf::from(tmp_name);
-    let result = (|| -> Result<(), String> {
-        let expected = std::fs::metadata(src).map_err(|e| e.to_string())?.len();
-        let copied = std::fs::copy(src, &tmp).map_err(|e| e.to_string())?;
+fn copy_to_unique_temp(src: &Path, dst_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dst_dir).map_err(|e| e.to_string())?;
+    let (tmp, mut tmp_file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = dst_dir.join(format!(".zalo_relocate_{}_{seq}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(file) => break (cand, file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let copy_res = (|| -> Result<(), String> {
+        let mut src_file = std::fs::File::open(src).map_err(|e| e.to_string())?;
+        let expected = src_file.metadata().map_err(|e| e.to_string())?.len();
+        let copied = std::io::copy(&mut src_file, &mut tmp_file).map_err(|e| e.to_string())?;
         if copied != expected {
             return Err(format!(
                 "Kích thước không khớp sau khi chép: {}",
                 src.display()
             ));
         }
-        std::fs::rename(&tmp, dst).map_err(|e| e.to_string())
+        Ok(())
     })();
-    if result.is_err() {
+    drop(tmp_file);
+    if let Err(e) = copy_res {
         let _ = std::fs::remove_file(&tmp);
-        return result;
+        return Err(e);
     }
-    std::fs::remove_file(src).map_err(|e| e.to_string())
+    Ok(tmp)
 }
 
-/// Move every planned file; the source of each file is removed only after its copy is verified.
-/// `resolver` is called for each `EntryState::Conflict` and returns `None` to cancel.
-/// Cancelling leaves already-moved files in place, so re-planning resumes cleanly
-/// (identical files are skipped).
+enum CommitError {
+    AlreadyExists,
+    Failed(String),
+}
+
+fn stage_file_no_replace(src: &Path, dst: &Path) -> Result<(), CommitError> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| CommitError::Failed(e.to_string()))?;
+
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(CommitError::AlreadyExists),
+        Err(_) => {}
+    }
+
+    let tmp = copy_to_unique_temp(src, parent).map_err(CommitError::Failed)?;
+    let link_res = std::fs::hard_link(&tmp, dst);
+    let _ = match link_res {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(());
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CommitError::AlreadyExists);
+        }
+        Err(e) => e,
+    };
+
+    // Filesystems without hard-link support (FAT32/exFAT) fall back to rename after checking dst.
+    if dst.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CommitError::AlreadyExists);
+    }
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CommitError::Failed(e.to_string()));
+    }
+    Ok(())
+}
+
+fn stage_file_overwrite(src: &Path, dst: &Path) -> Result<(), String> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = copy_to_unique_temp(src, parent)?;
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+fn remove_empty_dirs_bottom_up(dir: &Path) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        if let Ok(ty) = entry.file_type() {
+            if ty.is_dir() && !ty.is_symlink() {
+                remove_empty_dirs_bottom_up(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Two-phase move of planned files: Phase 1 stages every file at the destination while keeping
+/// all source files intact; Phase 2 deletes staged sources and empty source directories only
+/// after every entry succeeds without cancellation.
 pub fn execute_relocation(
     plan: &MovePlan,
     resolver: &mut dyn FnMut(&PlanEntry) -> Option<ConflictPolicy>,
@@ -259,42 +430,89 @@ pub fn execute_relocation(
     progress: &mut dyn FnMut(&Path, u64, u64),
 ) -> Result<MoveReport, RelocateError> {
     prepare_target(&plan.new_root)?;
+    let mut reserved: HashSet<PathBuf> = plan
+        .entries
+        .iter()
+        .map(|e| reserve_key(&plan.new_root.join(&e.rel)))
+        .collect();
+    let mut sources_to_remove: Vec<PathBuf> = Vec::with_capacity(plan.entries.len());
     let mut report = MoveReport::default();
-    let mut left_behind = false;
     let mut done = 0u64;
+
     for entry in &plan.entries {
         if cancel.load(Ordering::Relaxed) {
             return Err(RelocateError::Cancelled);
         }
         let src = plan.old_root.join(&entry.rel);
-        let mut dst = plan.new_root.join(&entry.rel);
+        let dst = plan.new_root.join(&entry.rel);
         let fail = |e: String| RelocateError::Failed(format!("{}: {e}", entry.rel.display()));
-        match entry.state {
-            EntryState::Identical => {
-                std::fs::remove_file(&src).map_err(|e| fail(e.to_string()))?;
-                report.identical += 1;
+        let src_size = std::fs::metadata(&src)
+            .map_err(|e| fail(e.to_string()))?
+            .len();
+        let (mut live_state, mut live_dst_size) =
+            classify(&plan.new_root, &src, &dst, src_size).map_err(fail)?;
+
+        if live_state == EntryState::New {
+            match stage_file_no_replace(&src, &dst) {
+                Ok(()) => {
+                    sources_to_remove.push(src);
+                    report.moved += 1;
+                    done += entry.size;
+                    progress(&entry.rel, done, plan.total_bytes);
+                    continue;
+                }
+                Err(CommitError::AlreadyExists) => {
+                    (live_state, live_dst_size) =
+                        classify(&plan.new_root, &src, &dst, src_size).map_err(fail)?;
+                }
+                Err(CommitError::Failed(e)) => return Err(fail(e)),
             }
+        }
+
+        match live_state {
             EntryState::New => {
-                move_file_verified(&src, &dst).map_err(fail)?;
+                // Destination disappeared again right after AlreadyExists; try once more.
+                stage_file_no_replace(&src, &dst).map_err(|e| match e {
+                    CommitError::AlreadyExists => fail("Tập tin đích thay đổi liên tục".into()),
+                    CommitError::Failed(msg) => fail(msg),
+                })?;
+                sources_to_remove.push(src);
                 report.moved += 1;
             }
+            EntryState::Identical => {
+                sources_to_remove.push(src);
+                report.identical += 1;
+            }
             EntryState::Conflict => {
-                let policy = resolver(entry).ok_or(RelocateError::Cancelled)?;
+                let live_entry = PlanEntry {
+                    rel: entry.rel.clone(),
+                    size: src_size,
+                    dst_size: live_dst_size,
+                    state: EntryState::Conflict,
+                };
+                let policy = resolver(&live_entry).ok_or(RelocateError::Cancelled)?;
                 if cancel.load(Ordering::Relaxed) {
                     return Err(RelocateError::Cancelled);
                 }
                 match policy {
                     ConflictPolicy::Skip => {
                         report.skipped += 1;
-                        left_behind = true;
                     }
                     ConflictPolicy::Overwrite => {
-                        move_file_verified(&src, &dst).map_err(fail)?;
+                        stage_file_overwrite(&src, &dst).map_err(fail)?;
+                        sources_to_remove.push(src);
                         report.overwritten += 1;
                     }
                     ConflictPolicy::KeepBoth => {
-                        dst = unique_sibling(&dst);
-                        move_file_verified(&src, &dst).map_err(fail)?;
+                        loop {
+                            let cand = unique_sibling(&dst, &mut reserved);
+                            match stage_file_no_replace(&src, &cand) {
+                                Ok(()) => break,
+                                Err(CommitError::AlreadyExists) => continue,
+                                Err(CommitError::Failed(e)) => return Err(fail(e)),
+                            }
+                        }
+                        sources_to_remove.push(src);
                         report.kept_both += 1;
                     }
                 }
@@ -303,12 +521,20 @@ pub fn execute_relocation(
         done += entry.size;
         progress(&entry.rel, done, plan.total_bytes);
     }
+
     for sub in SUBDIRS {
         std::fs::create_dir_all(plan.new_root.join(sub))
             .map_err(|e| RelocateError::Failed(format!("Không thể tạo thư mục {sub}: {e}")))?;
-        if !left_behind {
-            let _ = std::fs::remove_dir_all(plan.old_root.join(sub));
-        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(RelocateError::Cancelled);
+    }
+
+    for src in sources_to_remove {
+        let _ = std::fs::remove_file(&src);
+    }
+    for sub in SUBDIRS {
+        remove_empty_dirs_bottom_up(&plan.old_root.join(sub));
     }
     Ok(report)
 }

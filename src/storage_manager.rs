@@ -819,14 +819,42 @@ pub fn list_drives() -> Vec<DriveInfo> {
     Vec::new()
 }
 
+fn nearest_existing_ancestor(path: &Path) -> PathBuf {
+    let mut cur = path;
+    loop {
+        if cur.exists() {
+            return cur.to_path_buf();
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => return PathBuf::from("."),
+        }
+    }
+}
+
+pub(crate) fn is_same_volume(old_root: &Path, new_root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        drive_letter(old_root)
+            .zip(drive_letter(new_root))
+            .is_some_and(|(a, b)| a == b)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let a = std::fs::metadata(nearest_existing_ancestor(old_root)).ok();
+        let b = std::fs::metadata(nearest_existing_ancestor(new_root)).ok();
+        a.zip(b).is_some_and(|(ma, mb)| ma.dev() == mb.dev())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (old_root, new_root);
+        false
+    }
+}
+
 pub(crate) fn disk_space_for_path(path: &Path) -> Option<(u64, u64)> {
-    let target = if path.exists() {
-        path.to_path_buf()
-    } else {
-        path.parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
-    };
+    let target = nearest_existing_ancestor(path);
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]

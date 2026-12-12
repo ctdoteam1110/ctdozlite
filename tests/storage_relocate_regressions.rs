@@ -213,8 +213,10 @@ fn execute_resumes_when_rerun_after_partial() {
     )
     .expect_err("cancelled after first file");
     assert!(matches!(err, RelocateError::Cancelled));
+    assert!(old_root.join("media/100/photos/first.jpg").is_file());
+    assert!(old_root.join("media/100/photos/second.jpg").is_file());
 
-    // Re-plan and finish: remaining file moves cleanly, total data preserved.
+    // Re-plan and finish: staged file is identical, remaining file moves, sources cleaned.
     let plan2 = plan_relocation(&old_root, &new_root, None).unwrap();
     let cancel2 = AtomicBool::new(false);
     let report = execute_relocation(
@@ -225,7 +227,8 @@ fn execute_resumes_when_rerun_after_partial() {
     )
     .expect("resume succeeds");
 
-    assert_eq!(report.moved + report.identical, 1);
+    assert_eq!(report.identical, 1);
+    assert_eq!(report.moved, 1);
     assert_eq!(
         std::fs::read(new_root.join("media/100/photos/first.jpg")).unwrap(),
         b"first-data"
@@ -238,9 +241,234 @@ fn execute_resumes_when_rerun_after_partial() {
 }
 
 #[test]
+fn execute_preserves_all_sources_when_later_entry_fails() {
+    let base = tempdir().expect("tempdir");
+    let old_root = base.path().join("old");
+    let new_root = base.path().join("new");
+
+    write_file(&old_root.join("media/100/photos/a.jpg"), b"aaa");
+    write_file(&old_root.join("media/100/photos/b.jpg"), b"bbb");
+
+    let plan = plan_relocation(&old_root, &new_root, None).unwrap();
+    // Create a blocking directory at one destination after preflight so staging that entry fails.
+    std::fs::create_dir_all(new_root.join("media/100/photos/b.jpg")).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let err = execute_relocation(
+        &plan,
+        &mut |_| Some(ConflictPolicy::Skip),
+        &cancel,
+        &mut |_, _, _| {},
+    )
+    .expect_err("directory at destination must fail relocation");
+    assert!(matches!(err, RelocateError::Failed(_)));
+
+    assert_eq!(
+        std::fs::read(old_root.join("media/100/photos/a.jpg")).unwrap(),
+        b"aaa"
+    );
+    assert_eq!(
+        std::fs::read(old_root.join("media/100/photos/b.jpg")).unwrap(),
+        b"bbb"
+    );
+}
+
+#[test]
+fn execute_revalidates_identical_when_dest_removed_after_plan() {
+    let base = tempdir().expect("tempdir");
+    let old_root = base.path().join("old");
+    let new_root = base.path().join("new");
+
+    let src = old_root.join("media/100/photos/same.jpg");
+    let dst = new_root.join("media/100/photos/same.jpg");
+    write_file(&src, b"only-copy");
+    write_file(&dst, b"only-copy");
+
+    let plan = plan_relocation(&old_root, &new_root, None).unwrap();
+    assert_eq!(plan.identical_count(), 1);
+    std::fs::remove_file(&dst).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let report = execute_relocation(
+        &plan,
+        &mut |_| Some(ConflictPolicy::Skip),
+        &cancel,
+        &mut |_, _, _| {},
+    )
+    .expect("revalidated move succeeds");
+
+    assert_eq!(report.moved, 1);
+    assert_eq!(report.identical, 0);
+    assert_eq!(std::fs::read(&dst).unwrap(), b"only-copy");
+    assert!(!src.exists());
+}
+
+#[test]
+fn execute_prompts_conflict_when_new_dest_appears_after_plan() {
+    let base = tempdir().expect("tempdir");
+    let old_root = base.path().join("old");
+    let new_root = base.path().join("new");
+
+    let src = old_root.join("media/100/photos/race.jpg");
+    let dst = new_root.join("media/100/photos/race.jpg");
+    write_file(&src, b"source-payload");
+
+    let plan = plan_relocation(&old_root, &new_root, None).unwrap();
+    assert_eq!(plan.conflict_count(), 0);
+    write_file(&dst, b"late-dest-payload");
+
+    let mut prompted = 0usize;
+    let cancel = AtomicBool::new(false);
+    let report = execute_relocation(
+        &plan,
+        &mut |_| {
+            prompted += 1;
+            Some(ConflictPolicy::Skip)
+        },
+        &cancel,
+        &mut |_, _, _| {},
+    )
+    .expect("skip preserves both files");
+
+    assert_eq!(prompted, 1);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(std::fs::read(&src).unwrap(), b"source-payload");
+    assert_eq!(std::fs::read(&dst).unwrap(), b"late-dest-payload");
+}
+
+#[test]
+fn execute_avoids_planned_collision_when_keep_both_renames() {
+    let base = tempdir().expect("tempdir");
+    let old_root = base.path().join("old");
+    let new_root = base.path().join("new");
+
+    write_file(&old_root.join("media/100/photos/pic.jpg"), b"src-pic");
+    write_file(&old_root.join("media/100/photos/pic (1).jpg"), b"src-pic-1");
+    write_file(&new_root.join("media/100/photos/pic.jpg"), b"dst-pic");
+
+    let plan = plan_relocation(&old_root, &new_root, None).unwrap();
+    let cancel = AtomicBool::new(false);
+    let report = execute_relocation(
+        &plan,
+        &mut |_| Some(ConflictPolicy::KeepBoth),
+        &cancel,
+        &mut |_, _, _| {},
+    )
+    .expect("keep both avoids planned collision");
+
+    assert_eq!(report.kept_both, 1);
+    assert_eq!(report.moved, 1);
+    assert_eq!(
+        std::fs::read(new_root.join("media/100/photos/pic.jpg")).unwrap(),
+        b"dst-pic"
+    );
+    assert_eq!(
+        std::fs::read(new_root.join("media/100/photos/pic (1).jpg")).unwrap(),
+        b"src-pic-1"
+    );
+    assert_eq!(
+        std::fs::read(new_root.join("media/100/photos/pic (2).jpg")).unwrap(),
+        b"src-pic"
+    );
+}
+
+#[test]
+fn execute_preserves_unplanned_files_when_cleaning_source_dirs() {
+    let base = tempdir().expect("tempdir");
+    let old_root = base.path().join("old");
+    let new_root = base.path().join("new");
+
+    write_file(&old_root.join("media/100/photos/a.jpg"), b"a");
+    let plan = plan_relocation(&old_root, &new_root, None).unwrap();
+
+    let late_src = old_root.join("media/100/photos/late.jpg");
+    write_file(&late_src, b"late-write");
+
+    let cancel = AtomicBool::new(false);
+    execute_relocation(
+        &plan,
+        &mut |_| Some(ConflictPolicy::Skip),
+        &cancel,
+        &mut |_, _, _| {},
+    )
+    .expect("relocation finishes");
+
+    assert_eq!(std::fs::read(&late_src).unwrap(), b"late-write");
+    assert_eq!(
+        std::fs::read(new_root.join("media/100/photos/a.jpg")).unwrap(),
+        b"a"
+    );
+}
+
+#[test]
+fn execute_preserves_existing_part_file_when_copying() {
+    let base = tempdir().expect("tempdir");
+    let old_root = base.path().join("old");
+    let new_root = base.path().join("new");
+
+    write_file(&old_root.join("media/100/photos/pic.jpg"), b"new-pic");
+    write_file(&new_root.join("media/100/photos/pic.jpg"), b"old-pic");
+    let existing_part = new_root.join("media/100/photos/pic.jpg.part");
+    write_file(&existing_part, b"keep-this-part");
+
+    let plan = plan_relocation(&old_root, &new_root, None).unwrap();
+    let cancel = AtomicBool::new(false);
+    execute_relocation(
+        &plan,
+        &mut |_| Some(ConflictPolicy::Overwrite),
+        &cancel,
+        &mut |_, _, _| {},
+    )
+    .expect("overwrite succeeds");
+
+    assert_eq!(std::fs::read(&existing_part).unwrap(), b"keep-this-part");
+    assert_eq!(
+        std::fs::read(new_root.join("media/100/photos/pic.jpg")).unwrap(),
+        b"new-pic"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_rejects_when_dest_subdir_symlinks_source() {
+    let base = tempdir().expect("tempdir");
+    let old_root = base.path().join("old");
+    let new_root = base.path().join("new");
+    write_file(&old_root.join("media/100/photos/a.jpg"), b"payload");
+    std::fs::create_dir_all(&new_root).unwrap();
+    std::os::unix::fs::symlink(old_root.join("media"), new_root.join("media")).unwrap();
+
+    let err = plan_relocation(&old_root, &new_root, None).expect_err("aliased subdir rejected");
+    assert!(!err.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_rejects_when_dest_nested_subdir_symlinks_source() {
+    let base = tempdir().expect("tempdir");
+    let old_root = base.path().join("old");
+    let new_root = base.path().join("new");
+    write_file(&old_root.join("media/100/photos/a.jpg"), b"payload");
+    std::fs::create_dir_all(new_root.join("media")).unwrap();
+    std::os::unix::fs::symlink(old_root.join("media/100"), new_root.join("media/100")).unwrap();
+
+    let err =
+        plan_relocation(&old_root, &new_root, None).expect_err("aliased nested subdir rejected");
+    assert!(!err.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
 fn default_target_appends_zalodata_when_given_drive_root() {
     let target = default_target_for_drive(Path::new(r"D:\"));
     assert_eq!(target, Path::new(r"D:\ZaloData"));
+}
+
+#[cfg(unix)]
+#[test]
+fn default_target_appends_zalodata_when_given_unix_root() {
+    let target = default_target_for_drive(Path::new("/mnt/data"));
+    assert_eq!(target, Path::new("/mnt/data/ZaloData"));
 }
 
 #[cfg(windows)]

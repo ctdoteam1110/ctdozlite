@@ -5386,7 +5386,7 @@ impl ZaloGuiApp {
                         &self.user_uin,
                         crate::account_manager::account_epoch(),
                     ) {
-                        self.apply_settings_pick(purpose, pick);
+                        self.apply_settings_pick(ctx, purpose, pick);
                     }
                 }
                 GuiEvent::BackupFileSelected { operation, path } => {

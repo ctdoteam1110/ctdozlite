@@ -2509,7 +2509,12 @@ impl ZaloGuiApp {
     ///
     /// Callers must verify `(uin, account_epoch)` via `matches_account_activation` before
     /// invoking this method because migration branches write into `self.user_uin`'s store.
-    pub(super) fn apply_settings_pick(&mut self, purpose: PickPurpose, pick: FolderPick) {
+    pub(super) fn apply_settings_pick(
+        &mut self,
+        ctx: &egui::Context,
+        purpose: PickPurpose,
+        pick: FolderPick,
+    ) {
         let dir_path = match pick {
             FolderPick::Picked(p) => p,
             FolderPick::LaunchFailed(e) => {
@@ -2527,7 +2532,7 @@ impl ZaloGuiApp {
                     self.settings.download_dir
                 ));
             }
-            PickPurpose::StorageRoot => self.relocate_set_custom_target(dir_path),
+            PickPurpose::StorageRoot => self.relocate_set_custom_target(ctx, dir_path),
             PickPurpose::MigrateDir | PickPurpose::MigrateFile => {
                 let db_path = crate::store::db_path_for_account(&self.user_uin);
                 match crate::store::import_history_from_path(&dir_path, &db_path) {
@@ -6135,7 +6140,7 @@ impl ZaloGuiApp {
             }
         }
         if open_relocate_modal {
-            self.open_relocate_modal();
+            self.open_relocate_modal(ctx);
         }
         if clear_cache_now {
             let freed = crate::storage_manager::clear_all_caches();

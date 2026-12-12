@@ -1,7 +1,7 @@
 //! Modal and background orchestration for moving `media/` and `cache/` to another drive or folder.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,13 +14,18 @@ use eframe::egui::{
 use super::messages::{pick_native_folder_dialog_result, PickPurpose};
 use super::modals::{settings_btn_primary, settings_btn_secondary};
 use super::theme::ThemePalette;
-use super::{GuiEvent, ZaloGuiApp};
+use super::{GuiEvent, GuiTx, ZaloGuiApp};
 use crate::storage_manager::{self, DriveInfo};
 use crate::storage_relocate::{
     self, ConflictPolicy, MovePlan, MoveReport, PlanEntry, RelocateError,
 };
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+static RELOCATE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_relocate_seq() -> u64 {
+    RELOCATE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 pub enum RelocateEventKind {
     PreflightDone {
@@ -103,11 +108,11 @@ impl RelocateModal {
 }
 
 impl ZaloGuiApp {
-    pub(super) fn open_relocate_modal(&mut self) {
+    pub(super) fn open_relocate_modal(&mut self, ctx: &egui::Context) {
         let drives = storage_manager::list_drives();
         let selected_drive = drives.iter().position(|d| !d.is_current);
         let modal = RelocateModal {
-            seq: 1,
+            seq: next_relocate_seq(),
             origin_uin: self.user_uin.clone(),
             origin_epoch: crate::account_manager::account_epoch(),
             drives,
@@ -118,37 +123,35 @@ impl ZaloGuiApp {
         let initial_target = modal.current_target();
         self.relocate_modal = Some(modal);
         if let Some(target) = initial_target {
-            self.start_relocate_preflight(target);
+            self.start_relocate_preflight(ctx, target);
         }
     }
 
-    pub(super) fn relocate_set_custom_target(&mut self, dir: PathBuf) {
+    pub(super) fn relocate_set_custom_target(&mut self, ctx: &egui::Context, dir: PathBuf) {
         if let Some(modal) = self.relocate_modal.as_mut() {
             if modal.is_running() {
                 return;
             }
             modal.selected_drive = None;
             modal.custom_target = Some(dir.clone());
-            self.start_relocate_preflight(dir);
+            self.start_relocate_preflight(ctx, dir);
         }
     }
 
-    fn start_relocate_preflight(&mut self, target: PathBuf) {
+    fn start_relocate_preflight(&mut self, ctx: &egui::Context, target: PathBuf) {
         let Some(modal) = self.relocate_modal.as_mut() else {
             return;
         };
-        modal.seq = modal.seq.wrapping_add(1);
-        let seq = modal.seq;
+        let seq = next_relocate_seq();
+        modal.seq = seq;
         modal.phase = RelocatePhase::Scanning;
 
-        let tx = self.event_tx.clone();
+        let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
         let uin = self.user_uin.clone();
         let epoch = crate::account_manager::account_epoch();
         std::thread::spawn(move || {
             let old_root = storage_manager::storage_root();
-            let same_vol = storage_manager::drive_letter(&old_root)
-                .zip(storage_manager::drive_letter(&target))
-                .is_some_and(|(a, b)| a == b);
+            let same_vol = storage_manager::is_same_volume(&old_root, &target);
             let free_bytes = if same_vol {
                 None
             } else {
@@ -164,7 +167,7 @@ impl ZaloGuiApp {
         });
     }
 
-    fn start_relocate_execution(&mut self) {
+    fn start_relocate_execution(&mut self, ctx: &egui::Context) {
         let Some(modal) = self.relocate_modal.as_mut() else {
             return;
         };
@@ -172,8 +175,8 @@ impl ZaloGuiApp {
             RelocatePhase::Ready { plan } => plan.clone(),
             _ => return,
         };
-        modal.seq = modal.seq.wrapping_add(1);
-        let seq = modal.seq;
+        let seq = next_relocate_seq();
+        modal.seq = seq;
         let cancel = Arc::new(AtomicBool::new(false));
         let target = plan.new_root.clone();
         let total_bytes = plan.total_bytes;
@@ -185,7 +188,7 @@ impl ZaloGuiApp {
             conflict: None,
         };
 
-        let tx = self.event_tx.clone();
+        let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
         let uin = self.user_uin.clone();
         let epoch = crate::account_manager::account_epoch();
         std::thread::spawn(move || {
@@ -729,13 +732,13 @@ impl ZaloGuiApp {
                 modal.current_target()
             });
             if let Some(target) = target {
-                self.start_relocate_preflight(target);
+                self.start_relocate_preflight(ctx, target);
             }
         } else if start_move {
-            self.start_relocate_execution();
+            self.start_relocate_execution(ctx);
         } else if pick_custom_folder && !self.settings_pick_in_flight {
             self.settings_pick_in_flight = true;
-            let tx = self.event_tx.clone();
+            let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
             let uin = self.user_uin.clone();
             let epoch = crate::account_manager::account_epoch();
             std::thread::spawn(move || {
