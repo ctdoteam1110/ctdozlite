@@ -455,7 +455,7 @@ impl MessageStore {
         })
     }
 
-    /// Apply the per-connection settings from `docs/standards/database-and-migrations.md`.
+    /// Apply per-connection SQLite PRAGMAs (`WAL`, `NORMAL`, `foreign_keys`, bounded cache).
     ///
     /// WAL lets the UI read while the worker commits a large history batch; in
     /// rollback-journal mode those reads waited out the full busy timeout and froze
