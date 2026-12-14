@@ -1796,8 +1796,8 @@ where
         .iter()
         .filter(|t| !t.id.is_empty() && chat::is_valid_numeric_thread_id(&t.id))
         .map(|t| {
-            if t.is_group && !t.id.starts_with('g') && !t.id.starts_with("group_") {
-                format!("g{}", t.id)
+            if t.is_group {
+                chat::group_wire_id(&t.id)
             } else {
                 t.id.clone()
             }
@@ -2523,7 +2523,7 @@ pub async fn import_mobile_backup_container_with_checksum(
             if let Some(arr) = data.get("fids").and_then(|v| v.as_array()) {
                 for (fid, thread_id_val) in f_slice.iter().zip(arr.iter()) {
                     if let Some(tid) = thread_id_val.as_str() {
-                        let tid_str = tid.trim().to_string();
+                        let tid_str = crate::chat::canonical_thread_id(tid, false);
                         if !tid_str.is_empty() {
                             fid_to_uid.insert(*fid, tid_str.clone());
                             if requested_fids.contains(fid) {
@@ -2536,7 +2536,7 @@ pub async fn import_mobile_backup_container_with_checksum(
             if let Some(arr) = data.get("gids").and_then(|v| v.as_array()) {
                 for (gid, thread_id_val) in g_slice.iter().zip(arr.iter()) {
                     if let Some(tid) = thread_id_val.as_str() {
-                        let tid_str = tid.trim().to_string();
+                        let tid_str = crate::chat::canonical_group_id(tid);
                         if !tid_str.is_empty() {
                             id_map.insert(format!("group_{gid}.db"), tid_str);
                         }
@@ -2570,7 +2570,13 @@ pub async fn import_mobile_backup_container_with_checksum(
                 continue;
             };
 
-            if !thread_id.is_empty() && !cached_threads.iter().any(|t| t.id == thread_id) {
+            let has_cached = cached_threads.iter().any(|t| {
+                t.id == thread_id
+                    || (*is_group_db
+                        && t.is_group
+                        && crate::chat::canonical_group_id(&t.id) == thread_id)
+            });
+            if !thread_id.is_empty() && !has_cached {
                 let short: String = thread_id.chars().take(8).collect();
                 cached_threads.push(Thread {
                     id: thread_id.clone(),
@@ -3570,13 +3576,13 @@ pub fn record_sync_v2_partition_map(entries: &[(String, String, bool)]) {
             if nid.is_empty() || rid.is_empty() {
                 continue;
             }
-            let local = if *is_group && !rid.starts_with('g') {
-                format!("g{rid}")
+            let local = if *is_group {
+                chat::group_wire_id(rid)
             } else {
                 rid.to_string()
             };
-            let global = if *is_group && !nid.starts_with('g') {
-                format!("g{nid}")
+            let global = if *is_group {
+                chat::group_wire_id(nid)
             } else {
                 nid.to_string()
             };
@@ -3731,11 +3737,16 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
                     ));
                     continue;
                 }
-                (mapped_id, mapped_grp.unwrap_or(false))
+                let is_grp = mapped_grp.unwrap_or(false);
+                (chat::canonical_thread_id(&mapped_id, is_grp), is_grp)
             }
         };
 
-        if !thread_id.is_empty() && !cached_threads.iter().any(|t| t.id == thread_id) {
+        let cached_matches = |t: &Thread| {
+            t.id == thread_id
+                || (is_group && t.is_group && chat::canonical_group_id(&t.id) == thread_id)
+        };
+        if !thread_id.is_empty() && !cached_threads.iter().any(cached_matches) {
             let short: String = thread_id.chars().take(8).collect();
             cached_threads.push(Thread {
                 id: thread_id.clone(),
@@ -3747,7 +3758,7 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
 
         let peer_thread_name = cached_threads
             .iter()
-            .find(|t| t.id == thread_id && !t.is_group)
+            .find(|t| cached_matches(t) && !t.is_group)
             .map(|t| t.name.trim().to_owned())
             .filter(|name| {
                 !name.is_empty() && !chat::is_placeholder_thread_name(name, &thread_id)
@@ -3772,13 +3783,13 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
             }
         }
 
-        let cached_ref = cached_threads.iter().find(|t| t.id == thread_id);
+        let cached_ref = cached_threads.iter().find(|t| cached_matches(t));
         backfill_sync2_partition_quotes(&mut decoded_batch, cached_ref);
 
         if !decoded_batch.is_empty() {
             let t_name = cached_threads
                 .iter()
-                .find(|t| t.id == thread_id)
+                .find(|t| cached_matches(t))
                 .map(|t| t.name.clone())
                 .unwrap_or_else(|| {
                     let short: String = thread_id.chars().take(8).collect();

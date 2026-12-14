@@ -570,6 +570,34 @@ def check_r11_no_legacy_root_re_notes() -> list[Violation]:
     ]
 
 
+def check_r12_canonical_group_id_boundary() -> list[Violation]:
+    """Allow `format!(\"g{...}\")` strictly inside `chat::group_wire_id` (`#287`)."""
+    violations: list[Violation] = []
+    pattern = re.compile(r'format!\(\s*"g(?:\{|\{\})')
+    fix = (
+        "FIX ROOT CAUSE: Use canonical bare `<gid>` (`crate::chat::canonical_group_id`) in domain/"
+        "store code, and format `g<gid>` wire IDs exclusively through `crate::chat::group_wire_id`."
+    )
+    in_wire_helper = False
+    for path in ALL_PROD_RS_FILES:
+        rel = path.relative_to(ROOT).as_posix()
+        for lineno, raw in split_prod_lines(path):
+            code = strip_line_comment(raw)
+            if rel == "src/chat.rs":
+                if "pub fn group_wire_id(" in code:
+                    in_wire_helper = True
+                elif in_wire_helper and raw.strip() == "}":
+                    in_wire_helper = False
+            if pattern.search(code) and not (rel == "src/chat.rs" and in_wire_helper):
+                violations.append(
+                    Violation(
+                        rule="R12:canonical-group-id-boundary",
+                        location=f"{rel}:{lineno}",
+                        snippet=raw.strip(),
+                        fix_hint=fix,
+                    )
+                )
+    return violations
 def main() -> int:
     checks = [
         ("R1 Panic-free GUI (.unwrap/.expect)", check_r1_no_gui_unwrap),
@@ -586,6 +614,7 @@ def main() -> int:
         ("R9 Single source of truth for Zalo hosts (endpoints.rs)", check_r9_hardcoded_zalo_hosts),
         ("R10 Lint suppression ratchet (allow attributes)", check_r10_lint_suppressions),
         ("R11 Legacy top-level re-notes prohibition", check_r11_no_legacy_root_re_notes),
+        ("R12 Canonical group ID boundary (group_wire_id)", check_r12_canonical_group_id_boundary),
     ]
 
     all_violations: list[Violation] = []

@@ -1424,6 +1424,13 @@ pub fn threads_represent_same_contact(a: &Thread, b: &Thread) -> bool {
     if a.is_group != b.is_group {
         return false;
     }
+    if a.is_group {
+        let ca = canonical_group_id(&a.id);
+        let cb = canonical_group_id(&b.id);
+        if !ca.is_empty() && ca == cb {
+            return true;
+        }
+    }
     if !a.is_group && a.name.contains("Cloud của tôi") && b.name.contains("Cloud của tôi") {
         return true;
     }
@@ -1961,6 +1968,13 @@ pub fn deduplicate_threads(
         if t.id.is_empty() || t.id == "0" {
             continue;
         }
+        if t.is_group {
+            let cid = canonical_group_id(&t.id);
+            if cid.is_empty() {
+                continue;
+            }
+            t.id = cid;
+        }
         t.messages.retain(|m| m.text != "sendBubbleMessage");
         if let Some(newest) = t.messages.last() {
             if !newest.text.is_empty() && (t.preview.is_empty() || t.preview == "sendBubbleMessage")
@@ -1969,19 +1983,22 @@ pub fn deduplicate_threads(
                 t.time = newest.time.clone();
             }
         }
+        let is_auth = |auth: &std::collections::HashSet<String>, tid: &str, is_grp: bool| {
+            auth.contains(tid) || (is_grp && auth.contains(&group_wire_id(tid)))
+        };
         if let Some(existing) = merged.iter_mut().find(|e| {
             if e.id == t.id {
                 return true;
             }
             if let Some(auth) = authoritative_ids {
-                if auth.contains(&e.id) && auth.contains(&t.id) {
+                if is_auth(auth, &e.id, e.is_group) && is_auth(auth, &t.id, t.is_group) {
                     return false;
                 }
             }
             threads_represent_same_contact(e, &t)
         }) {
             let incoming_auth = if let Some(auth) = authoritative_ids {
-                auth.contains(&t.id) && !auth.contains(&existing.id)
+                is_auth(auth, &t.id, t.is_group) && !is_auth(auth, &existing.id, existing.is_group)
             } else {
                 // In cache order, later entries or entries with newer avatar URL timestamps come from newer sessions
                 let t_time = avatar_url_time(t.avatar.as_deref());
@@ -8301,8 +8318,8 @@ async fn poll_messages_and_previews(
         .iter()
         .filter(|t| !t.id.is_empty() && is_valid_numeric_thread_id(&t.id))
         .map(|t| {
-            if t.is_group && !t.id.starts_with('g') && !t.id.starts_with("group_") {
-                format!("g{}", t.id)
+            if t.is_group {
+                group_wire_id(&t.id)
             } else {
                 t.id.clone()
             }
@@ -10432,8 +10449,10 @@ fn extract_message_thread_id_for_account(
     for obj in [m_val, entry] {
         if let Some(grid) = pick_str(obj, &["grid", "groupId"]) {
             if !grid.is_empty() && grid != "0" {
-                let clean = grid.trim_start_matches("group_").to_string();
-                return Some((clean, true));
+                let clean = canonical_group_id(&grid);
+                if !clean.is_empty() {
+                    return Some((clean, true));
+                }
             }
         }
     }
@@ -10442,8 +10461,10 @@ fn extract_message_thread_id_for_account(
             .or_else(|| pick_str(entry, &["idTo", "toid", "toId", "threadId", "conversId"]))
         {
             if !gid.is_empty() && gid != "0" {
-                let clean = gid.trim_start_matches("group_").to_string();
-                return Some((clean, true));
+                let clean = canonical_group_id(&gid);
+                if !clean.is_empty() {
+                    return Some((clean, true));
+                }
             }
         }
     }
@@ -11912,15 +11933,15 @@ pub async fn update_pinned_conversation(
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let clean = thread_id
-        .trim_start_matches("group_")
-        .trim_start_matches('g')
-        .trim_start_matches('G')
-        .trim_start_matches('u')
-        .trim();
     let prefixed = if is_group {
-        format!("g{clean}")
+        group_wire_id(thread_id)
     } else {
+        let clean = thread_id
+            .trim_start_matches("oneone/")
+            .trim_start_matches("oneone_")
+            .trim_start_matches('u')
+            .trim_start_matches('U')
+            .trim();
         format!("u{clean}")
     };
     let body = json!({
@@ -12154,7 +12175,7 @@ pub fn extract_mute_controls(data_node: &Value, now_unix: i64) -> Vec<MuteContro
             .unwrap_or(1);
         let is_group = mute_type == 2 || raw_id.starts_with('g') || raw_id.starts_with("group_");
         let thread_id = if is_group {
-            format!("g{clean}")
+            group_wire_id(clean)
         } else {
             clean.to_string()
         };
@@ -12305,11 +12326,7 @@ pub fn extract_typing_and_seen_controls(data_node: &Value) -> (Vec<TypingEvent>,
             });
 
             let thread_id = if let Some(g) = grid {
-                if g.starts_with('g') || g.starts_with('G') {
-                    g
-                } else {
-                    format!("g{g}")
-                }
+                canonical_group_id(&g)
             } else if !from_uid.is_empty() {
                 from_uid.clone()
             } else if let Some(t) = to_id {
@@ -12317,6 +12334,9 @@ pub fn extract_typing_and_seen_controls(data_node: &Value) -> (Vec<TypingEvent>,
             } else {
                 continue;
             };
+            if thread_id.is_empty() {
+                continue;
+            }
 
             let is_typing = d
                 .get("status")
@@ -12354,11 +12374,7 @@ pub fn extract_typing_and_seen_controls(data_node: &Value) -> (Vec<TypingEvent>,
             });
 
             let thread_id = if let Some(g) = grid {
-                if g.starts_with('g') || g.starts_with('G') {
-                    g
-                } else {
-                    format!("g{g}")
-                }
+                canonical_group_id(&g)
             } else if !from_uid.is_empty() {
                 from_uid.clone()
             } else if let Some(t) = to_id {
@@ -12366,6 +12382,9 @@ pub fn extract_typing_and_seen_controls(data_node: &Value) -> (Vec<TypingEvent>,
             } else {
                 continue;
             };
+            if thread_id.is_empty() {
+                continue;
+            }
 
             let seen_ts = d
                 .get("seenTime")
@@ -13387,7 +13406,7 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
             for (clean_gid, orig_tid) in &gids {
                 if let Some(gval) = info_map
                     .get(clean_gid)
-                    .or_else(|| info_map.get(&format!("g{clean_gid}")))
+                    .or_else(|| info_map.get(&group_wire_id(clean_gid)))
                 {
                     if let Some(gid) = extract_gid(gval) {
                         partitions.push(format!("group/{gid}"));
@@ -14228,11 +14247,14 @@ pub enum InboxTabFilter {
     Groups,
 }
 
-/// Strip a single group prefix (`group_`, `g_`, `G_`, `g`, `G`) from a thread ID for Zalo API payloads.
-pub fn raw_archived_item_id(thread_id: &str) -> String {
-    let trimmed = thread_id.trim();
+/// Canonicalize a group identifier to its bare numeric/raw ID without a leading
+/// `group/`, `group_`, `g_`, `G_`, `g`, or `G` prefix.
+#[must_use]
+pub fn canonical_group_id(raw: &str) -> String {
+    let trimmed = raw.trim();
     let stripped = trimmed
-        .strip_prefix("group_")
+        .strip_prefix("group/")
+        .or_else(|| trimmed.strip_prefix("group_"))
         .or_else(|| trimmed.strip_prefix("g_"))
         .or_else(|| trimmed.strip_prefix("G_"))
         .or_else(|| trimmed.strip_prefix('g'))
@@ -14246,16 +14268,57 @@ pub fn raw_archived_item_id(thread_id: &str) -> String {
     }
 }
 
+/// Canonicalize a stored/domain `Thread.id` using `canonical_group_id` for groups and
+/// bare UID form (`oneone/`, `oneone_`, `u`, `U` stripped) for 1-1 conversations.
+#[must_use]
+pub fn canonical_thread_id(raw: &str, is_group: bool) -> String {
+    let trimmed = raw.trim();
+    let looks_group = is_group
+        || trimmed.starts_with("group/")
+        || trimmed.starts_with("group_")
+        || trimmed.starts_with("g_")
+        || trimmed.starts_with("G_")
+        || trimmed.starts_with('g')
+        || trimmed.starts_with('G');
+    if looks_group {
+        return canonical_group_id(trimmed);
+    }
+    let stripped = trimmed
+        .strip_prefix("oneone/")
+        .or_else(|| trimmed.strip_prefix("oneone_"))
+        .or_else(|| trimmed.strip_prefix('u'))
+        .or_else(|| trimmed.strip_prefix('U'))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() || stripped == "0" {
+        String::new()
+    } else {
+        stripped.to_string()
+    }
+}
+
+/// Format a canonical group ID as `g<gid>` strictly at Zalo wire/map boundaries.
+#[must_use]
+pub fn group_wire_id(raw: &str) -> String {
+    let bare = canonical_group_id(raw);
+    if bare.is_empty() {
+        String::new()
+    } else {
+        format!("g{bare}")
+    }
+}
+
+/// Strip a single group prefix (`group_`, `g_`, `G_`, `g`, `G`) from a thread ID for Zalo API payloads.
+pub fn raw_archived_item_id(thread_id: &str) -> String {
+    canonical_group_id(thread_id)
+}
+
 /// Canonicalize a thread ID for archived-chat membership (`g<id>` for groups, `<id>` for 1-1 chats).
 pub fn canonical_archived_thread_id(raw_id: &str, is_group: bool) -> String {
-    let clean = raw_archived_item_id(raw_id);
-    if clean.is_empty() {
-        return String::new();
-    }
     if is_group {
-        format!("g{clean}")
+        group_wire_id(raw_id)
     } else {
-        clean
+        canonical_group_id(raw_id)
     }
 }
 

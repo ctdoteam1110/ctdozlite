@@ -145,7 +145,7 @@ fn gv056_and_gv067_chunks_decode_and_normalize_accurately() {
     assert_eq!(c0.last_global_id, "550000000001");
     let norm_conv = normalize_sync2_conversation(c0, &ZNoiseIdMap::default())
         .expect("canonical group conversation normalizes");
-    assert_eq!(norm_conv.thread_id, "g900001");
+    assert_eq!(norm_conv.thread_id, "900001");
     assert!(norm_conv.is_group);
 
     // GV-067 multi-partition, multi-message chunk.
@@ -212,7 +212,7 @@ fn gv056_and_gv067_chunks_decode_and_normalize_accurately() {
         &noise,
     )
     .expect("5504 normalizes");
-    assert_eq!(p1_m0.thread_id, "g900001");
+    assert_eq!(p1_m0.thread_id, "900001");
     assert!(p1_m0.is_group);
     assert_eq!(p1_m0.msg_type, "chat.recommended");
 
@@ -506,14 +506,14 @@ fn gv065_drops_unresolved_base32_global_noised_ids_and_resolves_mapped_ones() {
     resolved_map.insert_pair("2227094117515267641", unresolved_1_to_1);
     resolved_map.insert_pair("g900001", "K83N04RPFH5K6UOE4IMFHCRK2BJ0CBG0");
 
-    // (INV-4) Mapped globalNoisedId values resolve to canonical numeric / g<gid> thread IDs.
+    // (INV-4) Mapped globalNoisedId values resolve to canonical numeric UID / bare GID thread IDs.
     assert_eq!(
         normalize_sync2_conv_id(unresolved_1_to_1, Some(1), &resolved_map),
         Some(("2227094117515267641".to_string(), false))
     );
     assert_eq!(
         normalize_sync2_conv_id(unresolved_group, Some(2), &resolved_map),
-        Some(("g900001".to_string(), true))
+        Some(("900001".to_string(), true))
     );
     let mapped_conv = normalize_sync2_conversation(&unmapped_conv, &resolved_map)
         .expect("mapped conversation normalizes");
