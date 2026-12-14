@@ -40,7 +40,6 @@ pub(crate) fn escape_powershell_single(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-#[allow(unused_variables)]
 fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) {
     let title = compact_text(title, 80);
     let body = compact_text(body, 240);
@@ -50,6 +49,7 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
 
     #[cfg(target_os = "macos")]
     {
+        let _ = linux_icon;
         let script = match mac_sound {
             Some(sound) => format!(
                 "display notification \"{}\" with title \"{}\" sound name \"{sound}\"",
@@ -72,6 +72,7 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
 
     #[cfg(target_os = "linux")]
     {
+        let _ = mac_sound;
         let _ = std::process::Command::new("notify-send")
             .args(["-a", "ctdozlite", "-i", linux_icon, "--", &title, &body])
             .stdin(std::process::Stdio::null())
@@ -82,6 +83,7 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
 
     #[cfg(target_os = "windows")]
     {
+        let _ = (linux_icon, mac_sound);
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // Pass notification text as data (environment), never as PowerShell code:

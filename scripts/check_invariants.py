@@ -93,15 +93,13 @@ LEGACY_HARDCODED_HOST_RATCHET: dict[str, int] = {
 }
 
 MAX_LINT_SUPPRESSIONS: dict[str, int] = {
-    "dead_code": 9,
-    "unreachable_code": 1,
-    "unused_variables": 2,
+    "unused_variables": 1,
     "clippy::result_large_err": 1,
     "clippy::too_many_arguments": 21,
 }
 
 # Ratchets: these technical-debt ceilings may only shrink, never grow.
-MAX_REGULAR_COMMENTS = 1263
+MAX_REGULAR_COMMENTS = 1238
 MAX_GUI_MANUAL_TIMERS = 33
 
 

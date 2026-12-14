@@ -724,48 +724,6 @@ impl ChatMessage {
             )
     }
 
-    /// Fill independently missing card fields when an existing URL already exists.
-    /// The parser layer wires this helper in the dependent protocol change.
-    #[allow(dead_code)]
-    fn merge_media_metadata(&mut self, incoming: &Self) -> bool {
-        if self.text == "[Tin nhắn đã thu hồi]" {
-            return false;
-        }
-        let before = (
-            self.link_url.clone(),
-            self.link_title.clone(),
-            self.link_desc.clone(),
-            self.link_thumb.clone(),
-            self.link_src.clone(),
-        );
-        if self.link_title.is_none() {
-            self.link_title = incoming.link_title.clone();
-        }
-        if self.link_desc.is_none() {
-            self.link_desc = incoming.link_desc.clone();
-        }
-        if self.link_thumb.is_none() {
-            self.link_thumb = incoming.link_thumb.clone();
-        }
-        if self.link_src.is_none()
-            || matches!(
-                incoming.link_src.as_deref(),
-                Some("Hình ảnh Zalo" | "Video Zalo")
-            )
-        {
-            self.link_src = incoming.link_src.clone().or_else(|| self.link_src.clone());
-        }
-        self.hydrate_media_metadata();
-        before
-            != (
-                self.link_url.clone(),
-                self.link_title.clone(),
-                self.link_desc.clone(),
-                self.link_thumb.clone(),
-                self.link_src.clone(),
-            )
-    }
-
     /// Compute the static PNG URL for a Zalo sticker (`compact-app-pc.b7bec208c4c8f73e09f8.js:7739583` & `18589292`).
     pub fn sticker_image_url(&self) -> Option<String> {
         let sid = self.sticker_id?;
