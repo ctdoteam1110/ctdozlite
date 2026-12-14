@@ -567,6 +567,12 @@ impl SyncV2SessionState {
         self.failure_reason.as_ref()
     }
 
+    /// Returns the most recent per-batch error code observed for this session, if any.
+    #[must_use]
+    pub fn last_error_code(&self) -> Option<i32> {
+        self.last_error_code
+    }
+
     /// Returns whether mobile is currently in `Idle` state.
     #[must_use]
     pub fn mobile_idle(&self) -> bool {
@@ -1157,6 +1163,13 @@ impl SyncV2SessionState {
                 if code == SYNC_V2_FALLBACK_ERR_211 || code == SYNC_V2_FALLBACK_ERR_1034 {
                     self.mark_fallback_v1(Some(SyncFailureReason::ProtocolError(code)));
                     return true;
+                }
+                if let Some(batch_idx) = idx {
+                    if self.responsed_batch_ids.contains(batch_idx)
+                        && (!*is_last || self.total_batches.is_some())
+                    {
+                        return true;
+                    }
                 }
                 self.mobile_idle = false;
                 self.last_activity_at = Some(now);

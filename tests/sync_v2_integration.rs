@@ -959,3 +959,128 @@ fn phone_sync_epoch_token_blocks_cross_account_stale_completion_race() {
     assert!(!PHONE_SYNC_IS_MANUAL.load(Ordering::SeqCst));
     reset_for_account_switch();
 }
+
+#[test]
+fn sanitize_sync_warning_strips_nginx_html_and_query_params() {
+    use zalo_rust::history_sync::sanitize_sync_warning;
+
+    let raw_404 = concat!(
+        "V2 WS & HTTP cmd 12888 đều thất bại: HTTP 404 Not Found from ",
+        "https://tt-files-wpa.chat.zalo.me/api/transfer-sync-v2/request-sync?zpw_ver=697&zpw_type=30: ",
+        "<html>\n<head><title>404 Not Found</title></head>\n<body>\n",
+        "<center><h1>404 Not Found</h1></center>\n<hr><center>nginx</center>\n",
+        "</body>\n</html>\n<!-- a padding to disable MSIE and Chrome friendly error page -->"
+    );
+
+    let sanitized = sanitize_sync_warning(raw_404);
+    // (INV-2) Sanitized warnings strip URL query parameters and raw HTML error tails.
+    assert!(!sanitized.contains("<html"));
+    assert!(!sanitized.contains("<head"));
+    assert!(!sanitized.contains("nginx"));
+    assert!(!sanitized.contains("<!--"));
+    assert!(!sanitized.contains('\n'));
+    assert!(!sanitized.contains("?zpw_ver="));
+    assert!(sanitized.contains("HTTP 404 Not Found"));
+    assert!(
+        sanitized.contains("https://tt-files-wpa.chat.zalo.me/api/transfer-sync-v2/request-sync")
+    );
+
+    let report = PhoneSyncReport {
+        protocol: PhoneSyncProtocol::V2,
+        added: 13_544,
+        phone_added: 13_544,
+        cloud_added: 0,
+        active_threads: 507,
+        conversations_discovered: 493,
+        failure_reason: Some(SyncFailureReason::SocketClosed),
+        warnings: vec![raw_404.to_string()],
+        ..PhoneSyncReport::default()
+    };
+    let ui_msg = phone_sync_completion_message(&report, false, None);
+    // (INV-3) GUI completion summaries preserve counts while stripping HTML/query payloads.
+    assert!(ui_msg.contains("13544 tin từ điện thoại"));
+    assert!(ui_msg.contains("507 hội thoại, phát hiện 493 hội thoại"));
+    assert!(!ui_msg.contains("<html"));
+    assert!(!ui_msg.contains("<head"));
+    assert!(!ui_msg.contains("nginx"));
+    assert!(!ui_msg.contains("<!--"));
+    assert!(!ui_msg.contains('\n'));
+    assert!(!ui_msg.contains("?zpw_ver="));
+
+    assert_eq!(
+        sanitize_sync_warning("<html><body>404</body></html>"),
+        "Lỗi đồng bộ; xem log --dev"
+    );
+}
+
+#[test]
+fn v2_error_status_note_and_stage1_502_partition_filter() {
+    use std::collections::HashSet;
+    use zalo_rust::chat::Sync2QuerySpec;
+    use zalo_rust::history_sync::{filter_queries_excluding_partitions, v2_error_status_note};
+
+    let first_502 = v2_error_status_note(502, false, 0, true, false, "Điện thoại báo lỗi đồng bộ");
+    assert!(first_502.as_deref().is_some_and(|s| s.starts_with('⏳')));
+    assert_eq!(
+        v2_error_status_note(502, false, 13_544, true, true, "Điện thoại báo lỗi đồng bộ"),
+        None
+    );
+    assert_eq!(
+        v2_error_status_note(502, true, 13_544, true, true, "Điện thoại báo lỗi đồng bộ"),
+        None
+    );
+    let last_502_first =
+        v2_error_status_note(502, true, 13_544, false, false, "Điện thoại báo lỗi đồng bộ");
+    assert!(last_502_first
+        .as_deref()
+        .is_some_and(|s| !s.contains('🎉') && !s.contains("⚠️")));
+    assert!(first_502
+        .as_deref()
+        .is_some_and(|s| !s.contains('🎉') && !s.contains("⚠️")));
+
+    let other_partial = v2_error_status_note(503, false, 100, true, false, "temp");
+    assert!(other_partial
+        .as_deref()
+        .is_some_and(|s| s.contains("503") && s.starts_with('⏳')));
+    assert_eq!(
+        v2_error_status_note(503, true, 13_544, true, false, "done"),
+        None
+    );
+    let finished_note = v2_error_status_note(503, true, 13_544, false, false, "done");
+    assert!(finished_note
+        .as_deref()
+        .is_some_and(|s| s.contains("13544") && s.contains('🎉')));
+    let raw_html_msg = "HTTP 500 Internal Server Error from https://chat.zalo.me/sync?zpw_ver=697 <html><body>boom</body></html>";
+    let fatal_note = v2_error_status_note(500, true, 0, false, false, raw_html_msg)
+        .expect("non-502 zero-import error must surface warning");
+    assert!(fatal_note.contains("⚠️"));
+    assert!(!fatal_note.contains("<html"));
+    assert!(!fatal_note.contains("?zpw_ver="));
+
+    let queries = vec![
+        Sync2QuerySpec {
+            partition: "oneone/1001".to_string(),
+            from: 0,
+            to: 999,
+            limit: 100_000,
+        },
+        Sync2QuerySpec {
+            partition: "group/2002".to_string(),
+            from: 0,
+            to: 999,
+            limit: 100_000,
+        },
+        Sync2QuerySpec {
+            partition: "oneone/3003".to_string(),
+            from: 0,
+            to: 999,
+            limit: 100_000,
+        },
+    ];
+    let excluded: HashSet<String> = ["oneone/1001".to_string(), "oneone/3003".to_string()]
+        .into_iter()
+        .collect();
+    let filtered = filter_queries_excluding_partitions(&queries, &excluded);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].partition, "group/2002");
+}

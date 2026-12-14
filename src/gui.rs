@@ -1464,7 +1464,13 @@ pub fn phone_sync_completion_message(
     let warning_note = report
         .warnings
         .first()
-        .map(|first| format!(" · {} cảnh báo (vd. {first})", report.warnings.len()))
+        .map(|first| {
+            format!(
+                " · {} cảnh báo (vd. {})",
+                report.warnings.len(),
+                crate::history_sync::sanitize_sync_warning(first)
+            )
+        })
         .unwrap_or_default();
 
     if cancelled || matches!(report.failure_reason, Some(SyncFailureReason::UserCancelled)) {

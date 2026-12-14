@@ -151,6 +151,10 @@ impl std::error::Error for WsSyncAckError {}
 type SyncAckSender = oneshot::Sender<std::result::Result<WsSyncAck, WsSyncAckError>>;
 type SyncAckWaiterMap = std::collections::HashMap<String, (u64, SyncAckSender)>;
 
+const INITIAL_RECONNECT_BACKOFF_SECS: u64 = 1;
+const MAX_RECONNECT_BACKOFF_SECS: u64 = 30;
+const HEALTHY_CONN_RESET_SECS: u64 = 10;
+
 static WS_OUTBOUND_TX: std::sync::Mutex<Option<(u64, mpsc::UnboundedSender<Vec<u8>>)>> =
     std::sync::Mutex::new(None);
 static WS_ACTIVE_AUTHED: std::sync::atomic::AtomicBool =
@@ -161,6 +165,11 @@ static WS_CONN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static SYNC_REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static SYNC_ACK_WAITERS: std::sync::OnceLock<std::sync::Mutex<SyncAckWaiterMap>> =
     std::sync::OnceLock::new();
+static WS_CONNECTED_NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+
+fn ws_connected_notify() -> &'static tokio::sync::Notify {
+    WS_CONNECTED_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
 
 fn sync_ack_waiters() -> &'static std::sync::Mutex<SyncAckWaiterMap> {
     SYNC_ACK_WAITERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -315,7 +324,51 @@ pub fn complete_sync_ack_from_payload(cmd: u16, payload: &Value) -> bool {
 
 /// True while the active account's `zpw_ws` WebSocket is connected and authenticated.
 pub fn is_connected() -> bool {
-    WS_ACTIVE_AUTHED.load(std::sync::atomic::Ordering::Relaxed)
+    WS_ACTIVE_AUTHED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Compute `(sleep_delay_secs, next_backoff_secs)` after a WebSocket session ends.
+///
+/// Resets backoff to `INITIAL_RECONNECT_BACKOFF_SECS` whenever the session authenticated
+/// and remained healthy for at least `HEALTHY_CONN_RESET_SECS`.
+pub fn next_reconnect_backoff(
+    current_backoff_secs: u64,
+    authed_duration: Option<Duration>,
+) -> (u64, u64) {
+    if authed_duration.is_some_and(|d| d >= Duration::from_secs(HEALTHY_CONN_RESET_SECS)) {
+        let delay = INITIAL_RECONNECT_BACKOFF_SECS;
+        (delay, (delay * 2).min(MAX_RECONNECT_BACKOFF_SECS))
+    } else {
+        let delay =
+            current_backoff_secs.clamp(INITIAL_RECONNECT_BACKOFF_SECS, MAX_RECONNECT_BACKOFF_SECS);
+        (delay, (delay * 2).min(MAX_RECONNECT_BACKOFF_SECS))
+    }
+}
+
+/// Wait up to `timeout` for the active `zpw_ws` connection to authenticate, returning
+/// `false` early if `should_cancel()` becomes `true`.
+pub async fn wait_until_connected<F>(timeout: Duration, mut should_cancel: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if should_cancel() {
+            return false;
+        }
+        let notified = ws_connected_notify().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if is_connected() {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = (deadline - now).min(Duration::from_millis(250));
+        let _ = tokio::time::timeout(step, notified).await;
+    }
 }
 
 struct ActiveConnGuard(Option<u64>);
@@ -323,7 +376,7 @@ impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
         if let Some(conn_id) = self.0 {
             if WS_ACTIVE_CONN_ID.load(std::sync::atomic::Ordering::Acquire) == conn_id {
-                WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Relaxed);
+                WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Release);
             }
             if let Ok(mut g) = WS_OUTBOUND_TX.lock() {
                 if matches!(g.as_ref(), Some((held_id, _)) if *held_id == conn_id) {
@@ -898,26 +951,49 @@ enum SocketRole {
 fn spawn_with_role(sess: Session, role: SocketRole) -> mpsc::UnboundedReceiver<WsEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let mut backoff = 2u64;
+        let mut backoff = INITIAL_RECONNECT_BACKOFF_SECS;
         let mut endpoint_idx = 0usize;
         // Task-owned cursor table (single-writer, no lock) preserved across reconnects.
         let mut queue_cursors: std::collections::HashMap<(u16, u8), Value> =
             std::collections::HashMap::new();
         loop {
-            match run_once(&sess, &tx, endpoint_idx, role, &mut queue_cursors).await {
-                Ok(reason) => trace(format!("closed: {reason}")),
-                Err(e) => trace(format!("error: {e:#}")),
-            }
+            let mut authed_at: Option<std::time::Instant> = None;
+            let exit_summary = match run_once(
+                &sess,
+                &tx,
+                endpoint_idx,
+                role,
+                &mut queue_cursors,
+                &mut authed_at,
+            )
+            .await
+            {
+                Ok(reason) => {
+                    trace(format!("closed: {reason}"));
+                    format!("closed: {reason}")
+                }
+                Err(e) => {
+                    trace(format!("error: {e:#}"));
+                    "transport error".to_string()
+                }
+            };
             if tx.is_closed() {
                 break;
+            }
+            let authed_dur = authed_at.map(|t| t.elapsed());
+            let (delay, next_backoff) = next_reconnect_backoff(backoff, authed_dur);
+            backoff = next_backoff;
+            if role == SocketRole::Active {
+                crate::logger::log_sync(&format!(
+                    "WS active disconnected ({exit_summary}), reconnecting in {delay}s"
+                ));
             }
             // `3002 NOT_FOUND_WORKER` means this shard does not host the session; rotate.
             endpoint_idx = endpoint_idx.wrapping_add(1);
             tokio::select! {
                 _ = tx.closed() => break,
-                _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
             }
-            backoff = (backoff * 2).min(30);
         }
     });
     rx
@@ -929,7 +1005,9 @@ async fn run_once(
     endpoint_idx: usize,
     role: SocketRole,
     queue_cursors: &mut std::collections::HashMap<(u16, u8), Value>,
+    authed_at: &mut Option<std::time::Instant>,
 ) -> Result<String> {
+    *authed_at = None;
     let url = build_url(sess, endpoint_idx);
     trace(format!("connect {url}"));
 
@@ -1065,8 +1143,10 @@ async fn run_once(
                         return Err(anyhow!("auth rejected: {text}"));
                     }
                     authed = true;
+                    *authed_at = Some(std::time::Instant::now());
                     if role == SocketRole::Active {
-                        WS_ACTIVE_AUTHED.store(true, std::sync::atomic::Ordering::Relaxed);
+                        WS_ACTIVE_AUTHED.store(true, std::sync::atomic::Ordering::Release);
+                        ws_connected_notify().notify_waiters();
                     }
                     let _ = tx.send(WsEvent { cmd, sub_cmd, version, payload: auth.clone() });
 

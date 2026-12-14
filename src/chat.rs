@@ -12755,8 +12755,13 @@ pub fn build_sync_v2_payload(
     )
 }
 
-/// Gửi yêu cầu đồng bộ tin nhắn qua HTTP endpoint `/api/transfer-sync-v2/request-sync` (cmd `12888`, file domain).
-/// Zalo PC gọi hàm này (`ge.requestSyncMessage`) song song hoặc trước WebSocket để đăng ký phiên sync với server.
+/// Send a Sync V2 request over HTTP `/api/transfer-sync-v2/request-sync` (`cmd 12888`, `file` domain).
+///
+/// Deprecated: Zalo PC dispatches Sync V2 via WebSocket `cmd 590`; this HTTP endpoint
+/// returns HTTP 404 Not Found on `tt-files-wpa.chat.zalo.me`.
+#[deprecated(
+    note = "Zalo PC uses WS cmd 590; /api/transfer-sync-v2/request-sync returns HTTP 404 on the file domain"
+)]
 pub async fn request_phone_sync_v2_http(
     s: &Session,
     req_id: &str,

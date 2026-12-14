@@ -1481,3 +1481,137 @@ fn sync_v2_session_state_refreshes_last_activity_at_on_session_record_and_import
     assert_eq!(s2.check_timeout_at(t0 + Duration::from_secs(6)), None);
     assert_eq!(s2.step(), &SyncSessionStep::Fulfilled);
 }
+
+#[test]
+fn next_reconnect_backoff_resets_after_healthy_connection() {
+    use zalo_rust::socket::next_reconnect_backoff;
+
+    assert_eq!(next_reconnect_backoff(1, None), (1, 2));
+    assert_eq!(
+        next_reconnect_backoff(2, Some(Duration::from_secs(9))),
+        (2, 4)
+    );
+    assert_eq!(next_reconnect_backoff(4, None), (4, 8));
+    assert_eq!(next_reconnect_backoff(8, None), (8, 16));
+    assert_eq!(next_reconnect_backoff(16, None), (16, 30));
+    assert_eq!(next_reconnect_backoff(30, None), (30, 30));
+    assert_eq!(
+        next_reconnect_backoff(30, Some(Duration::from_secs(10))),
+        (1, 2)
+    );
+    assert_eq!(
+        next_reconnect_backoff(30, Some(Duration::from_secs(60))),
+        (1, 2)
+    );
+    assert_eq!(next_reconnect_backoff(0, None), (1, 2));
+}
+
+#[tokio::test]
+async fn wait_until_connected_respects_cancel_and_timeout() {
+    use zalo_rust::socket::{is_connected, wait_until_connected};
+
+    let start = Instant::now();
+    let cancelled = wait_until_connected(Duration::from_secs(5), || true).await;
+    assert!(!cancelled);
+    assert!(start.elapsed() < Duration::from_millis(200));
+
+    let mut checks = 0u8;
+    let start_delayed = Instant::now();
+    let delayed_cancel = wait_until_connected(Duration::from_secs(5), || {
+        checks += 1;
+        checks >= 2
+    })
+    .await;
+    assert!(!delayed_cancel);
+    assert!(start_delayed.elapsed() < Duration::from_secs(1));
+
+    if !is_connected() {
+        let start_timeout = Instant::now();
+        let timed_out = wait_until_connected(Duration::from_millis(80), || false).await;
+        assert!(!timed_out);
+        assert!(start_timeout.elapsed() < Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn sync_v2_duplicate_error_does_not_reset_grace_timer() {
+    let t0 = Instant::now();
+    let mut state = SyncV2SessionState::new(
+        "sync-dup-502".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x67_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    state.mark_requested_at(t0);
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-502".to_string(),
+            idx: Some(1),
+            err: 502,
+            message: "Điện thoại báo lỗi đồng bộ".to_string(),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(100),
+    ));
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-502".to_string(),
+            idx: Some(25),
+            err: 502,
+            message: "Điện thoại báo lỗi đồng bộ".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(200),
+    ));
+    assert_eq!(state.last_error_code(), Some(502));
+    assert_eq!(state.total_batches(), Some(26));
+
+    // Duplicate delivery at t0 + 4_000ms must not extend the 8s error-only grace window.
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-502".to_string(),
+            idx: Some(25),
+            err: 502,
+            message: "Điện thoại báo lỗi đồng bộ".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(4_000),
+    ));
+    assert_eq!(
+        state.check_timeout_at(t0 + Duration::from_millis(8_300)),
+        Some(SyncFailureReason::ProtocolError(502))
+    );
+    assert_eq!(
+        state.step(),
+        &SyncSessionStep::Failed(SyncFailureReason::ProtocolError(502))
+    );
+
+    // Same idx arriving first with is_last=false, then is_last=true, must still populate total_batches.
+    let mut deferred_last = SyncV2SessionState::new(
+        "sync-dup-502-last".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x68_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    deferred_last.mark_requested_at(t0);
+    assert!(deferred_last.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-502-last".to_string(),
+            idx: Some(25),
+            err: 502,
+            message: "err".to_string(),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(100),
+    ));
+    assert_eq!(deferred_last.total_batches(), None);
+    assert!(deferred_last.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-502-last".to_string(),
+            idx: Some(25),
+            err: 502,
+            message: "err".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(200),
+    ));
+    assert_eq!(deferred_last.total_batches(), Some(26));
+}
