@@ -961,7 +961,7 @@ fn phone_sync_epoch_token_blocks_cross_account_stale_completion_race() {
 }
 
 #[test]
-fn sanitize_sync_warning_strips_nginx_html_and_query_params() {
+fn sanitize_sync_warning_strips_html_and_query_params_when_nginx_404_received() {
     use zalo_rust::history_sync::sanitize_sync_warning;
 
     let raw_404 = concat!(
@@ -984,6 +984,43 @@ fn sanitize_sync_warning_strips_nginx_html_and_query_params() {
     assert!(
         sanitized.contains("https://tt-files-wpa.chat.zalo.me/api/transfer-sync-v2/request-sync")
     );
+}
+
+#[test]
+fn sanitize_sync_warning_returns_fallback_when_html_only() {
+    use zalo_rust::history_sync::sanitize_sync_warning;
+
+    assert_eq!(
+        sanitize_sync_warning("<html><body>404</body></html>"),
+        "Lỗi đồng bộ; xem log --dev"
+    );
+}
+
+#[test]
+fn sanitize_sync_warning_bounds_length_when_exceeding_max_chars() {
+    use zalo_rust::history_sync::sanitize_sync_warning;
+
+    let exact_160 = "a".repeat(160);
+    let out_160 = sanitize_sync_warning(&exact_160);
+    assert_eq!(out_160, exact_160);
+    assert_eq!(out_160.chars().count(), 160);
+
+    let over_161 = "a".repeat(161);
+    let out_161 = sanitize_sync_warning(&over_161);
+    assert_eq!(out_161.chars().count(), 160);
+    assert!(out_161.ends_with('…'));
+    assert_eq!(out_161, format!("{}…", "a".repeat(159)));
+}
+
+#[test]
+fn phone_sync_completion_message_sanitizes_warning_when_partial_failure_occurs() {
+    let raw_404 = concat!(
+        "V2 WS & HTTP cmd 12888 đều thất bại: HTTP 404 Not Found from ",
+        "https://tt-files-wpa.chat.zalo.me/api/transfer-sync-v2/request-sync?zpw_ver=697&zpw_type=30: ",
+        "<html>\n<head><title>404 Not Found</title></head>\n<body>\n",
+        "<center><h1>404 Not Found</h1></center>\n<hr><center>nginx</center>\n",
+        "</body>\n</html>\n<!-- a padding to disable MSIE and Chrome friendly error page -->"
+    );
 
     let report = PhoneSyncReport {
         protocol: PhoneSyncProtocol::V2,
@@ -997,30 +1034,29 @@ fn sanitize_sync_warning_strips_nginx_html_and_query_params() {
         ..PhoneSyncReport::default()
     };
     let ui_msg = phone_sync_completion_message(&report, false, None);
-    // (INV-3) GUI completion summaries preserve counts while stripping HTML/query payloads.
+    // (INV-3) GUI completion summaries preserve counts and sanitized warning context.
     assert!(ui_msg.contains("13544 tin từ điện thoại"));
     assert!(ui_msg.contains("507 hội thoại, phát hiện 493 hội thoại"));
+    assert!(ui_msg.contains("1 cảnh báo"));
+    assert!(ui_msg.contains("HTTP 404 Not Found"));
+    // (INV-2) GUI completion summaries never leak raw HTML error bodies or query strings.
     assert!(!ui_msg.contains("<html"));
     assert!(!ui_msg.contains("<head"));
     assert!(!ui_msg.contains("nginx"));
     assert!(!ui_msg.contains("<!--"));
     assert!(!ui_msg.contains('\n'));
     assert!(!ui_msg.contains("?zpw_ver="));
-
-    assert_eq!(
-        sanitize_sync_warning("<html><body>404</body></html>"),
-        "Lỗi đồng bộ; xem log --dev"
-    );
 }
 
 #[test]
-fn v2_error_status_note_and_stage1_502_partition_filter() {
-    use std::collections::HashSet;
-    use zalo_rust::chat::Sync2QuerySpec;
-    use zalo_rust::history_sync::{filter_queries_excluding_partitions, v2_error_status_note};
+fn v2_error_status_note_deduplicates_502_notices_when_sync_running() {
+    use zalo_rust::history_sync::v2_error_status_note;
 
     let first_502 = v2_error_status_note(502, false, 0, true, false, "Điện thoại báo lỗi đồng bộ");
     assert!(first_502.as_deref().is_some_and(|s| s.starts_with('⏳')));
+    assert!(!first_502
+        .as_deref()
+        .is_some_and(|s| s.contains('🎉') || s.contains("⚠️")));
     assert_eq!(
         v2_error_status_note(502, false, 13_544, true, true, "Điện thoại báo lỗi đồng bộ"),
         None
@@ -1029,14 +1065,22 @@ fn v2_error_status_note_and_stage1_502_partition_filter() {
         v2_error_status_note(502, true, 13_544, true, true, "Điện thoại báo lỗi đồng bộ"),
         None
     );
-    let last_502_first =
-        v2_error_status_note(502, true, 13_544, false, false, "Điện thoại báo lỗi đồng bộ");
+    let last_502_first = v2_error_status_note(
+        502,
+        true,
+        13_544,
+        false,
+        false,
+        "Điện thoại báo lỗi đồng bộ",
+    );
     assert!(last_502_first
         .as_deref()
         .is_some_and(|s| !s.contains('🎉') && !s.contains("⚠️")));
-    assert!(first_502
-        .as_deref()
-        .is_some_and(|s| !s.contains('🎉') && !s.contains("⚠️")));
+}
+
+#[test]
+fn v2_error_status_note_formats_non_502_errors_when_running_or_finished() {
+    use zalo_rust::history_sync::v2_error_status_note;
 
     let other_partial = v2_error_status_note(503, false, 100, true, false, "temp");
     assert!(other_partial
@@ -1053,9 +1097,17 @@ fn v2_error_status_note_and_stage1_502_partition_filter() {
     let raw_html_msg = "HTTP 500 Internal Server Error from https://chat.zalo.me/sync?zpw_ver=697 <html><body>boom</body></html>";
     let fatal_note = v2_error_status_note(500, true, 0, false, false, raw_html_msg)
         .expect("non-502 zero-import error must surface warning");
+    // (INV-2) Non-502 live status warnings sanitize HTML payloads and query parameters.
     assert!(fatal_note.contains("⚠️"));
     assert!(!fatal_note.contains("<html"));
     assert!(!fatal_note.contains("?zpw_ver="));
+}
+
+#[test]
+fn filter_queries_excluding_partitions_omits_excluded_when_set_non_empty() {
+    use std::collections::HashSet;
+    use zalo_rust::chat::Sync2QuerySpec;
+    use zalo_rust::history_sync::filter_queries_excluding_partitions;
 
     let queries = vec![
         Sync2QuerySpec {
@@ -1083,4 +1135,248 @@ fn v2_error_status_note_and_stage1_502_partition_filter() {
     let filtered = filter_queries_excluding_partitions(&queries, &excluded);
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].partition, "group/2002");
+}
+
+#[test]
+fn stage0_verified_empty_502_partitions_keeps_unanswered_peer_when_single_indexed_502_received() {
+    use std::time::{Duration, Instant};
+    use zalo_rust::chat::{Sync2QuerySpec, SyncControlEventV2};
+    use zalo_rust::history_sync::{
+        filter_queries_excluding_partitions, stage0_verified_empty_502_partitions,
+    };
+    use zalo_rust::sync_state::{SyncSessionOptions, SyncV2SessionState};
+
+    let preview_chunk = vec![
+        Sync2QuerySpec {
+            partition: "oneone/1001".to_string(),
+            from: 0,
+            to: 999,
+            limit: 20,
+        },
+        Sync2QuerySpec {
+            partition: "group/2002".to_string(),
+            from: 0,
+            to: 999,
+            limit: 20,
+        },
+    ];
+    let full_queries = vec![
+        Sync2QuerySpec {
+            partition: "oneone/1001".to_string(),
+            from: 0,
+            to: 999,
+            limit: 100_000,
+        },
+        Sync2QuerySpec {
+            partition: "group/2002".to_string(),
+            from: 0,
+            to: 999,
+            limit: 100_000,
+        },
+    ];
+
+    let t0 = Instant::now();
+    let mut state = SyncV2SessionState::new(
+        "sync-partial-502".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x69_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    state.mark_requested_at(t0);
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-partial-502".to_string(),
+            idx: Some(1),
+            err: 502,
+            message: "err".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(100),
+    ));
+    assert_eq!(
+        state.check_timeout_at(t0 + Duration::from_millis(8_200)),
+        Some(SyncFailureReason::ProtocolError(502))
+    );
+
+    let excluded =
+        stage0_verified_empty_502_partitions(&preview_chunk, &state.empty_502_evidence());
+    assert!(
+        excluded.is_empty(),
+        "single indexed 502 on a 2-partition preview chunk must not exclude its unanswered peer"
+    );
+    let remaining = filter_queries_excluding_partitions(&full_queries, &excluded);
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining[0].partition, "oneone/1001");
+    assert_eq!(remaining[1].partition, "group/2002");
+}
+
+#[test]
+fn stage0_verified_empty_502_partitions_excludes_chunk_when_all_indexed_502_verified() {
+    use std::time::{Duration, Instant};
+    use zalo_rust::chat::{Sync2QuerySpec, SyncControlEventV2};
+    use zalo_rust::history_sync::{
+        filter_queries_excluding_partitions, stage0_verified_empty_502_partitions,
+    };
+    use zalo_rust::sync_state::{SyncSessionOptions, SyncV2SessionState};
+
+    let preview_chunk = vec![
+        Sync2QuerySpec {
+            partition: "oneone/1001".to_string(),
+            from: 0,
+            to: 999,
+            limit: 20,
+        },
+        Sync2QuerySpec {
+            partition: "group/2002".to_string(),
+            from: 0,
+            to: 999,
+            limit: 20,
+        },
+    ];
+    let full_queries = vec![
+        Sync2QuerySpec {
+            partition: "oneone/1001".to_string(),
+            from: 0,
+            to: 999,
+            limit: 100_000,
+        },
+        Sync2QuerySpec {
+            partition: "group/2002".to_string(),
+            from: 0,
+            to: 999,
+            limit: 100_000,
+        },
+    ];
+
+    let t0 = Instant::now();
+    let mut state = SyncV2SessionState::new(
+        "sync-all-502".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x6a_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    state.mark_requested_at(t0);
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-all-502".to_string(),
+            idx: Some(1),
+            err: 502,
+            message: "err".to_string(),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(100),
+    ));
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-all-502".to_string(),
+            idx: Some(2),
+            err: 502,
+            message: "err".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(200),
+    ));
+    assert_eq!(
+        state.check_timeout_at(t0 + Duration::from_millis(8_300)),
+        Some(SyncFailureReason::ProtocolError(502))
+    );
+
+    let excluded =
+        stage0_verified_empty_502_partitions(&preview_chunk, &state.empty_502_evidence());
+    assert!(excluded.contains("oneone/1001"));
+    assert!(excluded.contains("group/2002"));
+    assert!(filter_queries_excluding_partitions(&full_queries, &excluded).is_empty());
+}
+
+#[test]
+fn stage0_verified_empty_502_partitions_keeps_chunk_when_mixed_error_codes_received() {
+    use std::time::{Duration, Instant};
+    use zalo_rust::chat::{Sync2QuerySpec, SyncControlEventV2};
+    use zalo_rust::history_sync::stage0_verified_empty_502_partitions;
+    use zalo_rust::sync_state::{SyncSessionOptions, SyncV2SessionState};
+
+    let preview_chunk = vec![
+        Sync2QuerySpec {
+            partition: "oneone/1001".to_string(),
+            from: 0,
+            to: 999,
+            limit: 20,
+        },
+        Sync2QuerySpec {
+            partition: "group/2002".to_string(),
+            from: 0,
+            to: 999,
+            limit: 20,
+        },
+    ];
+
+    let t0 = Instant::now();
+    let mut state = SyncV2SessionState::new(
+        "sync-mixed-502".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x6b_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    state.mark_requested_at(t0);
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-mixed-502".to_string(),
+            idx: Some(1),
+            err: 503,
+            message: "busy".to_string(),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(100),
+    ));
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-mixed-502".to_string(),
+            idx: Some(2),
+            err: 502,
+            message: "err".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(200),
+    ));
+    assert_eq!(
+        state.check_timeout_at(t0 + Duration::from_millis(8_300)),
+        Some(SyncFailureReason::ProtocolError(502))
+    );
+
+    let excluded =
+        stage0_verified_empty_502_partitions(&preview_chunk, &state.empty_502_evidence());
+    assert!(excluded.is_empty());
+}
+
+#[test]
+fn discovery_page_failure_continues_with_completed_pages_when_later_page_falls_back() {
+    use zalo_rust::history_sync::{
+        decide_discovery_page_failure, DiscoveryPageFailureAction, DiscoveryPageFailureKind,
+    };
+
+    assert_eq!(
+        decide_discovery_page_failure(DiscoveryPageFailureKind::FallbackEligible, false),
+        DiscoveryPageFailureAction::FallbackV1
+    );
+    assert_eq!(
+        decide_discovery_page_failure(DiscoveryPageFailureKind::FallbackEligible, true),
+        DiscoveryPageFailureAction::ContinueWithDiscovered
+    );
+    assert_eq!(
+        decide_discovery_page_failure(DiscoveryPageFailureKind::TransientWaitFailure, true),
+        DiscoveryPageFailureAction::ContinueWithDiscovered
+    );
+    assert_eq!(
+        decide_discovery_page_failure(DiscoveryPageFailureKind::TransientWaitFailure, false),
+        DiscoveryPageFailureAction::AbortV2
+    );
+    assert_eq!(
+        decide_discovery_page_failure(DiscoveryPageFailureKind::Cancelled, true),
+        DiscoveryPageFailureAction::AbortV2
+    );
+    assert_eq!(
+        decide_discovery_page_failure(DiscoveryPageFailureKind::Rejected, true),
+        DiscoveryPageFailureAction::AbortV2
+    );
+    assert_eq!(
+        decide_discovery_page_failure(DiscoveryPageFailureKind::Fatal, true),
+        DiscoveryPageFailureAction::AbortV2
+    );
 }

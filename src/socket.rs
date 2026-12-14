@@ -155,8 +155,13 @@ const INITIAL_RECONNECT_BACKOFF_SECS: u64 = 1;
 const MAX_RECONNECT_BACKOFF_SECS: u64 = 30;
 const HEALTHY_CONN_RESET_SECS: u64 = 10;
 
-static WS_OUTBOUND_TX: std::sync::Mutex<Option<(u64, mpsc::UnboundedSender<Vec<u8>>)>> =
-    std::sync::Mutex::new(None);
+struct ActiveOutbound {
+    conn_id: u64,
+    authed: bool,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+static WS_OUTBOUND_TX: std::sync::Mutex<Option<ActiveOutbound>> = std::sync::Mutex::new(None);
 static WS_ACTIVE_AUTHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static WS_ACTIVE_CONN_ID: std::sync::atomic::AtomicU64 =
@@ -371,29 +376,99 @@ where
     }
 }
 
-struct ActiveConnGuard(Option<u64>);
-impl Drop for ActiveConnGuard {
-    fn drop(&mut self) {
-        if let Some(conn_id) = self.0 {
-            if WS_ACTIVE_CONN_ID.load(std::sync::atomic::Ordering::Acquire) == conn_id {
-                WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Release);
-            }
-            if let Ok(mut g) = WS_OUTBOUND_TX.lock() {
-                if matches!(g.as_ref(), Some((held_id, _)) if *held_id == conn_id) {
-                    *g = None;
-                }
-            }
-            clear_pending_sync_ack_waiters_for_conn(conn_id);
-        }
+/// RAII handle owning one active outbound `zpw_ws` connection slot.
+///
+/// Dropping this handle clears global readiness if this connection is still active,
+/// fails pending sync ACK waiters bound to its `conn_id`, and notifies active Sync V2
+/// sessions bound to its `conn_id` via [`crate::sync_state::SyncSessionRegistry::fail_sessions_for_conn_on_socket_closed`].
+pub struct ActiveWsConnectionHandle {
+    conn_id: u64,
+}
+
+impl ActiveWsConnectionHandle {
+    /// Returns this connection's monotonic identifier.
+    #[must_use]
+    pub fn conn_id(&self) -> u64 {
+        self.conn_id
     }
+
+    /// Marks this connection authenticated if it is still the active outbound socket,
+    /// returning `false` if a newer connection has already replaced it.
+    pub fn mark_authenticated(&self) -> bool {
+        let marked = {
+            let mut g = WS_OUTBOUND_TX.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = g.as_mut().filter(|a| a.conn_id == self.conn_id) {
+                active.authed = true;
+                WS_ACTIVE_AUTHED.store(true, std::sync::atomic::Ordering::Release);
+                true
+            } else {
+                false
+            }
+        };
+        if marked {
+            ws_connected_notify().notify_waiters();
+        }
+        marked
+    }
+}
+
+impl Drop for ActiveWsConnectionHandle {
+    fn drop(&mut self) {
+        {
+            let mut g = WS_OUTBOUND_TX.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(g.as_ref(), Some(active) if active.conn_id == self.conn_id) {
+                WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Release);
+                *g = None;
+            }
+        }
+        clear_pending_sync_ack_waiters_for_conn(self.conn_id);
+        crate::sync_state::SyncSessionRegistry::global()
+            .fail_sessions_for_conn_on_socket_closed(self.conn_id);
+    }
+}
+
+/// Register a newly connected (not yet authenticated) active `zpw_ws` outbound sender,
+/// atomically clearing authenticated readiness until [`ActiveWsConnectionHandle::mark_authenticated`]
+/// succeeds on this connection.
+pub fn register_active_connection(
+    out_tx: mpsc::UnboundedSender<Vec<u8>>,
+) -> ActiveWsConnectionHandle {
+    let conn_id = WS_CONN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut g = WS_OUTBOUND_TX.lock().unwrap_or_else(|e| e.into_inner());
+        WS_ACTIVE_CONN_ID.store(conn_id, std::sync::atomic::Ordering::Release);
+        WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Release);
+        *g = Some(ActiveOutbound {
+            conn_id,
+            authed: false,
+            tx: out_tx,
+        });
+    }
+    ActiveWsConnectionHandle { conn_id }
+}
+
+/// True when `conn_id` is still the active, authenticated `zpw_ws` connection.
+pub fn is_conn_active(conn_id: u64) -> bool {
+    let g = WS_OUTBOUND_TX.lock().unwrap_or_else(|e| e.into_inner());
+    matches!(g.as_ref(), Some(active) if active.conn_id == conn_id && active.authed)
 }
 
 /// Send a raw encoded frame over the active `zpw_ws` WebSocket if connected.
 pub fn send_ws_frame(cmd: u16, sub_cmd: u8, version: u8, data: Option<&Value>) -> bool {
     let frame = encode_frame(cmd, sub_cmd, version, data);
-    if let Ok(guard) = WS_OUTBOUND_TX.lock() {
-        if let Some((_, ref tx)) = *guard {
-            return tx.send(frame).is_ok();
+    let guard = WS_OUTBOUND_TX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref active) = *guard {
+        return active.tx.send(frame).is_ok();
+    }
+    false
+}
+
+fn send_ws_frame_authed(cmd: u16, sub_cmd: u8, version: u8, data: Option<&Value>) -> bool {
+    let frame = encode_frame(cmd, sub_cmd, version, data);
+    let guard = WS_OUTBOUND_TX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref active) = *guard {
+        if active.authed {
+            return active.tx.send(frame).is_ok();
         }
     }
     false
@@ -405,16 +480,24 @@ fn send_ws_frame_with_waiter(
     version: u8,
     data: Option<&Value>,
     req_id: &str,
-) -> Option<oneshot::Receiver<std::result::Result<WsSyncAck, WsSyncAckError>>> {
+    require_authed: bool,
+) -> Option<(
+    u64,
+    oneshot::Receiver<std::result::Result<WsSyncAck, WsSyncAckError>>,
+)> {
     let frame = encode_frame(cmd, sub_cmd, version, data);
-    let guard = WS_OUTBOUND_TX.lock().ok()?;
-    let (conn_id, tx) = guard.as_ref()?;
+    let guard = WS_OUTBOUND_TX.lock().unwrap_or_else(|e| e.into_inner());
+    let active = guard.as_ref()?;
+    if require_authed && !active.authed {
+        return None;
+    }
+    let conn_id = active.conn_id;
     let (waiter_tx, rx) = oneshot::channel();
     if let Ok(mut map) = sync_ack_waiters().lock() {
-        map.insert(req_id.to_string(), (*conn_id, waiter_tx));
+        map.insert(req_id.to_string(), (conn_id, waiter_tx));
     }
-    if tx.send(frame).is_ok() {
-        Some(rx)
+    if active.tx.send(frame).is_ok() {
+        Some((conn_id, rx))
     } else {
         if let Ok(mut map) = sync_ack_waiters().lock() {
             map.remove(req_id);
@@ -463,20 +546,23 @@ impl Drop for AckWaiterGuard {
     }
 }
 
-async fn send_sync_cmd_and_wait(
+async fn send_sync_cmd_and_wait_with_conn(
     cmd: u16,
     req_id: String,
     body: &Value,
     timeout_ms: u64,
-) -> std::result::Result<WsSyncAck, WsSyncAckError> {
-    let Some(rx) = send_ws_frame_with_waiter(cmd, 0, 1, Some(body), &req_id) else {
+    require_authed: bool,
+) -> std::result::Result<(u64, WsSyncAck), WsSyncAckError> {
+    let Some((conn_id, rx)) =
+        send_ws_frame_with_waiter(cmd, 0, 1, Some(body), &req_id, require_authed)
+    else {
         return Err(WsSyncAckError::NotConnected);
     };
     let mut guard = AckWaiterGuard(Some(req_id));
     match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
         Ok(Ok(res)) => {
             guard.0 = None;
-            res
+            res.map(|ack| (conn_id, ack))
         }
         Ok(Err(_)) => {
             guard.0 = None;
@@ -501,20 +587,40 @@ pub async fn send_mobile_wakeup_and_wait(
 ) -> std::result::Result<WsSyncAck, WsSyncAckError> {
     let req_id = next_sync_req_id(CMD_SYNC_MOBILE_WAKE_UP);
     let body = build_mobile_wakeup_body(sync_id, &req_id);
-    send_sync_cmd_and_wait(
+    send_sync_cmd_and_wait_with_conn(
         CMD_SYNC_MOBILE_WAKE_UP,
         req_id,
         &body,
         WS_SYNC_WAKEUP_TIMEOUT_MS,
+        false,
     )
     .await
+    .map(|(_, ack)| ack)
 }
 
-/// Emit `SYNC_MESSAGE.REQUEST` (`cmd 590`, `subCmd 0`) over the live WebSocket.
+/// Emit `SYNC_MESSAGE.REQUEST` (`cmd 590`, `subCmd 0`) over the live authenticated WebSocket.
 pub fn send_sync_message_ws_request(payload: &Value) -> bool {
     let req_id = next_sync_req_id(CMD_SYNC_REQUEST);
     let body = build_sync_request_body(payload, &req_id);
-    send_ws_frame(CMD_SYNC_REQUEST, 0, 1, Some(&body))
+    send_ws_frame_authed(CMD_SYNC_REQUEST, 0, 1, Some(&body))
+}
+
+/// Emit `SYNC_MESSAGE.REQUEST` (`cmd 590`) over an authenticated active `zpw_ws`
+/// connection and await its correlated WS ACK within [`WS_SYNC_REQUEST_TIMEOUT_MS`]
+/// (`10_000 ms`), returning `(conn_id, ack)` on success.
+pub async fn send_sync_message_ws_request_and_wait_with_conn(
+    payload: &Value,
+) -> std::result::Result<(u64, WsSyncAck), WsSyncAckError> {
+    let req_id = next_sync_req_id(CMD_SYNC_REQUEST);
+    let body = build_sync_request_body(payload, &req_id);
+    send_sync_cmd_and_wait_with_conn(
+        CMD_SYNC_REQUEST,
+        req_id,
+        &body,
+        WS_SYNC_REQUEST_TIMEOUT_MS,
+        true,
+    )
+    .await
 }
 
 /// Emit `SYNC_MESSAGE.REQUEST` (`cmd 590`) and await its correlated WS ACK within
@@ -522,15 +628,9 @@ pub fn send_sync_message_ws_request(payload: &Value) -> bool {
 pub async fn send_sync_message_ws_request_and_wait(
     payload: &Value,
 ) -> std::result::Result<WsSyncAck, WsSyncAckError> {
-    let req_id = next_sync_req_id(CMD_SYNC_REQUEST);
-    let body = build_sync_request_body(payload, &req_id);
-    send_sync_cmd_and_wait(
-        CMD_SYNC_REQUEST,
-        req_id,
-        &body,
-        WS_SYNC_REQUEST_TIMEOUT_MS,
-    )
-    .await
+    send_sync_message_ws_request_and_wait_with_conn(payload)
+        .await
+        .map(|(_, ack)| ack)
 }
 
 /// Mã lý do giải phóng phiên Sync V2 (`cmd 591`, `app.asar` `DisposeReason` enum).
@@ -562,13 +662,15 @@ pub async fn send_sync_ack_delete_and_wait(
 ) -> std::result::Result<WsSyncAck, WsSyncAckError> {
     let req_id = next_sync_req_id(CMD_SYNC_ACK_DELETE);
     let body = build_sync_ack_delete_body(sync_id, reason, &req_id);
-    let res = send_sync_cmd_and_wait(
+    let res = send_sync_cmd_and_wait_with_conn(
         CMD_SYNC_ACK_DELETE,
         req_id,
         &body,
         WS_SYNC_ACK_DELETE_TIMEOUT_MS,
+        false,
     )
-    .await;
+    .await
+    .map(|(_, ack)| ack);
     crate::logger::log_sync(&format!(
         "591 ack: sync={} reason={} ok={}",
         sync_id,
@@ -1047,25 +1149,12 @@ async fn run_once(
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await; // consume the immediate first tick
 
-    // A passive socket keeps its sender private: `_out_tx` stays alive so `out_rx`
+    // A passive socket keeps its sender private: `_passive_tx` stays alive so `out_rx`
     // simply never yields, and the global outbound slot keeps pointing at the active socket.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let conn_id = if role == SocketRole::Active {
-        let id = WS_CONN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        WS_ACTIVE_CONN_ID.store(id, std::sync::atomic::Ordering::Release);
-        Some(id)
-    } else {
-        None
-    };
-    let _conn_guard = ActiveConnGuard(conn_id);
-    let _out_tx = match role {
-        SocketRole::Active => {
-            if let Ok(mut g) = WS_OUTBOUND_TX.lock() {
-                *g = conn_id.map(|id| (id, out_tx));
-            }
-            None
-        }
-        SocketRole::Passive => Some(out_tx),
+    let (active_handle, _passive_tx) = match role {
+        SocketRole::Active => (Some(register_active_connection(out_tx)), None),
+        SocketRole::Passive => (None, Some(out_tx)),
     };
     loop {
         tokio::select! {
@@ -1144,9 +1233,8 @@ async fn run_once(
                     }
                     authed = true;
                     *authed_at = Some(std::time::Instant::now());
-                    if role == SocketRole::Active {
-                        WS_ACTIVE_AUTHED.store(true, std::sync::atomic::Ordering::Release);
-                        ws_connected_notify().notify_waiters();
+                    if let Some(handle) = active_handle.as_ref() {
+                        handle.mark_authenticated();
                     }
                     let _ = tx.send(WsEvent { cmd, sub_cmd, version, payload: auth.clone() });
 

@@ -327,7 +327,7 @@ pub fn sanitize_sync_warning(raw: &str) -> String {
     if trimmed.chars().count() <= MAX_WARN_CHARS {
         trimmed.to_string()
     } else {
-        let mut truncated: String = trimmed.chars().take(MAX_WARN_CHARS).collect();
+        let mut truncated: String = trimmed.chars().take(MAX_WARN_CHARS - 1).collect();
         truncated = truncated
             .trim_end()
             .trim_end_matches(':')
@@ -395,6 +395,100 @@ pub fn filter_queries_excluding_partitions(
         .filter(|q| !excluded_partitions.contains(&q.partition))
         .cloned()
         .collect()
+}
+
+/// Collect partitions from a Stage 0 preview `chunk` whose empty `502` outcome is
+/// verified by `evidence` and may be skipped in Stage 1.
+///
+/// Returns an empty set whenever usable data or a non-`502` error was seen, or when
+/// indexed `502` receipts do not reliably cover every partition in `chunk`.
+pub fn stage0_verified_empty_502_partitions(
+    chunk: &[Sync2QuerySpec],
+    evidence: &crate::sync_state::Empty502Evidence,
+) -> std::collections::HashSet<String> {
+    let mut excluded = std::collections::HashSet::new();
+    if chunk.is_empty() || evidence.has_usable_data || evidence.saw_non_502_error {
+        return excluded;
+    }
+    let Ok(n) = u32::try_from(chunk.len()) else {
+        return excluded;
+    };
+    let verified_all_empty = if evidence.unindexed_final_502 && evidence.indexed_502_ids.is_empty()
+    {
+        true
+    } else if n == 1 {
+        evidence.indexed_502_ids.len() == 1
+            && ((evidence.indexed_502_ids.contains(&0) && evidence.total_batches == Some(1))
+                || (evidence.indexed_502_ids.contains(&1) && evidence.total_batches == Some(2)))
+    } else {
+        let covers_zero_based = evidence.indexed_502_ids.len() == chunk.len()
+            && evidence.total_batches == Some(n)
+            && (0..n).all(|idx| evidence.indexed_502_ids.contains(&idx));
+        let covers_one_based = evidence.indexed_502_ids.len() == chunk.len()
+            && evidence.total_batches == Some(n.saturating_add(1))
+            && (1..=n).all(|idx| evidence.indexed_502_ids.contains(&idx));
+        covers_zero_based || covers_one_based
+    };
+    if verified_all_empty {
+        for q in chunk {
+            excluded.insert(q.partition.clone());
+        }
+    }
+    excluded
+}
+
+/// Classification of a failed Sync V2 conversation discovery page attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryPageFailureKind {
+    /// Server/startup condition eligible for Sync V1 fallback when no V2 pages succeeded.
+    FallbackEligible,
+    /// Transient transport/session wait failure (`SocketClosed`, `BatchTimeout`, `ConnectTimeout`, `502`).
+    TransientWaitFailure,
+    /// Explicit cancellation by user or account switch.
+    Cancelled,
+    /// User rejected the sync prompt on the mobile device.
+    Rejected,
+    /// Non-recoverable failure.
+    Fatal,
+}
+
+/// Recovery action after a Sync V2 conversation discovery page fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryPageFailureAction {
+    /// Fall back to Sync V1 because no Sync V2 discovery page produced usable results.
+    FallbackV1,
+    /// Keep completed Sync V2 discovery pages and proceed to target resolution and message sync.
+    ContinueWithDiscovered,
+    /// Abort Sync V2 discovery without falling back to Sync V1.
+    AbortV2,
+}
+
+/// Decide whether Sync V2 conversation discovery falls back to V1, continues with already
+/// completed pages, or aborts V2 based on `kind` and whether prior pages produced results.
+#[must_use]
+pub fn decide_discovery_page_failure(
+    kind: DiscoveryPageFailureKind,
+    has_completed_pages: bool,
+) -> DiscoveryPageFailureAction {
+    match kind {
+        DiscoveryPageFailureKind::Cancelled
+        | DiscoveryPageFailureKind::Rejected
+        | DiscoveryPageFailureKind::Fatal => DiscoveryPageFailureAction::AbortV2,
+        DiscoveryPageFailureKind::FallbackEligible => {
+            if has_completed_pages {
+                DiscoveryPageFailureAction::ContinueWithDiscovered
+            } else {
+                DiscoveryPageFailureAction::FallbackV1
+            }
+        }
+        DiscoveryPageFailureKind::TransientWaitFailure => {
+            if has_completed_pages {
+                DiscoveryPageFailureAction::ContinueWithDiscovered
+            } else {
+                DiscoveryPageFailureAction::AbortV2
+            }
+        }
+    }
 }
 
 /// Returns `true` for numeric server message IDs accepted as `/api/cm/getoldv2` cursors.
@@ -793,7 +887,141 @@ enum V2SessionWaitOutcome {
     Failed {
         reason: SyncFailureReason,
         diagnostic: String,
+        empty_502_evidence: crate::sync_state::Empty502Evidence,
     },
+}
+
+/// Outcome of dispatching a Sync V2 `cmd 590` request with bounded reconnect/timeout retries.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cmd590DispatchResult {
+    /// Server acknowledged `cmd 590` on WebSocket connection `conn_id`.
+    Acked {
+        /// Identifier of the active WebSocket connection that carried `cmd 590`.
+        conn_id: u64,
+        /// Correlated `cmd 590` server acknowledgement.
+        ack: crate::socket::WsSyncAck,
+    },
+    /// User or account switch cancelled the dispatch before sending or completing.
+    Cancelled,
+    /// All bounded retries exhausted with the final transport or server error.
+    Failed(crate::socket::WsSyncAckError),
+}
+
+/// Dispatch Sync V2 `cmd 590` with injected readiness, wait, sleep, send, and cancel hooks.
+pub async fn dispatch_sync_v2_cmd_590_with<
+    FConn,
+    FWait,
+    WaitFut,
+    FSleep,
+    SleepFut,
+    FSend,
+    SendFut,
+    FCancel,
+>(
+    mut is_connected: FConn,
+    mut wait_until_connected: FWait,
+    mut sleep: FSleep,
+    mut send_and_wait: FSend,
+    mut is_cancelled: FCancel,
+) -> Cmd590DispatchResult
+where
+    FConn: FnMut() -> bool,
+    FWait: FnMut(Duration) -> WaitFut,
+    WaitFut: std::future::Future<Output = bool>,
+    FSleep: FnMut(Duration) -> SleepFut,
+    SleepFut: std::future::Future<Output = ()>,
+    FSend: FnMut() -> SendFut,
+    SendFut: std::future::Future<
+        Output = std::result::Result<
+            (u64, crate::socket::WsSyncAck),
+            crate::socket::WsSyncAckError,
+        >,
+    >,
+    FCancel: FnMut() -> bool,
+{
+    let mut ready_to_send = true;
+    if !is_connected() {
+        crate::logger::log_sync("V2 WS cmd 590 waiting for WebSocket connection...");
+        let connected = wait_until_connected(Duration::from_secs(15)).await;
+        if is_cancelled() {
+            return Cmd590DispatchResult::Cancelled;
+        }
+        if connected {
+            sleep(Duration::from_millis(250)).await;
+        } else {
+            ready_to_send = false;
+        }
+    }
+    if is_cancelled() {
+        return Cmd590DispatchResult::Cancelled;
+    }
+
+    let mut ws_res = if ready_to_send {
+        send_and_wait().await
+    } else {
+        Err(crate::socket::WsSyncAckError::NotConnected)
+    };
+    let mut transport_retries = 0u8;
+    let mut timeout_retries = 0u8;
+    loop {
+        if is_cancelled() {
+            return Cmd590DispatchResult::Cancelled;
+        }
+        match &ws_res {
+            Err(
+                crate::socket::WsSyncAckError::NotConnected
+                | crate::socket::WsSyncAckError::SocketClosed,
+            ) if transport_retries < 3 => {
+                transport_retries += 1;
+                crate::logger::log_sync(&format!(
+                    "V2 WS cmd 590 interrupted, waiting for WebSocket reconnect (attempt {transport_retries}/3)..."
+                ));
+                let connected = wait_until_connected(Duration::from_secs(15)).await;
+                if is_cancelled() {
+                    return Cmd590DispatchResult::Cancelled;
+                }
+                if !connected {
+                    ws_res = Err(crate::socket::WsSyncAckError::NotConnected);
+                    continue;
+                }
+                sleep(Duration::from_millis(250)).await;
+                if is_cancelled() {
+                    return Cmd590DispatchResult::Cancelled;
+                }
+                ws_res = send_and_wait().await;
+            }
+            Err(crate::socket::WsSyncAckError::Timeout { .. }) if timeout_retries < 1 => {
+                timeout_retries += 1;
+                crate::logger::log_sync(&format!(
+                    "V2 WS cmd 590 ACK timed out, retrying once (attempt {timeout_retries}/1)..."
+                ));
+                if !is_connected() {
+                    let connected = wait_until_connected(Duration::from_secs(15)).await;
+                    if is_cancelled() {
+                        return Cmd590DispatchResult::Cancelled;
+                    }
+                    if !connected {
+                        transport_retries = transport_retries.saturating_add(1);
+                        ws_res = Err(crate::socket::WsSyncAckError::NotConnected);
+                        continue;
+                    }
+                    sleep(Duration::from_millis(250)).await;
+                } else {
+                    sleep(Duration::from_secs(1)).await;
+                }
+                if is_cancelled() {
+                    return Cmd590DispatchResult::Cancelled;
+                }
+                ws_res = send_and_wait().await;
+            }
+            _ => break,
+        }
+    }
+
+    match ws_res {
+        Ok((conn_id, ack)) => Cmd590DispatchResult::Acked { conn_id, ack },
+        Err(err) => Cmd590DispatchResult::Failed(err),
+    }
 }
 
 /// Open a pure-Rust Sync V2 session, register it in [`SyncSessionRegistry`], and dispatch
@@ -858,112 +1086,35 @@ async fn start_sync_v2_session_with_queries(
         }
     };
 
-    if !crate::socket::is_connected() {
-        crate::logger::log_sync("V2 WS cmd 590 waiting for WebSocket connection...");
-        let connected = crate::socket::wait_until_connected(Duration::from_secs(15), || {
-            PHONE_SYNC_CANCEL.load(Ordering::Relaxed)
-        })
-        .await;
-        if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+    let dispatch = dispatch_sync_v2_cmd_590_with(
+        crate::socket::is_connected,
+        |d| crate::socket::wait_until_connected(d, || PHONE_SYNC_CANCEL.load(Ordering::Relaxed)),
+        tokio::time::sleep,
+        || crate::socket::send_sync_message_ws_request_and_wait_with_conn(&payload),
+        || PHONE_SYNC_CANCEL.load(Ordering::Relaxed),
+    )
+    .await;
+
+    match dispatch {
+        Cmd590DispatchResult::Cancelled => {
             SyncSessionRegistry::global().remove_session(&sync_id);
             clear_sync_v2_conv_session(&sync_id);
             set_active_v2_sync_id(None);
-            return V2StartOutcome::Failed {
+            V2StartOutcome::Failed {
                 reason: SyncFailureReason::UserCancelled,
                 diagnostic: "Đã hủy đồng bộ tin nhắn từ điện thoại".to_string(),
-            };
-        }
-        if connected {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    }
-
-    let mut ws_res = crate::socket::send_sync_message_ws_request_and_wait(&payload).await;
-    let mut transport_retries = 0u8;
-    let mut timeout_retries = 0u8;
-    loop {
-        if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-            SyncSessionRegistry::global().remove_session(&sync_id);
-            clear_sync_v2_conv_session(&sync_id);
-            set_active_v2_sync_id(None);
-            return V2StartOutcome::Failed {
-                reason: SyncFailureReason::UserCancelled,
-                diagnostic: "Đã hủy đồng bộ tin nhắn từ điện thoại".to_string(),
-            };
-        }
-        match &ws_res {
-            Err(
-                crate::socket::WsSyncAckError::NotConnected
-                | crate::socket::WsSyncAckError::SocketClosed,
-            ) if transport_retries < 3 => {
-                transport_retries += 1;
-                crate::logger::log_sync(&format!(
-                    "V2 WS cmd 590 interrupted, waiting for WebSocket reconnect (attempt {transport_retries}/3)..."
-                ));
-                let connected =
-                    crate::socket::wait_until_connected(Duration::from_secs(15), || {
-                        PHONE_SYNC_CANCEL.load(Ordering::Relaxed)
-                    })
-                    .await;
-                if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-                    SyncSessionRegistry::global().remove_session(&sync_id);
-                    clear_sync_v2_conv_session(&sync_id);
-                    set_active_v2_sync_id(None);
-                    return V2StartOutcome::Failed {
-                        reason: SyncFailureReason::UserCancelled,
-                        diagnostic: "Đã hủy đồng bộ tin nhắn từ điện thoại".to_string(),
-                    };
-                }
-                if connected {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-                ws_res = crate::socket::send_sync_message_ws_request_and_wait(&payload).await;
             }
-            Err(crate::socket::WsSyncAckError::Timeout { .. }) if timeout_retries < 1 => {
-                timeout_retries += 1;
-                crate::logger::log_sync(&format!(
-                    "V2 WS cmd 590 ACK timed out, retrying once (attempt {timeout_retries}/1)..."
-                ));
-                if !crate::socket::is_connected() {
-                    let connected =
-                        crate::socket::wait_until_connected(Duration::from_secs(15), || {
-                            PHONE_SYNC_CANCEL.load(Ordering::Relaxed)
-                        })
-                        .await;
-                    if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-                        SyncSessionRegistry::global().remove_session(&sync_id);
-                        clear_sync_v2_conv_session(&sync_id);
-                        set_active_v2_sync_id(None);
-                        return V2StartOutcome::Failed {
-                            reason: SyncFailureReason::UserCancelled,
-                            diagnostic: "Đã hủy đồng bộ tin nhắn từ điện thoại".to_string(),
-                        };
-                    }
-                    if connected {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                } else {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-                        SyncSessionRegistry::global().remove_session(&sync_id);
-                        clear_sync_v2_conv_session(&sync_id);
-                        set_active_v2_sync_id(None);
-                        return V2StartOutcome::Failed {
-                            reason: SyncFailureReason::UserCancelled,
-                            diagnostic: "Đã hủy đồng bộ tin nhắn từ điện thoại".to_string(),
-                        };
-                    }
-                }
-                ws_res = crate::socket::send_sync_message_ws_request_and_wait(&payload).await;
-            }
-            _ => break,
         }
-    }
-
-    match ws_res {
-        Ok(ack) if ack.is_ok() => {
-            let _ = SyncSessionRegistry::global()
-                .with_session_mut(&sync_id, |st| st.mark_requested());
+        Cmd590DispatchResult::Acked { conn_id, ack } if ack.is_ok() => {
+            let _ = SyncSessionRegistry::global().with_session_mut(&sync_id, |st| {
+                st.set_ws_conn_id(conn_id);
+                st.mark_requested();
+            });
+            if !crate::socket::is_conn_active(conn_id) {
+                let _ = SyncSessionRegistry::global().with_session_mut(&sync_id, |st| {
+                    st.mark_failed(SyncFailureReason::SocketClosed);
+                });
+            }
             crate::logger::log_sync(&format!(
                 "V2 WS cmd 590 ACK ok: sync={} type={} prio={} queries={}",
                 &sync_id.chars().take(8).collect::<String>(),
@@ -976,7 +1127,7 @@ async fn start_sync_v2_session_with_queries(
                 progress_rx,
             }
         }
-        Ok(ack) if ack.is_v1_fallback_error() => {
+        Cmd590DispatchResult::Acked { ack, .. } if ack.is_v1_fallback_error() => {
             let code = ack.error_code.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             let diag = format!(
                 "Sync V2 không khả dụng (mã {code}: {}) — chuyển sang V1",
@@ -994,7 +1145,7 @@ async fn start_sync_v2_session_with_queries(
                 diagnostic: diag,
             }
         }
-        Ok(ack) => {
+        Cmd590DispatchResult::Acked { ack, .. } => {
             let code = ack.error_code.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             let diag = format!(
                 "Sync V2 WS cmd 590 bị từ chối (mã {code}): {}",
@@ -1012,7 +1163,7 @@ async fn start_sync_v2_session_with_queries(
                 diagnostic: diag,
             }
         }
-        Err(crate::socket::WsSyncAckError::ServerError {
+        Cmd590DispatchResult::Failed(crate::socket::WsSyncAckError::ServerError {
             error_code,
             error_message,
             ..
@@ -1035,7 +1186,7 @@ async fn start_sync_v2_session_with_queries(
                 }
             }
         }
-        Err(ws_err) => {
+        Cmd590DispatchResult::Failed(ws_err) => {
             crate::logger::log_sync(&format!(
                 "V2 WS cmd 590 failed after reconnect retries: {ws_err}"
             ));
@@ -1167,12 +1318,19 @@ where
                     }
                     Some(latest) => {
                         if let SyncSessionStep::Failed(reason) = latest.step {
+                            let evidence = SyncSessionRegistry::global()
+                                .with_session(
+                                    sync_id,
+                                    crate::sync_state::SyncV2SessionState::empty_502_evidence,
+                                )
+                                .unwrap_or_default();
                             let diag = format_sync_failure_reason(&reason);
                             dispose_sync_v2_session(sync_id, crate::socket::SYNC_DISPOSE_ERROR)
                                 .await;
                             return V2SessionWaitOutcome::Failed {
                                 reason,
                                 diagnostic: diag,
+                                empty_502_evidence: evidence,
                             };
                         }
                     }
@@ -1210,11 +1368,18 @@ where
                         diagnostic: diag,
                     };
                 }
+                let evidence = SyncSessionRegistry::global()
+                    .with_session(
+                        sync_id,
+                        crate::sync_state::SyncV2SessionState::empty_502_evidence,
+                    )
+                    .unwrap_or_default();
                 let diag = format_sync_failure_reason(&reason);
                 dispose_sync_v2_session(sync_id, crate::socket::SYNC_DISPOSE_ERROR).await;
                 return V2SessionWaitOutcome::Failed {
                     reason,
                     diagnostic: diag,
+                    empty_502_evidence: evidence,
                 };
             }
             SyncSessionStep::Released => {
@@ -1487,11 +1652,28 @@ where
                         }
                         V2SessionWaitOutcome::FallbackV1 { reason, diagnostic } => {
                             let clean_diag = sanitize_sync_warning(&diagnostic);
-                            failure_reason = reason;
-                            phone_error_summary = Some(clean_diag.clone());
-                            set_last_phone_sync_error(Some(clean_diag.clone()));
-                            warnings.push(clean_diag);
-                            should_fallback_v1 = true;
+                            match decide_discovery_page_failure(
+                                DiscoveryPageFailureKind::FallbackEligible,
+                                !discovered_raw.is_empty(),
+                            ) {
+                                DiscoveryPageFailureAction::FallbackV1 => {
+                                    failure_reason = reason;
+                                    phone_error_summary = Some(clean_diag.clone());
+                                    set_last_phone_sync_error(Some(clean_diag.clone()));
+                                    warnings.push(clean_diag);
+                                    should_fallback_v1 = true;
+                                }
+                                DiscoveryPageFailureAction::ContinueWithDiscovered => {
+                                    warnings.push(clean_diag);
+                                }
+                                DiscoveryPageFailureAction::AbortV2 => {
+                                    failure_reason = reason;
+                                    phone_error_summary = Some(clean_diag.clone());
+                                    set_last_phone_sync_error(Some(clean_diag.clone()));
+                                    warnings.push(clean_diag);
+                                    v2_aborted = true;
+                                }
+                            }
                             break;
                         }
                         V2SessionWaitOutcome::Cancelled => {
@@ -1508,26 +1690,71 @@ where
                             v2_aborted = true;
                             break;
                         }
-                        V2SessionWaitOutcome::Failed { reason, diagnostic } => {
-                            failure_reason = Some(reason);
-                            phone_error_summary = Some(diagnostic.clone());
-                            set_last_phone_sync_error(Some(diagnostic.clone()));
-                            on_progress(1.0, diagnostic);
-                            v2_aborted = true;
+                        V2SessionWaitOutcome::Failed {
+                            reason, diagnostic, ..
+                        } => {
+                            let clean_diag = sanitize_sync_warning(&diagnostic);
+                            let kind = match reason {
+                                SyncFailureReason::SocketClosed
+                                | SyncFailureReason::BatchTimeout
+                                | SyncFailureReason::ConnectTimeout
+                                | SyncFailureReason::ProtocolError(502) => {
+                                    DiscoveryPageFailureKind::TransientWaitFailure
+                                }
+                                SyncFailureReason::UserCancelled => {
+                                    DiscoveryPageFailureKind::Cancelled
+                                }
+                                SyncFailureReason::UserRejected => {
+                                    DiscoveryPageFailureKind::Rejected
+                                }
+                                _ => DiscoveryPageFailureKind::Fatal,
+                            };
+                            match decide_discovery_page_failure(kind, !discovered_raw.is_empty()) {
+                                DiscoveryPageFailureAction::ContinueWithDiscovered => {
+                                    warnings.push(clean_diag);
+                                }
+                                DiscoveryPageFailureAction::FallbackV1 => {
+                                    failure_reason = Some(reason);
+                                    phone_error_summary = Some(clean_diag.clone());
+                                    set_last_phone_sync_error(Some(clean_diag.clone()));
+                                    warnings.push(clean_diag);
+                                    should_fallback_v1 = true;
+                                }
+                                DiscoveryPageFailureAction::AbortV2 => {
+                                    failure_reason = Some(reason);
+                                    phone_error_summary = Some(clean_diag.clone());
+                                    set_last_phone_sync_error(Some(clean_diag.clone()));
+                                    on_progress(1.0, clean_diag);
+                                    v2_aborted = true;
+                                }
+                            }
                             break;
                         }
                     }
                 }
                 V2StartOutcome::InstantFallbackV1 { reason, diagnostic } => {
                     let clean_diag = sanitize_sync_warning(&diagnostic);
-                    failure_reason = Some(reason);
-                    phone_error_summary = Some(clean_diag.clone());
-                    set_last_phone_sync_error(Some(clean_diag.clone()));
-                    warnings.push(clean_diag);
-                    if discovered_raw.is_empty() {
-                        should_fallback_v1 = true;
-                    } else {
-                        v2_aborted = true;
+                    match decide_discovery_page_failure(
+                        DiscoveryPageFailureKind::FallbackEligible,
+                        !discovered_raw.is_empty(),
+                    ) {
+                        DiscoveryPageFailureAction::FallbackV1 => {
+                            failure_reason = Some(reason);
+                            phone_error_summary = Some(clean_diag.clone());
+                            set_last_phone_sync_error(Some(clean_diag.clone()));
+                            warnings.push(clean_diag);
+                            should_fallback_v1 = true;
+                        }
+                        DiscoveryPageFailureAction::ContinueWithDiscovered => {
+                            warnings.push(clean_diag);
+                        }
+                        DiscoveryPageFailureAction::AbortV2 => {
+                            failure_reason = Some(reason);
+                            phone_error_summary = Some(clean_diag.clone());
+                            set_last_phone_sync_error(Some(clean_diag.clone()));
+                            warnings.push(clean_diag);
+                            v2_aborted = true;
+                        }
                     }
                     break;
                 }
@@ -1673,7 +1900,11 @@ where
                                         set_last_phone_sync_error(Some(diag));
                                         break 'v2_stages;
                                     }
-                                    V2SessionWaitOutcome::Failed { reason, diagnostic } => {
+                                    V2SessionWaitOutcome::Failed {
+                                        reason,
+                                        diagnostic,
+                                        empty_502_evidence,
+                                    } => {
                                         if reason == SyncFailureReason::SocketClosed
                                             && protocol == PhoneSyncProtocol::V2
                                             && chunk_ws_retries < 1
@@ -1712,10 +1943,12 @@ where
                                             skipped_502_chunks += 1;
                                             consecutive_chunk_timeouts = 0;
                                             if stage_idx == 0 {
-                                                for q in chunk {
-                                                    empty_502_partitions
-                                                        .insert(q.partition.clone());
-                                                }
+                                                empty_502_partitions.extend(
+                                                    stage0_verified_empty_502_partitions(
+                                                        chunk,
+                                                        &empty_502_evidence,
+                                                    ),
+                                                );
                                             }
                                             crate::logger::log_sync(&format!(
                                                 "V2 stage {} chunk {}/{} skipped: error-only 502 across {} partitions (no data on phone)",
