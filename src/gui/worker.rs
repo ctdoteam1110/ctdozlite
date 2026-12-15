@@ -157,6 +157,25 @@ pub(super) async fn handle_mobile_sync_controls(
             }
         )
         .then(crate::history_sync::SyncV2InflightGuard::enter);
+        let (duplicate_v2_error, had_prior_502) = match &sync_ev {
+            SyncControlEventV2::SyncV2Error {
+                sync_id,
+                idx,
+                is_last,
+                ..
+            } if !sync_id.is_empty() => SyncSessionRegistry::global()
+                .with_session(sync_id, |st| {
+                    let dup = st.step().is_terminal()
+                        || idx.is_some_and(|batch_idx| {
+                            st.responsed_batch_ids().contains(&batch_idx)
+                                && (!*is_last || st.total_batches().is_some())
+                        });
+                    let prior_502 = st.last_error_code() == Some(502);
+                    (dup, prior_502)
+                })
+                .unwrap_or((false, false)),
+            _ => (false, false),
+        };
         let _ = SyncSessionRegistry::global().apply_control_event(&sync_ev);
 
         match sync_ev {
@@ -559,7 +578,7 @@ pub(super) async fn handle_mobile_sync_controls(
             }
             SyncControlEventV2::SyncV2Error {
                 sync_id,
-                idx: _,
+                idx,
                 err,
                 message,
                 is_last,
@@ -567,9 +586,11 @@ pub(super) async fn handle_mobile_sync_controls(
                 if !sync_id.is_empty()
                     && crate::history_sync::active_v2_sync_id().as_deref() != Some(sync_id.as_str())
                 {
-                    crate::logger::log_sync(&format!(
-                        "bỏ qua SyncV2Error session cũ: sync={sync_id} err={err} last={is_last}"
-                    ));
+                    if is_last || idx.is_none() || matches!(idx, Some(0 | 1)) {
+                        crate::logger::log_sync(&format!(
+                            "bỏ qua SyncV2Error session cũ: sync={sync_id} idx={idx:?} err={err} last={is_last}"
+                        ));
+                    }
                     continue;
                 }
                 if sync_id.is_empty()
@@ -578,22 +599,27 @@ pub(super) async fn handle_mobile_sync_controls(
                 {
                     continue;
                 }
-                crate::logger::log_sync(&format!(
-                    "sync v2 error: sync={sync_id} err={err} last={is_last} msg={message}"
-                ));
+                if duplicate_v2_error {
+                    continue;
+                }
+                if err != 502 || !had_prior_502 || is_last {
+                    crate::logger::log_sync(&format!(
+                        "sync v2 error: sync={sync_id} idx={idx:?} err={err} last={is_last} msg={message}"
+                    ));
+                }
+                let sync_running = crate::history_sync::PHONE_SYNC_RUNNING
+                    .load(std::sync::atomic::Ordering::Relaxed);
                 let total = crate::history_sync::sync_v2_imported_count();
-                let note = if !is_last {
-                    format!(
-                        "⏳ Điện thoại bỏ qua 1 phân vùng (mã {err}) — đang tiếp tục nhận các gói tin còn lại…"
-                    )
-                } else if total > 0 {
-                    format!(
-                        "🎉 Đã giải mã & đồng bộ thành công {total} tin nhắn từ điện thoại vào ứng dụng!"
-                    )
-                } else {
-                    format!("⚠️ Lỗi đồng bộ từ điện thoại (mã {err}): {message}")
-                };
-                if session_matches_active(&s) {
+                if let Some(note) = crate::history_sync::v2_error_status_note(
+                    err,
+                    is_last,
+                    total,
+                    sync_running,
+                    had_prior_502,
+                    &message,
+                )
+                .filter(|_| session_matches_active(&s))
+                {
                     let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                     ctx.request_repaint();
                 }
@@ -970,6 +996,28 @@ pub enum WorkerCmd {
         download_dir: String,
         cached_path: Option<std::path::PathBuf>,
         backup_scope: std::sync::Arc<BackupMediaScope>,
+    },
+    /// Fetch full-resolution image bytes, decode preview, and enumerate OS printers.
+    LoadPrintPreview {
+        request_id: u64,
+        url: String,
+        fallback_url: Option<String>,
+        backup_scope: std::sync::Arc<BackupMediaScope>,
+    },
+    /// Send decoded image payload to the OS printer off the UI thread.
+    ExecuteImagePrint {
+        request_id: u64,
+        image_bytes: std::sync::Arc<Vec<u8>>,
+        doc_name: String,
+        options: crate::image_print::PrintOptions,
+    },
+    /// Compose the configured print page to a PNG file inside the user download directory.
+    ExportPrintPagePng {
+        request_id: u64,
+        image_bytes: std::sync::Arc<Vec<u8>>,
+        doc_name: String,
+        options: crate::image_print::PrintOptions,
+        download_dir: String,
     },
     /// Tải bytes tài liệu (giới hạn 10MB) + trích text xem trước trong app.
     FetchDocPreview {
@@ -5785,6 +5833,16 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 {
                                                     if has_thread_payload {
                                                         delivered_count = delivered_count.max(cnt);
+                                                        let window_edge_ts =
+                                                            crate::history_sync::history_window_edge(
+                                                                // 1-1 rows have no cloud copy: never trim them.
+                                                                db_read_ok
+                                                                    && (current_req.is_group
+                                                                        || is_send2me),
+                                                                raw_db_rows,
+                                                                load_limit,
+                                                                &t.messages,
+                                                            );
                                                         let _ = gui_tx_clone.send(
                                                             GuiEvent::HistoryThreadsLoaded {
                                                                 threads: vec![t],
@@ -5792,6 +5850,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                 epoch: poll_epoch,
                                                                 user_initiated: current_req
                                                                     .user_initiated,
+                                                                window_edge_ts,
                                                             },
                                                         );
                                                     }
@@ -8448,6 +8507,104 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
+                        WorkerCmd::LoadPrintPreview {
+                            request_id,
+                            url,
+                            fallback_url,
+                            backup_scope,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let printers = tokio::task::spawn_blocking(
+                                    crate::image_print::list_printers,
+                                )
+                                .await
+                                .unwrap_or_default();
+                                let client = session_clone.lock().await.http.clone();
+                                let load_res = load_printable_image_payload(
+                                    &client,
+                                    &url,
+                                    fallback_url.as_deref(),
+                                    &backup_scope,
+                                )
+                                .await;
+                                match load_res {
+                                    Ok((image_bytes, image_dims, preview)) => {
+                                        let _ = gui_tx_clone.send(GuiEvent::PrintImageReady {
+                                            request_id,
+                                            printers,
+                                            image_bytes,
+                                            image_dims,
+                                            preview,
+                                        });
+                                    }
+                                    Err(error) => {
+                                        let _ = gui_tx_clone.send(GuiEvent::PrintImageFailed {
+                                            request_id,
+                                            printers,
+                                            error,
+                                        });
+                                    }
+                                }
+                                ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::ExecuteImagePrint {
+                            request_id,
+                            image_bytes,
+                            doc_name,
+                            options,
+                        } => {
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let result = tokio::task::spawn_blocking(move || {
+                                    crate::image_print::print_image_bytes(
+                                        &image_bytes,
+                                        &doc_name,
+                                        &options,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| format!("Lỗi tác vụ in ảnh: {e}"))
+                                .and_then(|r| r);
+                                let _ = gui_tx_clone.send(GuiEvent::ImagePrintFinished {
+                                    request_id,
+                                    result,
+                                });
+                                ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::ExportPrintPagePng {
+                            request_id,
+                            image_bytes,
+                            doc_name,
+                            options,
+                            download_dir,
+                        } => {
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let result = tokio::task::spawn_blocking(move || {
+                                    export_print_page_png_blocking(
+                                        &image_bytes,
+                                        &doc_name,
+                                        &options,
+                                        &download_dir,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| format!("Lỗi tác vụ xuất trang in PNG: {e}"))
+                                .and_then(|r| r);
+                                let _ = gui_tx_clone.send(GuiEvent::PrintPageExported {
+                                    request_id,
+                                    result,
+                                });
+                                ctx_clone.request_repaint();
+                            });
+                        }
                         WorkerCmd::FetchDocPreview {
                             msg_id,
                             url,
@@ -9561,4 +9718,178 @@ fn save_backup_media(
         return Err("Không thể lưu tệp đã khôi phục".to_string());
     }
     Ok((chosen, dest.to_string_lossy().into_owned()))
+}
+
+async fn download_print_image_bytes(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<u8>, String> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Không thể tải ảnh: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Máy chủ trả về mã HTTP {}", resp.status()));
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > crate::image_print::MAX_PRINT_IMAGE_BYTES as u64)
+    {
+        return Err("Ảnh vượt quá kích thước tối đa để in (32 MiB)".to_string());
+    }
+    let cap = resp
+        .content_length()
+        .map(|len| len.min(crate::image_print::MAX_PRINT_IMAGE_BYTES as u64) as usize)
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Lỗi đọc dữ liệu ảnh: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > crate::image_print::MAX_PRINT_IMAGE_BYTES {
+            return Err("Ảnh vượt quá kích thước tối đa để in (32 MiB)".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn read_backup_print_image_bytes(
+    scope: &BackupMediaScope,
+    msg_id: &str,
+) -> Result<Vec<u8>, String> {
+    if !scope.is_current() {
+        return Err("Tài khoản đã thay đổi".to_string());
+    }
+    let max_bytes = crate::image_print::MAX_PRINT_IMAGE_BYTES as i64;
+    let store = crate::store::MessageStore::open_for_backup_account(&scope.account_id)
+        .map_err(|_| "Không thể mở dữ liệu sao lưu cục bộ".to_string())?;
+    store
+        .conn
+        .query_row(
+            "SELECT CASE
+                WHEN data IS NOT NULL AND length(data) <= ?2 THEN data
+                WHEN preview_data IS NOT NULL AND length(preview_data) <= ?2 THEN preview_data
+             END FROM backup_media WHERE msg_id=?1",
+            rusqlite::params![msg_id, max_bytes],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .map_err(|_| "Không tìm thấy ảnh trong bản sao lưu".to_string())?
+        .ok_or_else(|| "Ảnh sao lưu vượt quá giới hạn hoặc trống".to_string())
+}
+
+async fn load_single_print_source(
+    client: &reqwest::Client,
+    target: &str,
+    backup_scope: &std::sync::Arc<BackupMediaScope>,
+) -> Result<Vec<u8>, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("Thiếu đường dẫn ảnh để in".to_string());
+    }
+    if let Some(id) = trimmed.strip_prefix("backup-media:") {
+        let scope = std::sync::Arc::clone(backup_scope);
+        let id = id.to_owned();
+        return tokio::task::spawn_blocking(move || read_backup_print_image_bytes(&scope, &id))
+            .await
+            .map_err(|e| format!("Lỗi đọc ảnh sao lưu: {e}"))?;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return download_print_image_bytes(client, trimmed).await;
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    tokio::task::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).map_err(|e| format!("Không thể đọc tệp ảnh: {e}"))?;
+        if meta.len() > crate::image_print::MAX_PRINT_IMAGE_BYTES as u64 {
+            return Err("Tệp ảnh vượt quá giới hạn 32 MiB để in".to_string());
+        }
+        std::fs::read(&path).map_err(|e| format!("Không thể đọc tệp ảnh: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Lỗi đọc tệp ảnh: {e}"))?
+}
+
+async fn load_printable_image_payload(
+    client: &reqwest::Client,
+    url: &str,
+    fallback_url: Option<&str>,
+    backup_scope: &std::sync::Arc<BackupMediaScope>,
+) -> Result<(std::sync::Arc<Vec<u8>>, (u32, u32), egui::ColorImage), String> {
+    let primary_res = load_single_print_source(client, url, backup_scope).await;
+    let raw_bytes = match primary_res {
+        Ok(bytes) => bytes,
+        Err(primary_err) => {
+            let Some(fb) = fallback_url.map(str::trim).filter(|s| !s.is_empty() && *s != url.trim())
+            else {
+                return Err(primary_err);
+            };
+            load_single_print_source(client, fb, backup_scope)
+                .await
+                .map_err(|_| primary_err)?
+        }
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let rgba = crate::image_print::decode_printable_image(&raw_bytes)?;
+        let dims = rgba.dimensions();
+        let preview_dyn = if dims.0 > 1200 || dims.1 > 1200 {
+            image::DynamicImage::ImageRgba8(rgba).thumbnail(1200, 1200)
+        } else {
+            image::DynamicImage::ImageRgba8(rgba)
+        };
+        let preview_rgba = preview_dyn.into_rgba8();
+        let size = [preview_rgba.width() as usize, preview_rgba.height() as usize];
+        let color_img = egui::ColorImage::from_rgba_unmultiplied(size, preview_rgba.as_raw());
+        Ok((std::sync::Arc::new(raw_bytes), dims, color_img))
+    })
+    .await
+    .map_err(|e| format!("Lỗi giải mã ảnh để in: {e}"))?
+}
+
+fn export_print_page_png_blocking(
+    image_bytes: &[u8],
+    doc_name: &str,
+    options: &crate::image_print::PrintOptions,
+    download_dir: &str,
+) -> Result<(String, String), String> {
+    use std::io::Write;
+
+    let rgba = crate::image_print::decode_printable_image(image_bytes)?;
+    let png_bytes = crate::image_print::render_page_png_bytes(
+        &rgba,
+        options,
+        options.quality.render_dpi(),
+    )?;
+    let target_dir = crate::storage_manager::ensure_user_download_dir(download_dir)?;
+
+    let stem_raw: String = doc_name
+        .trim()
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .take(48)
+        .collect();
+    let clean_stem = stem_raw.trim_matches(|c: char| c == '_' || c == '.' || c.is_whitespace());
+    let base_name = if clean_stem.is_empty() {
+        "trang_in".to_string()
+    } else {
+        clean_stem.to_string()
+    };
+    let suggested = format!("print_{base_name}.png");
+
+    let (mut file, final_name, dest_path) =
+        crate::storage_manager::create_unique_file_atomic(&target_dir, &suggested)?;
+    if let Err(e) = file.write_all(&png_bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(format!("Không thể lưu tệp trang in PNG: {e}"));
+    }
+
+    Ok((final_name, dest_path.display().to_string()))
 }

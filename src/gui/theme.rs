@@ -992,6 +992,13 @@ pub mod lucide {
     pub const TRASH_2: &str = "\u{e18e}";
     pub const INFO: &str = "\u{e0f9}";
     pub const DOWNLOAD: &str = "\u{e0b2}";
+    pub const PRINTER: &str = "\u{e141}";
+    pub const ROTATE_CCW: &str = "\u{e148}";
+    pub const ROTATE_CW: &str = "\u{e149}";
+    pub const FLIP_HORIZONTAL: &str = "\u{e35e}";
+    pub const FLIP_VERTICAL: &str = "\u{e360}";
+    pub const UNDO_2: &str = "\u{e2a1}";
+    pub const FRAME: &str = "\u{e291}";
 }
 
 pub(super) fn draw_lucide_icon(
@@ -1508,11 +1515,6 @@ pub(super) fn setup_custom_fonts_with_choice(ctx: &egui::Context, font_choice: &
     }
     let with_cjk = CJK_LOADED.load(std::sync::atomic::Ordering::Relaxed);
     build_fonts(ctx, font_choice, with_cjk);
-}
-
-#[allow(dead_code)]
-pub(super) fn setup_custom_fonts(ctx: &egui::Context) {
-    setup_custom_fonts_with_choice(ctx, "default");
 }
 
 pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool) {

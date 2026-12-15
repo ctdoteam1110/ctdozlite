@@ -821,6 +821,7 @@ impl ZaloGuiApp {
             self.render_reactions_dialog(ctx, pal);
             self.render_call_overlay(ctx, pal);
             self.render_image_viewer_modal(ctx, pal);
+            self.render_image_print_modal(ctx, pal);
             self.render_video_player_modal(ctx, pal);
             self.render_doc_viewer_modal(ctx, pal);
             self.render_phone_lookup_modal(ctx, pal);
@@ -840,6 +841,7 @@ impl ZaloGuiApp {
             self.render_reactions_dialog(ctx, pal);
             self.render_call_overlay(ctx, pal);
             self.render_image_viewer_modal(ctx, pal);
+            self.render_image_print_modal(ctx, pal);
             self.render_video_player_modal(ctx, pal);
             self.render_doc_viewer_modal(ctx, pal);
             self.render_phone_lookup_modal(ctx, pal);
@@ -2995,7 +2997,6 @@ impl ZaloGuiApp {
                         let needs_history = crate::history_sync::should_auto_hydrate_thread(
                             switched_thread,
                             current_len,
-                            crate::store::MessageStore::PRELOAD_MSGS,
                             self.hydrated_threads.contains(&tid)
                                 || self.hydrating_threads.contains(&tid),
                             self.history_reached_start.contains(&tid),
@@ -7474,7 +7475,6 @@ impl ZaloGuiApp {
                                     || "nhom".contains(&q_fold)
                                 {
                                     mention_candidates.push(MentionCandidate {
-                                        id: "-1".to_string(),
                                         name: "All".to_string(),
                                         avatar: None,
                                         role: "Nhac ca nhom (@All)".to_string(),
@@ -7489,7 +7489,6 @@ impl ZaloGuiApp {
                                         }
                                         if q_trim.is_empty() {
                                             mention_candidates.push(MentionCandidate {
-                                                id: m.id.clone(),
                                                 name: m.name.clone(),
                                                 avatar: m.avatar.clone(),
                                                 role: m.role.clone(),
@@ -7501,7 +7500,6 @@ impl ZaloGuiApp {
                                                 || m_fold.contains(&q_fold)
                                             {
                                                 mention_candidates.push(MentionCandidate {
-                                                    id: m.id.clone(),
                                                     name: m.name.clone(),
                                                     avatar: m.avatar.clone(),
                                                     role: m.role.clone(),
@@ -7526,7 +7524,6 @@ impl ZaloGuiApp {
                                         || p_fold.contains(&q_fold)
                                     {
                                         mention_candidates.push(MentionCandidate {
-                                            id: thread_id.clone(),
                                             name: p_name,
                                             avatar: thread_avatar.clone(),
                                             role: "Ban be".to_string(),
@@ -8200,18 +8197,6 @@ impl ZaloGuiApp {
                                     self.replying_to = Some(m);
                                     self.composer_focus_pending = true;
                                 }
-                                BubbleAction::Mention(name) => {
-                                    let tag = format!("@{} ", name);
-                                    if !self.input_message.contains(&tag) {
-                                        if !self.input_message.is_empty()
-                                            && !self.input_message.ends_with(' ')
-                                        {
-                                            self.input_message.push(' ');
-                                        }
-                                        self.input_message.push_str(&tag);
-                                    }
-                                    self.composer_focus_pending = true;
-                                }
                                 BubbleAction::JumpToQuoted(reference) => {
                                     let index = self
                                         .threads
@@ -8518,6 +8503,13 @@ impl ZaloGuiApp {
                                 }
                                 BubbleAction::SaveMedia { url, file_name } => {
                                     self.save_media(url, file_name);
+                                }
+                                BubbleAction::PrintImage {
+                                    url,
+                                    fallback_url,
+                                    title,
+                                } => {
+                                    self.open_image_print_modal(url, fallback_url, title);
                                 }
                                 BubbleAction::RetryMediaFetch { key, url } => {
                                     self.failed_stickers.remove(&key);
@@ -10193,6 +10185,7 @@ impl ZaloGuiApp {
         self.render_reactions_dialog(ctx, pal);
         self.render_call_overlay(ctx, pal);
         self.render_image_viewer_modal(ctx, pal);
+        self.render_image_print_modal(ctx, pal);
         self.render_map_viewer_modal(ctx, pal);
         self.render_video_player_modal(ctx, pal);
         self.render_doc_viewer_modal(ctx, pal);
@@ -11208,8 +11201,6 @@ fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str, download_dir:
 
 #[derive(Debug, Clone)]
 pub(crate) struct MentionCandidate {
-    #[allow(dead_code)]
-    pub id: String,
     pub name: String,
     pub avatar: Option<String>,
     pub role: String,
