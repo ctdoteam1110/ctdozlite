@@ -1,6 +1,6 @@
 [package]
 name = "ctdozlite"
-version = "0.1.7"
+version = "0.1.8-beta"
 edition = "2021"
 authors = ["TIPC1110 <tienichpc1110@gmail.com>", "Đỗ Thành (thanhdo1110) <https://github.com/thanhdo1110>"]
 description = "Lightweight, high-performance native Zalo PC client written in Rust (zero Node.js, zero Electron)"
@@ -60,6 +60,8 @@ zeroize = "1"
 jxl-oxide = { version = "0.12.6", default-features = false }
 hayro = "0.10.0"
 resvg = { version = "0.51.0", default-features = false, features = ["svgz", "raster-images"] }
+ctdozlite-native-video-codec = { path = "crates/native-video-codec" }
+ctdozlite-native-video-ingress = { path = "crates/native-video-ingress" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
@@ -78,8 +80,10 @@ libc = "0.2"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
@@ -90,6 +94,7 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 [lib]
 name = "zalo_rust"

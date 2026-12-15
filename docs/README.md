@@ -29,22 +29,6 @@
 
 ---
 
-## 🛡️ Tiêu chuẩn kỹ thuật (`docs/standards/`)
-
-Quy chuẩn bắt buộc cho mọi thay đổi mã nguồn (tóm tắt nhanh tại [`AGENTS.md`](../AGENTS.md)):
-
-| Tiêu chuẩn | Nội dung |
-| :--- | :--- |
-| [Security & Crypto](standards/security-and-cryptography.md) | Bảo vệ `session.json`, khóa mã hóa, phân quyền tệp & logging an toàn |
-| [Testing & Fixtures](standards/testing-and-fixtures.md) | Chỉ đặt test trong `tests/`, dùng `:memory:` DB & dữ liệu giả định |
-| [Concurrency](standards/concurrency-and-locking.md) | Giao tiếp kênh UI/worker, thứ tự khóa & chống treo luồng |
-| [Database](standards/database-and-migrations.md) | Lược đồ SQLite, `PRAGMA user_version` & migration an toàn |
-| [API & Errors](standards/api-design-and-error-handling.md) | Endpoint Zalo, xử lý `error_code`, retry & IPC cục bộ |
-| [Code Comments](standards/code-comment-taxonomy.md) · [Domain Docs](standards/domain-docs.md) | Quy ước chú thích `INV-N`, `SAFETY`, `GLOSSARY.md` & [`docs/adr/`](adr/) |
-| [Issue Tracker](standards/issue-tracker.md) · [Git Flow](standards/git-flow-and-pr-matrix.md) | Quy trình Issue, nhánh, Conventional Commits & cổng PR |
-
----
-
 ## 🛠️ Dựng trang tài liệu tĩnh (`mdBook`)
 
 ```bash

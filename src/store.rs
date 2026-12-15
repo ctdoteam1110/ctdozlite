@@ -178,7 +178,7 @@ pub struct StoredThread {
 /// metadata or original text from this row (gui.rs:1908).
 pub const VANISH_TOMBSTONE_JSON: &str = r#"{"vanished":true}"#;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Deserialize)]
 struct ImportedSnapshotMessage {
@@ -249,6 +249,79 @@ fn is_canonical_server_msg_id(id: &str) -> bool {
         && !is_epoch_ms_client_id(id)
 }
 
+/// Returns `true` when two messages can safely match by content + 5s window during hydration.
+fn can_hydrate_match_by_content(existing: &ChatMessage, cm: &ChatMessage) -> bool {
+    let both_have_id = !existing.id.is_empty() && !cm.id.is_empty();
+    if both_have_id
+        && (existing.is_restored()
+            || cm.is_restored()
+            || existing.backup_media_ref.is_some()
+            || cm.backup_media_ref.is_some())
+    {
+        return false;
+    }
+    let distinct_canonical_ids = is_canonical_server_msg_id(&existing.id)
+        && is_canonical_server_msg_id(&cm.id)
+        && existing.id != cm.id;
+    if distinct_canonical_ids {
+        let has_media_or_rich = |m: &ChatMessage| {
+            m.kind != crate::message_model::MessageKind::Text
+                || m.media_group.is_some()
+                || m.sticker_id.is_some()
+                || m.location.is_some()
+                || m.oa_card.is_some()
+                || m.link_src.is_some()
+                || m.link_url.as_deref().is_some_and(|s| !s.is_empty())
+                || m.link_thumb.as_deref().is_some_and(|s| !s.is_empty())
+                || matches!(
+                    m.text.trim(),
+                    "[Hình ảnh]"
+                        | "[Video]"
+                        | "[Tập tin]"
+                        | "[Nhãn dán]"
+                        | "[Tin nhắn thoại]"
+                        | "[Vị trí]"
+                )
+        };
+        if has_media_or_rich(existing) || has_media_or_rich(cm) {
+            return false;
+        }
+    }
+    if !existing.client_message_id.is_empty()
+        && !cm.client_message_id.is_empty()
+        && existing.client_message_id != cm.client_message_id
+    {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (
+        existing.link_url.as_deref().filter(|s| !s.is_empty()),
+        cm.link_url.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        if a != b {
+            return false;
+        }
+    }
+    if let (Some(a), Some(b)) = (
+        existing.link_thumb.as_deref().filter(|s| !s.is_empty()),
+        cm.link_thumb.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        if a != b {
+            return false;
+        }
+    }
+    if let (Some(a), Some(b)) = (existing.sticker_id, cm.sticker_id) {
+        if a != b {
+            return false;
+        }
+    }
+    if let (Some(a), Some(b)) = (existing.media_group.as_ref(), cm.media_group.as_ref()) {
+        if a.id != b.id || a.index != b.index {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_placeholder_sender_label(s: &str) -> bool {
     let trimmed = s.trim();
     trimmed.is_empty()
@@ -316,6 +389,19 @@ fn merge_raw_json_preserving_oa_card(existing_raw: &str, incoming_raw: &str) -> 
     if let Some(backup_wire) = existing_obj.get("backup_wire").filter(|v| v.is_object()) {
         incoming_obj.insert("backup_wire".into(), backup_wire.clone());
     }
+    for key in ["media_group", "media_size", "photo_original_url", "cli_msg_id"] {
+        let missing_in_incoming = incoming_obj
+            .get(key)
+            .is_none_or(|v| v.is_null() || v.as_str().is_some_and(str::is_empty));
+        if missing_in_incoming {
+            if let Some(val) = existing_obj
+                .get(key)
+                .filter(|v| !v.is_null() && !v.as_str().is_some_and(str::is_empty))
+            {
+                incoming_obj.insert(key.into(), val.clone());
+            }
+        }
+    }
     if let Some(existing_oa_val) = existing_obj.get("oa_card") {
         if let Ok(existing_card) =
             serde_json::from_value::<crate::chat::OaRichCard>(existing_oa_val.clone())
@@ -369,7 +455,7 @@ impl MessageStore {
         })
     }
 
-    /// Apply the per-connection settings from `docs/standards/database-and-migrations.md`.
+    /// Apply per-connection SQLite PRAGMAs (`WAL`, `NORMAL`, `foreign_keys`, bounded cache).
     ///
     /// WAL lets the UI read while the worker commits a large history batch; in
     /// rollback-journal mode those reads waited out the full busy timeout and froze
@@ -561,8 +647,11 @@ impl MessageStore {
                     "CREATE INDEX IF NOT EXISTS idx_messages_thread_cli ON messages(thread_id, cli_msg_id) WHERE cli_msg_id != '';",
                 )?;
                 Self::heal_v8_duplicates_and_senders(conn)?;
-                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
+            if version < 9 {
+                Self::migrate_v9_canonical_group_thread_ids(conn)?;
+            }
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             Ok(())
         })();
         match migration {
@@ -794,6 +883,326 @@ impl MessageStore {
                  COALESCE((SELECT MAX(ts) FROM messages m WHERE m.thread_id = threads.thread_id), 0)
              );",
         )?;
+        Ok(())
+    }
+
+    fn prefixed_numeric_group_id(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        let has_prefix = trimmed.starts_with("group/")
+            || trimmed.starts_with("group_")
+            || trimmed.starts_with("g_")
+            || trimmed.starts_with("G_")
+            || trimmed.starts_with('g')
+            || trimmed.starts_with('G');
+        if !has_prefix {
+            return None;
+        }
+        let bare = crate::chat::canonical_group_id(trimmed);
+        if !bare.is_empty() && bare != trimmed && bare.bytes().all(|b| b.is_ascii_digit()) {
+            Some(bare)
+        } else {
+            None
+        }
+    }
+
+    fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![table],
+            |r| r.get(0),
+        )
+        .map_err(anyhow::Error::from)
+    }
+
+    /// One-time migration (`user_version = 9`): collapse duplicate `g<gid>` / `group_<gid>` /
+    /// `group/<gid>` group thread IDs into canonical bare numeric `<gid>` across `threads`,
+    /// `messages`, and every auxiliary `thread_id`-keyed table while preserving best metadata.
+    pub(crate) fn migrate_v9_canonical_group_thread_ids(conn: &Connection) -> Result<()> {
+        use rusqlite::OptionalExtension;
+
+        let mut pairs: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        for tbl in [
+            "threads",
+            "messages",
+            "thread_vanish",
+            "group_notes",
+            "group_watch",
+            "saved_items",
+            "drafts",
+            "message_reminders",
+            "message_edits",
+            "thread_scripts",
+            "thread_data",
+            "thread_script_logs",
+            "bridge_files",
+        ] {
+            if !Self::table_exists(conn, tbl)? {
+                continue;
+            }
+            let sql = format!("SELECT DISTINCT thread_id FROM {tbl} WHERE COALESCE(thread_id, '') != ''");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for tid in rows.flatten() {
+                if let Some(bare) = Self::prefixed_numeric_group_id(&tid) {
+                    pairs.insert((tid, bare));
+                }
+            }
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+
+        #[derive(Clone)]
+        struct ThreadMetaRow {
+            name: String,
+            last_ts: i64,
+            vanish_duration_sec: i64,
+            vanish_started_at_sec: i64,
+            last_read_msg_id: String,
+            contact_name: bool,
+        }
+
+        let is_real_thread_name = |name: &str, tid: &str| {
+            let t = name.trim();
+            !t.is_empty()
+                && t != tid
+                && !crate::chat::is_placeholder_thread_name(t, tid)
+        };
+
+        let mut touched_bare: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (old_tid, bare_gid) in pairs {
+            touched_bare.insert(bare_gid.clone());
+
+            let fetch_thread = |id: &str| -> Result<Option<ThreadMetaRow>> {
+                conn.query_row(
+                    "SELECT COALESCE(name, ''), COALESCE(last_ts, 0),
+                            COALESCE(vanish_duration_sec, 0), COALESCE(vanish_started_at_sec, 0),
+                            COALESCE(last_read_msg_id, ''), COALESCE(contact_name, 0)
+                     FROM threads WHERE thread_id = ?1 LIMIT 1",
+                    params![id],
+                    |r| {
+                        Ok(ThreadMetaRow {
+                            name: r.get(0)?,
+                            last_ts: r.get(1)?,
+                            vanish_duration_sec: r.get(2)?,
+                            vanish_started_at_sec: r.get(3)?,
+                            last_read_msg_id: r.get(4)?,
+                            contact_name: r.get::<_, i64>(5)? != 0,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(anyhow::Error::from)
+            };
+
+            if let Some(old_row) = fetch_thread(&old_tid)? {
+                if let Some(base_row) = fetch_thread(&bare_gid)? {
+                    let (best_name, best_contact) = if base_row.contact_name
+                        && !base_row.name.trim().is_empty()
+                    {
+                        (base_row.name.clone(), true)
+                    } else if old_row.contact_name && !old_row.name.trim().is_empty() {
+                        (old_row.name.clone(), true)
+                    } else if is_real_thread_name(&base_row.name, &bare_gid) {
+                        (base_row.name.clone(), false)
+                    } else if is_real_thread_name(&old_row.name, &old_tid) {
+                        (old_row.name.clone(), false)
+                    } else if !base_row.name.trim().is_empty() {
+                        (base_row.name.clone(), false)
+                    } else {
+                        (old_row.name.clone(), false)
+                    };
+                    let best_last_ts = base_row.last_ts.max(old_row.last_ts);
+                    let (best_v_dur, best_v_start) = if base_row.vanish_duration_sec > 0 {
+                        (base_row.vanish_duration_sec, base_row.vanish_started_at_sec)
+                    } else {
+                        (old_row.vanish_duration_sec, old_row.vanish_started_at_sec)
+                    };
+                    let best_read = if !base_row.last_read_msg_id.trim().is_empty() {
+                        base_row.last_read_msg_id
+                    } else {
+                        old_row.last_read_msg_id
+                    };
+                    conn.execute(
+                        "UPDATE threads
+                         SET name = ?2, is_group = 1, last_ts = ?3,
+                             vanish_duration_sec = ?4, vanish_started_at_sec = ?5,
+                             last_read_msg_id = ?6, contact_name = ?7
+                         WHERE thread_id = ?1",
+                        params![
+                            &bare_gid,
+                            best_name,
+                            best_last_ts,
+                            best_v_dur,
+                            best_v_start,
+                            best_read,
+                            i64::from(best_contact),
+                        ],
+                    )?;
+                    conn.execute("DELETE FROM threads WHERE thread_id = ?1", params![&old_tid])?;
+                } else {
+                    conn.execute(
+                        "UPDATE threads SET thread_id = ?2, is_group = 1 WHERE thread_id = ?1",
+                        params![&old_tid, &bare_gid],
+                    )?;
+                }
+            }
+
+            conn.execute(
+                "UPDATE messages SET thread_id = ?2 WHERE thread_id = ?1",
+                params![&old_tid, &bare_gid],
+            )?;
+
+            if Self::table_exists(conn, "thread_vanish")? {
+                if let Some((dur, start)) = conn
+                    .query_row(
+                        "SELECT duration_sec, started_at_sec FROM thread_vanish WHERE thread_id = ?1",
+                        params![&old_tid],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                    .optional()?
+                {
+                    let base_dur: Option<i64> = conn
+                        .query_row(
+                            "SELECT duration_sec FROM thread_vanish WHERE thread_id = ?1",
+                            params![&bare_gid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if base_dur.is_none_or(|d| d <= 0 && dur > 0) {
+                        conn.execute(
+                            "INSERT INTO thread_vanish (thread_id, duration_sec, started_at_sec)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT(thread_id) DO UPDATE SET duration_sec = excluded.duration_sec,
+                                 started_at_sec = excluded.started_at_sec",
+                            params![&bare_gid, dur, start],
+                        )?;
+                    }
+                    conn.execute(
+                        "DELETE FROM thread_vanish WHERE thread_id = ?1",
+                        params![&old_tid],
+                    )?;
+                }
+            }
+
+            if Self::table_exists(conn, "group_notes")? {
+                if let Some((old_note, old_upd)) = conn
+                    .query_row(
+                        "SELECT note, updated_at FROM group_notes WHERE thread_id = ?1",
+                        params![&old_tid],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                    .optional()?
+                {
+                    let base: Option<(String, i64)> = conn
+                        .query_row(
+                            "SELECT note, updated_at FROM group_notes WHERE thread_id = ?1",
+                            params![&bare_gid],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let take_old = match &base {
+                        None => true,
+                        Some((bn, bu)) => {
+                            (bn.trim().is_empty() && !old_note.trim().is_empty())
+                                || (!old_note.trim().is_empty() && old_upd > *bu)
+                        }
+                    };
+                    if take_old {
+                        conn.execute(
+                            "INSERT INTO group_notes (thread_id, note, updated_at)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT(thread_id) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at",
+                            params![&bare_gid, old_note, old_upd],
+                        )?;
+                    }
+                    conn.execute("DELETE FROM group_notes WHERE thread_id = ?1", params![&old_tid])?;
+                }
+            }
+
+            if Self::table_exists(conn, "drafts")? {
+                if let Some((old_txt, old_ref, old_upd)) = conn
+                    .query_row(
+                        "SELECT text, reply_ref, updated_at FROM drafts WHERE thread_id = ?1",
+                        params![&old_tid],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+                    )
+                    .optional()?
+                {
+                    let base: Option<(String, i64)> = conn
+                        .query_row(
+                            "SELECT text, updated_at FROM drafts WHERE thread_id = ?1",
+                            params![&bare_gid],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let take_old = match &base {
+                        None => true,
+                        Some((bt, bu)) => {
+                            (bt.trim().is_empty() && !old_txt.trim().is_empty())
+                                || (!old_txt.trim().is_empty() && old_upd > *bu)
+                        }
+                    };
+                    if take_old {
+                        conn.execute(
+                            "INSERT INTO drafts (thread_id, text, reply_ref, updated_at)
+                             VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT(thread_id) DO UPDATE SET
+                                 text = excluded.text,
+                                 reply_ref = excluded.reply_ref,
+                                 updated_at = excluded.updated_at",
+                            params![&bare_gid, old_txt, old_ref, old_upd],
+                        )?;
+                    }
+                    conn.execute("DELETE FROM drafts WHERE thread_id = ?1", params![&old_tid])?;
+                }
+            }
+
+            if Self::table_exists(conn, "group_watch")? {
+                conn.execute(
+                    "INSERT OR IGNORE INTO group_watch (thread_id, keyword)
+                     SELECT ?2, keyword FROM group_watch WHERE thread_id = ?1",
+                    params![&old_tid, &bare_gid],
+                )?;
+                conn.execute("DELETE FROM group_watch WHERE thread_id = ?1", params![&old_tid])?;
+            }
+
+            if Self::table_exists(conn, "thread_data")? {
+                conn.execute(
+                    "INSERT OR IGNORE INTO thread_data (thread_id, key, value_json, updated_at)
+                     SELECT ?2, key, value_json, updated_at FROM thread_data WHERE thread_id = ?1",
+                    params![&old_tid, &bare_gid],
+                )?;
+                conn.execute("DELETE FROM thread_data WHERE thread_id = ?1", params![&old_tid])?;
+            }
+
+            for tbl in [
+                "saved_items",
+                "message_reminders",
+                "message_edits",
+                "thread_scripts",
+                "thread_script_logs",
+                "bridge_files",
+            ] {
+                if Self::table_exists(conn, tbl)? {
+                    let sql = format!("UPDATE {tbl} SET thread_id = ?2 WHERE thread_id = ?1");
+                    conn.execute(&sql, params![&old_tid, &bare_gid])?;
+                }
+            }
+        }
+
+        for bare_gid in touched_bare {
+            conn.execute(
+                "UPDATE threads
+                 SET last_ts = MAX(
+                     COALESCE(last_ts, 0),
+                     COALESCE((SELECT MAX(ts) FROM messages m WHERE m.thread_id = ?1), 0)
+                 )
+                 WHERE thread_id = ?1",
+                params![bare_gid],
+            )?;
+        }
         Ok(())
     }
 
@@ -2113,6 +2522,9 @@ impl MessageStore {
     fn upsert_message_on_conn(conn: &Connection, msg: &StoredMessage) -> Result<bool> {
         use rusqlite::OptionalExtension;
 
+        let canonical_tid = Self::prefixed_numeric_group_id(&msg.thread_id);
+        let thread_id: &str = canonical_tid.as_deref().unwrap_or(&msg.thread_id);
+
         let trimmed = msg.text.trim();
         let is_tombstone =
             msg.raw_json.is_empty() && trimmed == crate::chat::VANISH_EXPIRED_TEXT;
@@ -2144,7 +2556,7 @@ impl MessageStore {
         let same_thread_exact: Option<String> = conn
             .query_row(
                 "SELECT msg_id FROM messages WHERE msg_id = ?1 AND thread_id = ?2 LIMIT 1",
-                params![&target_msg_id, &msg.thread_id],
+                params![&target_msg_id, thread_id],
                 |r| r.get(0),
             )
             .optional()?;
@@ -2156,7 +2568,7 @@ impl MessageStore {
                      WHERE thread_id = ?1
                        AND (cli_msg_id = ?2 OR msg_id = ?2 OR msg_id = ('out_' || ?2) OR cli_msg_id = ?3)
                      LIMIT 1",
-                    params![&msg.thread_id, &incoming_cli, &target_msg_id],
+                    params![thread_id, &incoming_cli, &target_msg_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?
@@ -2166,7 +2578,7 @@ impl MessageStore {
                      FROM messages
                      WHERE thread_id = ?1 AND cli_msg_id = ?2
                      LIMIT 1",
-                    params![&msg.thread_id, &target_msg_id],
+                    params![thread_id, &target_msg_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?
@@ -2177,20 +2589,35 @@ impl MessageStore {
                     && is_canonical_server_msg_id(&target_msg_id)
                     && !trimmed.is_empty() =>
                 {
-                    conn.query_row(
-                        "SELECT msg_id, COALESCE(text, ''), COALESCE(ts, 0), COALESCE(raw_json, '')
-                         FROM messages
-                         WHERE thread_id = ?1
-                           AND is_outgoing = 1
-                           AND (msg_id LIKE 'local_%' OR msg_id LIKE 'out_%')
-                           AND TRIM(COALESCE(text, '')) = ?2
-                           AND ABS(COALESCE(ts, 0) - ?3) <= 15000
-                         ORDER BY ABS(COALESCE(ts, 0) - ?3) ASC
-                         LIMIT 1",
-                        params![&msg.thread_id, trimmed, msg.ts],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()?
+                    let cand = conn
+                        .query_row(
+                            "SELECT msg_id, COALESCE(text, ''), COALESCE(ts, 0), COALESCE(raw_json, '')
+                             FROM messages
+                             WHERE thread_id = ?1
+                               AND is_outgoing = 1
+                               AND (msg_id LIKE 'local_%' OR msg_id LIKE 'out_%')
+                               AND TRIM(COALESCE(text, '')) = ?2
+                               AND ABS(COALESCE(ts, 0) - ?3) <= 15000
+                             ORDER BY ABS(COALESCE(ts, 0) - ?3) ASC
+                             LIMIT 1",
+                            params![thread_id, trimmed, msg.ts],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                    r.get::<_, String>(3)?,
+                                ))
+                            },
+                        )
+                        .optional()?;
+                    cand.filter(|(_, _, _, existing_raw)| {
+                        let ex_url = json_link_url(existing_raw);
+                        let in_url = json_link_url(&msg.raw_json);
+                        let both_http = (ex_url.starts_with("http://") || ex_url.starts_with("https://"))
+                            && (in_url.starts_with("http://") || in_url.starts_with("https://"));
+                        !both_http || ex_url == in_url
+                    })
                 }
                 None => None,
             };
@@ -2228,7 +2655,7 @@ impl MessageStore {
                              cli_msg_id = CASE WHEN COALESCE(cli_msg_id, '') = '' THEN ?2 ELSE cli_msg_id END,
                              ts = CASE WHEN ?3 > 0 THEN ?3 ELSE ts END
                          WHERE msg_id = ?4 AND thread_id = ?5",
-                        params![&target_msg_id, &promoted_cli, msg.ts, &existing_id, &msg.thread_id],
+                        params![&target_msg_id, &promoted_cli, msg.ts, &existing_id, thread_id],
                     )?;
                 } else {
                     target_msg_id = existing_id;
@@ -2241,7 +2668,7 @@ impl MessageStore {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 &target_msg_id,
-                msg.thread_id,
+                thread_id,
                 msg.sender_id,
                 msg.sender_name,
                 msg.text,
@@ -2257,7 +2684,7 @@ impl MessageStore {
                 conn.execute(
                     "UPDATE messages SET cli_msg_id = ?1
                      WHERE msg_id = ?2 AND thread_id = ?3 AND COALESCE(cli_msg_id, '') = ''",
-                    params![&incoming_cli, &target_msg_id, &msg.thread_id],
+                    params![&incoming_cli, &target_msg_id, thread_id],
                 )?;
             }
             if is_tombstone {
@@ -2269,7 +2696,7 @@ impl MessageStore {
                         msg.msg_type,
                         &target_msg_id,
                         msg.text,
-                        msg.thread_id,
+                        thread_id,
                     ],
                 )?;
             } else if is_incoming_undo {
@@ -2280,7 +2707,7 @@ impl MessageStore {
                        AND thread_id = ?2
                        AND is_outgoing = 1
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
-                    params![&target_msg_id, msg.thread_id],
+                    params![&target_msg_id, thread_id],
                 )?;
                 conn.execute(
                     "UPDATE messages
@@ -2292,14 +2719,14 @@ impl MessageStore {
                        AND TRIM(text) != '[Tin nhắn đã thu hồi]'
                        AND TRIM(text) NOT LIKE '[Đã thu hồi]%'
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
-                    params![&target_msg_id, msg.thread_id],
+                    params![&target_msg_id, thread_id],
                 )?;
             } else if !msg.raw_json.is_empty() {
                 let existing_raw = conn
                     .query_row(
                         "SELECT COALESCE(raw_json, '') FROM messages
                          WHERE msg_id = ?1 AND thread_id = ?2 LIMIT 1",
-                        params![&target_msg_id, msg.thread_id],
+                        params![&target_msg_id, thread_id],
                         |r| r.get::<_, String>(0),
                     )
                     .optional()?
@@ -2340,7 +2767,7 @@ impl MessageStore {
                          END
                      WHERE msg_id = ?3 AND thread_id = ?5
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
-                    params![merged_raw, msg.msg_type, &target_msg_id, msg.text, msg.thread_id],
+                    params![merged_raw, msg.msg_type, &target_msg_id, msg.text, thread_id],
                 )?;
             } else if trimmed.starts_with("[Đã thu hồi]") {
                 conn.execute(
@@ -2353,7 +2780,7 @@ impl MessageStore {
                      END
                      WHERE msg_id = ?1 AND thread_id = ?3
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
-                    params![&target_msg_id, msg.text, msg.thread_id],
+                    params![&target_msg_id, msg.text, thread_id],
                 )?;
             }
             if !is_tombstone && !msg.sender_name.trim().is_empty() {
@@ -2361,7 +2788,7 @@ impl MessageStore {
                     .query_row(
                         "SELECT COALESCE(sender_name, '') FROM messages
                          WHERE msg_id = ?1 AND thread_id = ?2 LIMIT 1",
-                        params![&target_msg_id, &msg.thread_id],
+                        params![&target_msg_id, thread_id],
                         |r| r.get(0),
                     )
                     .optional()?
@@ -2369,7 +2796,7 @@ impl MessageStore {
                 if should_upgrade_sender_name(&existing_sname, &msg.sender_name, msg.is_outgoing) {
                     conn.execute(
                         "UPDATE messages SET sender_name = ?1 WHERE msg_id = ?2 AND thread_id = ?3",
-                        params![msg.sender_name.trim(), &target_msg_id, &msg.thread_id],
+                        params![msg.sender_name.trim(), &target_msg_id, thread_id],
                     )?;
                 }
             }
@@ -2515,6 +2942,17 @@ impl MessageStore {
         vanish_from_user: bool,
         contact_name: bool,
     ) -> Result<()> {
+        let canonical_tid = if t.is_group {
+            let cid = crate::chat::canonical_group_id(&t.thread_id);
+            if cid.is_empty() {
+                t.thread_id.clone()
+            } else {
+                cid
+            }
+        } else {
+            Self::prefixed_numeric_group_id(&t.thread_id).unwrap_or_else(|| t.thread_id.clone())
+        };
+        let is_group_flag = t.is_group || Self::prefixed_numeric_group_id(&t.thread_id).is_some();
         // History-only upsert: keep stored vanish columns (CASE mirrors the
         // read-point CASE). User-intent upsert: overwrite (incl. explicit 0/0 disable).
         let (vanish_dur, vanish_start) = if vanish_from_user {
@@ -2577,9 +3015,9 @@ impl MessageStore {
                      ELSE threads.last_read_msg_id
                  END",
             params![
-                t.thread_id,
+                canonical_tid,
                 t.name,
-                if t.is_group { 1 } else { 0 },
+                if is_group_flag { 1 } else { 0 },
                 t.last_ts,
                 vanish_dur,
                 vanish_start,
@@ -2590,7 +3028,7 @@ impl MessageStore {
         if vanish_from_user {
             Self::upsert_thread_vanish_on_conn(
                 conn,
-                &t.thread_id,
+                &canonical_tid,
                 t.vanish_duration_sec,
                 t.vanish_started_at_sec,
             )?;
@@ -2928,6 +3366,15 @@ impl MessageStore {
                 while let Some(mut thread) = sequence.next_element::<Thread>()? {
                     if thread.id.is_empty() || thread.id == "0" {
                         continue;
+                    }
+                    if thread.is_group {
+                        let cid = crate::chat::canonical_group_id(&thread.id);
+                        if !cid.is_empty() {
+                            thread.id = cid;
+                        }
+                    } else if let Some(cid) = MessageStore::prefixed_numeric_group_id(&thread.id) {
+                        thread.id = cid;
+                        thread.is_group = true;
                     }
                     crate::chat::repair_poll_notices(std::slice::from_mut(&mut thread));
                     thread.refresh_sidebar_presentation();
@@ -3439,7 +3886,8 @@ impl MessageStore {
                         };
                         if let Some(existing) = t.messages.iter_mut().find(|existing| {
                             (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
-                                || (existing.text == cm.text
+                                || (can_hydrate_match_by_content(existing, &cm)
+                                    && existing.text == cm.text
                                     && existing.is_outgoing == cm.is_outgoing
                                     && (existing.ts == cm.ts
                                         || (existing.ts != 0
@@ -3715,12 +4163,7 @@ impl MessageStore {
                     cm.backup_media_ref = Some(format!("backup-media:{}", cm.id));
                 }
                 if let Some(existing) = t.messages.iter_mut().find(|existing| {
-                    let can_match_by_content = existing.id.is_empty()
-                        || cm.id.is_empty()
-                        || (!existing.is_restored()
-                            && !cm.is_restored()
-                            && existing.backup_media_ref.is_none()
-                            && cm.backup_media_ref.is_none());
+                    let can_match_by_content = can_hydrate_match_by_content(existing, &cm);
                     let match_cli = (!cm.client_message_id.is_empty()
                         && (existing.client_message_id == cm.client_message_id
                             || existing.id == cm.client_message_id
@@ -3856,6 +4299,9 @@ impl MessageStore {
                     existing.edited = existing.edited || cm.edited;
                     if existing.media_size.is_none() {
                         existing.media_size = cm.media_size;
+                    }
+                    if existing.media_group.is_none() {
+                        existing.media_group = cm.media_group;
                     }
                 } else {
                     t.messages.push(cm);
@@ -4423,12 +4869,22 @@ fn scan_and_import_zalo_data_dir(
                             ));
                             if std::fs::write(&tmp_p, &dec).is_ok() {
                                 if let Ok(conn) = Connection::open(&tmp_p) {
-                                    let thread_id = stem.clone();
-                                    let (t_name, is_group) =
-                                        id_to_name.get(&thread_id).cloned().unwrap_or_else(|| {
+                                    let is_prefixed_group = stem.starts_with('g')
+                                        || stem.starts_with('G')
+                                        || stem.starts_with("group_");
+                                    let thread_id = if is_prefixed_group {
+                                        crate::chat::canonical_group_id(&stem)
+                                    } else {
+                                        stem.clone()
+                                    };
+                                    let (t_name, is_group) = id_to_name
+                                        .get(&stem)
+                                        .or_else(|| id_to_name.get(&thread_id))
+                                        .cloned()
+                                        .unwrap_or_else(|| {
                                             (
                                                 format!("Người dùng {thread_id}"),
-                                                thread_id.starts_with('g'),
+                                                is_prefixed_group,
                                             )
                                         });
                                     let _ = import_message_table(
