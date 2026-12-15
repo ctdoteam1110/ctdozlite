@@ -1964,7 +1964,6 @@ pub(super) fn render_chat_markdown_block_opts(
                 for line in &lines {
                     let trimmed = line.trim_end();
                     if trimmed.is_empty() {
-                        // An empty label has zero height; a space keeps the blank line visible.
                         ui.label(RichText::new(" ").size(14.0));
                         continue;
                     }
@@ -2452,7 +2451,6 @@ fn sanitize_message_markers(text: &str) -> String {
         .replace("[Hình ảnh]", "Hình ảnh")
         .replace("[Tập tin]", "Tập tin");
     let mut out = String::with_capacity(replaced.len());
-    // `split_inclusive` keeps each separator, so `\n` survives the token rewrite.
     for piece in replaced.trim().split_inclusive(char::is_whitespace) {
         let token = piece.trim_end_matches(char::is_whitespace);
         if token.contains("#ami_") || (token.starts_with("[^") && token.ends_with("^]")) {
