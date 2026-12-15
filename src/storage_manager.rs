@@ -308,22 +308,7 @@ pub fn cache_dir_for(uin: &str) -> PathBuf {
     cache_root().join(bucket)
 }
 
-/// Move `media/` and `cache/` from the previous storage root into `new_root`, then activate `new_root`.
-pub fn relocate_storage_root(new_root: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(new_root)
-        .map_err(|e| format!("Không thể tạo thư mục lưu trữ mới: {e}"))?;
-    let probe = new_root.join(".zalo_storage_probe");
-    std::fs::write(&probe, b"ok")
-        .map_err(|e| format!("Thư mục mới không có quyền ghi: {e}"))?;
-    let _ = std::fs::remove_file(&probe);
-
-    let old_root = storage_root();
-    relocate_storage_dirs(&old_root, new_root)?;
-    set_storage_root(&new_root.display().to_string());
-    Ok(())
-}
-
-fn canonicalize_for_compare(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_for_compare(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
@@ -347,72 +332,28 @@ fn canonicalize_for_compare(path: &Path) -> PathBuf {
 /// Move `media/` and `cache/` from `old_root` into `new_root`, rejecting nested paths and
 /// preserving all source data if any copy fails or encounters an existing destination file.
 pub fn relocate_storage_dirs(old_root: &Path, new_root: &Path) -> Result<(), String> {
-    let old_canon = canonicalize_for_compare(old_root);
-    let new_canon = canonicalize_for_compare(new_root);
-
-    if old_canon != new_canon {
-        if new_canon.starts_with(&old_canon) || old_canon.starts_with(&new_canon) {
-            return Err(
-                "Thư mục lưu trữ mới không được lồng bên trong hoặc chứa thư mục hiện tại."
-                    .to_string(),
-            );
-        }
-        let mut copied_sources = Vec::new();
-        for sub in ["media", "cache"] {
-            let src = old_root.join(sub);
-            let dst = new_root.join(sub);
-            if src.is_dir() {
-                copy_dir_recursive(&src, &dst)
-                    .map_err(|e| format!("Không thể sao chép thư mục {sub}: {e}"))?;
-                copied_sources.push(src);
-            } else {
-                std::fs::create_dir_all(&dst)
-                    .map_err(|e| format!("Không thể tạo thư mục {sub}: {e}"))?;
-            }
-        }
-        for src in copied_sources {
-            let _ = std::fs::remove_dir_all(&src);
-        }
-    } else {
+    if canonicalize_for_compare(old_root) == canonicalize_for_compare(new_root) {
         std::fs::create_dir_all(new_root.join("media"))
             .map_err(|e| format!("Không thể tạo thư mục media: {e}"))?;
         std::fs::create_dir_all(new_root.join("cache"))
             .map_err(|e| format!("Không thể tạo thư mục cache: {e}"))?;
+        return Ok(());
     }
-    Ok(())
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        let src_path = entry.path();
-        let dest_path = dst.join(entry.file_name());
-        if ty.is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                format!("Không hỗ trợ liên kết tượng trưng: {}", src_path.display()),
-            ));
-        }
-        if ty.is_dir() {
-            copy_dir_recursive(&src_path, &dest_path)?;
-        } else if ty.is_file() {
-            if dest_path.exists() || dest_path.symlink_metadata().is_ok() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("Tập tin đích đã tồn tại: {}", dest_path.display()),
-                ));
-            }
-            std::fs::copy(&src_path, &dest_path)?;
-        } else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                format!("Không hỗ trợ mục: {}", src_path.display()),
-            ));
-        }
+    let plan = crate::storage_relocate::plan_relocation(old_root, new_root, None)?;
+    if let Some(conflict) = plan.conflicts().next() {
+        return Err(format!(
+            "Tập tin đích đã tồn tại: {}",
+            new_root.join(&conflict.rel).display()
+        ));
     }
-    Ok(())
+    crate::storage_relocate::execute_relocation(
+        &plan,
+        &mut |_| Some(crate::storage_relocate::ConflictPolicy::Skip),
+        &AtomicBool::new(false),
+        &mut |_, _, _| {},
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 fn validate_atomic_file_name(name: &str) -> Result<(), String> {
@@ -780,24 +721,140 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
-fn extract_drive_label(path: &Path) -> String {
+pub(crate) fn drive_letter(path: &Path) -> Option<char> {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let s = resolved.to_string_lossy();
     let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    if clean.len() >= 2 && clean.as_bytes()[1] == b':' {
-        return format!("({}:)", (clean.as_bytes()[0] as char).to_ascii_uppercase());
-    }
-    format!("({})", path.display())
+    (clean.len() >= 2 && clean.as_bytes()[1] == b':')
+        .then(|| (clean.as_bytes()[0] as char).to_ascii_uppercase())
 }
 
-fn disk_space_for_path(path: &Path) -> Option<(u64, u64)> {
-    let target = if path.exists() {
-        path.to_path_buf()
-    } else {
-        path.parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
+fn extract_drive_label(path: &Path) -> String {
+    match drive_letter(path) {
+        Some(letter) => format!("({letter}:)"),
+        None => format!("({})", path.display()),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DriveInfo {
+    pub root: PathBuf,
+    pub letter: char,
+    pub volume: String,
+    pub free_bytes: u64,
+    pub is_current: bool,
+}
+
+impl DriveInfo {
+    pub fn display_label(&self) -> String {
+        let letter = self.letter;
+        let free = format_bytes(self.free_bytes);
+        if self.volume.is_empty() {
+            format!("({letter}:)  -  {free} trống")
+        } else {
+            format!("{} ({letter}:)  -  {free} trống", self.volume)
+        }
+    }
+}
+
+/// Folder created on the chosen drive, matching the official Zalo client.
+pub fn default_target_for_drive(drive_root: &Path) -> PathBuf {
+    drive_root.join("ZaloData")
+}
+
+/// Fixed and removable drives with free space. Empty on platforms without drive letters.
+#[cfg(windows)]
+pub fn list_drives() -> Vec<DriveInfo> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     };
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    let current = drive_letter(&storage_root());
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .filter_map(|i| {
+            let letter = (b'A' + i) as char;
+            let root = PathBuf::from(format!("{letter}:\\"));
+            let wide: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+            let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            if kind != DRIVE_FIXED && kind != DRIVE_REMOVABLE {
+                return None;
+            }
+            let (_, free_bytes) = disk_space_for_path(&root)?;
+            let mut name = [0u16; 261];
+            let ok = unsafe {
+                GetVolumeInformationW(
+                    wide.as_ptr(),
+                    name.as_mut_ptr(),
+                    name.len() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            let volume = if ok != 0 {
+                let len = name.iter().position(|&c| c == 0).unwrap_or(0);
+                String::from_utf16_lossy(&name[..len])
+            } else {
+                String::new()
+            };
+            Some(DriveInfo {
+                root,
+                letter,
+                volume,
+                free_bytes,
+                is_current: current == Some(letter),
+            })
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+pub fn list_drives() -> Vec<DriveInfo> {
+    Vec::new()
+}
+
+fn nearest_existing_ancestor(path: &Path) -> PathBuf {
+    let mut cur = path;
+    loop {
+        if cur.exists() {
+            return cur.to_path_buf();
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => return PathBuf::from("."),
+        }
+    }
+}
+
+pub(crate) fn is_same_volume(old_root: &Path, new_root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        drive_letter(old_root)
+            .zip(drive_letter(new_root))
+            .is_some_and(|(a, b)| a == b)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let a = std::fs::metadata(nearest_existing_ancestor(old_root)).ok();
+        let b = std::fs::metadata(nearest_existing_ancestor(new_root)).ok();
+        a.zip(b).is_some_and(|(ma, mb)| ma.dev() == mb.dev())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (old_root, new_root);
+        false
+    }
+}
+
+pub(crate) fn disk_space_for_path(path: &Path) -> Option<(u64, u64)> {
+    let target = nearest_existing_ancestor(path);
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
