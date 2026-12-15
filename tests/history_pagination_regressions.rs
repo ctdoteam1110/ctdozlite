@@ -315,11 +315,11 @@ fn history_load_trims_a_stale_block_held_below_the_window() {
     for i in 1..=1500_i64 {
         let id = format!("{}", 10_000 + i);
         store
-            .upsert_message(&sample_stored_msg("g1", &id, &id, BASE_TS + i * 1000))
+            .upsert_message(&sample_stored_msg("900001", &id, &id, BASE_TS + i * 1000))
             .unwrap();
     }
     let mut held = Thread {
-        id: "g1".into(),
+        id: "900001".into(),
         is_group: true,
         messages: (1..=20).chain(1451..=1500).map(row).collect(),
         ..Default::default()
@@ -327,7 +327,7 @@ fn history_load_trims_a_stale_block_held_below_the_window() {
     // Worker side: the usual newest-window read.
     let load_limit = compute_local_db_window(held.messages.len(), 0);
     let mut loaded = Thread {
-        id: "g1".into(),
+        id: "900001".into(),
         is_group: true,
         ..Default::default()
     };

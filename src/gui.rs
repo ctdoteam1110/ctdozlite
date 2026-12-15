@@ -4351,6 +4351,9 @@ impl ZaloGuiApp {
     }
 
     /// Background `LoadGroupHistory` for the selected thread unless one is already running.
+    ///
+    /// Called after `RefreshThreadsDone` delivers messages because a refresh can merge a stale
+    /// `get-last-msgs` block into a thread already hydrated in this session, hiding stored rows.
     fn reload_selected_history(&mut self) {
         let Some(t) = self.threads.get(self.selected_thread_index) else {
             return;
@@ -7505,8 +7508,6 @@ impl ZaloGuiApp {
                     errors,
                     manual,
                 } => {
-                    // A refresh can merge a stale get-last-msgs block into a thread already
-                    // hydrated this session: read and trim the open one now, the rest on open.
                     if messages > 0 {
                         self.hydrated_threads.clear();
                         self.reload_selected_history();
