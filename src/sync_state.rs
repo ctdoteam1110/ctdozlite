@@ -1219,6 +1219,9 @@ impl SyncV2SessionState {
                     self.mark_fallback_v1(Some(SyncFailureReason::ProtocolError(code)));
                     return true;
                 }
+                if code != 502 {
+                    self.saw_non_502_error = true;
+                }
                 if let Some(batch_idx) = idx {
                     if self.responsed_batch_ids.contains(batch_idx)
                         && (!*is_last || self.total_batches.is_some())
@@ -1229,12 +1232,12 @@ impl SyncV2SessionState {
                 self.mobile_idle = false;
                 self.last_activity_at = Some(now);
                 self.last_error_code = Some(code);
-                if code != 502 {
-                    self.saw_non_502_error = true;
-                } else if let Some(batch_idx) = idx {
-                    self.indexed_502_ids.insert(*batch_idx);
-                } else if *is_last {
-                    self.unindexed_final_502 = true;
+                if code == 502 {
+                    if let Some(batch_idx) = idx {
+                        self.indexed_502_ids.insert(*batch_idx);
+                    } else if *is_last {
+                        self.unindexed_final_502 = true;
+                    }
                 }
                 if let Some(batch_idx) = idx {
                     self.responsed_batch_ids.insert(*batch_idx);

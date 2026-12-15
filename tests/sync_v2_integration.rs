@@ -1079,7 +1079,7 @@ fn v2_error_status_note_deduplicates_502_notices_when_sync_running() {
 }
 
 #[test]
-fn v2_error_status_note_formats_non_502_errors_when_running_or_finished() {
+fn v2_error_status_note_selects_progress_suppression_or_completion_for_non_502_errors() {
     use zalo_rust::history_sync::v2_error_status_note;
 
     let other_partial = v2_error_status_note(503, false, 100, true, false, "temp");
@@ -1094,6 +1094,12 @@ fn v2_error_status_note_formats_non_502_errors_when_running_or_finished() {
     assert!(finished_note
         .as_deref()
         .is_some_and(|s| s.contains("13544") && s.contains('🎉')));
+}
+
+#[test]
+fn v2_error_status_note_sanitizes_html_and_query_params_on_fatal_non_502_warning() {
+    use zalo_rust::history_sync::v2_error_status_note;
+
     let raw_html_msg = "HTTP 500 Internal Server Error from https://chat.zalo.me/sync?zpw_ver=697 <html><body>boom</body></html>";
     let fatal_note = v2_error_status_note(500, true, 0, false, false, raw_html_msg)
         .expect("non-502 zero-import error must surface warning");
@@ -1199,11 +1205,13 @@ fn stage0_verified_empty_502_partitions_keeps_unanswered_peer_when_single_indexe
 
     let excluded =
         stage0_verified_empty_502_partitions(&preview_chunk, &state.empty_502_evidence());
+    // (INV-7) Unanswered peers in a multi-partition preview chunk stay included when only one indexed 502 arrives.
     assert!(
         excluded.is_empty(),
         "single indexed 502 on a 2-partition preview chunk must not exclude its unanswered peer"
     );
     let remaining = filter_queries_excluding_partitions(&full_queries, &excluded);
+    // (INV-7) Stage 1 keeps every partition when Stage 0 empty-502 evidence is incomplete.
     assert_eq!(remaining.len(), 2);
     assert_eq!(remaining[0].partition, "oneone/1001");
     assert_eq!(remaining[1].partition, "group/2002");
@@ -1281,6 +1289,7 @@ fn stage0_verified_empty_502_partitions_excludes_chunk_when_all_indexed_502_veri
 
     let excluded =
         stage0_verified_empty_502_partitions(&preview_chunk, &state.empty_502_evidence());
+    // (INV-7) Verified empty-502 partitions across the full chunk are excluded from Stage 1.
     assert!(excluded.contains("oneone/1001"));
     assert!(excluded.contains("group/2002"));
     assert!(filter_queries_excluding_partitions(&full_queries, &excluded).is_empty());
@@ -1342,11 +1351,108 @@ fn stage0_verified_empty_502_partitions_keeps_chunk_when_mixed_error_codes_recei
 
     let excluded =
         stage0_verified_empty_502_partitions(&preview_chunk, &state.empty_502_evidence());
+    // (INV-7) Mixed error codes preserve every partition in the chunk for Stage 1.
     assert!(excluded.is_empty());
 }
 
 #[test]
-fn discovery_page_failure_continues_with_completed_pages_when_later_page_falls_back() {
+fn stage0_verified_empty_502_partitions_keeps_chunk_when_duplicate_idx_carries_non_502_error() {
+    use std::time::{Duration, Instant};
+    use zalo_rust::chat::{Sync2QuerySpec, SyncControlEventV2};
+    use zalo_rust::history_sync::stage0_verified_empty_502_partitions;
+    use zalo_rust::sync_state::{SyncSessionOptions, SyncV2SessionState};
+
+    let preview_chunk = vec![
+        Sync2QuerySpec {
+            partition: "oneone/1001".to_string(),
+            from: 0,
+            to: 999,
+            limit: 20,
+        },
+        Sync2QuerySpec {
+            partition: "group/2002".to_string(),
+            from: 0,
+            to: 999,
+            limit: 20,
+        },
+    ];
+
+    let t0 = Instant::now();
+    let mut state = SyncV2SessionState::new(
+        "sync-dup-idx-mixed".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x6c_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    state.mark_requested_at(t0);
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-idx-mixed".to_string(),
+            idx: Some(0),
+            err: 502,
+            message: "err".to_string(),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(100),
+    ));
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-idx-mixed".to_string(),
+            idx: Some(0),
+            err: 503,
+            message: "busy".to_string(),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(150),
+    ));
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-idx-mixed".to_string(),
+            idx: Some(1),
+            err: 502,
+            message: "err".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(200),
+    ));
+    assert_eq!(
+        state.check_timeout_at(t0 + Duration::from_millis(8_300)),
+        Some(SyncFailureReason::ProtocolError(502))
+    );
+
+    let evidence = state.empty_502_evidence();
+    assert!(evidence.saw_non_502_error);
+    let excluded = stage0_verified_empty_502_partitions(&preview_chunk, &evidence);
+    // (INV-7) A non-502 error delivered on an already-seen batch index keeps Stage 1 partitions eligible.
+    assert!(excluded.is_empty());
+}
+
+#[test]
+fn format_v2_fallback_diagnostic_omits_v1_switch_suffix_when_continuing_v2() {
+    use zalo_rust::history_sync::format_v2_fallback_diagnostic;
+
+    let msg = format_v2_fallback_diagnostic("Sync V2 hết thời gian chờ kết nối ban đầu (10s)", false);
+    assert_eq!(msg, "Sync V2 hết thời gian chờ kết nối ban đầu (10s)");
+    assert!(!msg.contains("chuyển sang V1"));
+}
+
+#[test]
+fn format_v2_fallback_diagnostic_appends_v1_switch_suffix_when_switching_to_v1() {
+    use zalo_rust::history_sync::format_v2_fallback_diagnostic;
+
+    let short = format_v2_fallback_diagnostic("Sync V2 hết thời gian chờ kết nối ban đầu (10s)", true);
+    assert_eq!(
+        short,
+        "Sync V2 hết thời gian chờ kết nối ban đầu (10s) — chuyển sang V1"
+    );
+
+    let long_raw = format!("Sync V2 không khả dụng (mã 211: {})", "x".repeat(200));
+    let long_formatted = format_v2_fallback_diagnostic(&long_raw, true);
+    assert!(long_formatted.ends_with(" — chuyển sang V1"));
+    assert!(long_formatted.chars().count() <= 160);
+}
+
+#[test]
+fn discovery_page_failure_falls_back_to_v1_when_first_page_is_fallback_eligible() {
     use zalo_rust::history_sync::{
         decide_discovery_page_failure, DiscoveryPageFailureAction, DiscoveryPageFailureKind,
     };
@@ -1355,28 +1461,112 @@ fn discovery_page_failure_continues_with_completed_pages_when_later_page_falls_b
         decide_discovery_page_failure(DiscoveryPageFailureKind::FallbackEligible, false),
         DiscoveryPageFailureAction::FallbackV1
     );
-    assert_eq!(
-        decide_discovery_page_failure(DiscoveryPageFailureKind::FallbackEligible, true),
-        DiscoveryPageFailureAction::ContinueWithDiscovered
-    );
-    assert_eq!(
-        decide_discovery_page_failure(DiscoveryPageFailureKind::TransientWaitFailure, true),
-        DiscoveryPageFailureAction::ContinueWithDiscovered
-    );
+}
+
+#[test]
+fn discovery_page_failure_continues_with_completed_pages_when_later_page_fails_recoverably() {
+    use zalo_rust::history_sync::{
+        decide_discovery_page_failure, DiscoveryPageFailureAction, DiscoveryPageFailureKind,
+    };
+
+    for kind in [
+        DiscoveryPageFailureKind::FallbackEligible,
+        DiscoveryPageFailureKind::TransientWaitFailure,
+    ] {
+        assert_eq!(
+            decide_discovery_page_failure(kind, true),
+            DiscoveryPageFailureAction::ContinueWithDiscovered
+        );
+    }
+}
+
+#[test]
+fn discovery_page_failure_aborts_v2_on_first_page_non_socket_transient_wait_failure() {
+    use zalo_rust::history_sync::{
+        decide_discovery_page_failure, DiscoveryPageFailureAction, DiscoveryPageFailureKind,
+    };
+
     assert_eq!(
         decide_discovery_page_failure(DiscoveryPageFailureKind::TransientWaitFailure, false),
         DiscoveryPageFailureAction::AbortV2
     );
+}
+
+#[test]
+fn discovery_page_failure_aborts_v2_on_cancel_rejection_or_fatal_error() {
+    use zalo_rust::history_sync::{
+        decide_discovery_page_failure, DiscoveryPageFailureAction, DiscoveryPageFailureKind,
+    };
+
+    for has_completed in [false, true] {
+        for kind in [
+            DiscoveryPageFailureKind::Cancelled,
+            DiscoveryPageFailureKind::Rejected,
+            DiscoveryPageFailureKind::Fatal,
+        ] {
+            assert_eq!(
+                decide_discovery_page_failure(kind, has_completed),
+                DiscoveryPageFailureAction::AbortV2
+            );
+        }
+    }
+}
+
+#[test]
+fn discovery_socket_close_retries_within_bounds_then_falls_back_or_continues() {
+    use zalo_rust::history_sync::{
+        classify_discovery_wait_failure, decide_discovery_page_failure,
+        should_retry_discovery_socket_close, DiscoveryPageFailureAction, DiscoveryPageFailureKind,
+        MAX_DISCOVERY_PAGE_WS_RETRIES, MAX_DISCOVERY_TOTAL_WS_RECOVERIES,
+    };
+
+    assert!(should_retry_discovery_socket_close(0, 0));
+    assert!(should_retry_discovery_socket_close(
+        0,
+        MAX_DISCOVERY_TOTAL_WS_RECOVERIES - 1
+    ));
+    assert!(!should_retry_discovery_socket_close(
+        MAX_DISCOVERY_PAGE_WS_RETRIES,
+        0
+    ));
+    assert!(!should_retry_discovery_socket_close(
+        0,
+        MAX_DISCOVERY_TOTAL_WS_RECOVERIES
+    ));
+
+    let kind = classify_discovery_wait_failure(&SyncFailureReason::SocketClosed);
+    assert_eq!(kind, DiscoveryPageFailureKind::FallbackEligible);
     assert_eq!(
-        decide_discovery_page_failure(DiscoveryPageFailureKind::Cancelled, true),
-        DiscoveryPageFailureAction::AbortV2
+        decide_discovery_page_failure(kind, false),
+        DiscoveryPageFailureAction::FallbackV1
     );
     assert_eq!(
-        decide_discovery_page_failure(DiscoveryPageFailureKind::Rejected, true),
-        DiscoveryPageFailureAction::AbortV2
+        decide_discovery_page_failure(kind, true),
+        DiscoveryPageFailureAction::ContinueWithDiscovered
+    );
+
+    assert_eq!(
+        classify_discovery_wait_failure(&SyncFailureReason::BatchTimeout),
+        DiscoveryPageFailureKind::TransientWaitFailure
     );
     assert_eq!(
-        decide_discovery_page_failure(DiscoveryPageFailureKind::Fatal, true),
-        DiscoveryPageFailureAction::AbortV2
+        classify_discovery_wait_failure(&SyncFailureReason::ConnectTimeout),
+        DiscoveryPageFailureKind::TransientWaitFailure
+    );
+    assert_eq!(
+        classify_discovery_wait_failure(&SyncFailureReason::ProtocolError(502)),
+        DiscoveryPageFailureKind::TransientWaitFailure
+    );
+    assert_eq!(
+        classify_discovery_wait_failure(&SyncFailureReason::UserCancelled),
+        DiscoveryPageFailureKind::Cancelled
+    );
+    assert_eq!(
+        classify_discovery_wait_failure(&SyncFailureReason::UserRejected),
+        DiscoveryPageFailureKind::Rejected
+    );
+    assert_eq!(
+        classify_discovery_wait_failure(&SyncFailureReason::CryptoError),
+        DiscoveryPageFailureKind::Fatal
     );
 }

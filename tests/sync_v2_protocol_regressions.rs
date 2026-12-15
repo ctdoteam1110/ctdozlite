@@ -1703,28 +1703,91 @@ fn sync_v2_late_is_last_error_populates_total_batches_when_index_already_seen() 
     assert_eq!(deferred_last.total_batches(), Some(26));
 }
 
+#[test]
+fn sync_v2_duplicate_non_502_error_records_evidence_without_extending_grace_timer() {
+    let t0 = Instant::now();
+    let mut state = SyncV2SessionState::new(
+        "sync-dup-503".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x69_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    state.mark_requested_at(t0);
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-503".to_string(),
+            idx: Some(0),
+            err: 502,
+            message: "err".to_string(),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(100),
+    ));
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-503".to_string(),
+            idx: Some(1),
+            err: 502,
+            message: "err".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(200),
+    ));
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-dup-503".to_string(),
+            idx: Some(0),
+            err: 503,
+            message: "busy".to_string(),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(5_000),
+    ));
+    // (INV-7) A duplicate-index non-502 error records saw_non_502_error without resetting the grace timer.
+    assert!(state.empty_502_evidence().saw_non_502_error);
+    assert_eq!(
+        state.check_timeout_at(t0 + Duration::from_millis(8_200)),
+        Some(SyncFailureReason::ProtocolError(502))
+    );
+}
+
 #[tokio::test]
-async fn cmd_590_rejects_unauthenticated_socket_and_replacement_connection() {
+async fn cmd_590_rejects_send_before_active_socket_authenticates() {
     let _sock_guard = SOCKET_STATE_TEST_LOCK.lock().await;
     clear_pending_sync_ack_waiters();
 
-    let (tx1, mut rx1) = mpsc::unbounded_channel();
-    let h1 = register_active_connection(tx1);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handle = register_active_connection(tx);
     assert!(!is_connected());
-    assert!(!is_conn_active(h1.conn_id()));
+    assert!(!is_conn_active(handle.conn_id()));
     assert!(!send_sync_message_ws_request(&json!({"k": 1})));
-    assert!(rx1.try_recv().is_err());
+    assert!(rx.try_recv().is_err());
     assert_eq!(
         send_sync_message_ws_request_and_wait_with_conn(&json!({"k": 1})).await,
         Err(WsSyncAckError::NotConnected)
     );
-    assert!(rx1.try_recv().is_err());
+    assert!(rx.try_recv().is_err());
 
-    // Connection replacement clears prior readiness and blocks stale authentication or pre-auth send.
+    drop(handle);
+    assert!(!is_connected());
+    clear_pending_sync_ack_waiters();
+}
+
+#[tokio::test]
+async fn register_active_connection_resets_readiness_from_authenticated_connection() {
+    let _sock_guard = SOCKET_STATE_TEST_LOCK.lock().await;
+    clear_pending_sync_ack_waiters();
+
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    let h1 = register_active_connection(tx1);
+    assert!(h1.mark_authenticated());
+    assert!(is_connected());
+    assert!(is_conn_active(h1.conn_id()));
+
     let (tx2, mut rx2) = mpsc::unbounded_channel();
     let h2 = register_active_connection(tx2);
-    assert!(!h1.mark_authenticated());
     assert!(!is_connected());
+    assert!(!is_conn_active(h1.conn_id()));
+    assert!(!is_conn_active(h2.conn_id()));
     assert!(!send_sync_message_ws_request(&json!({"k": 2})));
     assert!(rx2.try_recv().is_err());
     assert_eq!(
@@ -1733,13 +1796,45 @@ async fn cmd_590_rejects_unauthenticated_socket_and_replacement_connection() {
     );
     assert!(rx2.try_recv().is_err());
 
-    assert!(h2.mark_authenticated());
-    assert!(is_connected());
-    assert!(is_conn_active(h2.conn_id()));
+    drop(h2);
+    drop(h1);
+    assert!(!is_connected());
+    clear_pending_sync_ack_waiters();
+}
+
+#[tokio::test]
+async fn stale_connection_handle_cannot_authenticate_after_replacement() {
+    let _sock_guard = SOCKET_STATE_TEST_LOCK.lock().await;
+    clear_pending_sync_ack_waiters();
+
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    let h1 = register_active_connection(tx1);
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let h2 = register_active_connection(tx2);
+
+    assert!(!h1.mark_authenticated());
+    assert!(!is_connected());
     assert!(!is_conn_active(h1.conn_id()));
+    assert!(!is_conn_active(h2.conn_id()));
+
+    drop(h2);
+    drop(h1);
+    clear_pending_sync_ack_waiters();
+}
+
+#[tokio::test]
+async fn cmd_590_delivers_frame_and_ack_after_socket_authenticates() {
+    let _sock_guard = SOCKET_STATE_TEST_LOCK.lock().await;
+    clear_pending_sync_ack_waiters();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handle = register_active_connection(tx);
+    assert!(handle.mark_authenticated());
+    assert!(is_connected());
+    assert!(is_conn_active(handle.conn_id()));
 
     let responder = tokio::spawn(async move {
-        let frame = rx2.recv().await.expect("cmd 590 frame delivered");
+        let frame = rx.recv().await.expect("cmd 590 frame delivered");
         let (_, cmd, _, body) = decode_frame(&frame).expect("valid frame");
         assert_eq!(cmd, CMD_SYNC_REQUEST);
         let req_id = body
@@ -1751,21 +1846,20 @@ async fn cmd_590_rejects_unauthenticated_socket_and_replacement_connection() {
             CMD_SYNC_REQUEST,
             &json!({ "reqId": req_id, "error_code": 0, "data": {} })
         ));
-        rx2
+        rx
     });
 
     let (acked_conn_id, ack) = send_sync_message_ws_request_and_wait_with_conn(&json!({"k": 3}))
         .await
         .expect("authenticated socket delivers cmd 590 ACK");
-    assert_eq!(acked_conn_id, h2.conn_id());
+    assert_eq!(acked_conn_id, handle.conn_id());
     assert!(ack.is_ok());
 
-    let mut rx2 = responder.await.expect("responder finished");
+    let mut rx = responder.await.expect("responder finished");
     assert!(send_sync_message_ws_request(&json!({"k": 4})));
-    assert!(rx2.try_recv().is_ok());
+    assert!(rx.try_recv().is_ok());
 
-    drop(h2);
-    drop(h1);
+    drop(handle);
     assert!(!is_connected());
     clear_pending_sync_ack_waiters();
 }
@@ -1803,89 +1897,97 @@ async fn cmd_590_startup_does_not_send_when_readiness_times_out() {
 }
 
 #[tokio::test]
-async fn cmd_590_startup_cancels_before_send_after_reconnect_delay() {
-    // Path 1: cancelled during the initial 250ms post-reconnect settle delay.
-    let cancel_initial = Arc::new(AtomicU8::new(0));
-    let send_initial = Arc::new(AtomicUsize::new(0));
-    let cancel_sleep1 = Arc::clone(&cancel_initial);
-    let cancel_chk1 = Arc::clone(&cancel_initial);
-    let send_fn1 = Arc::clone(&send_initial);
-    let res1 = dispatch_sync_v2_cmd_590_with(
+async fn cmd_590_dispatch_cancels_before_send_during_initial_reconnect_delay() {
+    let cancel_flag = Arc::new(AtomicU8::new(0));
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let cancel_sleep = Arc::clone(&cancel_flag);
+    let cancel_chk = Arc::clone(&cancel_flag);
+    let send_fn = Arc::clone(&send_calls);
+
+    let res = dispatch_sync_v2_cmd_590_with(
         || false,
         |_| async { true },
         |_| {
-            let flag = Arc::clone(&cancel_sleep1);
+            let flag = Arc::clone(&cancel_sleep);
             async move {
                 flag.store(1, Ordering::SeqCst);
             }
         },
         || {
-            let cnt = Arc::clone(&send_fn1);
+            let cnt = Arc::clone(&send_fn);
             async move {
                 cnt.fetch_add(1, Ordering::SeqCst);
                 Err(WsSyncAckError::NotConnected)
             }
         },
-        || cancel_chk1.load(Ordering::SeqCst) != 0,
+        || cancel_chk.load(Ordering::SeqCst) != 0,
     )
     .await;
-    assert_eq!(res1, Cmd590DispatchResult::Cancelled);
-    assert_eq!(
-        send_initial.load(Ordering::SeqCst),
-        0,
-        "path 1 canceled during 250ms delay must not send"
-    );
 
-    // Path 2: cancelled during the transport-retry 250ms post-reconnect settle delay.
-    let cancel_retry = Arc::new(AtomicU8::new(0));
-    let send_retry = Arc::new(AtomicUsize::new(0));
-    let cancel_sleep2 = Arc::clone(&cancel_retry);
-    let cancel_chk2 = Arc::clone(&cancel_retry);
-    let send_fn2 = Arc::clone(&send_retry);
-    let res2 = dispatch_sync_v2_cmd_590_with(
+    assert_eq!(res, Cmd590DispatchResult::Cancelled);
+    assert_eq!(
+        send_calls.load(Ordering::SeqCst),
+        0,
+        "cancelling during initial 250ms reconnect settle delay must not send"
+    );
+}
+
+#[tokio::test]
+async fn cmd_590_dispatch_cancels_before_retry_during_transport_reconnect_delay() {
+    let cancel_flag = Arc::new(AtomicU8::new(0));
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let cancel_sleep = Arc::clone(&cancel_flag);
+    let cancel_chk = Arc::clone(&cancel_flag);
+    let send_fn = Arc::clone(&send_calls);
+
+    let res = dispatch_sync_v2_cmd_590_with(
         || true,
         |_| async { true },
         |_| {
-            let flag = Arc::clone(&cancel_sleep2);
+            let flag = Arc::clone(&cancel_sleep);
             async move {
                 flag.store(1, Ordering::SeqCst);
             }
         },
         || {
-            let cnt = Arc::clone(&send_fn2);
+            let cnt = Arc::clone(&send_fn);
             async move {
                 cnt.fetch_add(1, Ordering::SeqCst);
                 Err(WsSyncAckError::SocketClosed)
             }
         },
-        || cancel_chk2.load(Ordering::SeqCst) != 0,
+        || cancel_chk.load(Ordering::SeqCst) != 0,
     )
     .await;
-    assert_eq!(res2, Cmd590DispatchResult::Cancelled);
-    assert_eq!(
-        send_retry.load(Ordering::SeqCst),
-        1,
-        "path 2 canceled during 250ms delay must not perform a second send"
-    );
 
-    // Path 3a: cancelled during the timeout-retry 250ms post-reconnect settle delay.
-    let cancel_timeout_reconn = Arc::new(AtomicU8::new(0));
-    let send_timeout_reconn = Arc::new(AtomicUsize::new(0));
+    assert_eq!(res, Cmd590DispatchResult::Cancelled);
+    assert_eq!(
+        send_calls.load(Ordering::SeqCst),
+        1,
+        "cancelling during transport-retry 250ms delay must not perform a second send"
+    );
+}
+
+#[tokio::test]
+async fn cmd_590_dispatch_cancels_before_retry_during_timeout_reconnect_delay() {
+    let cancel_flag = Arc::new(AtomicU8::new(0));
+    let send_calls = Arc::new(AtomicUsize::new(0));
     let conn_polls = AtomicUsize::new(0);
-    let cancel_sleep3a = Arc::clone(&cancel_timeout_reconn);
-    let cancel_chk3a = Arc::clone(&cancel_timeout_reconn);
-    let send_fn3a = Arc::clone(&send_timeout_reconn);
-    let res3a = dispatch_sync_v2_cmd_590_with(
+    let cancel_sleep = Arc::clone(&cancel_flag);
+    let cancel_chk = Arc::clone(&cancel_flag);
+    let send_fn = Arc::clone(&send_calls);
+
+    let res = dispatch_sync_v2_cmd_590_with(
         || conn_polls.fetch_add(1, Ordering::SeqCst) == 0,
         |_| async { true },
         |_| {
-            let flag = Arc::clone(&cancel_sleep3a);
+            let flag = Arc::clone(&cancel_sleep);
             async move {
                 flag.store(1, Ordering::SeqCst);
             }
         },
         || {
-            let cnt = Arc::clone(&send_fn3a);
+            let cnt = Arc::clone(&send_fn);
             async move {
                 cnt.fetch_add(1, Ordering::SeqCst);
                 Err(WsSyncAckError::Timeout {
@@ -1894,33 +1996,37 @@ async fn cmd_590_startup_cancels_before_send_after_reconnect_delay() {
                 })
             }
         },
-        || cancel_chk3a.load(Ordering::SeqCst) != 0,
+        || cancel_chk.load(Ordering::SeqCst) != 0,
     )
     .await;
-    assert_eq!(res3a, Cmd590DispatchResult::Cancelled);
-    assert_eq!(
-        send_timeout_reconn.load(Ordering::SeqCst),
-        1,
-        "path 3 disconnected sub-branch canceled during 250ms delay must not perform a second send"
-    );
 
-    // Path 3b: cancelled during the timeout-retry 1s connected backoff delay.
-    let cancel_timeout_conn = Arc::new(AtomicU8::new(0));
-    let send_timeout_conn = Arc::new(AtomicUsize::new(0));
-    let cancel_sleep3b = Arc::clone(&cancel_timeout_conn);
-    let cancel_chk3b = Arc::clone(&cancel_timeout_conn);
-    let send_fn3b = Arc::clone(&send_timeout_conn);
-    let res3b = dispatch_sync_v2_cmd_590_with(
+    assert_eq!(res, Cmd590DispatchResult::Cancelled);
+    assert_eq!(
+        send_calls.load(Ordering::SeqCst),
+        1,
+        "cancelling during timeout-retry 250ms reconnect delay must not perform a second send"
+    );
+}
+
+#[tokio::test]
+async fn cmd_590_dispatch_cancels_before_retry_during_connected_timeout_backoff() {
+    let cancel_flag = Arc::new(AtomicU8::new(0));
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let cancel_sleep = Arc::clone(&cancel_flag);
+    let cancel_chk = Arc::clone(&cancel_flag);
+    let send_fn = Arc::clone(&send_calls);
+
+    let res = dispatch_sync_v2_cmd_590_with(
         || true,
         |_| async { true },
         |_| {
-            let flag = Arc::clone(&cancel_sleep3b);
+            let flag = Arc::clone(&cancel_sleep);
             async move {
                 flag.store(1, Ordering::SeqCst);
             }
         },
         || {
-            let cnt = Arc::clone(&send_fn3b);
+            let cnt = Arc::clone(&send_fn);
             async move {
                 cnt.fetch_add(1, Ordering::SeqCst);
                 Err(WsSyncAckError::Timeout {
@@ -1929,14 +2035,15 @@ async fn cmd_590_startup_cancels_before_send_after_reconnect_delay() {
                 })
             }
         },
-        || cancel_chk3b.load(Ordering::SeqCst) != 0,
+        || cancel_chk.load(Ordering::SeqCst) != 0,
     )
     .await;
-    assert_eq!(res3b, Cmd590DispatchResult::Cancelled);
+
+    assert_eq!(res, Cmd590DispatchResult::Cancelled);
     assert_eq!(
-        send_timeout_conn.load(Ordering::SeqCst),
+        send_calls.load(Ordering::SeqCst),
         1,
-        "path 3 connected sub-branch canceled during 1s delay must not perform a second send"
+        "cancelling during connected timeout 1s backoff must not perform a second send"
     );
 }
 
@@ -1970,6 +2077,46 @@ async fn cmd_590_timeout_retry_advances_transport_retry_without_sending_when_rea
     );
     assert_eq!(send_calls.load(Ordering::SeqCst), 1);
     assert_eq!(wait_calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn cmd_590_dispatch_preserves_ack_when_cancelled_during_ack_wait() {
+    let cancel_flag = Arc::new(AtomicU8::new(0));
+    let cancel_on_send = Arc::clone(&cancel_flag);
+    let cancel_chk = Arc::clone(&cancel_flag);
+
+    let expected_ack = WsSyncAck {
+        cmd: CMD_SYNC_REQUEST,
+        req_id: "r1".to_string(),
+        error_code: 0,
+        error_message: String::new(),
+        data: json!({}),
+    };
+    let returned_ack = expected_ack.clone();
+
+    let res = dispatch_sync_v2_cmd_590_with(
+        || true,
+        |_| async { true },
+        |_| async {},
+        || {
+            let flag = Arc::clone(&cancel_on_send);
+            let ack = returned_ack.clone();
+            async move {
+                flag.store(1, Ordering::SeqCst);
+                Ok((42, ack))
+            }
+        },
+        || cancel_chk.load(Ordering::SeqCst) != 0,
+    )
+    .await;
+
+    assert_eq!(
+        res,
+        Cmd590DispatchResult::Acked {
+            conn_id: 42,
+            ack: expected_ack,
+        }
+    );
 }
 
 #[tokio::test]

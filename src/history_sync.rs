@@ -341,6 +341,35 @@ pub fn sanitize_sync_warning(raw: &str) -> String {
     }
 }
 
+/// Format a Sync V2 fallback or abort diagnostic, appending `" — chuyển sang V1"` only when
+/// `switching_to_v1` is `true` while preserving the 160-character warning budget.
+pub fn format_v2_fallback_diagnostic(raw: &str, switching_to_v1: bool) -> String {
+    let clean = sanitize_sync_warning(raw);
+    if !switching_to_v1 {
+        return clean;
+    }
+    const V1_SUFFIX: &str = " — chuyển sang V1";
+    if clean.ends_with(V1_SUFFIX) {
+        return clean;
+    }
+    const MAX_WARN_CHARS: usize = 160;
+    let suffix_chars = V1_SUFFIX.chars().count();
+    if clean.chars().count() + suffix_chars <= MAX_WARN_CHARS {
+        return format!("{clean}{V1_SUFFIX}");
+    }
+    let prefix_cap = MAX_WARN_CHARS.saturating_sub(suffix_chars + 1);
+    let mut truncated: String = clean.chars().take(prefix_cap).collect();
+    truncated = truncated
+        .trim_end()
+        .trim_end_matches(':')
+        .trim_end()
+        .to_string();
+    if truncated.is_empty() {
+        return format!("Sync V2 không khả dụng{V1_SUFFIX}");
+    }
+    format!("{truncated}…{V1_SUFFIX}")
+}
+
 /// Formats an accurate Vietnamese live-status banner for a `SyncV2Error` notification,
 /// returning `None` when the event should be suppressed (e.g., repeated `502` empty-partition
 /// notices or `is_last == true` arrivals while a multi-chunk run is still active).
@@ -488,6 +517,35 @@ pub fn decide_discovery_page_failure(
                 DiscoveryPageFailureAction::AbortV2
             }
         }
+    }
+}
+
+/// Maximum reconnect retries for a single Sync V2 conversation discovery page after `SocketClosed`.
+pub const MAX_DISCOVERY_PAGE_WS_RETRIES: u8 = 1;
+/// Maximum total WebSocket reconnect recoveries across all Sync V2 discovery pages.
+pub const MAX_DISCOVERY_TOTAL_WS_RECOVERIES: u8 = 2;
+
+/// Returns `true` while a discovery page may wait for WebSocket reconnect and retry after `SocketClosed`.
+#[must_use]
+pub fn should_retry_discovery_socket_close(
+    page_ws_retries: u8,
+    discovery_ws_recoveries: u8,
+) -> bool {
+    page_ws_retries < MAX_DISCOVERY_PAGE_WS_RETRIES
+        && discovery_ws_recoveries < MAX_DISCOVERY_TOTAL_WS_RECOVERIES
+}
+
+/// Classify a terminal discovery-page wait failure after any bounded WebSocket reconnect retry is exhausted.
+#[must_use]
+pub fn classify_discovery_wait_failure(reason: &SyncFailureReason) -> DiscoveryPageFailureKind {
+    match reason {
+        SyncFailureReason::SocketClosed => DiscoveryPageFailureKind::FallbackEligible,
+        SyncFailureReason::BatchTimeout
+        | SyncFailureReason::ConnectTimeout
+        | SyncFailureReason::ProtocolError(502) => DiscoveryPageFailureKind::TransientWaitFailure,
+        SyncFailureReason::UserCancelled => DiscoveryPageFailureKind::Cancelled,
+        SyncFailureReason::UserRejected => DiscoveryPageFailureKind::Rejected,
+        _ => DiscoveryPageFailureKind::Fatal,
     }
 }
 
@@ -903,7 +961,7 @@ pub enum Cmd590DispatchResult {
     },
     /// User or account switch cancelled the dispatch before sending or completing.
     Cancelled,
-    /// All bounded retries exhausted with the final transport or server error.
+    /// Dispatch failed immediately on server rejection or after exhausting bounded transport/timeout retries.
     Failed(crate::socket::WsSyncAckError),
 }
 
@@ -964,6 +1022,9 @@ where
     let mut transport_retries = 0u8;
     let mut timeout_retries = 0u8;
     loop {
+        if ws_res.is_ok() {
+            break;
+        }
         if is_cancelled() {
             return Cmd590DispatchResult::Cancelled;
         }
@@ -1106,6 +1167,17 @@ async fn start_sync_v2_session_with_queries(
             }
         }
         Cmd590DispatchResult::Acked { conn_id, ack } if ack.is_ok() => {
+            if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+                let _ = SyncSessionRegistry::global().with_session_mut(&sync_id, |st| {
+                    st.set_ws_conn_id(conn_id);
+                    st.mark_cancelled();
+                });
+                dispose_sync_v2_session(&sync_id, crate::socket::SYNC_DISPOSE_USER_CANCEL).await;
+                return V2StartOutcome::Failed {
+                    reason: SyncFailureReason::UserCancelled,
+                    diagnostic: "Đã hủy đồng bộ tin nhắn từ điện thoại".to_string(),
+                };
+            }
             let _ = SyncSessionRegistry::global().with_session_mut(&sync_id, |st| {
                 st.set_ws_conn_id(conn_id);
                 st.mark_requested();
@@ -1117,7 +1189,7 @@ async fn start_sync_v2_session_with_queries(
             }
             crate::logger::log_sync(&format!(
                 "V2 WS cmd 590 ACK ok: sync={} type={} prio={} queries={}",
-                &sync_id.chars().take(8).collect::<String>(),
+                sync_id.chars().take(8).collect::<String>(),
                 req_type.as_str(),
                 priority,
                 queries.len()
@@ -1128,11 +1200,17 @@ async fn start_sync_v2_session_with_queries(
             }
         }
         Cmd590DispatchResult::Acked { ack, .. } if ack.is_v1_fallback_error() => {
+            if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+                SyncSessionRegistry::global().remove_session(&sync_id);
+                clear_sync_v2_conv_session(&sync_id);
+                set_active_v2_sync_id(None);
+                return V2StartOutcome::Failed {
+                    reason: SyncFailureReason::UserCancelled,
+                    diagnostic: "Đã hủy đồng bộ tin nhắn từ điện thoại".to_string(),
+                };
+            }
             let code = ack.error_code.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-            let diag = format!(
-                "Sync V2 không khả dụng (mã {code}: {}) — chuyển sang V1",
-                ack.error_message
-            );
+            let diag = format!("Sync V2 không khả dụng (mã {code}: {})", ack.error_message);
             crate::logger::log_sync(&diag);
             let _ = SyncSessionRegistry::global().with_session_mut(&sync_id, |st| {
                 st.mark_fallback_v1(Some(SyncFailureReason::ProtocolError(code)));
@@ -1146,6 +1224,15 @@ async fn start_sync_v2_session_with_queries(
             }
         }
         Cmd590DispatchResult::Acked { ack, .. } => {
+            if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+                SyncSessionRegistry::global().remove_session(&sync_id);
+                clear_sync_v2_conv_session(&sync_id);
+                set_active_v2_sync_id(None);
+                return V2StartOutcome::Failed {
+                    reason: SyncFailureReason::UserCancelled,
+                    diagnostic: "Đã hủy đồng bộ tin nhắn từ điện thoại".to_string(),
+                };
+            }
             let code = ack.error_code.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             let diag = format!(
                 "Sync V2 WS cmd 590 bị từ chối (mã {code}): {}",
@@ -1340,7 +1427,7 @@ where
             }
             SyncSessionStep::FallbackV1 => {
                 let diag = format!(
-                    "Sync V2 yêu cầu chuyển sang V1 ({:?})",
+                    "Sync V2 dừng theo phản hồi máy chủ ({:?})",
                     snap.failure_reason
                 );
                 dispose_sync_v2_session(sync_id, crate::socket::SYNC_DISPOSE_OUTDATED).await;
@@ -1360,8 +1447,7 @@ where
             SyncSessionStep::Failed(reason) => {
                 let confirmed = SyncSessionRegistry::global().any_confirmed_in_user_session();
                 if reason == SyncFailureReason::ConnectTimeout && !confirmed {
-                    let diag = "Sync V2 hết thời gian chờ kết nối ban đầu (10s) — chuyển sang V1"
-                        .to_string();
+                    let diag = "Sync V2 hết thời gian chờ kết nối ban đầu (10s)".to_string();
                     dispose_sync_v2_session(sync_id, crate::socket::SYNC_DISPOSE_OUTDATED).await;
                     return V2SessionWaitOutcome::FallbackV1 {
                         reason: Some(reason),
@@ -1590,182 +1676,224 @@ where
         let mut discovered_raw: Vec<Sync2ConversationRecord> = Vec::new();
         let mut current_to = chat::SYNC2_MAX_TS_RANGE_END;
 
-        for page_idx in 0..MAX_CONV_DISCOVERY_PAGES {
-            if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-                v2_aborted = true;
-                failure_reason = Some(SyncFailureReason::UserCancelled);
-                break;
-            }
-            let conv_query = [Sync2QuerySpec {
-                partition: String::new(),
-                from: 0,
-                to: current_to,
-                limit: CONV_DISCOVERY_PAGE_LIMIT,
-            }];
-            match start_sync_v2_session_with_queries(
-                s,
-                Sync2RequestType::Conversation,
-                chat::SYNC2_PRIORITY_HIGH,
-                &conv_query,
-            )
-            .await
-            {
-                V2StartOutcome::Started {
-                    sync_id,
-                    progress_rx,
-                } => {
-                    let wait = await_sync_v2_session(
-                        &sync_id,
-                        progress_rx,
-                        0.10 + (page_idx as f32) * 0.01,
-                        0.08,
-                        &mut on_progress,
-                    )
-                    .await;
-                    let page_convs = take_discovered_conversations(&sync_id);
-                    match wait {
-                        V2SessionWaitOutcome::Fulfilled => {
-                            protocol = PhoneSyncProtocol::V2;
-                            let page_len = page_convs.len();
-                            let min_ts = page_convs
-                                .iter()
-                                .map(|c| c.last_ts)
-                                .filter(|&ts| ts > 0)
-                                .min()
-                                .and_then(|ts| i64::try_from(ts).ok());
-                            discovered_raw.extend(page_convs);
-                            if page_len < CONV_DISCOVERY_PAGE_LIMIT as usize {
-                                break;
-                            }
-                            let Some(min_ts) = min_ts else {
-                                break;
-                            };
-                            let next_to = if min_ts >= current_to {
-                                current_to.saturating_sub(1)
-                            } else {
-                                min_ts
-                            };
-                            if next_to <= 0 {
-                                break;
-                            }
-                            current_to = next_to;
-                        }
-                        V2SessionWaitOutcome::FallbackV1 { reason, diagnostic } => {
-                            let clean_diag = sanitize_sync_warning(&diagnostic);
-                            match decide_discovery_page_failure(
-                                DiscoveryPageFailureKind::FallbackEligible,
-                                !discovered_raw.is_empty(),
-                            ) {
-                                DiscoveryPageFailureAction::FallbackV1 => {
-                                    failure_reason = reason;
-                                    phone_error_summary = Some(clean_diag.clone());
-                                    set_last_phone_sync_error(Some(clean_diag.clone()));
-                                    warnings.push(clean_diag);
-                                    should_fallback_v1 = true;
-                                }
-                                DiscoveryPageFailureAction::ContinueWithDiscovered => {
-                                    warnings.push(clean_diag);
-                                }
-                                DiscoveryPageFailureAction::AbortV2 => {
-                                    failure_reason = reason;
-                                    phone_error_summary = Some(clean_diag.clone());
-                                    set_last_phone_sync_error(Some(clean_diag.clone()));
-                                    warnings.push(clean_diag);
-                                    v2_aborted = true;
-                                }
-                            }
-                            break;
-                        }
-                        V2SessionWaitOutcome::Cancelled => {
-                            failure_reason = Some(SyncFailureReason::UserCancelled);
-                            v2_aborted = true;
-                            break;
-                        }
-                        V2SessionWaitOutcome::Rejected => {
-                            let diag = format_sync_failure_reason(&SyncFailureReason::UserRejected);
-                            failure_reason = Some(SyncFailureReason::UserRejected);
-                            phone_error_summary = Some(diag.clone());
-                            set_last_phone_sync_error(Some(diag.clone()));
-                            on_progress(1.0, diag);
-                            v2_aborted = true;
-                            break;
-                        }
-                        V2SessionWaitOutcome::Failed {
-                            reason, diagnostic, ..
-                        } => {
-                            let clean_diag = sanitize_sync_warning(&diagnostic);
-                            let kind = match reason {
-                                SyncFailureReason::SocketClosed
-                                | SyncFailureReason::BatchTimeout
-                                | SyncFailureReason::ConnectTimeout
-                                | SyncFailureReason::ProtocolError(502) => {
-                                    DiscoveryPageFailureKind::TransientWaitFailure
-                                }
-                                SyncFailureReason::UserCancelled => {
-                                    DiscoveryPageFailureKind::Cancelled
-                                }
-                                SyncFailureReason::UserRejected => {
-                                    DiscoveryPageFailureKind::Rejected
-                                }
-                                _ => DiscoveryPageFailureKind::Fatal,
-                            };
-                            match decide_discovery_page_failure(kind, !discovered_raw.is_empty()) {
-                                DiscoveryPageFailureAction::ContinueWithDiscovered => {
-                                    warnings.push(clean_diag);
-                                }
-                                DiscoveryPageFailureAction::FallbackV1 => {
-                                    failure_reason = Some(reason);
-                                    phone_error_summary = Some(clean_diag.clone());
-                                    set_last_phone_sync_error(Some(clean_diag.clone()));
-                                    warnings.push(clean_diag);
-                                    should_fallback_v1 = true;
-                                }
-                                DiscoveryPageFailureAction::AbortV2 => {
-                                    failure_reason = Some(reason);
-                                    phone_error_summary = Some(clean_diag.clone());
-                                    set_last_phone_sync_error(Some(clean_diag.clone()));
-                                    on_progress(1.0, clean_diag);
-                                    v2_aborted = true;
-                                }
-                            }
-                            break;
-                        }
-                    }
-                }
-                V2StartOutcome::InstantFallbackV1 { reason, diagnostic } => {
-                    let clean_diag = sanitize_sync_warning(&diagnostic);
-                    match decide_discovery_page_failure(
-                        DiscoveryPageFailureKind::FallbackEligible,
-                        !discovered_raw.is_empty(),
-                    ) {
-                        DiscoveryPageFailureAction::FallbackV1 => {
-                            failure_reason = Some(reason);
-                            phone_error_summary = Some(clean_diag.clone());
-                            set_last_phone_sync_error(Some(clean_diag.clone()));
-                            warnings.push(clean_diag);
-                            should_fallback_v1 = true;
-                        }
-                        DiscoveryPageFailureAction::ContinueWithDiscovered => {
-                            warnings.push(clean_diag);
-                        }
-                        DiscoveryPageFailureAction::AbortV2 => {
-                            failure_reason = Some(reason);
-                            phone_error_summary = Some(clean_diag.clone());
-                            set_last_phone_sync_error(Some(clean_diag.clone()));
-                            warnings.push(clean_diag);
-                            v2_aborted = true;
-                        }
-                    }
-                    break;
-                }
-                V2StartOutcome::Failed { reason, diagnostic } => {
-                    let clean_diag = sanitize_sync_warning(&diagnostic);
-                    failure_reason = Some(reason);
-                    phone_error_summary = Some(clean_diag.clone());
-                    set_last_phone_sync_error(Some(clean_diag.clone()));
-                    warnings.push(clean_diag);
+        let mut discovery_ws_recoveries = 0u8;
+
+        'discovery: for page_idx in 0..MAX_CONV_DISCOVERY_PAGES {
+            let mut page_ws_retries = 0u8;
+            loop {
+                if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
                     v2_aborted = true;
-                    break;
+                    failure_reason = Some(SyncFailureReason::UserCancelled);
+                    break 'discovery;
+                }
+                let conv_query = [Sync2QuerySpec {
+                    partition: String::new(),
+                    from: 0,
+                    to: current_to,
+                    limit: CONV_DISCOVERY_PAGE_LIMIT,
+                }];
+                match start_sync_v2_session_with_queries(
+                    s,
+                    Sync2RequestType::Conversation,
+                    chat::SYNC2_PRIORITY_HIGH,
+                    &conv_query,
+                )
+                .await
+                {
+                    V2StartOutcome::Started {
+                        sync_id,
+                        progress_rx,
+                    } => {
+                        let wait = await_sync_v2_session(
+                            &sync_id,
+                            progress_rx,
+                            0.10 + (page_idx as f32) * 0.01,
+                            0.08,
+                            &mut on_progress,
+                        )
+                        .await;
+                        let page_convs = take_discovered_conversations(&sync_id);
+                        match wait {
+                            V2SessionWaitOutcome::Fulfilled => {
+                                protocol = PhoneSyncProtocol::V2;
+                                let page_len = page_convs.len();
+                                let min_ts = page_convs
+                                    .iter()
+                                    .map(|c| c.last_ts)
+                                    .filter(|&ts| ts > 0)
+                                    .min()
+                                    .and_then(|ts| i64::try_from(ts).ok());
+                                discovered_raw.extend(page_convs);
+                                if page_len < CONV_DISCOVERY_PAGE_LIMIT as usize {
+                                    break 'discovery;
+                                }
+                                let Some(min_ts) = min_ts else {
+                                    break 'discovery;
+                                };
+                                let next_to = if min_ts >= current_to {
+                                    current_to.saturating_sub(1)
+                                } else {
+                                    min_ts
+                                };
+                                if next_to <= 0 {
+                                    break 'discovery;
+                                }
+                                current_to = next_to;
+                                break;
+                            }
+                            V2SessionWaitOutcome::FallbackV1 { reason, diagnostic } => {
+                                match decide_discovery_page_failure(
+                                    DiscoveryPageFailureKind::FallbackEligible,
+                                    !discovered_raw.is_empty(),
+                                ) {
+                                    DiscoveryPageFailureAction::FallbackV1 => {
+                                        let clean_diag =
+                                            format_v2_fallback_diagnostic(&diagnostic, true);
+                                        failure_reason = reason;
+                                        phone_error_summary = Some(clean_diag.clone());
+                                        set_last_phone_sync_error(Some(clean_diag.clone()));
+                                        warnings.push(clean_diag);
+                                        should_fallback_v1 = true;
+                                    }
+                                    DiscoveryPageFailureAction::ContinueWithDiscovered => {
+                                        warnings.push(format_v2_fallback_diagnostic(
+                                            &diagnostic,
+                                            false,
+                                        ));
+                                    }
+                                    DiscoveryPageFailureAction::AbortV2 => {
+                                        let clean_diag =
+                                            format_v2_fallback_diagnostic(&diagnostic, false);
+                                        failure_reason = reason;
+                                        phone_error_summary = Some(clean_diag.clone());
+                                        set_last_phone_sync_error(Some(clean_diag.clone()));
+                                        warnings.push(clean_diag);
+                                        v2_aborted = true;
+                                    }
+                                }
+                                break 'discovery;
+                            }
+                            V2SessionWaitOutcome::Cancelled => {
+                                failure_reason = Some(SyncFailureReason::UserCancelled);
+                                v2_aborted = true;
+                                break 'discovery;
+                            }
+                            V2SessionWaitOutcome::Rejected => {
+                                let diag =
+                                    format_sync_failure_reason(&SyncFailureReason::UserRejected);
+                                failure_reason = Some(SyncFailureReason::UserRejected);
+                                phone_error_summary = Some(diag.clone());
+                                set_last_phone_sync_error(Some(diag.clone()));
+                                on_progress(1.0, diag);
+                                v2_aborted = true;
+                                break 'discovery;
+                            }
+                            V2SessionWaitOutcome::Failed {
+                                reason, diagnostic, ..
+                            } => {
+                                if reason == SyncFailureReason::SocketClosed
+                                    && should_retry_discovery_socket_close(
+                                        page_ws_retries,
+                                        discovery_ws_recoveries,
+                                    )
+                                {
+                                    page_ws_retries += 1;
+                                    discovery_ws_recoveries += 1;
+                                    crate::logger::log_sync(&format!(
+                                        "V2 discovery page {} lost WebSocket after ACK, waiting for reconnect (recovery {}/{MAX_DISCOVERY_TOTAL_WS_RECOVERIES})...",
+                                        page_idx + 1,
+                                        discovery_ws_recoveries
+                                    ));
+                                    on_progress(
+                                        0.10 + (page_idx as f32) * 0.01,
+                                        "🔄 Kết nối WebSocket tạm ngắt — đang kết nối lại để tiếp tục tìm hội thoại…".to_string(),
+                                    );
+                                    let connected = crate::socket::wait_until_connected(
+                                        Duration::from_secs(15),
+                                        || PHONE_SYNC_CANCEL.load(Ordering::Relaxed),
+                                    )
+                                    .await;
+                                    if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+                                        failure_reason = Some(SyncFailureReason::UserCancelled);
+                                        v2_aborted = true;
+                                        break 'discovery;
+                                    }
+                                    if connected {
+                                        tokio::time::sleep(Duration::from_millis(250)).await;
+                                        continue;
+                                    }
+                                }
+                                let kind = classify_discovery_wait_failure(&reason);
+                                match decide_discovery_page_failure(
+                                    kind,
+                                    !discovered_raw.is_empty(),
+                                ) {
+                                    DiscoveryPageFailureAction::ContinueWithDiscovered => {
+                                        warnings.push(format_v2_fallback_diagnostic(
+                                            &diagnostic,
+                                            false,
+                                        ));
+                                    }
+                                    DiscoveryPageFailureAction::FallbackV1 => {
+                                        let clean_diag =
+                                            format_v2_fallback_diagnostic(&diagnostic, true);
+                                        failure_reason = Some(reason);
+                                        phone_error_summary = Some(clean_diag.clone());
+                                        set_last_phone_sync_error(Some(clean_diag.clone()));
+                                        warnings.push(clean_diag);
+                                        should_fallback_v1 = true;
+                                    }
+                                    DiscoveryPageFailureAction::AbortV2 => {
+                                        let clean_diag =
+                                            format_v2_fallback_diagnostic(&diagnostic, false);
+                                        failure_reason = Some(reason);
+                                        phone_error_summary = Some(clean_diag.clone());
+                                        set_last_phone_sync_error(Some(clean_diag.clone()));
+                                        on_progress(1.0, clean_diag);
+                                        v2_aborted = true;
+                                    }
+                                }
+                                break 'discovery;
+                            }
+                        }
+                    }
+                    V2StartOutcome::InstantFallbackV1 { reason, diagnostic } => {
+                        match decide_discovery_page_failure(
+                            DiscoveryPageFailureKind::FallbackEligible,
+                            !discovered_raw.is_empty(),
+                        ) {
+                            DiscoveryPageFailureAction::FallbackV1 => {
+                                let clean_diag = format_v2_fallback_diagnostic(&diagnostic, true);
+                                failure_reason = Some(reason);
+                                phone_error_summary = Some(clean_diag.clone());
+                                set_last_phone_sync_error(Some(clean_diag.clone()));
+                                warnings.push(clean_diag);
+                                should_fallback_v1 = true;
+                            }
+                            DiscoveryPageFailureAction::ContinueWithDiscovered => {
+                                warnings.push(format_v2_fallback_diagnostic(&diagnostic, false));
+                            }
+                            DiscoveryPageFailureAction::AbortV2 => {
+                                let clean_diag =
+                                    format_v2_fallback_diagnostic(&diagnostic, false);
+                                failure_reason = Some(reason);
+                                phone_error_summary = Some(clean_diag.clone());
+                                set_last_phone_sync_error(Some(clean_diag.clone()));
+                                warnings.push(clean_diag);
+                                v2_aborted = true;
+                            }
+                        }
+                        break 'discovery;
+                    }
+                    V2StartOutcome::Failed { reason, diagnostic } => {
+                        let clean_diag = sanitize_sync_warning(&diagnostic);
+                        failure_reason = Some(reason);
+                        phone_error_summary = Some(clean_diag.clone());
+                        set_last_phone_sync_error(Some(clean_diag.clone()));
+                        warnings.push(clean_diag);
+                        v2_aborted = true;
+                        break 'discovery;
+                    }
                 }
             }
         }
@@ -1981,10 +2109,12 @@ where
                                         break 'v2_stages;
                                     }
                                     V2SessionWaitOutcome::FallbackV1 { reason, diagnostic } => {
-                                        if sync_v2_imported_count() == 0 {
+                                        let switch_v1 = sync_v2_imported_count() == 0;
+                                        if switch_v1 {
                                             should_fallback_v1 = true;
                                         }
-                                        let clean_diag = sanitize_sync_warning(&diagnostic);
+                                        let clean_diag =
+                                            format_v2_fallback_diagnostic(&diagnostic, switch_v1);
                                         failure_reason = reason;
                                         phone_error_summary = Some(clean_diag.clone());
                                         set_last_phone_sync_error(Some(clean_diag.clone()));
@@ -1994,10 +2124,12 @@ where
                                 }
                             }
                             V2StartOutcome::InstantFallbackV1 { reason, diagnostic } => {
-                                if sync_v2_imported_count() == 0 {
+                                let switch_v1 = sync_v2_imported_count() == 0;
+                                if switch_v1 {
                                     should_fallback_v1 = true;
                                 }
-                                let clean_diag = sanitize_sync_warning(&diagnostic);
+                                let clean_diag =
+                                    format_v2_fallback_diagnostic(&diagnostic, switch_v1);
                                 failure_reason = Some(reason);
                                 phone_error_summary = Some(clean_diag.clone());
                                 set_last_phone_sync_error(Some(clean_diag.clone()));
