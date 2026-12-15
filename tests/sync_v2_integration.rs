@@ -294,7 +294,7 @@ fn sync_v2_end_to_end_pipeline_persists_idempotently_into_memory_store() {
     assert_eq!(inserted_first, 3);
 
     let group_msgs = store
-        .messages_for("g900001", 20)
+        .messages_for("900001", 20)
         .expect("load group thread messages");
     assert_eq!(group_msgs.len(), 1);
     assert_eq!(group_msgs[0].msg_id, "550000000001");
@@ -314,7 +314,7 @@ fn sync_v2_end_to_end_pipeline_persists_idempotently_into_memory_store() {
 
     let bounds = store.thread_ts_bounds().expect("thread_ts_bounds succeeds");
     assert_eq!(
-        bounds.get("g900001"),
+        bounds.get("900001"),
         Some(&(1_733_200_001_000, 1_733_200_001_000))
     );
     assert_eq!(
@@ -328,10 +328,10 @@ fn sync_v2_end_to_end_pipeline_persists_idempotently_into_memory_store() {
         .expect("second upsert_sync_batch succeeds");
     // (INV-1) Re-importing an identical Sync V2 batch inserts 0 duplicates and preserves exact content.
     assert_eq!(inserted_second, 0);
-    assert_eq!(store.count_messages("g900001").expect("count group"), 1);
+    assert_eq!(store.count_messages("900001").expect("count group"), 1);
     assert_eq!(store.count_messages("200002").expect("count DM"), 2);
     assert_eq!(
-        store.messages_for("g900001", 20).expect("reload group"),
+        store.messages_for("900001", 20).expect("reload group"),
         group_msgs
     );
     assert_eq!(
