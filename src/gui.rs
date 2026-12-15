@@ -1194,6 +1194,7 @@ pub enum GuiEvent {
     },
     /// Server-side pinned board items for one conversation.
     BoardPinsUpdated {
+        epoch: u64,
         thread_id: String,
         topics: Vec<crate::chat::BoardTopic>,
         error: Option<String>,
@@ -4646,6 +4647,7 @@ impl ZaloGuiApp {
             let _ = tx.send(WorkerCmd::RefreshBoardPins {
                 thread_id: t.id.clone(),
                 is_group: t.is_group,
+                epoch: self.active_account_epoch,
             });
         }
     }
@@ -5113,6 +5115,10 @@ impl ZaloGuiApp {
         self.group_note_loaded.clear();
         self.group_note_edited_at.clear();
         self.group_note_save_retry_at.clear();
+        self.board_pins_by_thread.clear();
+        self.board_pins_fetched_at.clear();
+        self.local_pin_picker_open = false;
+        self.local_pin_picker_query.clear();
         self.group_note_saved_label.clear();
         self.group_watch_inputs.clear();
         self.group_watch_cache.clear();
@@ -5612,6 +5618,10 @@ impl ZaloGuiApp {
                         self.reminder_due_pending.clear();
                         self.incoming_popup = None;
                         self.reaction_inbox = crate::reactions::ReactionInbox::default();
+                        self.board_pins_by_thread.clear();
+                        self.board_pins_fetched_at.clear();
+                        self.local_pin_picker_open = false;
+                        self.local_pin_picker_query.clear();
                         self.selected_thread_index = 0;
                         self.refresh_scheduled_items();
                         self.refresh_saved_items();
@@ -6353,6 +6363,10 @@ impl ZaloGuiApp {
                     self.replying_to = None;
                     self.incoming_popup = None;
                     self.reaction_inbox = crate::reactions::ReactionInbox::default();
+                    self.board_pins_by_thread.clear();
+                    self.board_pins_fetched_at.clear();
+                    self.local_pin_picker_open = false;
+                    self.local_pin_picker_query.clear();
                     let switched_uin = self.user_uin.clone();
                     self.reset_archived_chat_state(Some(&switched_uin));
                     self.refresh_scheduled_items();
@@ -8054,13 +8068,36 @@ impl ZaloGuiApp {
                         let msg = format!("⚠️ Không ghim được tin nhắn: {err}");
                         self.status_msg = msg.clone();
                         self.show_toast(msg);
-                    } else if !topic_id.is_empty() {
-                        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                            if let Some(m) = t.messages.iter_mut().find(|m| m.id == msg_id) {
-                                m.board_topic_id = topic_id;
+                    } else {
+                        let is_group = self
+                            .threads
+                            .iter()
+                            .find(|t| t.id == thread_id)
+                            .is_some_and(|t| t.is_group);
+                        if !topic_id.is_empty() {
+                            if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                                if let Some(m) = t.messages.iter_mut().find(|m| m.id == msg_id) {
+                                    m.board_topic_id = topic_id.clone();
+                                }
+                            }
+                            self.persist_threads_async();
+                        }
+                        if !pin {
+                            if let Some(cached) = self.board_pins_by_thread.get_mut(&thread_id) {
+                                cached.retain(|topic| {
+                                    topic.id != topic_id
+                                        && !topic.msg_ids.iter().any(|id| id == &msg_id)
+                                });
                             }
                         }
-                        self.persist_threads_async();
+                        self.board_pins_fetched_at.remove(&thread_id);
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::RefreshBoardPins {
+                                thread_id,
+                                is_group,
+                                epoch: self.active_account_epoch,
+                            });
+                        }
                     }
                 }
                 GuiEvent::PollDetailLoaded { poll_id, result } => {
@@ -8094,10 +8131,14 @@ impl ZaloGuiApp {
                     self.show_toast(toast);
                 }
                 GuiEvent::BoardPinsUpdated {
+                    epoch,
                     thread_id,
                     topics,
                     error,
                 } => {
+                    if epoch != self.active_account_epoch {
+                        continue;
+                    }
                     if let Some(_err) = error {
                         // Board read-back is parked (the list API rejects every shape we can build),
                         // so stay completely silent: a toast on each thread switch is unacceptable.

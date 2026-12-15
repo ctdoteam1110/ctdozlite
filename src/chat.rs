@@ -11752,21 +11752,40 @@ pub fn parse_board_topics(resp: &Value) -> Vec<BoardTopic> {
                 .trim()
                 .to_string();
             if preview.is_empty() {
-                if params
+                let extra_title = params
+                    .get("extra")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|ex| {
+                        ex.get("title")
+                            .and_then(Value::as_str)
+                            .map(|t| t.trim().to_string())
+                    })
+                    .filter(|t| !t.is_empty());
+                if let Some(t) = extra_title {
+                    preview = t;
+                } else if params
                     .get("thumb")
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty())
-                    || params
-                        .get("href")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
                 {
                     preview = "📷 Ảnh".to_string();
-                } else if let Some(extra_s) = params.get("extra").and_then(Value::as_str) {
-                    if let Ok(extra) = serde_json::from_str::<Value>(extra_s) {
-                        if let Some(t) = extra.get("title").and_then(Value::as_str) {
-                            preview = t.trim().to_string();
-                        }
+                } else if let Some(href) = params
+                    .get("href")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let low = href.to_ascii_lowercase();
+                    if low.ends_with(".jpg")
+                        || low.ends_with(".jpeg")
+                        || low.ends_with(".png")
+                        || low.ends_with(".webp")
+                        || low.ends_with(".gif")
+                    {
+                        preview = "📷 Ảnh".to_string();
+                    } else {
+                        preview = href.to_string();
                     }
                 }
             }

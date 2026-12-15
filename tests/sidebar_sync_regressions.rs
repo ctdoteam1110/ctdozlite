@@ -143,12 +143,16 @@ fn parse_board_topics_extracts_sender_and_preview_variants() {
                 {
                     "id": "topic_extra",
                     "params": "{\"msgId\":\"1003\",\"sender\":\"Chi\",\"extra\":\"{\\\"title\\\":\\\"Tai lieu du an\\\"}\"}"
+                },
+                {
+                    "id": "topic_link",
+                    "params": "{\"msgId\":\"1004\",\"sender\":\"Dung\",\"href\":\"https://example.invalid/docs\"}"
                 }
             ]
         }
     });
     let topics = parse_board_topics(&payload);
-    assert_eq!(topics.len(), 3);
+    assert_eq!(topics.len(), 4);
     assert_eq!(topics[0].id, "topic_text");
     assert_eq!(topics[0].msg_ids, vec!["1001".to_string()]);
     assert_eq!(topics[0].sender, "An");
@@ -163,6 +167,11 @@ fn parse_board_topics_extracts_sender_and_preview_variants() {
     assert_eq!(topics[2].msg_ids, vec!["1003".to_string()]);
     assert_eq!(topics[2].sender, "Chi");
     assert_eq!(topics[2].preview, "Tai lieu du an");
+
+    assert_eq!(topics[3].id, "topic_link");
+    assert_eq!(topics[3].msg_ids, vec!["1004".to_string()]);
+    assert_eq!(topics[3].sender, "Dung");
+    assert_eq!(topics[3].preview, "https://example.invalid/docs");
 }
 
 #[test]

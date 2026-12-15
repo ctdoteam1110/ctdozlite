@@ -368,6 +368,7 @@ impl ZaloGuiApp {
     pub(super) fn render_chat_workspace(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         self.load_selected_local_history();
         self.maybe_refresh_board_pins();
+        self.process_pending_group_jump(ctx);
         // Responsive breakpoints based on live viewport width
         let screen_rect = ctx.screen_rect();
         let screen_w = screen_rect.width();
@@ -1346,10 +1347,16 @@ impl ZaloGuiApp {
                                     |t| self.is_thread_hidden(&t.id, t.presentation.hidden),
                                 );
                                 let local_pin_unread: usize = self
-                                    .settings
-                                    .local_pinned_threads
+                                    .threads
                                     .iter()
-                                    .filter_map(|id| self.unread_counts.get(id))
+                                    .filter(|t| {
+                                        self.settings.local_pinned_threads.contains(&t.id)
+                                            && !self.is_thread_hidden_locked(
+                                                &t.id,
+                                                t.presentation.hidden,
+                                            )
+                                    })
+                                    .filter_map(|t| self.unread_counts.get(&t.id))
                                     .sum();
                                 let local_pin_label = if self.settings.local_pinned_threads.is_empty()
                                 {
@@ -1809,8 +1816,8 @@ impl ZaloGuiApp {
                         t.messages.len().hash(&mut h);
                         t.messages.last().map(|m| m.ts).hash(&mut h);
                     }
-                    self.settings.pinned_threads.len().hash(&mut h);
-                    self.settings.local_pinned_threads.len().hash(&mut h);
+                    self.settings.pinned_threads.hash(&mut h);
+                    self.settings.local_pinned_threads.hash(&mut h);
                     self.friend_ids.len().hash(&mut h);
                     self.settings.hidden_threads.len().hash(&mut h);
                     self.unlocked_hidden_threads.len().hash(&mut h);
@@ -1945,8 +1952,10 @@ impl ZaloGuiApp {
                         if a_pinned != b_pinned {
                             return b_pinned.cmp(&a_pinned);
                         }
-                        if let (Some(pa), Some(pb)) = (a_pos, b_pos) {
-                            return pa.cmp(&pb);
+                        let a_rank = a_pos.unwrap_or(usize::MAX);
+                        let b_rank = b_pos.unwrap_or(usize::MAX);
+                        if a_rank != b_rank {
+                            return a_rank.cmp(&b_rank);
                         }
                         let ts_a = ta
                             .messages
@@ -5368,56 +5377,7 @@ impl ZaloGuiApp {
                             if let Some(m) = self.group_summary_pending.take() {
                                 self.show_toast(m);
                             }
-                            if let Some((tid, reference)) = self.group_jump_pending.take() {
-                                let mut index = self
-                                    .threads
-                                    .iter()
-                                    .find(|t| t.id == tid)
-                                    .and_then(|thread| {
-                                        crate::message_navigation::unique_reference_index(
-                                            &thread.messages,
-                                            &reference,
-                                        )
-                                    });
-                                if index.is_none() && !self.user_uin.is_empty() {
-                                    let db_path =
-                                        crate::store::db_path_for_account(&self.user_uin);
-                                    if let Ok(store) = crate::store::MessageStore::open(&db_path) {
-                                        if let Some(thread) =
-                                            self.threads.iter_mut().find(|t| t.id == tid)
-                                        {
-                                            let _ = store.hydrate_single_thread(thread, 5000);
-                                            index = crate::message_navigation::unique_reference_index(
-                                                &thread.messages,
-                                                &reference,
-                                            );
-                                        }
-                                    }
-                                }
-                                if let Some(idx) = index {
-                                    if let Some(thread) = self.threads.iter().find(|t| t.id == tid) {
-                                        let needed = thread.messages.len().saturating_sub(idx) + 20;
-                                        if self.chat_render_window.0 != tid
-                                            || self.chat_render_window.1 < needed
-                                        {
-                                            self.chat_render_window = (tid.clone(), needed);
-                                        }
-                                    }
-                                    self.filter_starred_only = false;
-                                    self.in_chat_search_open = false;
-                                    self.in_chat_search_query.clear();
-                                    self.quote_jump = Some(QuoteJump {
-                                        thread_id: tid,
-                                        reference,
-                                        highlight_until: std::time::Instant::now()
-                                            + std::time::Duration::from_secs(3),
-                                        scroll_pending: true,
-                                    });
-                                    ctx.request_repaint();
-                                } else {
-                                    self.show_toast("Tin nhắn ghim này chưa có trong lịch sử trên máy — hãy đồng bộ thêm tin nhắn cũ từ điện thoại.");
-                                }
-                            }
+                            self.process_pending_group_jump(ctx);
 
                         // ── SECTION 3: Ảnh/Video (4-column grid + "Xem tất cả" like native Zalo) ──
                         {
@@ -7334,79 +7294,92 @@ impl ZaloGuiApp {
                             });
                     }
                     // 1b. Pinned Message Banner (Zalo-style top bar backed by server board_pins_by_thread)
-                    let pinned_banner_info: Option<(Option<usize>, String, String, String, usize)> =
-                        self.threads
-                            .get(self.selected_thread_index)
-                            .and_then(|t| {
-                                if let Some(board_topics) = self.board_pins_by_thread.get(&t.id) {
-                                    let first = board_topics.first()?;
-                                    let matched_idx = t.messages.iter().position(|m| {
-                                        first.msg_ids.iter().any(|id| {
-                                            id == &m.id
-                                                || (!m.client_message_id.is_empty()
-                                                    && id == &m.client_message_id)
-                                        })
-                                    });
-                                    let jump_id = matched_idx
-                                        .and_then(|i| t.messages.get(i))
-                                        .map(|m| m.id.clone())
-                                        .or_else(|| first.msg_ids.first().cloned())
-                                        .unwrap_or_default();
-                                    let sender = if !first.sender.is_empty() {
-                                        first.sender.clone()
-                                    } else {
-                                        matched_idx
-                                            .and_then(|i| t.messages.get(i))
-                                            .map(|m| m.sender.clone())
-                                            .unwrap_or_default()
-                                    };
-                                    let preview = if !first.preview.is_empty() {
-                                        first.preview.clone()
-                                    } else {
-                                        matched_idx
-                                            .and_then(|i| t.messages.get(i))
-                                            .map(|m| {
-                                                if m.text.trim().is_empty()
-                                                    && m.kind
-                                                        == crate::message_model::MessageKind::Photo
-                                                {
-                                                    "📷 Ảnh".to_string()
-                                                } else {
-                                                    m.text.clone()
-                                                }
-                                            })
-                                            .unwrap_or_else(|| "Tin nhắn đã ghim".to_string())
-                                    };
-                                    Some((matched_idx, jump_id, sender, preview, board_topics.len()))
-                                } else {
-                                    let pinned_count =
-                                        t.messages.iter().filter(|m| m.is_pinned).count();
-                                    let (idx, m) = t
-                                        .messages
-                                        .iter()
-                                        .enumerate()
-                                        .rev()
-                                        .find(|(_, m)| m.is_pinned)?;
-                                    let preview = if m.text.trim().is_empty()
-                                        && m.kind == crate::message_model::MessageKind::Photo
-                                    {
-                                        "📷 Ảnh".to_string()
-                                    } else {
-                                        m.text.clone()
-                                    };
-                                    Some((
-                                        Some(idx),
-                                        m.id.clone(),
-                                        m.sender.clone(),
-                                        preview,
-                                        pinned_count,
-                                    ))
-                                }
+                    let pinned_banner_info: Option<(
+                        Option<usize>,
+                        Option<String>,
+                        String,
+                        String,
+                        String,
+                        usize,
+                    )> = self.threads.get(self.selected_thread_index).and_then(|t| {
+                        if let Some(board_topics) = self.board_pins_by_thread.get(&t.id) {
+                            let first = board_topics.first()?;
+                            let matched_idx = t.messages.iter().position(|m| {
+                                first.msg_ids.iter().any(|id| {
+                                    id == &m.id
+                                        || (!m.client_message_id.is_empty()
+                                            && id == &m.client_message_id)
+                                })
                             });
+                            let jump_id = matched_idx
+                                .and_then(|i| t.messages.get(i))
+                                .map(|m| m.id.clone())
+                                .or_else(|| first.msg_ids.first().cloned())
+                                .unwrap_or_default();
+                            let sender = if !first.sender.is_empty() {
+                                first.sender.clone()
+                            } else {
+                                matched_idx
+                                    .and_then(|i| t.messages.get(i))
+                                    .map(|m| m.sender.clone())
+                                    .unwrap_or_default()
+                            };
+                            let preview = if !first.preview.is_empty() {
+                                first.preview.clone()
+                            } else {
+                                matched_idx
+                                    .and_then(|i| t.messages.get(i))
+                                    .map(|m| {
+                                        if m.text.trim().is_empty()
+                                            && m.kind == crate::message_model::MessageKind::Photo
+                                        {
+                                            "📷 Ảnh".to_string()
+                                        } else {
+                                            m.text.clone()
+                                        }
+                                    })
+                                    .unwrap_or_else(|| "Tin nhắn đã ghim".to_string())
+                            };
+                            let topic_id = (!first.id.is_empty()).then(|| first.id.clone());
+                            Some((
+                                matched_idx,
+                                topic_id,
+                                jump_id,
+                                sender,
+                                preview,
+                                board_topics.len(),
+                            ))
+                        } else {
+                            let pinned_count = t.messages.iter().filter(|m| m.is_pinned).count();
+                            let (idx, m) = t
+                                .messages
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .find(|(_, m)| m.is_pinned)?;
+                            let preview = if m.text.trim().is_empty()
+                                && m.kind == crate::message_model::MessageKind::Photo
+                            {
+                                "📷 Ảnh".to_string()
+                            } else {
+                                m.text.clone()
+                            };
+                            let topic_id =
+                                (!m.board_topic_id.is_empty()).then(|| m.board_topic_id.clone());
+                            Some((
+                                Some(idx),
+                                topic_id,
+                                m.id.clone(),
+                                m.sender.clone(),
+                                preview,
+                                pinned_count,
+                            ))
+                        }
+                    });
 
-                    let mut unpin_idx: Option<usize> = None;
+                    let mut unpin_req: Option<(Option<usize>, Option<String>, String)> = None;
                     let mut jump_pin_id: Option<String> = None;
-                    if let Some((pidx_opt, jump_id, psender, ptext, total_pins)) =
+                    if let Some((pidx_opt, topic_id_opt, jump_id, psender, ptext, total_pins)) =
                         pinned_banner_info
                     {
                         let summary_raw = if psender.is_empty() {
@@ -7415,6 +7388,7 @@ impl ZaloGuiApp {
                             format!("{psender}: {}", ptext.replace('\n', " "))
                         };
                         let summary = truncate_chars(&summary_raw, 90);
+                        let can_unpin = pidx_opt.is_some() || topic_id_opt.is_some();
                         let banner_resp = egui::Frame::none()
                             .fill(pal.bg_elevated)
                             .stroke(Stroke::new(1.0_f32, pal.border))
@@ -7453,36 +7427,72 @@ impl ZaloGuiApp {
                                         jump_pin_id = Some(jump_id.clone());
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if let Some(pidx) = pidx_opt {
-                                            if ui
+                                        if can_unpin
+                                            && ui
                                                 .small_button(format!("Bỏ ghim {}", lucide::X))
                                                 .on_hover_cursor(CursorIcon::PointingHand)
                                                 .clicked()
-                                            {
-                                                unpin_idx = Some(pidx);
-                                            }
+                                        {
+                                            unpin_req = Some((
+                                                pidx_opt,
+                                                topic_id_opt.clone(),
+                                                jump_id.clone(),
+                                            ));
                                         }
                                     });
                                 });
                             })
                             .response;
-                        if banner_resp.clicked() && !jump_id.is_empty() && unpin_idx.is_none() {
+                        if banner_resp.clicked() && !jump_id.is_empty() && unpin_req.is_none() {
                             jump_pin_id = Some(jump_id);
                         }
                     }
                     if let Some(jid) = jump_pin_id {
                         self.group_jump_pending = Some((thread_id.clone(), jid));
+                        self.process_pending_group_jump(ctx);
                     }
-                    if let Some(uidx) = unpin_idx {
-                        if let Some(real) = self
-                            .threads
-                            .get_mut(self.selected_thread_index)
-                            .and_then(|t| t.messages.get_mut(uidx))
-                        {
-                            real.is_pinned = false;
+                    if let Some((uidx_opt, topic_id_opt, ref_msg_id)) = unpin_req {
+                        let mut msg_clone: Option<crate::chat::ChatMessage> = None;
+                        let mut topic_id = topic_id_opt.unwrap_or_default();
+                        if let Some(uidx) = uidx_opt {
+                            if let Some(real) = self
+                                .threads
+                                .get_mut(self.selected_thread_index)
+                                .and_then(|t| t.messages.get_mut(uidx))
+                            {
+                                if topic_id.is_empty() {
+                                    topic_id = real.board_topic_id.clone();
+                                }
+                                real.is_pinned = false;
+                                msg_clone = Some(real.clone());
+                            }
+                        }
+                        if let Some(cached) = self.board_pins_by_thread.get_mut(&thread_id) {
+                            cached.retain(|tp| {
+                                (!topic_id.is_empty() && tp.id != topic_id)
+                                    || (topic_id.is_empty()
+                                        && !tp.msg_ids.iter().any(|id| id == &ref_msg_id))
+                            });
+                        }
+                        self.board_pins_fetched_at.remove(&thread_id);
+                        let unpin_msg = msg_clone.unwrap_or_else(|| crate::chat::ChatMessage {
+                            id: ref_msg_id,
+                            board_topic_id: topic_id.clone(),
+                            ..Default::default()
+                        });
+                        if !topic_id.is_empty() {
+                            if let Some(tx) = WORKER_TX.get() {
+                                let _ = tx.send(WorkerCmd::PinMessage {
+                                    thread_id: thread_id.clone(),
+                                    is_group,
+                                    msg: unpin_msg,
+                                    pin: false,
+                                    topic_id,
+                                });
+                            }
                         }
                         self.persist_threads_async();
-                        self.status_msg = "Đã bỏ ghim tin nhắn".into();
+                        self.status_msg = "Đang bỏ ghim tin nhắn…".into();
                     }
 
                     // 1c-0. GitHub Release Update Available Notification Banner
@@ -12653,7 +12663,10 @@ impl ZaloGuiApp {
                     .max_height(340.0)
                     .show(ui, |ui| {
                         for t in &self.threads {
-                            if t.id.is_empty() || t.id == "0" {
+                            if t.id.is_empty()
+                                || t.id == "0"
+                                || self.is_thread_hidden_locked(&t.id, t.presentation.hidden)
+                            {
                                 continue;
                             }
                             if !pq.is_empty()
@@ -12684,6 +12697,53 @@ impl ZaloGuiApp {
             });
         if !open {
             self.local_pin_picker_open = false;
+        }
+    }
+
+    fn process_pending_group_jump(&mut self, ctx: &egui::Context) {
+        let Some((tid, reference)) = self.group_jump_pending.take() else {
+            return;
+        };
+        let mut index = self
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(|thread| {
+                crate::message_navigation::unique_reference_index(&thread.messages, &reference)
+            });
+        if index.is_none() && !self.user_uin.is_empty() {
+            let db_path = crate::store::db_path_for_account(&self.user_uin);
+            if let Ok(store) = crate::store::MessageStore::open(&db_path) {
+                if let Some(thread) = self.threads.iter_mut().find(|t| t.id == tid) {
+                    let _ = store.hydrate_single_thread(thread, usize::MAX);
+                    index = crate::message_navigation::unique_reference_index(
+                        &thread.messages,
+                        &reference,
+                    );
+                }
+            }
+        }
+        if let Some(idx) = index {
+            if let Some(thread) = self.threads.iter().find(|t| t.id == tid) {
+                let needed = thread.messages.len().saturating_sub(idx) + 20;
+                if self.chat_render_window.0 != tid || self.chat_render_window.1 < needed {
+                    self.chat_render_window = (tid.clone(), needed);
+                }
+            }
+            self.filter_starred_only = false;
+            self.in_chat_search_open = false;
+            self.in_chat_search_query.clear();
+            self.quote_jump = Some(QuoteJump {
+                thread_id: tid,
+                reference,
+                highlight_until: std::time::Instant::now() + std::time::Duration::from_secs(3),
+                scroll_pending: true,
+            });
+            ctx.request_repaint();
+        } else {
+            self.show_toast(
+                "Tin nhắn ghim này chưa có trong lịch sử trên máy — hãy đồng bộ thêm tin nhắn cũ từ điện thoại.",
+            );
         }
     }
 }
