@@ -2938,6 +2938,7 @@ pub struct ZaloGuiApp {
     /// Twemoji textures painted over emoji glyphs at the end of each frame.
     color_emoji: color_emoji::ColorEmoji,
     ime_active: bool,
+    ime_preedit_active: bool,
     ime_just_committed: bool,
     ime_is_cjk: bool,
     history_reached_start: HashSet<String>,
@@ -3413,6 +3414,7 @@ impl ZaloGuiApp {
             quote_jump: None,
             color_emoji: Default::default(),
             ime_active: false,
+            ime_preedit_active: false,
             ime_just_committed: false,
             ime_is_cjk: false,
             history_reached_start: HashSet::new(),
@@ -4513,12 +4515,6 @@ impl ZaloGuiApp {
         if let Ok(store) = crate::store::MessageStore::open(&db) {
             self.draft_threads = store.list_draft_threads().into_iter().collect();
             self.reminder_items = store.list_reminders();
-        } else {
-            self.draft_threads.clear();
-            self.reminder_items.clear();
-        }
-        // Nạp nháp RAM từ DB cho các thread chưa có (mở app lại vẫn giữ nháp).
-        if let Ok(store) = crate::store::MessageStore::open(&db) {
             for tid in self.draft_threads.clone() {
                 if !self.draft_map.contains_key(&tid) {
                     if let Some(d) = store.get_draft(&tid) {
@@ -4531,6 +4527,9 @@ impl ZaloGuiApp {
                     }
                 }
             }
+        } else {
+            self.draft_threads.clear();
+            self.reminder_items.clear();
         }
     }
 
@@ -5146,7 +5145,10 @@ impl ZaloGuiApp {
 
     /// Uploads a decoded image to GPU memory and protects it in `last_frame_textures` until rendered.
     fn upload_decoded_texture(&mut self, ctx: &egui::Context, key: String, image: egui::ColorImage) {
-        let options = if is_call_texture_key(&key) {
+        let options = if is_call_texture_key(&key)
+            || key.starts_with("avt_")
+            || key.starts_with("ava_")
+        {
             TextureOptions::LINEAR
         } else {
             TextureOptions {
@@ -8692,6 +8694,7 @@ impl ZaloGuiApp {
                     }
                     egui::Event::Ime(egui::ImeEvent::Preedit(text)) => {
                         self.ime_active = !text.is_empty();
+                        self.ime_preedit_active = !text.is_empty();
                         self.ime_is_cjk = text.chars().any(crate::gui::theme::is_cjk);
                         if !text.is_empty() {
                             was_composing = true;
@@ -8715,11 +8718,13 @@ impl ZaloGuiApp {
                             ime_space_commit = true;
                         }
                         self.ime_active = false;
+                        self.ime_preedit_active = false;
                         self.ime_just_committed = true;
                         ime_commit_in_frame = true;
                     }
                     egui::Event::Ime(egui::ImeEvent::Disabled) => {
                         self.ime_active = false;
+                        self.ime_preedit_active = false;
                         self.ime_is_cjk = false;
                     }
                     _ => {}

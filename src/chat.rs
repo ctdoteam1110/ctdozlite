@@ -2229,13 +2229,25 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
         .iter()
         .filter(|t| !t.id.trim().is_empty() && t.id.trim() != "0")
         .map(|t| {
-            let mut summary = t.clone();
-            summary.refresh_sidebar_presentation();
-            if let Some(newest) = summary
+            let mut summary = Thread {
+                presentation: t.presentation.clone(),
+                id: t.id.clone(),
+                name: t.name.clone(),
+                preview: t.preview.clone(),
+                time: t.time.clone(),
+                avatar: t.avatar.clone(),
+                is_group: t.is_group,
+                messages: Vec::new(),
+                unread: t.unread.clone(),
+                vanish: t.vanish.clone(),
+            };
+            if let Some(newest) = t
                 .messages
                 .iter()
                 .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
             {
+                summary.messages.push(newest.clone());
+                summary.refresh_sidebar_presentation();
                 if summary.preview.trim().is_empty() && !newest.text.trim().is_empty() {
                     summary.preview =
                         resolve_thread_preview_source(&newest.text, Some(newest)).replace('\n', " ");
@@ -2243,8 +2255,8 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
                 if summary.time.trim().is_empty() && !newest.time.trim().is_empty() {
                     summary.time = newest.time.clone();
                 }
+                summary.messages.clear();
             }
-            summary.messages.clear();
             summary
         })
         .collect();
@@ -4400,11 +4412,16 @@ fn extract_meta_attr(tag: &str, attr_name: &str) -> Option<String> {
 
 /// Scrape OpenGraph / Twitter Card / HTML `<meta>` tags directly from a webpage URL.
 pub async fn scrape_opengraph_metadata(url: &str) -> Option<LinkMetadata> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(3800))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .ok()?;
+    static OG_CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    let client = OG_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_millis(3800))
+                .redirect(reqwest::redirect::Policy::limited(5))
+                .build()
+                .ok()
+        })
+        .as_ref()?;
     let resp = client
         .get(url)
         .header(
