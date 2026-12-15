@@ -7282,6 +7282,7 @@ pub fn parse_pinned_conversations(resp: &Value) -> Vec<String> {
     } else if let Some(obj) = data_node.as_object() {
         for key in [
             "conversations",
+            "otherTabConvs",
             "pins",
             "pinned",
             "convs",
@@ -11674,6 +11675,8 @@ pub struct BoardTopic {
     /// Message ids from `topic.params` (`global_msg_id` / `client_msg_id`), used to match the
     /// pinned message back to a loaded bubble.
     pub msg_ids: Vec<String>,
+    pub sender: String,
+    pub preview: String,
 }
 
 fn collect_msg_ids(params: &Value, out: &mut Vec<String>) {
@@ -11728,14 +11731,52 @@ pub fn parse_board_topics(resp: &Value) -> Vec<BoardTopic> {
             continue;
         }
         let mut msg_ids: Vec<String> = Vec::new();
+        let mut sender = String::new();
+        let mut preview = String::new();
         if let Some(params) = item.get("params") {
             let params = match params {
                 Value::String(txt) => serde_json::from_str::<Value>(txt).unwrap_or(Value::Null),
                 other => other.clone(),
             };
             collect_msg_ids(&params, &mut msg_ids);
+            sender = ["senderName", "sender", "creatorName"]
+                .iter()
+                .find_map(|k| params.get(*k).and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            preview = ["title", "content", "msg", "description"]
+                .iter()
+                .find_map(|k| params.get(*k).and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if preview.is_empty() {
+                if params
+                    .get("thumb")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                    || params
+                        .get("href")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    preview = "📷 Ảnh".to_string();
+                } else if let Some(extra_s) = params.get("extra").and_then(Value::as_str) {
+                    if let Ok(extra) = serde_json::from_str::<Value>(extra_s) {
+                        if let Some(t) = extra.get("title").and_then(Value::as_str) {
+                            preview = t.trim().to_string();
+                        }
+                    }
+                }
+            }
         }
-        out.push(BoardTopic { id, msg_ids });
+        out.push(BoardTopic {
+            id,
+            msg_ids,
+            sender,
+            preview,
+        });
     }
     out
 }
@@ -11830,8 +11871,9 @@ pub async fn list_board_topics(
             }
         }
     } else {
+        // Match Zalo PC `getListOneOnOnePinTopics`: `{ conversationId, version: 0 }`.
         let body = json!({
-            "uid": grid, "page": 0, "count": 50, "boardVersion": 0, "imei": s.imei,
+            "conversationId": grid, "version": 0,
         });
         if let Ok(params) = s.encoded_params(&body) {
             let url = format!(
