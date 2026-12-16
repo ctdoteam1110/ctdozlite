@@ -2799,7 +2799,9 @@ impl ZaloGuiApp {
                     self.settings.download_dir
                 ));
             }
-            PickPurpose::StorageRoot => self.relocate_set_custom_target(ctx, dir_path),
+            PickPurpose::StorageRoot { modal_id } => {
+                self.relocate_set_custom_target(ctx, modal_id, dir_path)
+            }
             PickPurpose::MigrateDir | PickPurpose::MigrateFile => {
                 let db_path = crate::store::db_path_for_account(&self.user_uin);
                 match crate::store::import_history_from_path(&dir_path, &db_path) {
@@ -2825,6 +2827,7 @@ impl ZaloGuiApp {
     pub(super) fn render_settings_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.settings_modal_open {
             self.app_lock_ui.reset_settings_drafts();
+            self.render_relocate_modal(ctx, pal);
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) && self.relocate_modal.is_none() {

@@ -71,6 +71,7 @@ pub struct MoveReport {
     pub overwritten: usize,
     pub kept_both: usize,
     pub skipped: usize,
+    pub cleanup_failed: usize,
 }
 
 #[derive(Debug)]
@@ -88,18 +89,31 @@ impl std::fmt::Display for RelocateError {
     }
 }
 
+fn fs_err(action_vi: &str, op_en: &str, path: &Path, err: impl std::fmt::Display) -> String {
+    eprintln!("[storage_relocate] {op_en} failed for {}: {err}", path.display());
+    format!("{action_vi}: {}", path.display())
+}
+
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> Result<(), String> {
     let read = std::fs::read_dir(dir)
-        .map_err(|e| format!("Không thể đọc thư mục {}: {e}", dir.display()))?;
+        .map_err(|e| fs_err("Không thể đọc thư mục", "read_dir", dir, e))?;
     for entry in read {
-        let entry = entry.map_err(|e| format!("Không thể đọc thư mục {}: {e}", dir.display()))?;
-        let ty = entry.file_type().map_err(|e| e.to_string())?;
+        let entry = entry
+            .map_err(|e| fs_err("Không thể đọc mục trong thư mục", "read_dir entry", dir, e))?;
         let path = entry.path();
+        let ty = entry
+            .file_type()
+            .map_err(|e| fs_err("Không thể xác định loại mục", "file_type", &path, e))?;
         if ty.is_dir() {
             collect_files(root, &path, out)?;
         } else if ty.is_file() {
-            let size = entry.metadata().map_err(|e| e.to_string())?.len();
-            let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
+            let size = entry
+                .metadata()
+                .map_err(|e| fs_err("Không thể đọc thông tin tệp", "metadata", &path, e))?
+                .len();
+            let rel = path.strip_prefix(root).map_err(|e| {
+                fs_err("Không thể tính đường dẫn tương đối", "strip_prefix", &path, e)
+            })?;
             out.push((rel.to_path_buf(), size));
         } else {
             return Err(format!("Không hỗ trợ mục: {}", path.display()));
@@ -255,7 +269,7 @@ pub fn plan_relocation(
         let (state, dst_size) =
             classify(new_root, &old_root.join(&rel), &new_root.join(&rel), size)?;
         total_bytes += size;
-        if state != EntryState::Identical {
+        if state == EntryState::New {
             write_bytes += size;
         }
         entries.push(PlanEntry {
@@ -287,13 +301,42 @@ pub fn plan_relocation(
 }
 
 fn prepare_target(new_root: &Path) -> Result<(), RelocateError> {
-    std::fs::create_dir_all(new_root)
-        .map_err(|e| RelocateError::Failed(format!("Không thể tạo thư mục lưu trữ mới: {e}")))?;
-    let probe = new_root.join(format!(".zalo_storage_probe_{}", std::process::id()));
-    std::fs::write(&probe, b"ok")
-        .map_err(|e| RelocateError::Failed(format!("Thư mục mới không có quyền ghi: {e}")))?;
+    std::fs::create_dir_all(new_root).map_err(|e| {
+        RelocateError::Failed(fs_err(
+            "Không thể tạo thư mục lưu trữ mới",
+            "create_dir_all",
+            new_root,
+            e,
+        ))
+    })?;
+    let (probe, mut file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = new_root.join(format!(".zalo_storage_probe_{}_{seq}", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(file) => break (cand, file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(RelocateError::Failed(fs_err(
+                    "Thư mục mới không có quyền ghi",
+                    "create probe",
+                    &cand,
+                    e,
+                )));
+            }
+        }
+    };
+    use std::io::Write;
+    let write_res = file.write_all(b"ok");
+    drop(file);
     let _ = std::fs::remove_file(&probe);
-    Ok(())
+    write_res.map_err(|e| {
+        RelocateError::Failed(fs_err(
+            "Thư mục mới không có quyền ghi",
+            "write probe",
+            &probe,
+            e,
+        ))
+    })
 }
 
 fn reserve_key(path: &Path) -> PathBuf {
@@ -326,26 +369,42 @@ fn unique_sibling(dst: &Path, reserved: &mut HashSet<PathBuf>) -> PathBuf {
 }
 
 fn copy_to_unique_temp(src: &Path, dst_dir: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dst_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dst_dir)
+        .map_err(|e| fs_err("Không thể tạo thư mục đích", "create_dir_all", dst_dir, e))?;
     let (tmp, mut tmp_file) = loop {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let cand = dst_dir.join(format!(".zalo_relocate_{}_{seq}.tmp", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&cand) {
             Ok(file) => break (cand, file),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(fs_err("Không thể tạo tệp tạm", "create temp", &cand, e)),
         }
     };
     let copy_res = (|| -> Result<(), String> {
-        let mut src_file = std::fs::File::open(src).map_err(|e| e.to_string())?;
-        let expected = src_file.metadata().map_err(|e| e.to_string())?.len();
-        let copied = std::io::copy(&mut src_file, &mut tmp_file).map_err(|e| e.to_string())?;
+        let mut src_file = std::fs::File::open(src)
+            .map_err(|e| fs_err("Không thể mở tệp nguồn", "open source", src, e))?;
+        let src_meta = src_file
+            .metadata()
+            .map_err(|e| fs_err("Không thể đọc thông tin tệp nguồn", "source metadata", src, e))?;
+        let expected = src_meta.len();
+        let copied = std::io::copy(&mut src_file, &mut tmp_file)
+            .map_err(|e| fs_err("Không thể chép tệp", "copy", src, e))?;
         if copied != expected {
             return Err(format!(
                 "Kích thước không khớp sau khi chép: {}",
                 src.display()
             ));
         }
+        tmp_file
+            .set_permissions(src_meta.permissions())
+            .map_err(|e| fs_err("Không thể áp dụng quyền tệp", "set_permissions", &tmp, e))?;
         Ok(())
     })();
     drop(tmp_file);
@@ -363,7 +422,14 @@ enum CommitError {
 
 fn stage_file_no_replace(src: &Path, dst: &Path) -> Result<(), CommitError> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|e| CommitError::Failed(e.to_string()))?;
+    std::fs::create_dir_all(parent).map_err(|e| {
+        CommitError::Failed(fs_err(
+            "Không thể tạo thư mục đích",
+            "create_dir_all",
+            parent,
+            e,
+        ))
+    })?;
 
     match std::fs::hard_link(src, dst) {
         Ok(()) => return Ok(()),
@@ -392,7 +458,12 @@ fn stage_file_no_replace(src: &Path, dst: &Path) -> Result<(), CommitError> {
     }
     if let Err(e) = std::fs::rename(&tmp, dst) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(CommitError::Failed(e.to_string()));
+        return Err(CommitError::Failed(fs_err(
+            "Không thể lưu tệp đích",
+            "rename",
+            dst,
+            e,
+        )));
     }
     Ok(())
 }
@@ -402,7 +473,7 @@ fn stage_file_overwrite(src: &Path, dst: &Path) -> Result<(), String> {
     let tmp = copy_to_unique_temp(src, parent)?;
     if let Err(e) = std::fs::rename(&tmp, dst) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
+        return Err(fs_err("Không thể ghi đè tệp đích", "rename overwrite", dst, e));
     }
     Ok(())
 }
@@ -421,6 +492,28 @@ fn remove_empty_dirs_bottom_up(dir: &Path) {
     let _ = std::fs::remove_dir(dir);
 }
 
+fn check_additional_space(
+    old_root: &Path,
+    new_root: &Path,
+    extra_bytes: u64,
+) -> Result<(), RelocateError> {
+    if extra_bytes == 0 || crate::storage_manager::is_same_volume(old_root, new_root) {
+        return Ok(());
+    }
+    if let Some((_, free)) = crate::storage_manager::disk_space_for_path(new_root) {
+        let margin = extra_bytes.saturating_mul(FREE_SPACE_MARGIN_PERCENT) / 100;
+        let needed = extra_bytes.saturating_add(margin);
+        if needed > free {
+            return Err(RelocateError::Failed(format!(
+                "Ổ đĩa đích không đủ dung lượng trống (cần {}, còn {}).",
+                format_bytes(needed),
+                format_bytes(free)
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Two-phase move of planned files: Phase 1 stages every file at the destination while keeping
 /// all source files intact; Phase 2 deletes staged sources and empty source directories only
 /// after every entry succeeds without cancellation.
@@ -436,103 +529,139 @@ pub fn execute_relocation(
         .iter()
         .map(|e| reserve_key(&plan.new_root.join(&e.rel)))
         .collect();
-    let mut sources_to_remove: Vec<PathBuf> = Vec::with_capacity(plan.entries.len());
+    let mut sources_to_remove: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(plan.entries.len());
+    let mut created_keep_both: Vec<PathBuf> = Vec::new();
     let mut report = MoveReport::default();
     let mut done = 0u64;
 
-    for entry in &plan.entries {
+    let phase1: Result<(), RelocateError> = (|| {
+        for entry in &plan.entries {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(RelocateError::Cancelled);
+            }
+            let src = plan.old_root.join(&entry.rel);
+            let dst = plan.new_root.join(&entry.rel);
+            let fail = |e: String| RelocateError::Failed(format!("{}: {e}", entry.rel.display()));
+            let src_size = std::fs::metadata(&src)
+                .map_err(|e| fail(fs_err("Không thể đọc thông tin tệp nguồn", "metadata", &src, e)))?
+                .len();
+            let (mut live_state, mut live_dst_size) =
+                classify(&plan.new_root, &src, &dst, src_size).map_err(fail)?;
+
+            if live_state == EntryState::New {
+                match stage_file_no_replace(&src, &dst) {
+                    Ok(()) => {
+                        sources_to_remove.push((src, dst));
+                        report.moved += 1;
+                        done += entry.size;
+                        progress(&entry.rel, done, plan.total_bytes);
+                        continue;
+                    }
+                    Err(CommitError::AlreadyExists) => {
+                        (live_state, live_dst_size) =
+                            classify(&plan.new_root, &src, &dst, src_size).map_err(fail)?;
+                    }
+                    Err(CommitError::Failed(e)) => return Err(fail(e)),
+                }
+            }
+
+            match live_state {
+                EntryState::New => {
+                    // Destination disappeared again right after AlreadyExists; try once more.
+                    stage_file_no_replace(&src, &dst).map_err(|e| match e {
+                        CommitError::AlreadyExists => fail("Tập tin đích thay đổi liên tục".into()),
+                        CommitError::Failed(msg) => fail(msg),
+                    })?;
+                    sources_to_remove.push((src, dst));
+                    report.moved += 1;
+                }
+                EntryState::Identical => {
+                    sources_to_remove.push((src, dst));
+                    report.identical += 1;
+                }
+                EntryState::Conflict => {
+                    let live_entry = PlanEntry {
+                        rel: entry.rel.clone(),
+                        size: src_size,
+                        dst_size: live_dst_size,
+                        state: EntryState::Conflict,
+                    };
+                    let policy = resolver(&live_entry).ok_or(RelocateError::Cancelled)?;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(RelocateError::Cancelled);
+                    }
+                    match policy {
+                        ConflictPolicy::Skip => {
+                            report.skipped += 1;
+                        }
+                        ConflictPolicy::Overwrite => {
+                            let extra = src_size.saturating_sub(live_dst_size.unwrap_or(0));
+                            check_additional_space(&plan.old_root, &plan.new_root, extra)?;
+                            stage_file_overwrite(&src, &dst).map_err(fail)?;
+                            sources_to_remove.push((src, dst));
+                            report.overwritten += 1;
+                        }
+                        ConflictPolicy::KeepBoth => {
+                            check_additional_space(&plan.old_root, &plan.new_root, src_size)?;
+                            let chosen = loop {
+                                let cand = unique_sibling(&dst, &mut reserved);
+                                match stage_file_no_replace(&src, &cand) {
+                                    Ok(()) => break cand,
+                                    Err(CommitError::AlreadyExists) => continue,
+                                    Err(CommitError::Failed(e)) => return Err(fail(e)),
+                                }
+                            };
+                            created_keep_both.push(chosen.clone());
+                            sources_to_remove.push((src, chosen));
+                            report.kept_both += 1;
+                        }
+                    }
+                }
+            }
+            done += entry.size;
+            progress(&entry.rel, done, plan.total_bytes);
+        }
+
+        for sub in SUBDIRS {
+            let sub_dir = plan.new_root.join(sub);
+            std::fs::create_dir_all(&sub_dir).map_err(|e| {
+                RelocateError::Failed(fs_err(
+                    "Không thể tạo thư mục đích",
+                    "create_dir_all",
+                    &sub_dir,
+                    e,
+                ))
+            })?;
+        }
         if cancel.load(Ordering::Relaxed) {
             return Err(RelocateError::Cancelled);
         }
-        let src = plan.old_root.join(&entry.rel);
-        let dst = plan.new_root.join(&entry.rel);
-        let fail = |e: String| RelocateError::Failed(format!("{}: {e}", entry.rel.display()));
-        let src_size = std::fs::metadata(&src)
-            .map_err(|e| fail(e.to_string()))?
-            .len();
-        let (mut live_state, mut live_dst_size) =
-            classify(&plan.new_root, &src, &dst, src_size).map_err(fail)?;
+        Ok(())
+    })();
 
-        if live_state == EntryState::New {
-            match stage_file_no_replace(&src, &dst) {
-                Ok(()) => {
-                    sources_to_remove.push(src);
-                    report.moved += 1;
-                    done += entry.size;
-                    progress(&entry.rel, done, plan.total_bytes);
-                    continue;
-                }
-                Err(CommitError::AlreadyExists) => {
-                    (live_state, live_dst_size) =
-                        classify(&plan.new_root, &src, &dst, src_size).map_err(fail)?;
-                }
-                Err(CommitError::Failed(e)) => return Err(fail(e)),
-            }
+    if let Err(err) = phase1 {
+        for path in created_keep_both {
+            let _ = std::fs::remove_file(&path);
         }
+        return Err(err);
+    }
 
-        match live_state {
-            EntryState::New => {
-                // Destination disappeared again right after AlreadyExists; try once more.
-                stage_file_no_replace(&src, &dst).map_err(|e| match e {
-                    CommitError::AlreadyExists => fail("Tập tin đích thay đổi liên tục".into()),
-                    CommitError::Failed(msg) => fail(msg),
-                })?;
-                sources_to_remove.push(src);
-                report.moved += 1;
-            }
-            EntryState::Identical => {
-                sources_to_remove.push(src);
-                report.identical += 1;
-            }
-            EntryState::Conflict => {
-                let live_entry = PlanEntry {
-                    rel: entry.rel.clone(),
-                    size: src_size,
-                    dst_size: live_dst_size,
-                    state: EntryState::Conflict,
-                };
-                let policy = resolver(&live_entry).ok_or(RelocateError::Cancelled)?;
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(RelocateError::Cancelled);
-                }
-                match policy {
-                    ConflictPolicy::Skip => {
-                        report.skipped += 1;
-                    }
-                    ConflictPolicy::Overwrite => {
-                        stage_file_overwrite(&src, &dst).map_err(fail)?;
-                        sources_to_remove.push(src);
-                        report.overwritten += 1;
-                    }
-                    ConflictPolicy::KeepBoth => {
-                        loop {
-                            let cand = unique_sibling(&dst, &mut reserved);
-                            match stage_file_no_replace(&src, &cand) {
-                                Ok(()) => break,
-                                Err(CommitError::AlreadyExists) => continue,
-                                Err(CommitError::Failed(e)) => return Err(fail(e)),
-                            }
-                        }
-                        sources_to_remove.push(src);
-                        report.kept_both += 1;
-                    }
-                }
-            }
+    for (_, actual_dst) in &sources_to_remove {
+        if !actual_dst.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Err(RelocateError::Failed(format!(
+                "Tập tin đích bị mất trước khi dọn nguồn: {}",
+                actual_dst.display()
+            )));
         }
-        done += entry.size;
-        progress(&entry.rel, done, plan.total_bytes);
     }
-
-    for sub in SUBDIRS {
-        std::fs::create_dir_all(plan.new_root.join(sub))
-            .map_err(|e| RelocateError::Failed(format!("Không thể tạo thư mục {sub}: {e}")))?;
-    }
-    if cancel.load(Ordering::Relaxed) {
-        return Err(RelocateError::Cancelled);
-    }
-
-    for src in sources_to_remove {
-        let _ = std::fs::remove_file(&src);
+    for (src, _) in sources_to_remove {
+        if let Err(e) = std::fs::remove_file(&src) {
+            eprintln!(
+                "[storage_relocate] remove_file failed for {}: {e}",
+                src.display()
+            );
+            report.cleanup_failed += 1;
+        }
     }
     for sub in SUBDIRS {
         remove_empty_dirs_bottom_up(&plan.old_root.join(sub));

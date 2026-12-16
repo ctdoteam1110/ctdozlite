@@ -544,7 +544,7 @@ pub enum FolderPick {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickPurpose {
     DownloadDir,
-    StorageRoot,
+    StorageRoot { modal_id: u64 },
     MigrateDir,
     MigrateFile,
 }

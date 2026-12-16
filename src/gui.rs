@@ -813,6 +813,7 @@ pub enum GuiEvent {
     Relocate {
         uin: String,
         epoch: u64,
+        modal_id: u64,
         seq: u64,
         kind: relocate::RelocateEventKind,
     },
@@ -2852,6 +2853,8 @@ pub struct ZaloGuiApp {
     #[cfg(windows)]
     windows_quit_deadline_secs: Option<f64>,
     #[cfg(windows)]
+    pending_windows_quit: bool,
+    #[cfg(windows)]
     windows_quit_ready: bool,
     settings_modal_open: bool,
     backup_file: Option<std::path::PathBuf>,
@@ -3340,6 +3343,8 @@ impl ZaloGuiApp {
             windows_tray: None,
             #[cfg(windows)]
             windows_quit_deadline_secs: None,
+            #[cfg(windows)]
+            pending_windows_quit: false,
             #[cfg(windows)]
             windows_quit_ready: false,
             settings_modal_open: false,
@@ -5052,6 +5057,7 @@ impl ZaloGuiApp {
         self.user_avatar = None;
         crate::account_manager::set_active_uin("");
         self.active_account_epoch = crate::account_manager::account_epoch();
+        self.cancel_relocate_on_account_change();
         self.settings.save();
         self.background_unread.clear();
         self.threads.clear();
@@ -5417,6 +5423,7 @@ impl ZaloGuiApp {
                 GuiEvent::Relocate {
                     uin,
                     epoch,
+                    modal_id,
                     seq,
                     kind,
                 } => {
@@ -5429,7 +5436,7 @@ impl ZaloGuiApp {
                             crate::account_manager::account_epoch(),
                         )
                     {
-                        self.apply_relocate_event(seq, kind);
+                        self.apply_relocate_event(ctx, modal_id, seq, kind);
                     }
                 }
                 GuiEvent::SettingsPathPicked {
@@ -6267,6 +6274,7 @@ impl ZaloGuiApp {
                     self.user_uin = uin;
                     crate::account_manager::set_active_uin(&self.user_uin);
                     self.active_account_epoch = epoch;
+                    self.cancel_relocate_on_account_change();
                     self.send2me_id = send2me_id;
                     let switch_now = crate::login::unix_now() as i64;
                     self.settings.switch_account_preferences(
@@ -10924,6 +10932,7 @@ impl ZaloGuiApp {
         self.user_uin.clear();
         crate::account_manager::set_active_uin("");
         self.active_account_epoch = crate::account_manager::account_epoch();
+        self.cancel_relocate_on_account_change();
         self.settings.save();
         if let Ok(mut kt) = KNOWN_THREADS.lock() {
             *kt = (String::new(), 0, Vec::new());
@@ -11433,6 +11442,13 @@ impl ZaloGuiApp {
     fn begin_windows_quit(&mut self, ctx: &egui::Context) {
         if self.windows_quit_deadline_secs.is_some() {
             return;
+        }
+        if let Some(modal) = self.relocate_modal.as_mut() {
+            if modal.is_running() {
+                modal.cancel_if_running();
+                self.pending_windows_quit = true;
+                return;
+            }
         }
         self.allow_quit = true;
         if let Some(tx) = WORKER_TX.get() {

@@ -250,8 +250,12 @@ fn execute_preserves_all_sources_when_later_entry_fails() {
     write_file(&old_root.join("media/100/photos/b.jpg"), b"bbb");
 
     let plan = plan_relocation(&old_root, &new_root, None).unwrap();
-    // Create a blocking directory at one destination after preflight so staging that entry fails.
-    std::fs::create_dir_all(new_root.join("media/100/photos/b.jpg")).unwrap();
+    assert_eq!(plan.entries.len(), 2);
+    let first = &plan.entries[0];
+    let second = &plan.entries[1];
+    let expected_first = std::fs::read(old_root.join(&first.rel)).unwrap();
+    // Create a blocking directory at the second planned destination so staging fails after the first.
+    std::fs::create_dir_all(new_root.join(&second.rel)).unwrap();
 
     let cancel = AtomicBool::new(false);
     let err = execute_relocation(
@@ -263,6 +267,10 @@ fn execute_preserves_all_sources_when_later_entry_fails() {
     .expect_err("directory at destination must fail relocation");
     assert!(matches!(err, RelocateError::Failed(_)));
 
+    assert_eq!(
+        std::fs::read(new_root.join(&first.rel)).unwrap(),
+        expected_first
+    );
     assert_eq!(
         std::fs::read(old_root.join("media/100/photos/a.jpg")).unwrap(),
         b"aaa"
@@ -479,9 +487,111 @@ fn list_drives_marks_current_when_root_on_drive() {
         !drives.is_empty(),
         "Windows host should report at least one drive"
     );
+    let cur_letter =
+        zalo_rust::storage_manager::drive_letter(&zalo_rust::storage_manager::storage_root());
+    let expected_current = usize::from(
+        cur_letter.is_some_and(|letter| drives.iter().any(|d| d.letter == letter)),
+    );
     assert_eq!(
         drives.iter().filter(|d| d.is_current).count(),
-        1,
-        "exactly one drive should match the active storage root"
+        expected_current,
+        "current drive flag should match active storage root when on an eligible drive"
+    );
+}
+
+#[test]
+fn plan_allows_conflict_when_free_space_only_covers_new_files() {
+    let base = tempdir().expect("tempdir");
+    let old_root = base.path().join("old");
+    let new_root = base.path().join("new");
+
+    write_file(&old_root.join("media/100/photos/new.jpg"), &[1u8; 100]);
+    write_file(&old_root.join("media/100/photos/conflict.jpg"), &[2u8; 500]);
+    write_file(&new_root.join("media/100/photos/conflict.jpg"), &[3u8; 500]);
+
+    let plan = plan_relocation(&old_root, &new_root, Some(105))
+        .expect("skippable conflict must not fail preflight space check");
+    assert_eq!(plan.conflict_count(), 1);
+}
+
+#[test]
+fn execute_rolls_back_keep_both_when_cancelled_and_preserves_existing_suffix() {
+    let base = tempdir().expect("tempdir");
+    let old_root = base.path().join("old");
+    let new_root = base.path().join("new");
+
+    write_file(&old_root.join("media/100/photos/a.jpg"), b"src-a");
+    write_file(&old_root.join("media/100/photos/b.jpg"), b"src-b");
+    write_file(&new_root.join("media/100/photos/a.jpg"), b"dst-a");
+    write_file(&new_root.join("media/100/photos/a (1).jpg"), b"unrelated");
+    write_file(&new_root.join("media/100/photos/b.jpg"), b"dst-b");
+
+    let plan = plan_relocation(&old_root, &new_root, None).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut calls = 0usize;
+    let err = execute_relocation(
+        &plan,
+        &mut |entry| {
+            calls += 1;
+            if entry.rel.ends_with("a.jpg") {
+                Some(ConflictPolicy::KeepBoth)
+            } else {
+                cancel.store(true, Ordering::Relaxed);
+                Some(ConflictPolicy::Skip)
+            }
+        },
+        &cancel,
+        &mut |_, _, _| {},
+    )
+    .expect_err("cancellation must abort execution");
+    assert!(matches!(err, RelocateError::Cancelled));
+    assert_eq!(calls, 2);
+
+    assert_eq!(
+        std::fs::read(new_root.join("media/100/photos/a (1).jpg")).unwrap(),
+        b"unrelated"
+    );
+    assert!(
+        !new_root.join("media/100/photos/a (2).jpg").exists(),
+        "KeepBoth output created by cancelled run must be rolled back"
+    );
+    assert_eq!(
+        std::fs::read(old_root.join("media/100/photos/a.jpg")).unwrap(),
+        b"src-a"
+    );
+}
+
+#[test]
+fn execute_fails_when_staged_dest_vanishes_before_cleanup() {
+    let base = tempdir().expect("tempdir");
+    let old_root = base.path().join("old");
+    let new_root = base.path().join("new");
+
+    write_file(&old_root.join("media/100/photos/a.jpg"), b"src-a");
+    write_file(&old_root.join("media/100/photos/b.jpg"), b"src-b");
+    write_file(&new_root.join("media/100/photos/b.jpg"), b"dst-b");
+
+    let plan = plan_relocation(&old_root, &new_root, None).unwrap();
+    assert_eq!(plan.entries.len(), 2);
+    // Ensure a.jpg is staged before b.jpg hits the conflict prompt.
+    let mut ordered_plan = plan.clone();
+    ordered_plan.entries.sort_by(|x, y| x.rel.cmp(&y.rel));
+
+    let cancel = AtomicBool::new(false);
+    let new_a = new_root.join("media/100/photos/a.jpg");
+    let err = execute_relocation(
+        &ordered_plan,
+        &mut |_| {
+            std::fs::remove_file(&new_a).unwrap();
+            Some(ConflictPolicy::Skip)
+        },
+        &cancel,
+        &mut |_, _, _| {},
+    )
+    .expect_err("missing destination copy before cleanup must fail");
+    assert!(matches!(err, RelocateError::Failed(_)));
+    assert_eq!(
+        std::fs::read(old_root.join("media/100/photos/a.jpg")).unwrap(),
+        b"src-a"
     );
 }

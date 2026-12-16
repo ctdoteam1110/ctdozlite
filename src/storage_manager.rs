@@ -346,14 +346,26 @@ pub fn relocate_storage_dirs(old_root: &Path, new_root: &Path) -> Result<(), Str
             new_root.join(&conflict.rel).display()
         ));
     }
-    crate::storage_relocate::execute_relocation(
+    let mut live_conflict: Option<PathBuf> = None;
+    let res = crate::storage_relocate::execute_relocation(
         &plan,
-        &mut |_| Some(crate::storage_relocate::ConflictPolicy::Skip),
+        &mut |entry| {
+            live_conflict = Some(new_root.join(&entry.rel));
+            None
+        },
         &AtomicBool::new(false),
         &mut |_, _, _| {},
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    );
+    match res {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if let Some(path) = live_conflict {
+                Err(format!("Tập tin đích đã tồn tại: {}", path.display()))
+            } else {
+                Err(e.to_string())
+            }
+        }
+    }
 }
 
 fn validate_atomic_file_name(name: &str) -> Result<(), String> {
@@ -721,7 +733,7 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
-pub(crate) fn drive_letter(path: &Path) -> Option<char> {
+pub fn drive_letter(path: &Path) -> Option<char> {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let s = resolved.to_string_lossy();
     let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
@@ -819,15 +831,15 @@ pub fn list_drives() -> Vec<DriveInfo> {
     Vec::new()
 }
 
-fn nearest_existing_ancestor(path: &Path) -> PathBuf {
+fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     let mut cur = path;
     loop {
         if cur.exists() {
-            return cur.to_path_buf();
+            return Some(cur.to_path_buf());
         }
         match cur.parent() {
             Some(p) if p != cur => cur = p,
-            _ => return PathBuf::from("."),
+            _ => return None,
         }
     }
 }
@@ -842,8 +854,14 @@ pub(crate) fn is_same_volume(old_root: &Path, new_root: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let a = std::fs::metadata(nearest_existing_ancestor(old_root)).ok();
-        let b = std::fs::metadata(nearest_existing_ancestor(new_root)).ok();
+        let a = std::fs::metadata(
+            nearest_existing_ancestor(old_root).unwrap_or_else(|| PathBuf::from(".")),
+        )
+        .ok();
+        let b = std::fs::metadata(
+            nearest_existing_ancestor(new_root).unwrap_or_else(|| PathBuf::from(".")),
+        )
+        .ok();
         a.zip(b).is_some_and(|(ma, mb)| ma.dev() == mb.dev())
     }
     #[cfg(not(any(windows, unix)))]
@@ -854,7 +872,7 @@ pub(crate) fn is_same_volume(old_root: &Path, new_root: &Path) -> bool {
 }
 
 pub(crate) fn disk_space_for_path(path: &Path) -> Option<(u64, u64)> {
-    let target = nearest_existing_ancestor(path);
+    let target = nearest_existing_ancestor(path)?;
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]

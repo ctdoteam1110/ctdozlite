@@ -28,6 +28,9 @@ fn next_relocate_seq() -> u64 {
 }
 
 pub enum RelocateEventKind {
+    DrivesLoaded {
+        drives: Vec<DriveInfo>,
+    },
     PreflightDone {
         result: Result<MovePlan, String>,
     },
@@ -71,17 +74,17 @@ enum RelocatePhase {
 }
 
 pub(crate) struct RelocateModal {
+    id: u64,
     seq: u64,
-    origin_uin: String,
-    origin_epoch: u64,
     drives: Vec<DriveInfo>,
+    drives_loading: bool,
     selected_drive: Option<usize>,
     custom_target: Option<PathBuf>,
     phase: RelocatePhase,
 }
 
 impl RelocateModal {
-    fn cancel_if_running(&mut self) {
+    pub(super) fn cancel_if_running(&mut self) {
         if let RelocatePhase::Running {
             cancel, conflict, ..
         } = &mut self.phase
@@ -93,7 +96,7 @@ impl RelocateModal {
         }
     }
 
-    fn is_running(&self) -> bool {
+    pub(super) fn is_running(&self) -> bool {
         matches!(self.phase, RelocatePhase::Running { .. })
     }
 
@@ -109,27 +112,49 @@ impl RelocateModal {
 
 impl ZaloGuiApp {
     pub(super) fn open_relocate_modal(&mut self, ctx: &egui::Context) {
-        let drives = storage_manager::list_drives();
-        let selected_drive = drives.iter().position(|d| !d.is_current);
+        let modal_id = next_relocate_seq();
+        let drives_loading = cfg!(windows);
         let modal = RelocateModal {
-            seq: next_relocate_seq(),
-            origin_uin: self.user_uin.clone(),
-            origin_epoch: crate::account_manager::account_epoch(),
-            drives,
-            selected_drive,
+            id: modal_id,
+            seq: modal_id,
+            drives: Vec::new(),
+            drives_loading,
+            selected_drive: None,
             custom_target: None,
             phase: RelocatePhase::Idle,
         };
-        let initial_target = modal.current_target();
         self.relocate_modal = Some(modal);
-        if let Some(target) = initial_target {
-            self.start_relocate_preflight(ctx, target);
+        if drives_loading {
+            let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
+            let uin = self.user_uin.clone();
+            let epoch = crate::account_manager::account_epoch();
+            std::thread::spawn(move || {
+                let drives = storage_manager::list_drives();
+                let _ = tx.send(GuiEvent::Relocate {
+                    uin,
+                    epoch,
+                    modal_id,
+                    seq: modal_id,
+                    kind: RelocateEventKind::DrivesLoaded { drives },
+                });
+            });
         }
     }
 
-    pub(super) fn relocate_set_custom_target(&mut self, ctx: &egui::Context, dir: PathBuf) {
+    pub(super) fn cancel_relocate_on_account_change(&mut self) {
+        if let Some(mut modal) = self.relocate_modal.take() {
+            modal.cancel_if_running();
+        }
+    }
+
+    pub(super) fn relocate_set_custom_target(
+        &mut self,
+        ctx: &egui::Context,
+        modal_id: u64,
+        dir: PathBuf,
+    ) {
         if let Some(modal) = self.relocate_modal.as_mut() {
-            if modal.is_running() {
+            if modal.id != modal_id || modal.is_running() {
                 return;
             }
             modal.selected_drive = None;
@@ -142,6 +167,7 @@ impl ZaloGuiApp {
         let Some(modal) = self.relocate_modal.as_mut() else {
             return;
         };
+        let modal_id = modal.id;
         let seq = next_relocate_seq();
         modal.seq = seq;
         modal.phase = RelocatePhase::Scanning;
@@ -161,6 +187,7 @@ impl ZaloGuiApp {
             let _ = tx.send(GuiEvent::Relocate {
                 uin,
                 epoch,
+                modal_id,
                 seq,
                 kind: RelocateEventKind::PreflightDone { result },
             });
@@ -171,6 +198,7 @@ impl ZaloGuiApp {
         let Some(modal) = self.relocate_modal.as_mut() else {
             return;
         };
+        let modal_id = modal.id;
         let plan = match &modal.phase {
             RelocatePhase::Ready { plan } => plan.clone(),
             _ => return,
@@ -207,6 +235,7 @@ impl ZaloGuiApp {
                     .send(GuiEvent::Relocate {
                         uin: uin.clone(),
                         epoch,
+                        modal_id,
                         seq,
                         kind: RelocateEventKind::ConflictPrompt {
                             entry: entry.clone(),
@@ -233,6 +262,7 @@ impl ZaloGuiApp {
                     let _ = tx.send(GuiEvent::Relocate {
                         uin: uin.clone(),
                         epoch,
+                        modal_id,
                         seq,
                         kind: RelocateEventKind::Progress {
                             current: rel.to_path_buf(),
@@ -252,6 +282,7 @@ impl ZaloGuiApp {
             let _ = tx.send(GuiEvent::Relocate {
                 uin,
                 epoch,
+                modal_id,
                 seq,
                 kind: RelocateEventKind::Finished {
                     new_root: target,
@@ -261,13 +292,40 @@ impl ZaloGuiApp {
         });
     }
 
-    pub(super) fn apply_relocate_event(&mut self, seq: u64, kind: RelocateEventKind) {
+    pub(super) fn apply_relocate_event(
+        &mut self,
+        ctx: &egui::Context,
+        modal_id: u64,
+        seq: u64,
+        kind: RelocateEventKind,
+    ) {
         match kind {
+            RelocateEventKind::DrivesLoaded { drives } => {
+                let target = {
+                    let Some(modal) = self.relocate_modal.as_mut() else {
+                        return;
+                    };
+                    if modal.id != modal_id {
+                        return;
+                    }
+                    modal.drives = drives;
+                    modal.drives_loading = false;
+                    if modal.custom_target.is_none() && modal.selected_drive.is_none() {
+                        modal.selected_drive = modal.drives.iter().position(|d| !d.is_current);
+                        modal.current_target()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(target) = target {
+                    self.start_relocate_preflight(ctx, target);
+                }
+            }
             RelocateEventKind::PreflightDone { result } => {
                 let Some(modal) = self.relocate_modal.as_mut() else {
                     return;
                 };
-                if modal.seq != seq {
+                if modal.id != modal_id || modal.seq != seq {
                     return;
                 }
                 modal.phase = match result {
@@ -280,7 +338,7 @@ impl ZaloGuiApp {
                     let _ = reply.send(None);
                     return;
                 };
-                if modal.seq != seq {
+                if modal.id != modal_id || modal.seq != seq {
                     let _ = reply.send(None);
                     return;
                 }
@@ -302,7 +360,7 @@ impl ZaloGuiApp {
                 let Some(modal) = self.relocate_modal.as_mut() else {
                     return;
                 };
-                if modal.seq != seq {
+                if modal.id != modal_id || modal.seq != seq {
                     return;
                 }
                 if let RelocatePhase::Running {
@@ -318,7 +376,10 @@ impl ZaloGuiApp {
                 }
             }
             RelocateEventKind::Finished { new_root, result } => {
-                let matches_modal = self.relocate_modal.as_ref().is_some_and(|m| m.seq == seq);
+                let matches_modal = self
+                    .relocate_modal
+                    .as_ref()
+                    .is_some_and(|m| m.id == modal_id && m.seq == seq);
                 match result {
                     Ok(report) => {
                         let root_str = new_root.display().to_string();
@@ -351,24 +412,22 @@ impl ZaloGuiApp {
                         self.show_toast(format!("Không thể chuyển dữ liệu: {msg}"));
                     }
                 }
+                #[cfg(windows)]
+                if self.pending_windows_quit {
+                    self.pending_windows_quit = false;
+                    self.begin_windows_quit(ctx);
+                }
             }
         }
     }
 
     pub(super) fn render_relocate_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if self.app_locked {
+            return;
+        }
         let Some(modal) = self.relocate_modal.as_mut() else {
             return;
         };
-
-        // Cancel if the active account changed mid-flight.
-        let current_epoch = crate::account_manager::account_epoch();
-        if !modal.origin_uin.is_empty()
-            && (modal.origin_uin != self.user_uin || modal.origin_epoch != current_epoch)
-        {
-            modal.cancel_if_running();
-            self.relocate_modal = None;
-            return;
-        }
 
         let is_running = modal.is_running();
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -476,7 +535,17 @@ impl ZaloGuiApp {
                 };
 
                 ui.add_enabled_ui(!is_running, |ui| {
-                    if !other_drives.is_empty() {
+                    if modal.drives_loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Đang tải danh sách ổ đĩa…")
+                                    .color(pal.text_secondary)
+                                    .size(12.2),
+                            );
+                        });
+                        ui.add_space(6.0);
+                    } else if !other_drives.is_empty() {
                         egui::ComboBox::from_id_salt("relocate_drive_combo")
                             .width(ui.available_width())
                             .selected_text(combo_text)
@@ -735,6 +804,7 @@ impl ZaloGuiApp {
         } else if start_move {
             self.start_relocate_execution(ctx);
         } else if pick_custom_folder && !self.settings_pick_in_flight {
+            let modal_id = self.relocate_modal.as_ref().map(|m| m.id).unwrap_or(0);
             self.settings_pick_in_flight = true;
             let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
             let uin = self.user_uin.clone();
@@ -746,7 +816,7 @@ impl ZaloGuiApp {
                 let _ = tx.send(GuiEvent::SettingsPathPicked {
                     uin,
                     epoch,
-                    purpose: PickPurpose::StorageRoot,
+                    purpose: PickPurpose::StorageRoot { modal_id },
                     pick,
                 });
             });
@@ -770,6 +840,12 @@ fn format_move_summary(new_root: &std::path::Path, report: &MoveReport) -> Strin
     }
     if report.skipped > 0 {
         parts.push(format!("{} bỏ qua", report.skipped));
+    }
+    if report.cleanup_failed > 0 {
+        parts.push(format!(
+            "{} tệp nguồn cũ chưa thể xóa (chạy lại để dọn)",
+            report.cleanup_failed
+        ));
     }
     if parts.is_empty() {
         format!("Đã chuyển vị trí lưu trữ sang: {}", new_root.display())
