@@ -178,13 +178,23 @@ pub fn sanitize_path_component(name: &str) -> String {
 /// Longest chat-name prefix kept in an album folder name, in characters.
 pub const ALBUM_FOLDER_CHAT_MAX: usize = 60;
 
+/// Longest chat-name prefix kept in an album folder name, in UTF-8 bytes. With the timestamp
+/// and a ` (999)` collision suffix the folder name stays well under the 255-byte `NAME_MAX`.
+pub const ALBUM_FOLDER_CHAT_MAX_BYTES: usize = 180;
+
 /// Folder a photo album saved at `now` goes into: `<chat> <YYYY-MM-DD HH-MM-SS>`. The time uses
 /// `-` because Windows forbids `:` in names; an empty or unusable chat name falls back to `Zalo`.
 pub fn album_folder_name(chat_name: &str, now: chrono::NaiveDateTime) -> String {
-    let chat: String = sanitize_path_component(chat_name)
+    let mut chat = String::new();
+    for c in sanitize_path_component(chat_name)
         .chars()
         .take(ALBUM_FOLDER_CHAT_MAX)
-        .collect();
+    {
+        if chat.len() + c.len_utf8() > ALBUM_FOLDER_CHAT_MAX_BYTES {
+            break;
+        }
+        chat.push(c);
+    }
     let chat = chat.trim().trim_end_matches('.');
     let chat = if chat.is_empty() { "Zalo" } else { chat };
     format!("{chat} {}", now.format("%Y-%m-%d %H-%M-%S"))

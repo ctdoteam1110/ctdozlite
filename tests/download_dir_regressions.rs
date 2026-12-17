@@ -9,6 +9,7 @@ use zalo_rust::storage_manager::{
     create_unique_file_atomic, ensure_media_category_dir, ensure_user_download_dir,
     ensure_writable_download_dir, resolve_user_download_dir_path, sanitize_media_file_name,
     set_storage_root, windows_explorer_select_arg, MediaCategory, ALBUM_FOLDER_CHAT_MAX,
+    ALBUM_FOLDER_CHAT_MAX_BYTES,
 };
 
 struct StorageRootReset;
@@ -274,6 +275,21 @@ fn truncates_chat_name_when_it_is_longer_than_the_limit() {
         album_folder_name(&long, album_saved_at(0, 0, 1)).len(),
         ALBUM_FOLDER_CHAT_MAX + " 2026-12-01 00-00-01".len()
     );
+}
+
+#[test]
+fn keeps_folder_name_within_name_max_when_chat_name_is_multibyte() {
+    let emoji = "😀".repeat(59);
+    let name = album_folder_name(&emoji, album_saved_at(0, 0, 1));
+    let chat = name.strip_suffix(" 2026-12-01 00-00-01").unwrap();
+    assert!(
+        chat.len() <= ALBUM_FOLDER_CHAT_MAX_BYTES,
+        "{} bytes",
+        chat.len()
+    );
+    assert!(chat.chars().all(|c| c == '😀'));
+    // Room left for a ` (999)` collision suffix under the 255-byte NAME_MAX.
+    assert!(name.len() + " (999)".len() <= 255, "{} bytes", name.len());
 }
 
 #[test]
