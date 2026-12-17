@@ -73,8 +73,21 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
     #[cfg(target_os = "linux")]
     {
         let _ = mac_sound;
+        // `-a`/`-n` brand the toast as ctdozlite (title strip / app icon).
+        // `-i` is the large notification image: cached avatar when provided,
+        // otherwise the same app icon via [`DEFAULT_CHAT_ICON`].
         let _ = std::process::Command::new("notify-send")
-            .args(["-a", "ctdozlite", "-i", linux_icon, "--", &title, &body])
+            .args([
+                "-a",
+                "ctdozlite",
+                "-n",
+                "ctdozlite",
+                "-i",
+                linux_icon,
+                "--",
+                &title,
+                &body,
+            ])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -125,7 +138,8 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
 }
 
 /// Fallback Linux icon name when no cached avatar file is available.
-pub const DEFAULT_CHAT_ICON: &str = "dialog-information";
+/// Theme / desktop-entry name so the toast matches the app launcher icon.
+pub const DEFAULT_CHAT_ICON: &str = "ctdozlite";
 
 /// Post a generic chat OS banner (no bundled sound; sound goes through
 /// [`play_notification_sound`] so the settings toggle stays authoritative).
