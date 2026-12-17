@@ -45,21 +45,28 @@ fn album_display_order<'a>(album: &[(usize, &'a ChatMessage)]) -> Vec<(usize, &'
     keyed.into_iter().map(|(_, v)| v).collect()
 }
 
+/// Inputs shared by an album bubble and every tile in it.
+pub(super) struct AlbumRenderCtx<'a, 'b> {
+    /// Name shown as the sender in the image viewer and the context menu.
+    pub sender_label: &'a str,
+    pub pal: &'a ThemePalette,
+    pub text_col: Color32,
+    pub sticker_textures: &'a HashMap<String, TextureHandle>,
+    pub loading_stickers: &'b mut HashSet<String>,
+    pub failed_stickers: &'a HashMap<String, (u8, std::time::Instant)>,
+    pub emoji_textures: &'a HashMap<String, TextureHandle>,
+}
+
 /// Draw an album as a mosaic of center-cropped tiles under a header with the photo count and
 /// a "save all" button. Clicking a tile opens it; the "+N" tile expands the album.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_photo_album_grid(
     ui: &mut egui::Ui,
     album: &[(usize, &ChatMessage)],
-    sender_label: &str,
-    pal: &ThemePalette,
-    text_col: Color32,
     max_text_width: f32,
-    sticker_textures: &HashMap<String, TextureHandle>,
-    loading_stickers: &mut HashSet<String>,
-    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
-    emoji_textures: &HashMap<String, TextureHandle>,
+    cx: &mut AlbumRenderCtx<'_, '_>,
 ) -> Option<BubbleAction> {
+    let pal = cx.pal;
+    let text_col = cx.text_col;
     let mut action = None;
     let members = album_display_order(album);
     let &(_, first) = members.first()?;
@@ -76,7 +83,7 @@ pub(super) fn render_photo_album_grid(
     ui.spacing_mut().item_spacing = Vec2::splat(ALBUM_GAP);
     match album_header(ui, album_id, pal, grid_w, total, expanded && collapsible) {
         Some(HeaderClick::SaveAll) => {
-            action = Some(save_album_action(&members, failed_stickers));
+            action = Some(save_album_action(&members, cx.failed_stickers));
         }
         Some(HeaderClick::Collapse) => ui.data_mut(|d| d.insert_temp(expand_id, false)),
         None => {}
@@ -97,17 +104,7 @@ pub(super) fn render_photo_album_grid(
                     size: Vec2::new(w, h),
                     overflow,
                 };
-                match render_album_tile(
-                    ui,
-                    &tile,
-                    sender_label,
-                    pal,
-                    text_col,
-                    sticker_textures,
-                    loading_stickers,
-                    failed_stickers,
-                    emoji_textures,
-                ) {
+                match render_album_tile(ui, &tile, cx) {
                     Some(TileClick::Expand) => ui.data_mut(|d| d.insert_temp(expand_id, true)),
                     Some(TileClick::Action(a)) => action = Some(a),
                     None => {}
@@ -364,18 +361,21 @@ fn paint_overflow_counter(ui: &egui::Ui, resp: &egui::Response, more: usize, siz
 /// Draw one tile: the cropped thumbnail (or a placeholder), hover ring, per-photo save button
 /// and context menu. With `overflow` set it dims the photo under a "+N" counter that expands
 /// the album when clicked.
-#[allow(clippy::too_many_arguments)]
 fn render_album_tile(
     ui: &mut egui::Ui,
     tile: &AlbumTile<'_>,
-    sender_label: &str,
-    pal: &ThemePalette,
-    text_col: Color32,
-    sticker_textures: &HashMap<String, TextureHandle>,
-    loading_stickers: &mut HashSet<String>,
-    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
-    emoji_textures: &HashMap<String, TextureHandle>,
+    cx: &mut AlbumRenderCtx<'_, '_>,
 ) -> Option<TileClick> {
+    let AlbumRenderCtx {
+        sender_label,
+        pal,
+        text_col,
+        sticker_textures,
+        failed_stickers,
+        emoji_textures,
+        ..
+    } = *cx;
+    let loading_stickers = &mut *cx.loading_stickers;
     let m = tile.msg;
     let size = tile.size;
     let Some(thumb_url) = photo_effective_url(m, failed_stickers) else {

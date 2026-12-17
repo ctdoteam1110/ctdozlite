@@ -1,7 +1,7 @@
 use super::*;
 
 mod photo_album;
-use photo_album::{album_rendered_width, render_photo_album_grid};
+use photo_album::{album_rendered_width, render_photo_album_grid, AlbumRenderCtx};
 
 // Chat Bubble & Sticker Widget Rendering
 
@@ -2608,14 +2608,16 @@ pub(super) fn render_message_body(
         return render_photo_album_grid(
             ui,
             album,
-            &sender_label,
-            pal,
-            text_col,
             max_text_width,
-            sticker_textures,
-            loading_stickers,
-            failed_stickers,
-            emoji_textures,
+            &mut AlbumRenderCtx {
+                sender_label: &sender_label,
+                pal,
+                text_col,
+                sticker_textures,
+                loading_stickers,
+                failed_stickers,
+                emoji_textures,
+            },
         );
     }
     if is_zalo_photo {
