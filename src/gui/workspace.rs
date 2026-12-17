@@ -7941,6 +7941,14 @@ impl ZaloGuiApp {
                                                 } else {
                                                     Vec::new()
                                                 };
+                                                // A quote can point at any photo of an album row, not only
+                                                // its first; the row is the jump target and must show it.
+                                                let row_holds_jump = jump_index.is_some_and(|j| {
+                                                    visible_indices[pos..pos + run_len].contains(&j)
+                                                });
+                                                if row_holds_jump && jump_scroll_pending && run_len >= 2 {
+                                                    crate::gui::messages::expand_photo_album(ui.ctx(), &album);
+                                                }
                                                 let msg = &thread.messages[idx];
                                                 let prev_msg = pos
                                                     .checked_sub(1)
@@ -8116,7 +8124,7 @@ impl ZaloGuiApp {
                                                     };
                                                     ui.add_space(space);
                                                 });
-                                                if jump_index == Some(idx) {
+                                                if row_holds_jump {
                                                     render_quote_target(
                                                         ui,
                                                         row.response.rect,

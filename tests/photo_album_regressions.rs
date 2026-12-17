@@ -118,3 +118,12 @@ fn collapses_to_four_rows_behind_a_counter_tile_when_album_is_long() {
 fn shows_every_photo_when_long_album_is_expanded() {
     assert_eq!(visible_tiles(57, true), (57, 0));
 }
+
+#[test]
+fn keeps_albums_separate_when_later_album_quotes_a_message() {
+    let mut msgs = album("a", 2, 1_000);
+    let mut second = album("b", 2, 5_000);
+    second[0].reply_to_id = Some("msg-original".to_string());
+    msgs.extend(second);
+    assert_eq!(runs(&msgs), vec![2, 0, 2, 0]);
+}

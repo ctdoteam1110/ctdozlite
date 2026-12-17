@@ -114,6 +114,8 @@ pub fn visible_tiles(total: usize, expanded: bool) -> (usize, usize) {
 /// Photos sharing a `media_group` id form one run. Back-to-back Zalo albums from the same
 /// sender less than [`ALBUM_SPLIT_GAP_MS`] apart join it too, since Zalo splits large sends,
 /// unless both carry a caption: one album shows one caption, so joining them would hide one.
+/// A later album that quotes a message keeps its own row, since only the row's first message
+/// shows its quote.
 /// Ungrouped photos join when sent in a short burst. `is_photo` says whether a message renders
 /// as a photo; `has_caption` whether it carries a user caption.
 pub fn album_run_lengths(
@@ -136,6 +138,13 @@ pub fn album_run_lengths(
             .iter()
             .take_while(|m| m.media_group.as_ref().is_some_and(|g| g.id == group_id))
             .any(|m| has_caption(m))
+    };
+    // Whether the Zalo album starting at `start` replies to a message.
+    let group_has_quote = |start: usize, group_id: &str| -> bool {
+        msgs[start..]
+            .iter()
+            .take_while(|m| m.media_group.as_ref().is_some_and(|g| g.id == group_id))
+            .any(|m| m.reply_to_id.as_deref().is_some_and(|id| !id.is_empty()))
     };
     let mut out = vec![1usize; msgs.len()];
     let mark_run = |out: &mut Vec<usize>, start: usize, end: usize| {
@@ -163,7 +172,10 @@ pub fn album_run_lengths(
                         && cur.ts > 0
                         && (cur.ts - prev.ts).abs() <= ALBUM_SPLIT_GAP_MS;
                     let next_has_caption = group_has_caption(end, &next.0);
-                    if !continues_split_send || (run_has_caption && next_has_caption) {
+                    if !continues_split_send
+                        || (run_has_caption && next_has_caption)
+                        || group_has_quote(end, &next.0)
+                    {
                         break;
                     }
                     run_has_caption |= next_has_caption;

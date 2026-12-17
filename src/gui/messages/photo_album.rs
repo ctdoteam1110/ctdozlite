@@ -57,6 +57,20 @@ pub(super) struct AlbumRenderCtx<'a, 'b> {
     pub emoji_textures: &'a HashMap<String, TextureHandle>,
 }
 
+/// Egui memory id of an album, derived from its first photo in display order so the grid and
+/// a quote jump address the same album. Two albums in one view never share it.
+fn album_root_id(first: &ChatMessage) -> Id {
+    Id::new(("photo_album", &first.id, first.ts))
+}
+
+/// Expand a collapsed album so a quote jump to one of its hidden photos lands on a drawn tile.
+pub(crate) fn expand_photo_album(ctx: &egui::Context, album: &[(usize, &ChatMessage)]) {
+    if let Some(&(_, first)) = album_display_order(album).first() {
+        let expand_id = album_root_id(first).with("expanded");
+        ctx.data_mut(|d| d.insert_temp(expand_id, true));
+    }
+}
+
 /// Draw an album as a mosaic of center-cropped tiles under a header with the photo count and
 /// a "save all" button. Clicking a tile opens it; the "+N" tile expands the album.
 pub(super) fn render_photo_album_grid(
@@ -74,7 +88,7 @@ pub(super) fn render_photo_album_grid(
     let grid_w = album_grid_width(total, max_text_width);
     // Every id below derives from the album's first message, so two albums in one view never
     // share a widget id (shared ids leave only the last button clickable).
-    let album_id = Id::new(("photo_album", &first.id, first.ts));
+    let album_id = album_root_id(first);
     let expand_id = album_id.with("expanded");
     let expanded = ui.data(|d| d.get_temp::<bool>(expand_id)).unwrap_or(false);
     let (shown, hidden) = visible_tiles(total, expanded);
