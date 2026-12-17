@@ -73,14 +73,13 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
     #[cfg(target_os = "linux")]
     {
         let _ = mac_sound;
-        // `-a`/`-n` brand the toast as ctdozlite (title strip / app icon).
+        // `-a` brands the toast as ctdozlite. Do not pass `-n`/`--app-icon`:
+        // libnotify before 0.8.8 rejects unknown `-n` and drops the banner.
         // `-i` is the large notification image: cached avatar when provided,
         // otherwise the same app icon via [`DEFAULT_CHAT_ICON`].
         let _ = std::process::Command::new("notify-send")
             .args([
                 "-a",
-                "ctdozlite",
-                "-n",
                 "ctdozlite",
                 "-i",
                 linux_icon,
