@@ -364,16 +364,23 @@ fn cached_avatar_notify_icon_prefers_avt_file_then_legacy_ava() {
 
     let legacy = dir.join(format!("ava_{hash}.png"));
     std::fs::write(&legacy, b"png").expect("write legacy avatar");
+    let got_legacy = cached_avatar_notify_icon_in(&dir, Some(url)).expect("legacy icon");
+    assert!(
+        std::path::Path::new(&got_legacy).is_absolute(),
+        "notify icon must be absolute for the notification daemon"
+    );
     assert_eq!(
-        cached_avatar_notify_icon_in(&dir, Some(url)),
-        Some(legacy.to_string_lossy().into_owned())
+        std::fs::canonicalize(&got_legacy).ok(),
+        legacy.canonicalize().ok()
     );
 
     let modern = dir.join(format!("avt_{hash}.png"));
     std::fs::write(&modern, b"png").expect("write modern avatar");
+    let got_modern = cached_avatar_notify_icon_in(&dir, Some(url)).expect("modern icon");
+    assert!(std::path::Path::new(&got_modern).is_absolute());
     assert_eq!(
-        cached_avatar_notify_icon_in(&dir, Some(url)),
-        Some(modern.to_string_lossy().into_owned())
+        std::fs::canonicalize(&got_modern).ok(),
+        modern.canonicalize().ok()
     );
 
     let _ = std::fs::remove_dir_all(&dir);

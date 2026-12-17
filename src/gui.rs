@@ -3682,7 +3682,13 @@ pub fn cached_avatar_notify_icon_in(
     for name in [format!("avt_{hash}.png"), format!("ava_{hash}.png")] {
         let path = cache_dir.join(&name);
         if path.is_file() {
-            return Some(path.to_string_lossy().into_owned());
+            // notify-send / the notification daemon resolve relative -i paths against
+            // their own cwd, not ours — always hand them an absolute path.
+            let absolute = path
+                .canonicalize()
+                .or_else(|_| std::path::absolute(&path))
+                .unwrap_or(path);
+            return Some(absolute.to_string_lossy().into_owned());
         }
     }
     None

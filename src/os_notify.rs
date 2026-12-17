@@ -136,9 +136,55 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
     }
 }
 
-/// Fallback Linux icon name when no cached avatar file is available.
+/// Fallback Linux icon name when no file path is available (RPM / host install).
 /// Theme / desktop-entry name so the toast matches the app launcher icon.
 pub const DEFAULT_CHAT_ICON: &str = "ctdozlite";
+
+/// AppImage-bundled PNG paths under `$APPDIR` (see CI AppDir layout).
+#[cfg(target_os = "linux")]
+const APPIMAGE_ICON_RELS: &[&str] = &[
+    "usr/share/icons/hicolor/256x256/apps/ctdozlite.png",
+    "ctdozlite.png",
+];
+
+/// Prefer a real file under an AppImage mount; otherwise the theme name.
+///
+/// Bare AppImages do not install `ctdozlite` into the host hicolor theme, so
+/// `notify-send -i ctdozlite` can fail to resolve. The Type-2 runtime sets
+/// `APPDIR` to the mount that already ships these PNGs — use that path when
+/// present. No `/tmp` copy.
+#[cfg(target_os = "linux")]
+pub fn resolve_linux_fallback_icon_in(appdir: Option<&Path>) -> String {
+    if let Some(dir) = appdir {
+        for rel in APPIMAGE_ICON_RELS {
+            let path = dir.join(rel);
+            if path.is_file() {
+                let absolute = path
+                    .canonicalize()
+                    .or_else(|_| std::path::absolute(&path))
+                    .unwrap_or(path);
+                return absolute.to_string_lossy().into_owned();
+            }
+        }
+    }
+    DEFAULT_CHAT_ICON.to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fallback_icon() -> &'static str {
+    use std::sync::OnceLock;
+    static ICON: OnceLock<String> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let appdir = std::env::var_os("APPDIR").map(std::path::PathBuf::from);
+        resolve_linux_fallback_icon_in(appdir.as_deref())
+    })
+    .as_str()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_fallback_icon() -> &'static str {
+    DEFAULT_CHAT_ICON
+}
 
 /// Post a generic chat OS banner (no bundled sound; sound goes through
 /// [`play_notification_sound`] so the settings toggle stays authoritative).
@@ -147,12 +193,13 @@ pub fn notify(title: &str, body: &str) {
 }
 
 /// Like [`notify`], but `icon` may be a local file path (preferred) or a theme
-/// icon name. Empty / missing values fall back to [`DEFAULT_CHAT_ICON`].
+/// icon name. Empty / missing values fall back to [`linux_fallback_icon`]
+/// (AppImage `$APPDIR` PNG when set, else [`DEFAULT_CHAT_ICON`]).
 pub fn notify_with_icon(title: &str, body: &str, icon: Option<&str>) {
-    let linux_icon = icon
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_CHAT_ICON);
+    let linux_icon = match icon.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(path) => path,
+        None => linux_fallback_icon(),
+    };
     dispatch(title, body, linux_icon, None);
 }
 
