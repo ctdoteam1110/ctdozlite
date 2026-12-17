@@ -12077,7 +12077,7 @@ mod tray_bubble_tests {
         assert_eq!(p.preview_text, "Có 3 tin nhắn mới");
         assert_eq!(
             banners,
-            vec![("ctdozlite".to_string(), "Có 3 tin nhắn mới".to_string())]
+            vec![("ctdozlite".to_string(), "Có 3 tin nhắn mới".to_string(), None)]
         );
 
         // Full mode preserves sender and preview text.
