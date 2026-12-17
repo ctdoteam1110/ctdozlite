@@ -92,6 +92,16 @@ pub(crate) fn prepare_album_jump(
     });
 }
 
+/// Remember where `msg`'s tile was drawn when a quote jump is scrolling to it.
+fn record_jump_tile(ui: &egui::Ui, msg: &ChatMessage, rect: Rect) {
+    if ui
+        .data(|d| d.get_temp::<String>(jump_target_slot()))
+        .is_some_and(|target| target == msg.id)
+    {
+        ui.data_mut(|d| d.insert_temp(jump_tile_slot(), rect));
+    }
+}
+
 /// Rect of the tile recorded since [`prepare_album_jump`], ending that jump request.
 pub(crate) fn take_album_jump_tile(ctx: &egui::Context) -> Option<Rect> {
     ctx.data_mut(|d| {
@@ -432,6 +442,7 @@ fn render_album_tile(
             Sense::hover()
         };
         let (rect, resp) = ui.allocate_exact_size(size, sense);
+        record_jump_tile(ui, m, rect);
         ui.painter().rect_filled(
             rect,
             Rounding::same(TILE_ROUNDING),
@@ -497,12 +508,7 @@ fn render_album_tile(
         }
     };
 
-    if ui
-        .data(|d| d.get_temp::<String>(jump_target_slot()))
-        .is_some_and(|target| target == m.id)
-    {
-        ui.data_mut(|d| d.insert_temp(jump_tile_slot(), resp.rect));
-    }
+    record_jump_tile(ui, m, resp.rect);
 
     if let Some(more) = tile.overflow {
         paint_overflow_counter(ui, &resp, more, size);
