@@ -7946,8 +7946,15 @@ impl ZaloGuiApp {
                                                 let row_holds_jump = jump_index.is_some_and(|j| {
                                                     visible_indices[pos..pos + run_len].contains(&j)
                                                 });
-                                                if row_holds_jump && jump_scroll_pending && run_len >= 2 {
-                                                    crate::gui::messages::expand_photo_album(ui.ctx(), &album);
+                                                let album_jump = row_holds_jump && jump_scroll_pending && run_len >= 2;
+                                                if album_jump {
+                                                    if let Some(target) = jump_index.map(|j| &thread.messages[j]) {
+                                                        crate::gui::messages::prepare_album_jump(
+                                                            ui.ctx(),
+                                                            &album,
+                                                            &target.id,
+                                                        );
+                                                    }
                                                 }
                                                 let msg = &thread.messages[idx];
                                                 let prev_msg = pos
@@ -8125,9 +8132,16 @@ impl ZaloGuiApp {
                                                     ui.add_space(space);
                                                 });
                                                 if row_holds_jump {
+                                                    // Highlight the whole album, but scroll to the quoted photo:
+                                                    // an expanded album can be taller than the view.
+                                                    let scroll_rect = album_jump
+                                                        .then(|| crate::gui::messages::take_album_jump_tile(ui.ctx()))
+                                                        .flatten()
+                                                        .unwrap_or(row.response.rect);
                                                     render_quote_target(
                                                         ui,
                                                         row.response.rect,
+                                                        scroll_rect,
                                                         jump_scroll_pending,
                                                         pal.primary,
                                                     );
@@ -11336,14 +11350,20 @@ impl ZaloGuiApp {
 }
 
 /// Highlight the exact resolved row and optionally center it in the message viewport.
-fn render_quote_target(ui: &egui::Ui, rect: egui::Rect, scroll_pending: bool, color: Color32) {
+fn render_quote_target(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    scroll_rect: egui::Rect,
+    scroll_pending: bool,
+    color: Color32,
+) {
     ui.painter().rect_stroke(
         rect.expand(2.0),
         Rounding::same(8.0),
         Stroke::new(2.0_f32, color),
     );
     if scroll_pending {
-        ui.scroll_to_rect(rect, Some(Align::Center));
+        ui.scroll_to_rect(scroll_rect, Some(Align::Center));
     }
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(100));

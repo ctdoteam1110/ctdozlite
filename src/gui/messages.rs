@@ -1,7 +1,7 @@
 use super::*;
 
 mod photo_album;
-pub(super) use photo_album::expand_photo_album;
+pub(super) use photo_album::{prepare_album_jump, take_album_jump_tile};
 use photo_album::{album_rendered_width, render_photo_album_grid, AlbumRenderCtx};
 
 // Chat Bubble & Sticker Widget Rendering

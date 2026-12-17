@@ -63,12 +63,43 @@ fn album_root_id(first: &ChatMessage) -> Id {
     Id::new(("photo_album", &first.id, first.ts))
 }
 
-/// Expand a collapsed album so a quote jump to one of its hidden photos lands on a drawn tile.
-pub(crate) fn expand_photo_album(ctx: &egui::Context, album: &[(usize, &ChatMessage)]) {
-    if let Some(&(_, first)) = album_display_order(album).first() {
-        let expand_id = album_root_id(first).with("expanded");
-        ctx.data_mut(|d| d.insert_temp(expand_id, true));
-    }
+/// Egui memory slot naming the album photo a quote jump is scrolling to.
+fn jump_target_slot() -> Id {
+    Id::new("photo_album_jump_target")
+}
+
+/// Egui memory slot holding where that photo's tile was drawn this frame.
+fn jump_tile_slot() -> Id {
+    Id::new("photo_album_jump_tile")
+}
+
+/// Prepare a quote jump to `target_msg_id` inside `album`: expand the album so the photo gets a
+/// tile, and ask the grid to record that tile's rect so the jump scrolls to the photo itself
+/// rather than the middle of a tall album.
+pub(crate) fn prepare_album_jump(
+    ctx: &egui::Context,
+    album: &[(usize, &ChatMessage)],
+    target_msg_id: &str,
+) {
+    let Some(&(_, first)) = album_display_order(album).first() else {
+        return;
+    };
+    let expand_id = album_root_id(first).with("expanded");
+    ctx.data_mut(|d| {
+        d.insert_temp(expand_id, true);
+        d.insert_temp(jump_target_slot(), target_msg_id.to_string());
+        d.remove::<Rect>(jump_tile_slot());
+    });
+}
+
+/// Rect of the tile recorded since [`prepare_album_jump`], ending that jump request.
+pub(crate) fn take_album_jump_tile(ctx: &egui::Context) -> Option<Rect> {
+    ctx.data_mut(|d| {
+        d.remove::<String>(jump_target_slot());
+        let rect = d.get_temp::<Rect>(jump_tile_slot());
+        d.remove::<Rect>(jump_tile_slot());
+        rect
+    })
 }
 
 /// Draw an album as a mosaic of center-cropped tiles under a header with the photo count and
@@ -465,6 +496,13 @@ fn render_album_tile(
             resp
         }
     };
+
+    if ui
+        .data(|d| d.get_temp::<String>(jump_target_slot()))
+        .is_some_and(|target| target == m.id)
+    {
+        ui.data_mut(|d| d.insert_temp(jump_tile_slot(), resp.rect));
+    }
 
     if let Some(more) = tile.overflow {
         paint_overflow_counter(ui, &resp, more, size);
