@@ -2630,28 +2630,36 @@ fn is_live_active_call(call: Option<&ActiveCallOverlay>) -> bool {
     call.is_some_and(|c| c.error_reason.is_none())
 }
 
-/// Build OS reaction notification `(title, body)` payloads, collapsing into one masked banner
-/// when lock-screen notification hiding is active.
+/// Build OS reaction notification `(title, body, icon)` payloads, collapsing into one masked
+/// banner when lock-screen notification hiding is active. Icon is a cached avatar path when
+/// present and unmasked.
 #[cfg(any(not(target_os = "windows"), test))]
 fn reaction_os_notify_payloads(
     mask_notifications: bool,
     masked_reactions: &[(String, String, Option<String>, bool, String)],
-) -> Vec<(String, String)> {
+) -> Vec<(String, String, Option<String>)> {
     if masked_reactions.is_empty() {
         return Vec::new();
     }
     if mask_notifications {
-        vec![crate::app_lock::mask_notification_content(
+        let (title, body) = crate::app_lock::mask_notification_content(
             true,
             true,
             "",
             "",
             masked_reactions.len(),
-        )]
+        );
+        vec![(title, body, None)]
     } else {
         masked_reactions
             .iter()
-            .map(|(_, title, _, _, body)| (title.clone(), body.clone()))
+            .map(|(_, title, avt, _, body)| {
+                (
+                    title.clone(),
+                    body.clone(),
+                    cached_avatar_notify_icon(avt.as_deref()),
+                )
+            })
             .collect()
     }
 }
@@ -3659,6 +3667,32 @@ pub fn avatar_cache_key(url: &str) -> Option<String> {
     Some(format!("avt_{hash}"))
 }
 
+/// Local avatar file suitable for `notify-send -i`, if already cached under `cache_dir`.
+///
+/// Prefers `avt_<hash>.png`, then legacy `ava_<hash>.png`. Returns `None` for
+/// placeholder / non-HTTP URLs, or when the file has not been downloaded yet
+/// (callers still queue a fetch so the next banner can use it).
+pub fn cached_avatar_notify_icon_in(
+    cache_dir: &std::path::Path,
+    url: Option<&str>,
+) -> Option<String> {
+    let url = url.map(str::trim).filter(|u| !u.is_empty())?;
+    let key = avatar_cache_key(url)?;
+    let hash = key.strip_prefix("avt_").unwrap_or(key.as_str());
+    for name in [format!("avt_{hash}.png"), format!("ava_{hash}.png")] {
+        let path = cache_dir.join(&name);
+        if path.is_file() {
+            return Some(path.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// [`cached_avatar_notify_icon_in`] using the active account media cache.
+pub fn cached_avatar_notify_icon(url: Option<&str>) -> Option<String> {
+    cached_avatar_notify_icon_in(&crate::account_manager::media_cache_dir(), url)
+}
+
 /// Resolve an unmasked notification popup's avatar URL, falling back to the matching
 /// thread's current avatar if `popup_avatar_url` is absent or empty.
 pub fn resolve_popup_avatar_url(
@@ -4090,7 +4124,7 @@ fn push_thread_chat_notification(
     loading_stickers: &mut HashSet<String>,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
     incoming_popup: &mut Option<IncomingPopupState>,
-    chat_banners: &mut Vec<(String, String)>,
+    chat_banners: &mut Vec<(String, String, Option<String>)>,
 ) {
     match tray_bubble_mode {
         TrayBubbleMode::Off => {
@@ -4106,7 +4140,7 @@ fn push_thread_chat_notification(
                 thread.is_group,
                 unread_count,
             ));
-            chat_banners.push(("ctdozlite".to_string(), simple_body));
+            chat_banners.push(("ctdozlite".to_string(), simple_body, None));
         }
         TrayBubbleMode::Full => {
             let (sender_label, preview_short) = format_incoming_notification_text(
@@ -4134,6 +4168,7 @@ fn push_thread_chat_notification(
                     );
                 }
             }
+            let icon = cached_avatar_notify_icon(avt_url.as_deref());
             *incoming_popup = Some(IncomingPopupState::new(
                 thread.id.clone(),
                 title.clone(),
@@ -4142,7 +4177,7 @@ fn push_thread_chat_notification(
                 thread.is_group,
                 unread_count,
             ));
-            chat_banners.push((title, body));
+            chat_banners.push((title, body, icon));
         }
     }
 }
@@ -5839,7 +5874,7 @@ impl ZaloGuiApp {
                         let mask_notifications = self.should_mask_notifications();
                         let mut new_incoming_alert = false;
                         let mut unread_changed = false;
-                        let mut chat_banners: Vec<(String, String)> = Vec::new();
+                        let mut chat_banners: Vec<(String, String, Option<String>)> = Vec::new();
                         let mut watch_toasts: Vec<String> = Vec::new();
                         let mut script_msg_pending: Vec<(String, Vec<ChatMessage>)> = Vec::new();
                         let mut pending_seen_targets: Vec<crate::chat::SeenReceiptTarget> =
@@ -5925,7 +5960,7 @@ impl ZaloGuiApp {
                                                     None,
                                                     1,
                                                 );
-                                                chat_banners.push((title, body));
+                                                chat_banners.push((title, body, None));
                                             }
                                         }
                                     }
@@ -6212,7 +6247,7 @@ impl ZaloGuiApp {
                                                     None,
                                                     1,
                                                 );
-                                                chat_banners.push((title, body));
+                                                chat_banners.push((title, body, None));
                                             }
                                         }
                                     }
@@ -6300,7 +6335,7 @@ impl ZaloGuiApp {
                             #[cfg(not(target_os = "windows"))]
                             crate::os_notify::notify_chat_batch(&chat_banners);
                             #[cfg(target_os = "windows")]
-                            if let Some((title, body)) = chat_banners.last() {
+                            if let Some((title, body, _)) = chat_banners.last() {
                                 let total_unread: usize = self.unread_counts.values().sum();
                                 self.notify_windows_tray_with_banner(
                                     Some(title),
@@ -7040,11 +7075,15 @@ impl ZaloGuiApp {
                                     ctx.request_repaint();
                                 }
                                 #[cfg(not(target_os = "windows"))]
-                                for (title, body) in reaction_os_notify_payloads(
+                                for (title, body, icon) in reaction_os_notify_payloads(
                                     self.should_mask_notifications(),
                                     &masked_reactions,
                                 ) {
-                                    crate::os_notify::notify(&title, &body);
+                                    crate::os_notify::notify_with_icon(
+                                        &title,
+                                        &body,
+                                        icon.as_deref(),
+                                    );
                                 }
                             }
                         }
@@ -11207,14 +11246,14 @@ impl ZaloGuiApp {
         // Mute state is evaluated by the listener from that account's own thread list;
         // `settings.muted_threads` describes the active account and must not apply here.
         let unread = activity.incoming.max(1);
-        let banners: Vec<(String, String)> = activity
+        let banners: Vec<(String, String, Option<String>)> = activity
             .banners
             .iter()
             .map(|b| {
                 let raw_title = format!("{} → {}", b.title, activity.account_name);
                 let (title, body, _) =
                     self.mask_notification_payload(&raw_title, &b.body, None, unread);
-                (title, body)
+                (title, body, None)
             })
             .collect();
         if banners.is_empty() {
@@ -11258,7 +11297,7 @@ impl ZaloGuiApp {
                     if self.is_parked_in_windows_tray() {
                         let total_unread = self.unread_counts.values().sum::<usize>()
                             + self.background_unread.values().sum::<usize>();
-                        if let Some((title, body)) = banners.last() {
+                        if let Some((title, body, _)) = banners.last() {
                             self.notify_windows_tray_with_banner(
                                 Some(title),
                                 body,
@@ -11270,7 +11309,7 @@ impl ZaloGuiApp {
                         return;
                     }
                     #[cfg(target_os = "windows")]
-                    if let Some((title, body)) = banners.last().cloned() {
+                    if let Some((title, body, _)) = banners.last().cloned() {
                         self.incoming_popup = Some(IncomingPopupState::new(
                             String::new(),
                             title,

@@ -124,10 +124,23 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
     }
 }
 
+/// Fallback Linux icon name when no cached avatar file is available.
+pub const DEFAULT_CHAT_ICON: &str = "dialog-information";
+
 /// Post a generic chat OS banner (no bundled sound; sound goes through
 /// [`play_notification_sound`] so the settings toggle stays authoritative).
 pub fn notify(title: &str, body: &str) {
-    dispatch(title, body, "dialog-information", None);
+    notify_with_icon(title, body, None);
+}
+
+/// Like [`notify`], but `icon` may be a local file path (preferred) or a theme
+/// icon name. Empty / missing values fall back to [`DEFAULT_CHAT_ICON`].
+pub fn notify_with_icon(title: &str, body: &str, icon: Option<&str>) {
+    let linux_icon = icon
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_CHAT_ICON);
+    dispatch(title, body, linux_icon, None);
 }
 
 /// Post the updater banner, preserving its historical `Glass` sound on macOS.
@@ -137,12 +150,15 @@ pub fn notify_update(title: &str, body: &str) {
 
 /// Post one banner per new-message thread (at most 3), plus a summary banner
 /// when more threads have unread mail. No-op on an empty slice.
-pub fn notify_chat_batch(banners: &[(String, String)]) {
+///
+/// Each entry is `(title, body, optional_linux_icon)` where the icon is a
+/// cached avatar path when available.
+pub fn notify_chat_batch(banners: &[(String, String, Option<String>)]) {
     if banners.is_empty() {
         return;
     }
-    for (title, body) in banners.iter().take(3) {
-        notify(title, body);
+    for (title, body, icon) in banners.iter().take(3) {
+        notify_with_icon(title, body, icon.as_deref());
     }
     if banners.len() > 3 {
         notify(
