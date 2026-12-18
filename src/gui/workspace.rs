@@ -10259,7 +10259,9 @@ impl ZaloGuiApp {
                                     if is_ime_busy && response.lost_focus() {
                                         response.request_focus();
                                     }
+                                    let enter_shift = ui.input(|i| i.modifiers.shift);
                                     if insert_newline_via_enter
+                                        && (emoji_candidates.is_empty() || enter_shift)
                                         && (response.has_focus() || response.lost_focus())
                                     {
                                         if let Some(mut st) =
@@ -10397,7 +10399,8 @@ impl ZaloGuiApp {
                                                 self.dismissed_emoji_suggest_for = q.clone();
                                             }
                                         } else if ui.input(|i| i.key_pressed(Key::Tab))
-                                            || (send_via_enter
+                                            || ((send_via_enter || insert_newline_via_enter)
+                                                && !enter_shift
                                                 && !is_ime_busy
                                                 && (response.has_focus() || response.lost_focus()))
                                         {
