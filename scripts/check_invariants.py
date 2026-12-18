@@ -98,6 +98,9 @@ MAX_LINT_SUPPRESSIONS: dict[str, int] = {
     "clippy::too_many_arguments": 21,
 }
 
+# `eframe` features that `default-features = false` drops but Linux window identity needs (R13).
+EFRAME_LINUX_FEATURES = ("wayland", "x11")
+
 # Ratchets: these technical-debt ceilings may only shrink, never grow.
 MAX_REGULAR_COMMENTS = 1238
 MAX_GUI_MANUAL_TIMERS = 33
@@ -596,6 +599,53 @@ def check_r12_canonical_group_id_boundary() -> list[Violation]:
                     )
                 )
     return violations
+def check_r13_eframe_linux_window_features() -> list[Violation]:
+    """Keep egui-winit's Linux window attributes compiled in.
+
+    winit still gets its Wayland/X11 backends through glutin-winit, so the app starts either way. But egui-winit
+    only applies `ViewportBuilder::with_app_id` (Wayland `xdg_toplevel.set_app_id`) and the X11 window type behind
+    its own `wayland` / `x11` features, which `eframe` forwards and `default-features = false` turns off.
+    """
+    cargo_toml = ROOT / "Cargo.toml"
+    fix = (
+        'FIX ROOT CAUSE: Keep "wayland" and "x11" in the `eframe` features in Cargo.toml (or drop '
+        "`default-features = false`). Without them the Wayland app_id is never sent, so GNOME/KDE docks cannot "
+        "match the window to ctdozlite.desktop and show a second, unpinned icon."
+    )
+    declaration = re.compile(r"^\s*eframe\s*=\s*\{(?P<body>.*)\}\s*$")
+    for lineno, raw in enumerate(cargo_toml.read_text(encoding="utf-8").splitlines(), start=1):
+        match = declaration.match(raw.split("#", 1)[0])
+        if not match:
+            continue
+        body = match.group("body")
+        if not re.search(r"default-features\s*=\s*false", body):
+            return []
+        features_match = re.search(r"(?<![\w-])features\s*=\s*\[(?P<list>[^\]]*)\]", body)
+        enabled = set(re.findall(r'"([^"]+)"', features_match.group("list"))) if features_match else set()
+        missing = [name for name in EFRAME_LINUX_FEATURES if name not in enabled]
+        if not missing:
+            return []
+        return [
+            Violation(
+                rule="R13:eframe-linux-window-features",
+                location=f"Cargo.toml:{lineno} (missing {', '.join(missing)})",
+                snippet=raw.strip(),
+                fix_hint=fix,
+            )
+        ]
+    return [
+        Violation(
+            rule="R13:eframe-linux-window-features",
+            location="Cargo.toml",
+            snippet="no inline `eframe = { ... }` dependency found",
+            fix_hint=(
+                "FIX ROOT CAUSE: Declare `eframe` as a one-line inline table in [dependencies] so R13 can verify "
+                'that "wayland" and "x11" stay enabled, or update R13 together with the new layout.'
+            ),
+        )
+    ]
+
+
 def main() -> int:
     checks = [
         ("R1 Panic-free GUI (.unwrap/.expect)", check_r1_no_gui_unwrap),
@@ -613,6 +663,7 @@ def main() -> int:
         ("R10 Lint suppression ratchet (allow attributes)", check_r10_lint_suppressions),
         ("R11 Legacy top-level re-notes prohibition", check_r11_no_legacy_root_re_notes),
         ("R12 Canonical group ID boundary (group_wire_id)", check_r12_canonical_group_id_boundary),
+        ("R13 eframe keeps Linux window features (wayland, x11)", check_r13_eframe_linux_window_features),
     ]
 
     all_violations: list[Violation] = []
