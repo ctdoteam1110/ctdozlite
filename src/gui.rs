@@ -2861,6 +2861,8 @@ pub struct ZaloGuiApp {
     composer_mention_selected: usize,
     dismissed_mention_suggest_for: String,
     composer_emoji_selected: usize,
+    composer_emoji_follow_selection: bool,
+    composer_emoji_last_query: String,
     dismissed_emoji_suggest_for: String,
     composer_focus_pending: bool,
     /// Composer attachment queue (paste, drop, pickers, screenshots), capped at
@@ -3385,6 +3387,8 @@ impl ZaloGuiApp {
             composer_mention_selected: 0,
             dismissed_mention_suggest_for: String::new(),
             composer_emoji_selected: 0,
+            composer_emoji_follow_selection: false,
+            composer_emoji_last_query: String::new(),
             dismissed_emoji_suggest_for: String::new(),
             composer_focus_pending: false,
             pending_attachments: Vec::new(),

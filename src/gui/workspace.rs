@@ -10097,6 +10097,7 @@ impl ZaloGuiApp {
                                                 }) {
                                                     self.composer_emoji_selected =
                                                         (self.composer_emoji_selected + len - 1) % len;
+                                                    self.composer_emoji_follow_selection = true;
                                                 } else if ui.input_mut(|i| {
                                                     i.consume_key(
                                                         egui::Modifiers::NONE,
@@ -10105,6 +10106,7 @@ impl ZaloGuiApp {
                                                 }) {
                                                     self.composer_emoji_selected =
                                                         (self.composer_emoji_selected + 1) % len;
+                                                    self.composer_emoji_follow_selection = true;
                                                 }
                                             }
                                             let resp = ui.scope(|ui| {
@@ -10288,6 +10290,7 @@ impl ZaloGuiApp {
                                         egui::TextEdit::load_state(ui.ctx(), composer_id)
                                             .and_then(|st| st.cursor.char_range())
                                             .map(|r| r.primary.index);
+                                    let mut emoji_query_now = String::new();
                                     {
                                         let post_edit_head = match composer_cursor_char {
                                             Some(ci) => {
@@ -10307,6 +10310,7 @@ impl ZaloGuiApp {
                                                     post_edit_head,
                                                 )
                                             {
+                                                emoji_query_now = q.to_string();
                                                 if self.dismissed_emoji_suggest_for != q {
                                                     self.dismissed_emoji_suggest_for.clear();
                                                     emoji_candidates = super::emoji_suggest::filter_emoji_shortcodes(q);
@@ -10317,6 +10321,12 @@ impl ZaloGuiApp {
                                                 self.dismissed_emoji_suggest_for.clear();
                                                 emoji_candidates.clear();
                                             }
+                                        }
+                                    }
+                                    if self.composer_emoji_last_query != emoji_query_now {
+                                        self.composer_emoji_last_query = emoji_query_now;
+                                        if !emoji_candidates.is_empty() {
+                                            self.composer_emoji_follow_selection = true;
                                         }
                                     }
                                     let enter_shift = ui.input(|i| i.modifiers.shift);
@@ -10432,9 +10442,11 @@ impl ZaloGuiApp {
                                         if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
                                             self.composer_emoji_selected =
                                                 (self.composer_emoji_selected + len - 1) % len;
+                                            self.composer_emoji_follow_selection = true;
                                         } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
                                             self.composer_emoji_selected =
                                                 (self.composer_emoji_selected + 1) % len;
+                                            self.composer_emoji_follow_selection = true;
                                         } else if ui.input(|i| i.key_pressed(Key::Escape)) {
                                             if let Some((_, ref q)) = active_emoji_info {
                                                 self.dismissed_emoji_suggest_for = q.clone();
@@ -12020,8 +12032,9 @@ impl ZaloGuiApp {
                                         Vec2::new(ui.available_width(), item_h),
                                         Sense::click(),
                                     );
-                                    if is_sel {
+                                    if is_sel && self.composer_emoji_follow_selection {
                                         ui.scroll_to_rect(row_rect, None);
+                                        self.composer_emoji_follow_selection = false;
                                     }
 
                                     if is_sel || row_resp.hovered() {
