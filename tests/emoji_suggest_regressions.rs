@@ -47,6 +47,20 @@ fn replace_swaps_active_query_for_glyph() {
 }
 
 #[test]
+fn watch_suggestion_uses_emoji_presentation() {
+    let hits = filter_emoji_shortcodes("watch");
+    let watch = hits
+        .iter()
+        .find(|c| c.shortcode == "watch")
+        .expect("watch shortcode");
+    assert!(
+        watch.glyph.contains('\u{fe0f}'),
+        "text-default watch must carry U+FE0F so Twemoji paints, got {:?}",
+        watch.glyph
+    );
+}
+
+#[test]
 fn filter_prefers_prefix_matches() {
     let hits = filter_emoji_shortcodes("so");
     assert!(

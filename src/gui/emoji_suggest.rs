@@ -1,6 +1,6 @@
 //! Composer `:shortcode` suggestions backed by the `emojis` (gemoji) crate.
 //!
-//! Glyphs are gated by [`super::color_emoji::can_paint`] so every hit paints as Twemoji.
+//! Glyphs are gated by [`super::color_emoji::paintable_form`] so every hit paints as Twemoji.
 
 use std::sync::OnceLock;
 
@@ -59,20 +59,19 @@ pub fn replace_active_emoji_in_text(
 }
 
 /// `(shortcode, unicode)` pairs for default-skin-tone emoji that Twemoji can paint.
-fn catalog() -> &'static [(&'static str, &'static str)] {
-    static CATALOG: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
+fn catalog() -> &'static [(String, String)] {
+    static CATALOG: OnceLock<Vec<(String, String)>> = OnceLock::new();
     CATALOG.get_or_init(|| {
         let mut out = Vec::new();
         for emoji in emojis::iter() {
-            let glyph = emoji.as_str();
-            if !super::color_emoji::can_paint(glyph) {
+            let Some(glyph) = super::color_emoji::paintable_form(emoji.as_str()) else {
                 continue;
-            }
+            };
             for code in emoji.shortcodes() {
-                out.push((code, glyph));
+                out.push((code.to_string(), glyph.clone()));
             }
         }
-        out.sort_by(|a, b| a.0.cmp(b.0));
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         out.dedup_by(|a, b| a.0 == b.0);
         out
     })
@@ -98,17 +97,17 @@ pub fn filter_emoji_shortcodes(query: &str) -> Vec<EmojiCandidate> {
     }
     let mut starts = Vec::new();
     let mut contains = Vec::new();
-    for &(code, glyph) in catalog() {
+    for (code, glyph) in catalog() {
         let lower = code.to_ascii_lowercase();
         if lower.starts_with(&q) {
             starts.push(EmojiCandidate {
-                shortcode: code.to_string(),
-                glyph: glyph.to_string(),
+                shortcode: code.clone(),
+                glyph: glyph.clone(),
             });
         } else if lower.contains(&q) {
             contains.push(EmojiCandidate {
-                shortcode: code.to_string(),
-                glyph: glyph.to_string(),
+                shortcode: code.clone(),
+                glyph: glyph.clone(),
             });
         }
     }
