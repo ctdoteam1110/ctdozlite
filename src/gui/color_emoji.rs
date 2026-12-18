@@ -39,6 +39,19 @@ fn index() -> &'static EmojiIndex {
     })
 }
 
+/// True when the Twemoji pack can paint this Unicode sequence (U+FE0F ignored in the key).
+pub(super) fn can_paint(s: &str) -> bool {
+    let idx = index();
+    if idx.images.is_empty() || s.is_empty() {
+        return false;
+    }
+    if idx.images.contains_key(s) {
+        return true;
+    }
+    let stripped: String = s.chars().filter(|&c| c != VS16).collect();
+    !stripped.is_empty() && idx.images.contains_key(stripped.as_str())
+}
+
 fn parse_pack(pack: &'static [u8]) -> Option<EmojiIndex> {
     let rest = pack.strip_prefix(PACK_MAGIC)?;
     let read_u32 = |b: &[u8], at: usize| -> Option<u32> {

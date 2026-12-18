@@ -25,6 +25,7 @@ mod app_lock_ui;
 pub(crate) mod attachments;
 mod color_emoji;
 pub mod i18n;
+mod emoji_suggest;
 pub(crate) mod messages;
 mod modals;
 mod poll_card;
