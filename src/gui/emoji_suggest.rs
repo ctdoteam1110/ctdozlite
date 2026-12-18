@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 /// Requires the full token (`:` + query) to be at least 3 characters; allows any
 /// predecessor (e.g. `Hello!:so`); suppresses `://` URL schemes; rejects a token
 /// that already contains whitespace or a closing colon.
-pub(crate) fn extract_active_emoji_query(text: &str) -> Option<(usize, &str)> {
+pub fn extract_active_emoji_query(text: &str) -> Option<(usize, &str)> {
     let colon_idx = text.rfind(':')?;
     let after = &text[colon_idx + 1..];
     if after.starts_with("//") {
@@ -36,7 +36,7 @@ pub(crate) fn extract_active_emoji_query(text: &str) -> Option<(usize, &str)> {
 }
 
 /// Replace the active `:query` token at/before `cursor_char` with `glyph`.
-pub(crate) fn replace_active_emoji_in_text(
+pub fn replace_active_emoji_in_text(
     text: &str,
     cursor_char: Option<usize>,
     glyph: &str,
@@ -83,7 +83,7 @@ pub(super) const EMOJI_SUGGEST_LIMIT: usize = 20;
 
 /// One suggestion row: gemoji shortcode + Unicode glyph.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct EmojiCandidate {
+pub struct EmojiCandidate {
     pub shortcode: String,
     pub glyph: String,
 }
@@ -91,7 +91,7 @@ pub(crate) struct EmojiCandidate {
 /// Prefix/contains filter over the Twemoji-gated gemoji catalog.
 ///
 /// Ranking: case-insensitive `starts_with` first (stable by shortcode), then `contains`.
-pub(crate) fn filter_emoji_shortcodes(query: &str) -> Vec<EmojiCandidate> {
+pub fn filter_emoji_shortcodes(query: &str) -> Vec<EmojiCandidate> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return Vec::new();
