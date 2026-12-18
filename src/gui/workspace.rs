@@ -7682,9 +7682,12 @@ impl ZaloGuiApp {
                     if mention_candidates.is_empty() {
                         if let Some((_, ref query)) = active_emoji_info {
                             if &self.dismissed_emoji_suggest_for != query {
+                                self.dismissed_emoji_suggest_for.clear();
                                 emoji_candidates =
                                     super::emoji_suggest::filter_emoji_shortcodes(query);
                             }
+                        } else {
+                            self.dismissed_emoji_suggest_for.clear();
                         }
                     }
                     // Dismiss before edit/voice/attachment Escape handlers below.
@@ -10358,11 +10361,13 @@ impl ZaloGuiApp {
                                                 )
                                             {
                                                 if self.dismissed_emoji_suggest_for != q {
+                                                    self.dismissed_emoji_suggest_for.clear();
                                                     emoji_candidates = super::emoji_suggest::filter_emoji_shortcodes(q);
                                                 } else {
                                                     emoji_candidates.clear();
                                                 }
                                             } else {
+                                                self.dismissed_emoji_suggest_for.clear();
                                                 emoji_candidates.clear();
                                             }
                                         }
