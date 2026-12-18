@@ -8983,9 +8983,7 @@ impl ZaloGuiApp {
                 egui::viewport::WindowLevel::Normal,
             ));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            if let Some(token) = crate::window_activate::take_xdg_activation_token() {
-                let _ = crate::window_activate::activate_wayland_with_token(frame, &token);
-            }
+            crate::window_activate::try_feed_pending_xdg_token(ctx, frame);
             ctx.request_repaint();
         }
         self.memory_compact_ticks = self.memory_compact_ticks.wrapping_add(1);

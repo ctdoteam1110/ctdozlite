@@ -22,14 +22,21 @@ pub fn store_xdg_activation_token(token: Option<String>) {
     }
 }
 
-/// Read ksni's current-event token (tray thread only). Brief wait: Plasma often
-/// delivers `ProvideXdgActivationToken` a moment after Activate/menu.
+/// Read ksni's current-event token (tray thread only).
+///
+/// Plasma may deliver `ProvideXdgActivationToken` after Activate/menu starts;
+/// ksni keeps the event in `Waiting` for ~20ms (`TOKEN_GRACE_PERIOD`) and can
+/// attach a late token while this callback still runs — poll that window.
 #[cfg(target_os = "linux")]
 pub fn capture_ksni_xdg_token() {
-    let token = ksni::current_xdg_activation_token().or_else(|| {
+    let mut token = ksni::current_xdg_activation_token();
+    for _ in 0..20 {
+        if token.is_some() {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(1));
-        ksni::current_xdg_activation_token()
-    });
+        token = ksni::current_xdg_activation_token();
+    }
     store_xdg_activation_token(token);
 }
 
@@ -71,14 +78,34 @@ pub fn request_show_window(ctx: &eframe::egui::Context) {
         eframe::egui::viewport::WindowLevel::Normal,
     ));
     ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
-    // Wayland: Focus is a no-op. Prefer Plasma token (fed on next UI frame); else
-    // Informational attention so winit requests its own xdg_activation token.
+    // Wayland: Focus is a no-op. Plasma token is fed on the next UI frame; if none
+    // is pending yet, arm Informational attention as a weak fallback.
     if std::env::var_os("WAYLAND_DISPLAY").is_some() && !has_pending_xdg_token() {
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::RequestUserAttention(
             eframe::egui::UserAttentionType::Informational,
         ));
     }
     ctx.request_repaint();
+}
+
+/// Feed a pending Plasma token into `xdg_activation_v1.activate`, if any.
+/// On failure, arms Informational attention so raise is not left dead.
+#[cfg(target_os = "linux")]
+pub fn try_feed_pending_xdg_token(
+    ctx: &eframe::egui::Context,
+    window: &(impl raw_window_handle::HasDisplayHandle + raw_window_handle::HasWindowHandle),
+) {
+    let Some(token) = take_xdg_activation_token() else {
+        return;
+    };
+    if activate_wayland_with_token(window, &token) {
+        return;
+    }
+    // Token present but activate failed (bad handle / missing global) — don't leave
+    // the raise dead after skipping Attention in `request_show_window`.
+    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::RequestUserAttention(
+        eframe::egui::UserAttentionType::Informational,
+    ));
 }
 
 /// Feed a compositor-issued XDG token into `xdg_activation_v1.activate` for this window.
