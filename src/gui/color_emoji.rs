@@ -142,7 +142,7 @@ struct TextHit {
 
 fn galley_placements(index: &EmojiIndex, galley: &Galley) -> Vec<Placement> {
     let text = galley.job.text.as_str();
-    if !text.chars().any(|c| index.starts.contains(&c)) {
+    if text.is_ascii() || !text.chars().any(|c| index.starts.contains(&c)) {
         return Vec::new();
     }
     let mut out = Vec::new();

@@ -346,8 +346,9 @@ pub(crate) fn replace_active_mention_in_text(
     Some((new_text, new_cursor_char))
 }
 
-/// Cached sidebar filter+sort result (query, filter, len, fingerprint, selected, indices, at).
-pub(crate) type ThreadListCache = Option<(String, String, usize, u64, usize, Vec<usize>, std::time::Instant)>;
+/// Cached sidebar filter+sort result (query, filter, len, fingerprint, selected, indices, msg_hits).
+pub(crate) type ThreadListCache =
+    Option<(String, String, usize, u64, usize, Vec<usize>, crate::gui::MsgHits)>;
 
 impl ZaloGuiApp {
     /// Start loading the full-resolution texture the image viewer shows. Message bubbles and
@@ -1784,7 +1785,10 @@ impl ZaloGuiApp {
                         t.messages.len().hash(&mut h);
                         t.messages.last().map(|m| m.ts).hash(&mut h);
                     }
-                    self.settings.pinned_threads.len().hash(&mut h);
+                    self.settings.pinned_threads.hash(&mut h);
+                    self.settings.active_chat_folder.hash(&mut h);
+                    self.settings.show_all_contacts.hash(&mut h);
+                    self.active_account_epoch.hash(&mut h);
                     self.friend_ids.len().hash(&mut h);
                     self.settings.hidden_threads.len().hash(&mut h);
                     self.unlocked_hidden_threads.len().hash(&mut h);
@@ -1803,30 +1807,25 @@ impl ZaloGuiApp {
                     cache_key_fingerprint,
                     self.selected_thread_index,
                 );
-                let cached_indices: Option<Vec<usize>> = if query.chars().count() < 2 {
+                let cached_result: Option<(Vec<usize>, crate::gui::MsgHits)> =
                     match &self.thread_list_cache {
-                        Some((q, f, len, fp, sel, idx, at))
+                        Some((q, f, len, fp, sel, idx, hits))
                             if q == &cache_key.0
                                 && f == &cache_key.1
                                 && *len == cache_key.2
                                 && *fp == cache_key.3
-                                && *sel == cache_key.4
-                                && at.elapsed() < std::time::Duration::from_millis(500) =>
+                                && *sel == cache_key.4 =>
                         {
-                            Some(idx.clone())
+                            Some((idx.clone(), hits.clone()))
                         }
                         _ => None,
-                    }
-                } else {
-                    None
-                };
+                    };
                 let (filtered_indices, msg_hits): (Vec<usize>, crate::gui::MsgHits) =
-                    if let Some(idx) = cached_indices {
-                        // msg_hits depend only on query; recompute cheaply only when querying
-                        (idx, Vec::new())
+                    if let Some(pair) = cached_result {
+                        pair
                     } else {
                 let search_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut filtered_indices: Vec<usize> = self
+                    let filtered_indices: Vec<usize> = self
                         .threads
                         .iter()
                         .enumerate()
@@ -1894,40 +1893,28 @@ impl ZaloGuiApp {
                         .map(|(i, _)| i)
                         .collect();
 
-                    filtered_indices.sort_by(|&a, &b| {
-                        let ta = &self.threads[a];
-                        let tb = &self.threads[b];
-                        let a_pinned = ta.presentation.pinned
-                            || self.settings.pinned_threads.contains(&ta.id)
-                            || crate::chat::is_pinned_in_list(
-                                &ta.id,
-                                ta.is_group,
-                                &self.settings.pinned_threads,
-                            );
-                        let b_pinned = tb.presentation.pinned
-                            || self.settings.pinned_threads.contains(&tb.id)
-                            || crate::chat::is_pinned_in_list(
-                                &tb.id,
-                                tb.is_group,
-                                &self.settings.pinned_threads,
-                            );
-                        if a_pinned != b_pinned {
-                            return b_pinned.cmp(&a_pinned);
-                        }
-                        let ts_a = ta
-                            .messages
-                            .iter()
-                            .map(|m| normalize_ts_ms(m.ts))
-                            .max()
-                            .unwrap_or(0);
-                        let ts_b = tb
-                            .messages
-                            .iter()
-                            .map(|m| normalize_ts_ms(m.ts))
-                            .max()
-                            .unwrap_or(0);
-                        ts_b.cmp(&ts_a)
-                    });
+                    let mut keyed: Vec<(usize, bool, i64)> = filtered_indices
+                        .into_iter()
+                        .map(|idx| {
+                            let t = &self.threads[idx];
+                            let is_pinned = t.presentation.pinned
+                                || self.settings.pinned_threads.contains(&t.id)
+                                || crate::chat::is_pinned_in_list(
+                                    &t.id,
+                                    t.is_group,
+                                    &self.settings.pinned_threads,
+                                );
+                            let latest_ts = t
+                                .messages
+                                .iter()
+                                .map(|m| normalize_ts_ms(m.ts))
+                                .max()
+                                .unwrap_or(0);
+                            (idx, is_pinned, latest_ts)
+                        })
+                        .collect();
+                    keyed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+                    let filtered_indices: Vec<usize> = keyed.into_iter().map(|k| k.0).collect();
 
                     let msg_hits: crate::gui::MsgHits =
                         if query.chars().count() >= 2 && !pin_query_matched {
@@ -2000,7 +1987,7 @@ impl ZaloGuiApp {
                     cache_key.3,
                     cache_key.4,
                     filtered_indices.clone(),
-                    std::time::Instant::now(),
+                    msg_hits.clone(),
                 ));
                 (filtered_indices, msg_hits)
                 };
@@ -7716,6 +7703,7 @@ impl ZaloGuiApp {
                         .max_width(chat_host_w)
                         .max_height(msg_area_height)
                         .auto_shrink([false, false])
+                        .drag_to_scroll(false)
                         .scroll_bar_visibility(
                             egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                         )
@@ -7865,6 +7853,27 @@ impl ZaloGuiApp {
                                                 .iter()
                                                 .map(|&i| &thread.messages[i])
                                                 .collect();
+                                            let has_any_reply = visible_msgs
+                                                .iter()
+                                                .any(|m| m.reply_to_id.is_some());
+                                            let reply_lookup: HashMap<&str, &crate::chat::ChatMessage> =
+                                                if has_any_reply {
+                                                    let mut map = HashMap::with_capacity(
+                                                        thread.messages.len().saturating_mul(2),
+                                                    );
+                                                    for m in &thread.messages {
+                                                        if !m.id.is_empty() {
+                                                            map.entry(m.id.as_str()).or_insert(m);
+                                                        }
+                                                        if !m.client_message_id.is_empty() {
+                                                            map.entry(m.client_message_id.as_str())
+                                                                .or_insert(m);
+                                                        }
+                                                    }
+                                                    map
+                                                } else {
+                                                    HashMap::new()
+                                                };
                                             let album_runs = album_run_lengths(&visible_msgs);
                                             // Each poll's card sits under its newest visible event
                                             // (Zalo Web `getLastMessagePoll`); index -> (poll id, question, ts).
@@ -8032,12 +8041,18 @@ impl ZaloGuiApp {
                                                         &thread_name
                                                     };
                                                     let quoted_target = msg.reply_to_id.as_deref().and_then(|rid| {
-                                                        thread.messages.iter().find(|m| {
-                                                            crate::message_navigation::message_matches_reference(
-                                                                m,
-                                                                rid,
-                                                            )
-                                                        })
+                                                        let trimmed = rid.trim();
+                                                        reply_lookup
+                                                            .get(trimmed)
+                                                            .copied()
+                                                            .or_else(|| {
+                                                                thread.messages.iter().find(|m| {
+                                                                    crate::message_navigation::message_matches_reference(
+                                                                        m,
+                                                                        rid,
+                                                                    )
+                                                                })
+                                                            })
                                                     });
                                                     let mut map_cache = MapCacheState {
                                                         textures: &self.map_textures,
@@ -9386,7 +9401,9 @@ impl ZaloGuiApp {
                                 };
 
                             if has_hovered_files {
-                                ui.ctx().request_repaint();
+                                if ui.ctx().input(|i| i.pointer.is_moving()) {
+                                    ui.ctx().request_repaint();
+                                }
                                 let area_left = (screen.left() + 64.0).min(screen.right() - 120.0);
                                 let area_top = screen.top() + 36.0;
                                 let area_w = (screen.right() - area_left - 8.0).max(120.0);
@@ -9920,7 +9937,8 @@ impl ZaloGuiApp {
                                                     truncate_chars(&thread_name, 28)
                                                 )
                                             };
-                                            let hide_vi_preedit_sel = self.ime_active && !self.ime_is_cjk;
+                                            let hide_vi_preedit_sel =
+                                                self.ime_preedit_active && !self.ime_is_cjk;
                                             let resp = ui.scope(|ui| {
                                                 if hide_vi_preedit_sel {
                                                     ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;

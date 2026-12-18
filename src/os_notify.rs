@@ -29,7 +29,17 @@ pub(crate) fn compact_text(raw: &str, max_chars: usize) -> String {
 /// Escape for embedding inside a double-quoted AppleScript string literal.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn escape_osascript(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Legacy single-quote escaper, kept for unit-test compatibility.

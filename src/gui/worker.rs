@@ -2479,7 +2479,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     let gui_tx_sched = gui_tx.clone();
                     let ctx_sched = egui_ctx.clone();
                     tokio::spawn(async move {
-                        let mut tick = tokio::time::interval(Duration::from_secs(2));
+                        let mut tick = tokio::time::interval(Duration::from_secs(5));
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         let mut recovered_dbs = std::collections::HashSet::<String>::new();
                         loop {
@@ -2489,20 +2489,29 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             let db_path = crate::store::db_path_for_account(&cur_uin);
-                            if recovered_dbs.insert(db_path.clone())
-                                && crate::scheduler::recover_stale_sending_messages(&db_path)
-                                    .unwrap_or(0)
-                                    > 0
-                            {
+                            let need_recover = recovered_dbs.insert(db_path.clone());
+                            let now_ts = crate::login::unix_now() as i64;
+                            let db_for_blocking = db_path.clone();
+                            let (recovered, due) = tokio::task::spawn_blocking(move || {
+                                let rec = if need_recover {
+                                    crate::scheduler::recover_stale_sending_messages(&db_for_blocking)
+                                        .unwrap_or(0)
+                                } else {
+                                    0
+                                };
+                                let due = crate::scheduler::claim_due_scheduled_messages(
+                                    &db_for_blocking,
+                                    now_ts,
+                                )
+                                .unwrap_or_default();
+                                (rec, due)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            if recovered > 0 {
                                 let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
                                 ctx_sched.request_repaint();
                             }
-                            let now_ts = crate::login::unix_now() as i64;
-                            let due = crate::scheduler::claim_due_scheduled_messages(
-                                &db_path,
-                                now_ts,
-                            )
-                            .unwrap_or_default();
                             if due.is_empty() {
                                 continue;
                             }
@@ -2688,7 +2697,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     let gui_tx_rem = gui_tx.clone();
                     let ctx_rem = egui_ctx.clone();
                     tokio::spawn(async move {
-                        let mut tick = tokio::time::interval(Duration::from_secs(2));
+                        let mut tick = tokio::time::interval(Duration::from_secs(5));
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         loop {
                             tick.tick().await;
@@ -6849,19 +6858,35 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 };
                                 let cache_path = cache_dir.join(format!("{key}.png"));
 
+                                let cache_read_path = cache_path.clone();
+                                let cached_disk = tokio::task::spawn_blocking(move || {
+                                    std::fs::read(&cache_read_path).ok()
+                                })
+                                .await
+                                .ok()
+                                .flatten();
                                 let (bytes_opt, from_network, permanent_fail, decode_hint) =
-                                    if let Ok(disk_bytes) = std::fs::read(&cache_path) {
+                                    if let Some(disk_bytes) = cached_disk {
                                         (Some(disk_bytes), false, false, url.clone())
                                     } else if !url.starts_with("http://")
                                         && !url.starts_with("https://")
                                     {
-                                        let file_path = url.strip_prefix("local://").unwrap_or(&url);
-                                        (std::fs::read(file_path).ok(), false, false, url.clone())
+                                        let file_path = url
+                                            .strip_prefix("local://")
+                                            .unwrap_or(&url)
+                                            .to_string();
+                                        let local_bytes = tokio::task::spawn_blocking(move || {
+                                            std::fs::read(&file_path).ok()
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                        (local_bytes, false, false, url.clone())
                                     } else {
                                         let Ok(_fetch_permit) = fetch_sem.acquire_owned().await else {
                                             return;
                                         };
-                                        let client = { session_clone.lock().await.clone().http };
+                                        let client = session_clone.lock().await.http.clone();
                                         let fetch_url = crate::store::jxl_to_jpg_url(&url);
                                         let photo_preview = key.starts_with("thumb_");
                                         let log_response = |status: reqwest::StatusCode| {
@@ -8898,7 +8923,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
-                                let client = { session_clone.lock().await.clone().http };
+                                let client = session_clone.lock().await.http.clone();
                                 let res = download_preview_bytes(&client, &url).await;
                                 match res {
                                     Ok(bytes) => {
@@ -8978,23 +9003,36 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let cache_path = crate::account_manager::ensure_media_cache_dir()
                                     .join(format!("{key}.png"));
-                                if let Ok(cached_bytes) = std::fs::read(&cache_path) {
-                                    if let Ok(dyn_img) = image::load_from_memory(&cached_bytes) {
-                                        let rgba = dyn_img.to_rgba8();
-                                        let size = [rgba.width() as usize, rgba.height() as usize];
-                                        let pixels = rgba.as_flat_samples();
-                                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                                            size,
-                                            pixels.as_slice(),
-                                        );
-                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
-                                            key,
-                                            image: color_img,
-                                        });
-                                        ctx_clone.request_repaint();
-                                        return;
+                                let cache_read_path = cache_path.clone();
+                                let decoded_cached = tokio::task::spawn_blocking(move || {
+                                    let cached_bytes = std::fs::read(&cache_read_path).ok()?;
+                                    match image::load_from_memory(&cached_bytes) {
+                                        Ok(dyn_img) => {
+                                            let rgba = dyn_img.to_rgba8();
+                                            let size =
+                                                [rgba.width() as usize, rgba.height() as usize];
+                                            let pixels = rgba.as_flat_samples();
+                                            Some(egui::ColorImage::from_rgba_unmultiplied(
+                                                size,
+                                                pixels.as_slice(),
+                                            ))
+                                        }
+                                        Err(_) => {
+                                            let _ = std::fs::remove_file(&cache_read_path);
+                                            None
+                                        }
                                     }
-                                    let _ = std::fs::remove_file(&cache_path);
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                if let Some(color_img) = decoded_cached {
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
+                                        key,
+                                        image: color_img,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
                                 }
                                 if !crate::media::is_ffmpeg_available() {
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
@@ -9029,7 +9067,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let temp_guard = TempVideoGuard(temp_path.clone());
                                 let mut permanent_fail = false;
                                 let download_ok = {
-                                    let client = { session_clone.lock().await.clone().http };
+                                    let client = session_clone.lock().await.http.clone();
                                     match client
                                         .get(&url)
                                         .timeout(std::time::Duration::from_secs(15))
@@ -9638,10 +9676,16 @@ async fn fetch_and_parse_zinstant_card(
     base: &crate::chat::OaRichCard,
 ) -> Option<crate::chat::OaRichCard> {
     const MAX_ZINSTANT_HTML_BYTES: usize = 512 * 1024;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .ok()?;
+    static ZINSTANT_CLIENT: std::sync::OnceLock<Option<reqwest::Client>> =
+        std::sync::OnceLock::new();
+    let client = ZINSTANT_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .ok()
+        })
+        .as_ref()?;
     let mut resp = client
         .get(url)
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
