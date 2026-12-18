@@ -11975,6 +11975,9 @@ impl ZaloGuiApp {
                                         Vec2::new(ui.available_width(), item_h),
                                         Sense::click(),
                                     );
+                                    if is_sel {
+                                        ui.scroll_to_rect(row_rect, None);
+                                    }
 
                                     if is_sel || row_resp.hovered() {
                                         ui.painter().rect_filled(
