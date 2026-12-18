@@ -18,15 +18,25 @@ fn install_replaces_the_default_io_error_handler() {
     let default = unsafe { (xlib.XSetIOErrorHandler)(ours) };
     let ours = ours.map(|f| f as usize);
     assert!(ours.is_some(), "no I/O error handler installed");
-    assert_ne!(ours, default.map(|f| f as usize), "still Xlib's default handler");
+    assert_ne!(
+        ours,
+        default.map(|f| f as usize),
+        "still Xlib's default handler, which exit()s and hangs in XDestroyIC"
+    );
 }
 
 /// Runs the real GUI on a private Xvfb with ibus-x11 as XIM server, kills the X server and
 /// checks the process ends. With Xlib's default handler it spun forever inside `XDestroyIC`.
 #[test]
-#[ignore = "needs Xvfb, xprop, xwininfo, ibus-daemon and dbus-run-session; takes about a minute"]
+#[ignore = "needs Xvfb, xprop, xwininfo, ibus-daemon and dbus-run-session"]
 fn gui_exits_when_the_x_server_dies_with_an_xim_server() {
-    let tools = ["Xvfb", "xprop", "xwininfo", "ibus-daemon", "dbus-run-session"];
+    let tools = [
+        "Xvfb",
+        "xprop",
+        "xwininfo",
+        "ibus-daemon",
+        "dbus-run-session",
+    ];
     for tool in tools {
         let found = Command::new("sh")
             .args(["-c", &format!("command -v {tool}")])
@@ -76,7 +86,10 @@ fn gui_exits_when_the_x_server_dies_with_an_xim_server() {
     let _ = std::fs::remove_dir_all(&work);
     assert!(
         out.contains("RESULT exited"),
-        "GUI did not exit after the X server died\n--- scenario\n{out}\n--- app log\n{app_log}"
+        "GUI did not exit after the X server died. Xlib's default I/O error handler calls exit(), \
+         whose thread-local destructors hang in XDestroyIC: install \
+         zalo_rust::x11_io_error before eframe opens the display.\n--- scenario\n{out}\n\
+         --- app log\n{app_log}"
     );
 }
 
