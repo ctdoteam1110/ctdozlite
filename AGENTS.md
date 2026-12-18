@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Native Rust Zalo client (`ctdozlite`). Commands: `python -B scripts/check_invariants.py` | `cargo build --locked` | `cargo build --release --locked --bin ctdozlite` | `cargo test --locked` | `cargo clippy --all-targets -- -D warnings`. Requires `CMAKE_POLICY_VERSION_MINIMUM=3.5` on CMake 4.x.
+Native Rust Zalo client (`ctdozlite`). Commands: `python -B scripts/check_invariants.py` | `python -B tests/check_invariants_rules.py` | `cargo build --locked` | `cargo build --release --locked --bin ctdozlite` | `cargo test --locked` | `cargo clippy --all-targets -- -D warnings`. Requires `CMAKE_POLICY_VERSION_MINIMUM=3.5` on CMake 4.x.
 
 ## Irreducible Guardrails
 
@@ -14,4 +14,4 @@ Native Rust Zalo client (`ctdozlite`). Commands: `python -B scripts/check_invari
 | Rule | Enforced by |
 | :--- | :--- |
 | Panic-free `.unwrap()`/`.expect()` & `.clamp()` (`R1`, `R2`); boundaries, timers & popup (`R3`–`R8`) | `scripts/check_invariants.py` |
-| `endpoints.rs` hosts (`R9`), `allow` ratchet (`R10`), no `re-notes/` (`R11`), `group_wire_id` (`R12`) | `scripts/check_invariants.py` |
+| `endpoints.rs` hosts (`R9`), `allow` ratchet (`R10`), no `re-notes/` (`R11`), `group_wire_id` (`R12`), `eframe` Linux window features (`R13`) | `scripts/check_invariants.py` |
