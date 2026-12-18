@@ -123,7 +123,7 @@ pub fn try_activate_pending_on_cached_surface() -> bool {
     let Some(token) = take_xdg_activation_token() else {
         return false;
     };
-    if wayland_activate::activate_ptrs(display, surface, &token) {
+    if wayland_activate::activate_ptrs(display, surface, &token, true) {
         true
     } else {
         store_xdg_activation_token(Some(token));
@@ -133,12 +133,18 @@ pub fn try_activate_pending_on_cached_surface() -> bool {
 
 /// UI thread: cache handles; feed any leftover token if tray activate could not.
 /// Arms Attention when a leftover token's activate attempt fails locally.
+///
+/// Never runs a registry roundtrip here — that blocks input/render. Leftover
+/// tokens wait until the global name is already known from a tray-thread discover.
 #[cfg(target_os = "linux")]
 pub fn on_ui_frame(
     ctx: &eframe::egui::Context,
     window: &(impl raw_window_handle::HasDisplayHandle + raw_window_handle::HasWindowHandle),
 ) {
     cache_wayland_handles(window);
+    if !wayland_activate::activation_global_ready() {
+        return;
+    }
     if let Some(token) = take_xdg_activation_token() {
         if !activate_wayland_with_token(window, &token) {
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::RequestUserAttention(
@@ -149,6 +155,7 @@ pub fn on_ui_frame(
 }
 
 /// Feed a compositor-issued XDG token into `xdg_activation_v1.activate` for this window.
+/// UI callers must only use this when [`wayland_activate::activation_global_ready`].
 #[cfg(target_os = "linux")]
 pub fn activate_wayland_with_token(
     window: &(impl raw_window_handle::HasDisplayHandle + raw_window_handle::HasWindowHandle),
@@ -170,6 +177,7 @@ pub fn activate_wayland_with_token(
         d.display.as_ptr() as usize,
         s.surface.as_ptr() as usize,
         token,
+        false,
     )
 }
 
@@ -187,6 +195,10 @@ mod wayland_activate {
     /// Compositor global name for `xdg_activation_v1` (0 = unknown). Reused so later
     /// activates can bind without another blocking registry roundtrip.
     static XDG_ACTIVATION_GLOBAL: AtomicU32 = AtomicU32::new(0);
+
+    pub(super) fn activation_global_ready() -> bool {
+        XDG_ACTIVATION_GLOBAL.load(Ordering::Acquire) != 0
+    }
 
     #[derive(Default)]
     struct Globals {
@@ -218,7 +230,13 @@ mod wayland_activate {
     delegate_noop!(Globals: ignore XdgActivationV1);
     delegate_noop!(Globals: ignore wl_surface::WlSurface);
 
-    pub(super) fn activate_ptrs(display: usize, surface: usize, token: &str) -> bool {
+    /// `allow_roundtrip`: tray thread may discover the global; UI must pass false.
+    pub(super) fn activate_ptrs(
+        display: usize,
+        surface: usize,
+        token: &str,
+        allow_roundtrip: bool,
+    ) -> bool {
         if display == 0 || surface == 0 {
             return false;
         }
@@ -243,6 +261,7 @@ mod wayland_activate {
         let mut queue = connection.new_event_queue();
         let handle = queue.handle();
         let global_name = match XDG_ACTIVATION_GLOBAL.load(Ordering::Acquire) {
+            0 if !allow_roundtrip => return false,
             0 => {
                 let registry = connection.display().get_registry(&handle, ());
                 let mut globals = Globals::default();
