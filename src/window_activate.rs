@@ -1,9 +1,10 @@
 //! Deferred window raise after tray / second-instance show.
 //!
 //! X11: winit ignores `Focus` while visibility is still `YesWait` after `Visible(true)`.
-//! Wayland: winit `focus_window` is a no-op; Informational attention activates via
-//! xdg_activation (compositor-issued token). Plasma also sends a click token via SNI
-//! `ProvideXdgActivationToken` — stored here for a future winit feed path.
+//! Wayland: winit `focus_window` is a no-op; Plasma tray clicks supply an XDG token via
+//! SNI `ProvideXdgActivationToken`, which we feed into `xdg_activation_v1.activate` on
+//! the live surface (guest connection on winit's `wl_display`). Without a token we fall
+//! back to Informational attention (compositor-issued token; weak under FSP).
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
@@ -37,6 +38,14 @@ pub fn take_xdg_activation_token() -> Option<String> {
     PENDING_XDG_TOKEN.lock().ok().and_then(|mut g| g.take())
 }
 
+fn has_pending_xdg_token() -> bool {
+    PENDING_XDG_TOKEN
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|_| ()))
+        .is_some()
+}
+
 /// Consume one activate-retry slot (once per UI frame that retries raise/focus).
 pub fn take_activate_retry() -> bool {
     loop {
@@ -62,13 +71,116 @@ pub fn request_show_window(ctx: &eframe::egui::Context) {
         eframe::egui::viewport::WindowLevel::Normal,
     ));
     ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
-    // Wayland: Focus is a no-op; attention path requests xdg_activation and activates.
-    // shortcut: compositor-issued token, not Plasma's ProvideXdgActivationToken —
-    // upgrade when winit can consume an external token on a live window.
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+    // Wayland: Focus is a no-op. Prefer Plasma token (fed on next UI frame); else
+    // Informational attention so winit requests its own xdg_activation token.
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && !has_pending_xdg_token() {
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::RequestUserAttention(
             eframe::egui::UserAttentionType::Informational,
         ));
     }
     ctx.request_repaint();
+}
+
+/// Feed a compositor-issued XDG token into `xdg_activation_v1.activate` for this window.
+///
+/// Uses a guest `wayland-client` connection on winit's `wl_display` so the surface
+/// object-id matches. `activate` is reply-less; we flush only after a one-shot registry
+/// roundtrip to bind the global. Returns whether an activate request was submitted.
+#[cfg(target_os = "linux")]
+pub fn activate_wayland_with_token(
+    window: &(impl raw_window_handle::HasDisplayHandle + raw_window_handle::HasWindowHandle),
+    token: &str,
+) -> bool {
+    wayland_activate::activate(window, token)
+}
+
+#[cfg(target_os = "linux")]
+mod wayland_activate {
+    use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+    use wayland_client::{
+        delegate_noop,
+        protocol::{wl_registry, wl_surface},
+        Connection, Dispatch, Proxy, QueueHandle,
+    };
+    use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+
+    #[derive(Default)]
+    struct Globals {
+        activation: Option<XdgActivationV1>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for Globals {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            queue: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                if interface == "xdg_activation_v1" {
+                    state.activation = Some(registry.bind(name, version.min(1), queue, ()));
+                }
+            }
+        }
+    }
+
+    delegate_noop!(Globals: ignore XdgActivationV1);
+    delegate_noop!(Globals: ignore wl_surface::WlSurface);
+
+    pub(super) fn activate(
+        window: &(impl HasDisplayHandle + HasWindowHandle),
+        token: &str,
+    ) -> bool {
+        let Ok(display) = window.display_handle() else {
+            return false;
+        };
+        let Ok(surface) = window.window_handle() else {
+            return false;
+        };
+        let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(surface)) =
+            (display.as_raw(), surface.as_raw())
+        else {
+            return false;
+        };
+
+        // SAFETY: `window` owns both handles for this call. Guest backend must not
+        // disconnect the display or destroy the surface (foreign / from_ptr objects).
+        let backend = unsafe {
+            wayland_backend::client::Backend::from_foreign_display(
+                display.display.as_ptr().cast(),
+            )
+        };
+        let connection = Connection::from_backend(backend);
+        let Ok(surface_id) = (unsafe {
+            wayland_backend::client::ObjectId::from_ptr(
+                wl_surface::WlSurface::interface(),
+                surface.surface.as_ptr().cast(),
+            )
+        }) else {
+            return false;
+        };
+        let Ok(surface) = wl_surface::WlSurface::from_id(&connection, surface_id) else {
+            return false;
+        };
+
+        let mut queue = connection.new_event_queue();
+        let handle = queue.handle();
+        let _registry = connection.display().get_registry(&handle, ());
+        let mut globals = Globals::default();
+        if queue.roundtrip(&mut globals).is_err() {
+            return false;
+        }
+        let Some(activation) = globals.activation else {
+            return false;
+        };
+        activation.activate(token.to_owned(), &surface);
+        connection.flush().is_ok()
+    }
 }

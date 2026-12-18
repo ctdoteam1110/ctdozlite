@@ -8969,7 +8969,7 @@ impl eframe::App for ZaloGuiApp {
 }
 
 impl ZaloGuiApp {
-    fn update_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(windows)]
         self.update_windows_close(ctx);
         if !self.is_parked_in_windows_tray() {
@@ -8983,8 +8983,9 @@ impl ZaloGuiApp {
                 egui::viewport::WindowLevel::Normal,
             ));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            // Consume Plasma token when present (future: feed into winit activate).
-            let _ = crate::window_activate::take_xdg_activation_token();
+            if let Some(token) = crate::window_activate::take_xdg_activation_token() {
+                let _ = crate::window_activate::activate_wayland_with_token(frame, &token);
+            }
             ctx.request_repaint();
         }
         self.memory_compact_ticks = self.memory_compact_ticks.wrapping_add(1);
