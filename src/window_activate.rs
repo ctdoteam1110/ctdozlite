@@ -51,6 +51,14 @@ fn has_pending_xdg_token() -> bool {
         .is_some()
 }
 
+/// Drop cached Wayland pointers before the window/display is destroyed.
+#[cfg(target_os = "linux")]
+pub fn clear_wayland_handles() {
+    if let Ok(mut slot) = WAYLAND_PTRS.lock() {
+        *slot = None;
+    }
+}
+
 /// Refresh cached Wayland display/surface pointers (UI thread).
 #[cfg(target_os = "linux")]
 pub fn cache_wayland_handles(

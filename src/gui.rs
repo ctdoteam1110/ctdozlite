@@ -8942,6 +8942,8 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "linux")]
+        crate::window_activate::clear_wayland_handles();
         self.reset_backup_ui();
         if !self.allow_quit {
             use std::io::Write;
