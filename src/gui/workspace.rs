@@ -10301,6 +10301,19 @@ impl ZaloGuiApp {
                                         response.request_focus();
                                         self.composer_focus_pending = false;
                                     }
+                                    if !emoji_candidates.is_empty() && response.has_focus() {
+                                        ui.memory_mut(|mem| {
+                                            mem.set_focus_lock_filter(
+                                                composer_id,
+                                                egui::EventFilter {
+                                                    tab: true,
+                                                    escape: true,
+                                                    horizontal_arrows: true,
+                                                    vertical_arrows: true,
+                                                },
+                                            );
+                                        });
+                                    }
                                     response.context_menu(|ui| {
                                         style_context_menu(ui, pal, 234.0);
                                         if context_menu_item(
@@ -10383,7 +10396,9 @@ impl ZaloGuiApp {
                                                 chosen_mention = Some(cand.name.clone());
                                             }
                                         }
-                                    } else if !emoji_candidates.is_empty() && response.has_focus() {
+                                    } else if !emoji_candidates.is_empty()
+                                        && (response.has_focus() || response.lost_focus())
+                                    {
                                         let len = emoji_candidates.len();
                                         if self.composer_emoji_selected >= len {
                                             self.composer_emoji_selected = 0;
@@ -10398,8 +10413,9 @@ impl ZaloGuiApp {
                                             if let Some((_, ref q)) = active_emoji_info {
                                                 self.dismissed_emoji_suggest_for = q.clone();
                                             }
-                                        } else if ui.input(|i| i.key_pressed(Key::Tab))
-                                            || ((send_via_enter || insert_newline_via_enter)
+                                        } else if ui.input_mut(|i| {
+                                            i.consume_key(egui::Modifiers::NONE, Key::Tab)
+                                        }) || ((send_via_enter || insert_newline_via_enter)
                                                 && !enter_shift
                                                 && !is_ime_busy
                                                 && (response.has_focus() || response.lost_focus()))
@@ -10473,6 +10489,9 @@ impl ZaloGuiApp {
                                             self.dismissed_emoji_suggest_for.clear();
                                             response.request_focus();
                                         }
+                                    }
+                                    if chosen_emoji.is_some() {
+                                        response.request_focus();
                                     }
 
                                     let is_ime_busy = self.ime_is_cjk && (self.ime_active || self.ime_just_committed);
