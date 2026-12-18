@@ -11,7 +11,6 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
 
 static ACTIVATE_RETRIES: AtomicU8 = AtomicU8::new(0);
 static PENDING_XDG_TOKEN: Mutex<Option<String>> = Mutex::new(None);
@@ -27,15 +26,14 @@ pub fn store_xdg_activation_token(token: Option<String>) {
     }
 }
 
-/// Read ksni's current-event token (tray thread only). Brief wait: Plasma often
-/// delivers `ProvideXdgActivationToken` a moment after Activate/menu.
+/// Read ksni's current-event token (tray thread only).
+///
+/// Single read only: ksni exposes the token inside the synchronous Activate
+/// callback, and sleeping here would block the same runtime that dispatches
+/// `ProvideXdgActivationToken`. A miss falls back to Informational attention.
 #[cfg(target_os = "linux")]
 pub fn capture_ksni_xdg_token() {
-    let token = ksni::current_xdg_activation_token().or_else(|| {
-        std::thread::sleep(Duration::from_millis(1));
-        ksni::current_xdg_activation_token()
-    });
-    store_xdg_activation_token(token);
+    store_xdg_activation_token(ksni::current_xdg_activation_token());
 }
 
 /// Take a stored XDG activation token, if any.
