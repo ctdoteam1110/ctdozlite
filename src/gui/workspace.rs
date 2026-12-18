@@ -367,6 +367,8 @@ impl ZaloGuiApp {
 
     pub(super) fn render_chat_workspace(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         self.load_selected_local_history();
+        self.maybe_refresh_board_pins();
+        self.process_pending_group_jump(ctx);
         // Responsive breakpoints based on live viewport width
         let screen_rect = ctx.screen_rect();
         let screen_w = screen_rect.width();
@@ -865,6 +867,7 @@ impl ZaloGuiApp {
         if self.contacts_view_open {
             self.render_contacts_page(ctx, pal);
             self.render_profile_popover(ctx, pal);
+            self.render_local_pin_picker_modal(ctx, pal);
             self.render_sync_popover(ctx, pal);
             self.render_wipe_confirm(ctx, pal);
             self.render_logout_confirm(ctx, pal);
@@ -885,6 +888,7 @@ impl ZaloGuiApp {
         if self.feed_modal_open {
             self.render_feed_page(ctx, pal);
             self.render_profile_popover(ctx, pal);
+            self.render_local_pin_picker_modal(ctx, pal);
             self.render_sync_popover(ctx, pal);
             self.render_wipe_confirm(ctx, pal);
             self.render_logout_confirm(ctx, pal);
@@ -1342,10 +1346,33 @@ impl ZaloGuiApp {
                                     &self.user_uin,
                                     |t| self.is_thread_hidden(&t.id, t.presentation.hidden),
                                 );
+                                let local_pin_unread: usize = self
+                                    .threads
+                                    .iter()
+                                    .filter(|t| {
+                                        self.settings.local_pinned_threads.contains(&t.id)
+                                            && !self.is_thread_hidden_locked(
+                                                &t.id,
+                                                t.presentation.hidden,
+                                            )
+                                    })
+                                    .filter_map(|t| self.unread_counts.get(&t.id))
+                                    .sum();
+                                let local_pin_label = if self.settings.local_pinned_threads.is_empty()
+                                {
+                                    "Ghim".to_string()
+                                } else {
+                                    format!("Ghim ({})", self.settings.local_pinned_threads.len())
+                                };
                                 let tab_defs: Vec<(ThreadFilter, String, usize)> = if split_enabled
                                 {
                                     vec![
                                         (ThreadFilter::All, "Ưu tiên".to_string(), 0),
+                                        (
+                                            ThreadFilter::LocalPinned,
+                                            local_pin_label,
+                                            local_pin_unread,
+                                        ),
                                         (ThreadFilter::Other, "Khác".to_string(), other_unread_cnt),
                                         (ThreadFilter::Direct, "Cá nhân".to_string(), 0),
                                         (ThreadFilter::Groups, group_tab_label, 0),
@@ -1358,6 +1385,11 @@ impl ZaloGuiApp {
                                 } else {
                                     vec![
                                         (ThreadFilter::All, "Tất cả".to_string(), 0),
+                                        (
+                                            ThreadFilter::LocalPinned,
+                                            local_pin_label,
+                                            local_pin_unread,
+                                        ),
                                         (ThreadFilter::Direct, "Cá nhân".to_string(), 0),
                                         (ThreadFilter::Groups, group_tab_label, 0),
                                         (
@@ -1784,7 +1816,8 @@ impl ZaloGuiApp {
                         t.messages.len().hash(&mut h);
                         t.messages.last().map(|m| m.ts).hash(&mut h);
                     }
-                    self.settings.pinned_threads.len().hash(&mut h);
+                    self.settings.pinned_threads.hash(&mut h);
+                    self.settings.local_pinned_threads.hash(&mut h);
                     self.friend_ids.len().hash(&mut h);
                     self.settings.hidden_threads.len().hash(&mut h);
                     self.unlocked_hidden_threads.len().hash(&mut h);
@@ -1839,7 +1872,11 @@ impl ZaloGuiApp {
                                 return false;
                             }
                             let is_archived = self.is_thread_archived(&t.id, t.is_group);
-                            let pass_filter = if self.thread_filter == ThreadFilter::Strangers {
+                            let is_local_pinned =
+                                self.settings.local_pinned_threads.contains(&t.id);
+                            let pass_filter = if self.thread_filter == ThreadFilter::LocalPinned {
+                                is_local_pinned
+                            } else if self.thread_filter == ThreadFilter::Strangers {
                                 !t.is_group
                                     && self.is_thread_stranger(t)
                                     && (!self.settings.split_priority_inbox
@@ -1869,11 +1906,13 @@ impl ZaloGuiApp {
                                 base_pass && !collapse_into_stranger_box
                             };
                             // Chat Folders (WaveA3): folder active lọc thêm theo rule.
-                            let pass_folder = self.thread_passes_active_folder(t);
-                            let not_hidden = !thread_hidden || !query.is_empty();
+                            let pass_folder = self.thread_filter == ThreadFilter::LocalPinned
+                                || self.thread_passes_active_folder(t);
+                            let not_hidden = !thread_hidden || !query.is_empty() || is_local_pinned;
                             // Like official Zalo: hide contacts that have never had any messages unless
                             // actively searching, explicitly enabled in settings, or currently selected.
-                            let has_messages = !t.messages.is_empty()
+                            let has_messages = is_local_pinned
+                                || !t.messages.is_empty()
                                 || !t.preview.trim().is_empty()
                                 || t.name.contains("Cloud của tôi")
                                 || self.settings.show_all_contacts
@@ -1897,22 +1936,26 @@ impl ZaloGuiApp {
                     filtered_indices.sort_by(|&a, &b| {
                         let ta = &self.threads[a];
                         let tb = &self.threads[b];
-                        let a_pinned = ta.presentation.pinned
-                            || self.settings.pinned_threads.contains(&ta.id)
-                            || crate::chat::is_pinned_in_list(
-                                &ta.id,
-                                ta.is_group,
-                                &self.settings.pinned_threads,
-                            );
-                        let b_pinned = tb.presentation.pinned
-                            || self.settings.pinned_threads.contains(&tb.id)
-                            || crate::chat::is_pinned_in_list(
-                                &tb.id,
-                                tb.is_group,
-                                &self.settings.pinned_threads,
-                            );
+                        let pin_pos = |t: &crate::chat::Thread| -> Option<usize> {
+                            self.settings.pinned_threads.iter().position(|pid| {
+                                crate::chat::is_pinned_in_list(
+                                    &t.id,
+                                    t.is_group,
+                                    std::slice::from_ref(pid),
+                                )
+                            })
+                        };
+                        let a_pos = pin_pos(ta);
+                        let b_pos = pin_pos(tb);
+                        let a_pinned = a_pos.is_some() || ta.presentation.pinned;
+                        let b_pinned = b_pos.is_some() || tb.presentation.pinned;
                         if a_pinned != b_pinned {
                             return b_pinned.cmp(&a_pinned);
+                        }
+                        let a_rank = a_pos.unwrap_or(usize::MAX);
+                        let b_rank = b_pos.unwrap_or(usize::MAX);
+                        if a_rank != b_rank {
+                            return a_rank.cmp(&b_rank);
                         }
                         let ts_a = ta
                             .messages
@@ -2010,6 +2053,7 @@ impl ZaloGuiApp {
                 #[derive(Clone)]
                 enum ThreadCtxAction {
                     TogglePin(String, bool, bool),
+                    ToggleLocalPin(String, bool),
                     ToggleArchive(String, bool, bool),
                     SetLabel(String, Option<String>),
                     ToggleUnread(String, bool, bool),
@@ -2030,6 +2074,45 @@ impl ZaloGuiApp {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.add_space(4.0);
+                        if !sidebar_is_rail && self.thread_filter == ThreadFilter::LocalPinned {
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                let pick_btn = egui::Button::new(
+                                    RichText::new("+ Chọn người / nhóm vào tab Ghim")
+                                        .size(12.0)
+                                        .color(pal.primary)
+                                        .strong(),
+                                )
+                                .fill(pal.primary.linear_multiply(0.10))
+                                .stroke(Stroke::new(1.0_f32, pal.primary.linear_multiply(0.35)))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new((ui.available_width() - 16.0).max(80.0), 28.0));
+                                if ui
+                                    .add(pick_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.local_pin_picker_open = true;
+                                    self.local_pin_picker_query.clear();
+                                }
+                            });
+                            if filtered_indices.is_empty() {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("Chưa có ai trong tab Ghim riêng")
+                                            .size(12.5)
+                                            .color(pal.text_muted),
+                                    );
+                                    ui.label(
+                                        RichText::new("Bấm nút trên hoặc chuột phải hội thoại để thêm")
+                                            .size(11.5)
+                                            .color(pal.text_muted),
+                                    );
+                                });
+                            }
+                            ui.add_space(4.0);
+                        }
                         let row_target_w = (ui.available_width() - 14.0).max(44.0);
                         let show_stranger_box_row = query.is_empty()
                             && !pin_query_matched
@@ -2558,6 +2641,29 @@ impl ZaloGuiApp {
                                     ui.close_menu();
                                 }
 
+                                let is_in_local_pin =
+                                    self.settings.local_pinned_threads.contains(&tid_cl);
+                                let local_pin_menu_label = if is_in_local_pin {
+                                    "Gỡ khỏi tab Ghim riêng"
+                                } else {
+                                    "Thêm vào tab Ghim riêng"
+                                };
+                                if context_menu_item(
+                                    ui,
+                                    Some(lucide::STAR),
+                                    local_pin_menu_label,
+                                    pal,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    pending_ctx_action = Some(ThreadCtxAction::ToggleLocalPin(
+                                        tid_cl.clone(),
+                                        !is_in_local_pin,
+                                    ));
+                                    ui.close_menu();
+                                }
+
                                 if self.settings.split_priority_inbox && !is_hidden {
                                     let archive_label = if is_archived_now {
                                         "Chuyển sang mục Ưu tiên"
@@ -3064,12 +3170,19 @@ impl ZaloGuiApp {
                                 }
                                 self.show_toast("📌 Đã ghim hội thoại");
                             } else {
-                                self.settings.pinned_threads.retain(|x| x != &tid);
+                                self.settings.pinned_threads.retain(|x| {
+                                    !crate::chat::is_pinned_in_list(
+                                        &tid,
+                                        is_group,
+                                        std::slice::from_ref(x),
+                                    )
+                                });
                                 self.show_toast("Đã bỏ ghim hội thoại");
                             }
                             if let Some(th) = self.threads.iter_mut().find(|t| t.id == tid) {
                                 th.presentation.pinned = pin;
                             }
+                            self.thread_list_cache = None;
                             self.settings.save();
                             self.persist_threads_async();
                             if let Some(tx) = WORKER_TX.get() {
@@ -3079,6 +3192,19 @@ impl ZaloGuiApp {
                                     pin,
                                 });
                             }
+                        }
+                        ThreadCtxAction::ToggleLocalPin(tid, add) => {
+                            if add {
+                                if !self.settings.local_pinned_threads.contains(&tid) {
+                                    self.settings.local_pinned_threads.push(tid);
+                                }
+                                self.show_toast("⭐ Đã thêm vào tab Ghim riêng (chỉ lưu trên máy)");
+                            } else {
+                                self.settings.local_pinned_threads.retain(|x| x != &tid);
+                                self.show_toast("Đã gỡ khỏi tab Ghim riêng");
+                            }
+                            self.thread_list_cache = None;
+                            self.settings.save();
                         }
                         ThreadCtxAction::ToggleArchive(tid, is_group, archive) => {
                             let (previous_archived, op_seq) =
@@ -3558,12 +3684,60 @@ impl ZaloGuiApp {
                     .threads
                     .get(self.selected_thread_index)
                     .map(|t| {
-                        t.messages
-                            .iter()
-                            .rev()
-                            .filter(|m| m.is_pinned)
-                            .map(|m| (m.id.clone(), m.sender.clone(), m.text.clone(), m.time.clone()))
-                            .collect()
+                        if let Some(board_topics) = self.board_pins_by_thread.get(&t.id) {
+                            board_topics
+                                .iter()
+                                .map(|topic| {
+                                    let matched = t.messages.iter().find(|m| {
+                                        topic.msg_ids.iter().any(|id| {
+                                            id == &m.id
+                                                || (!m.client_message_id.is_empty()
+                                                    && id == &m.client_message_id)
+                                        })
+                                    });
+                                    let mid = matched
+                                        .map(|m| m.id.clone())
+                                        .or_else(|| topic.msg_ids.first().cloned())
+                                        .unwrap_or_else(|| topic.id.clone());
+                                    let sender = if !topic.sender.is_empty() {
+                                        topic.sender.clone()
+                                    } else {
+                                        matched
+                                            .map(|m| m.sender.clone())
+                                            .unwrap_or_else(|| "Tin nhắn ghim".to_string())
+                                    };
+                                    let text = if !topic.preview.is_empty() {
+                                        topic.preview.clone()
+                                    } else {
+                                        matched
+                                            .map(|m| {
+                                                if m.text.trim().is_empty()
+                                                    && m.kind
+                                                        == crate::message_model::MessageKind::Photo
+                                                {
+                                                    "📷 Ảnh".to_string()
+                                                } else {
+                                                    m.text.clone()
+                                                }
+                                            })
+                                            .unwrap_or_else(|| "Tin nhắn đã ghim".to_string())
+                                    };
+                                    let time = matched
+                                        .map(|m| m.time.clone())
+                                        .unwrap_or_default();
+                                    (mid, sender, text, time)
+                                })
+                                .collect()
+                        } else {
+                            t.messages
+                                .iter()
+                                .rev()
+                                .filter(|m| m.is_pinned)
+                                .map(|m| {
+                                    (m.id.clone(), m.sender.clone(), m.text.clone(), m.time.clone())
+                                })
+                                .collect()
+                        }
                     })
                     .unwrap_or_default();
 
@@ -3863,7 +4037,11 @@ impl ZaloGuiApp {
                                         d_unread_until,
                                         now_unix_drawer,
                                     );
-                                    let is_pinned = self.settings.pinned_threads.contains(d_id);
+                                    let is_pinned = crate::chat::is_pinned_in_list(
+                                        d_id,
+                                        d_is_group,
+                                        &self.settings.pinned_threads,
+                                    );
                                     let col_w = (content_w / 4.0).floor().max(52.0);
                                     let grid_pad = ((inner_w - col_w * 4.0) * 0.5).max(pad_x);
 
@@ -4005,13 +4183,20 @@ impl ZaloGuiApp {
                                             if new_pin {
                                                 self.settings.pinned_threads.push(d_id.clone());
                                             } else {
-                                                self.settings.pinned_threads.retain(|x| x != d_id);
+                                                self.settings.pinned_threads.retain(|x| {
+                                                    !crate::chat::is_pinned_in_list(
+                                                        d_id,
+                                                        d_is_group,
+                                                        std::slice::from_ref(x),
+                                                    )
+                                                });
                                             }
                                             if let Some(th) =
                                                 self.threads.iter_mut().find(|t| &t.id == d_id)
                                             {
                                                 th.presentation.pinned = new_pin;
                                             }
+                                            self.thread_list_cache = None;
                                             self.settings.save();
                                             self.persist_threads_async();
                                             self.show_toast(if new_pin {
@@ -5180,33 +5365,7 @@ impl ZaloGuiApp {
                             if let Some(m) = self.group_summary_pending.take() {
                                 self.show_toast(m);
                             }
-                            if let Some((tid, reference)) = self.group_jump_pending.take() {
-                                let index = self
-                                    .threads
-                                    .iter()
-                                    .find(|t| t.id == tid)
-                                    .and_then(|thread| {
-                                        crate::message_navigation::unique_reference_index(
-                                            &thread.messages,
-                                            &reference,
-                                        )
-                                    });
-                                if index.is_some() {
-                                    self.filter_starred_only = false;
-                                    self.in_chat_search_open = false;
-                                    self.in_chat_search_query.clear();
-                                    self.quote_jump = Some(QuoteJump {
-                                        thread_id: tid,
-                                        reference,
-                                        highlight_until: std::time::Instant::now()
-                                            + std::time::Duration::from_secs(3),
-                                        scroll_pending: true,
-                                    });
-                                    ctx.request_repaint();
-                                } else {
-                                    self.show_toast("Chưa tải tin nhắn gốc — hãy tải thêm lịch sử rồi thử lại.");
-                                }
-                            }
+                            self.process_pending_group_jump(ctx);
 
                         // ── SECTION 3: Ảnh/Video (4-column grid + "Xem tất cả" like native Zalo) ──
                         {
@@ -7122,50 +7281,206 @@ impl ZaloGuiApp {
                                 }
                             });
                     }
-                    // 1b. Pinned Message Banner (hidden: parked until server sync is fully supported to avoid mock display)
-                    let pinned_msg_info: Option<(usize, String, String)> = None;
+                    // 1b. Pinned Message Banner (Zalo-style top bar backed by server board_pins_by_thread)
+                    let pinned_banner_info: Option<(
+                        Option<usize>,
+                        Option<String>,
+                        String,
+                        String,
+                        String,
+                        usize,
+                    )> = self.threads.get(self.selected_thread_index).and_then(|t| {
+                        if let Some(board_topics) = self.board_pins_by_thread.get(&t.id) {
+                            let first = board_topics.first()?;
+                            let matched_idx = t.messages.iter().position(|m| {
+                                first.msg_ids.iter().any(|id| {
+                                    id == &m.id
+                                        || (!m.client_message_id.is_empty()
+                                            && id == &m.client_message_id)
+                                })
+                            });
+                            let jump_id = matched_idx
+                                .and_then(|i| t.messages.get(i))
+                                .map(|m| m.id.clone())
+                                .or_else(|| first.msg_ids.first().cloned())
+                                .unwrap_or_default();
+                            let sender = if !first.sender.is_empty() {
+                                first.sender.clone()
+                            } else {
+                                matched_idx
+                                    .and_then(|i| t.messages.get(i))
+                                    .map(|m| m.sender.clone())
+                                    .unwrap_or_default()
+                            };
+                            let preview = if !first.preview.is_empty() {
+                                first.preview.clone()
+                            } else {
+                                matched_idx
+                                    .and_then(|i| t.messages.get(i))
+                                    .map(|m| {
+                                        if m.text.trim().is_empty()
+                                            && m.kind == crate::message_model::MessageKind::Photo
+                                        {
+                                            "📷 Ảnh".to_string()
+                                        } else {
+                                            m.text.clone()
+                                        }
+                                    })
+                                    .unwrap_or_else(|| "Tin nhắn đã ghim".to_string())
+                            };
+                            let topic_id = (!first.id.is_empty()).then(|| first.id.clone());
+                            Some((
+                                matched_idx,
+                                topic_id,
+                                jump_id,
+                                sender,
+                                preview,
+                                board_topics.len(),
+                            ))
+                        } else {
+                            let pinned_count = t.messages.iter().filter(|m| m.is_pinned).count();
+                            let (idx, m) = t
+                                .messages
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .find(|(_, m)| m.is_pinned)?;
+                            let preview = if m.text.trim().is_empty()
+                                && m.kind == crate::message_model::MessageKind::Photo
+                            {
+                                "📷 Ảnh".to_string()
+                            } else {
+                                m.text.clone()
+                            };
+                            let topic_id =
+                                (!m.board_topic_id.is_empty()).then(|| m.board_topic_id.clone());
+                            Some((
+                                Some(idx),
+                                topic_id,
+                                m.id.clone(),
+                                m.sender.clone(),
+                                preview,
+                                pinned_count,
+                            ))
+                        }
+                    });
 
-                    let mut unpin_idx: Option<usize> = None;
-                    if let Some((pidx, psender, ptext)) = pinned_msg_info {
-                        egui::Frame::none()
+                    let mut unpin_req: Option<(Option<usize>, Option<String>, String)> = None;
+                    let mut jump_pin_id: Option<String> = None;
+                    if let Some((pidx_opt, topic_id_opt, jump_id, psender, ptext, total_pins)) =
+                        pinned_banner_info
+                    {
+                        let summary_raw = if psender.is_empty() {
+                            ptext.replace('\n', " ")
+                        } else {
+                            format!("{psender}: {}", ptext.replace('\n', " "))
+                        };
+                        let summary = truncate_chars(&summary_raw, 90);
+                        let can_unpin = pidx_opt.is_some() || topic_id_opt.is_some();
+                        let banner_resp = egui::Frame::none()
                             .fill(pal.bg_elevated)
-                            .stroke(Stroke::new(1.0_f32, pal.primary.linear_multiply(0.4)))
+                            .stroke(Stroke::new(1.0_f32, pal.border))
                             .inner_margin(Margin::symmetric(14.0, 7.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(format!("{} Tin ghim:", lucide::PIN))
-                                            .size(12.5)
-                                            .color(pal.primary)
-                                            .strong(),
+                                        RichText::new(lucide::PIN)
+                                            .size(14.0)
+                                            .color(pal.primary),
                                     );
-                                    ui.label(
-                                        RichText::new(format!("{psender}: {ptext}"))
-                                            .size(12.5)
-                                            .color(pal.text_primary),
-                                    );
+                                    let text_resp = ui
+                                        .vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.label(
+                                                RichText::new(if total_pins > 1 {
+                                                    format!("Tin nhắn (+{})", total_pins - 1)
+                                                } else {
+                                                    "Tin nhắn".to_string()
+                                                })
+                                                .size(11.5)
+                                                .color(pal.text_secondary)
+                                                .strong(),
+                                            );
+                                            ui.label(
+                                                RichText::new(summary)
+                                                    .size(12.5)
+                                                    .color(pal.text_primary),
+                                            );
+                                        })
+                                        .response
+                                        .interact(Sense::click())
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Bấm để nhảy tới tin nhắn ghim");
+                                    if text_resp.clicked() && !jump_id.is_empty() {
+                                        jump_pin_id = Some(jump_id.clone());
+                                    }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui
-                                            .small_button(format!("Bỏ ghim {}", lucide::X))
-                                            .on_hover_cursor(CursorIcon::PointingHand)
-                                            .clicked()
+                                        if can_unpin
+                                            && ui
+                                                .small_button(format!("Bỏ ghim {}", lucide::X))
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .clicked()
                                         {
-                                            unpin_idx = Some(pidx);
+                                            unpin_req = Some((
+                                                pidx_opt,
+                                                topic_id_opt.clone(),
+                                                jump_id.clone(),
+                                            ));
                                         }
                                     });
                                 });
-                            });
+                            })
+                            .response;
+                        if banner_resp.clicked() && !jump_id.is_empty() && unpin_req.is_none() {
+                            jump_pin_id = Some(jump_id);
+                        }
                     }
-                    if let Some(uidx) = unpin_idx {
-                        if let Some(real) = self
-                            .threads
-                            .get_mut(self.selected_thread_index)
-                            .and_then(|t| t.messages.get_mut(uidx))
-                        {
-                            real.is_pinned = false;
+                    if let Some(jid) = jump_pin_id {
+                        self.group_jump_pending = Some((thread_id.clone(), jid));
+                        self.process_pending_group_jump(ctx);
+                    }
+                    if let Some((uidx_opt, topic_id_opt, ref_msg_id)) = unpin_req {
+                        let mut msg_clone: Option<crate::chat::ChatMessage> = None;
+                        let mut topic_id = topic_id_opt.unwrap_or_default();
+                        if let Some(uidx) = uidx_opt {
+                            if let Some(real) = self
+                                .threads
+                                .get_mut(self.selected_thread_index)
+                                .and_then(|t| t.messages.get_mut(uidx))
+                            {
+                                if topic_id.is_empty() {
+                                    topic_id = real.board_topic_id.clone();
+                                }
+                                real.is_pinned = false;
+                                msg_clone = Some(real.clone());
+                            }
+                        }
+                        if let Some(cached) = self.board_pins_by_thread.get_mut(&thread_id) {
+                            cached.retain(|tp| {
+                                (!topic_id.is_empty() && tp.id != topic_id)
+                                    || (topic_id.is_empty()
+                                        && !tp.msg_ids.iter().any(|id| id == &ref_msg_id))
+                            });
+                        }
+                        self.board_pins_fetched_at.remove(&thread_id);
+                        let unpin_msg = msg_clone.unwrap_or_else(|| crate::chat::ChatMessage {
+                            id: ref_msg_id,
+                            board_topic_id: topic_id.clone(),
+                            ..Default::default()
+                        });
+                        if !topic_id.is_empty() {
+                            if let Some(tx) = WORKER_TX.get() {
+                                let _ = tx.send(WorkerCmd::PinMessage {
+                                    thread_id: thread_id.clone(),
+                                    is_group,
+                                    msg: unpin_msg,
+                                    pin: false,
+                                    topic_id,
+                                });
+                            }
                         }
                         self.persist_threads_async();
-                        self.status_msg = "Đã bỏ ghim tin nhắn".into();
+                        self.status_msg = "Đang bỏ ghim tin nhắn…".into();
                     }
 
                     // 1c-0. GitHub Release Update Available Notification Banner
@@ -10430,6 +10745,7 @@ impl ZaloGuiApp {
             });
 
         self.render_profile_popover(ctx, pal);
+        self.render_local_pin_picker_modal(ctx, pal);
         self.render_sync_popover(ctx, pal);
         self.render_wipe_confirm(ctx, pal);
         self.render_logout_confirm(ctx, pal);
@@ -12381,6 +12697,123 @@ impl ZaloGuiApp {
             if close {
                 self.reminder_modal_open = false;
             }
+        }
+    }
+
+    fn render_local_pin_picker_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if !self.local_pin_picker_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Chọn người / nhóm vào tab Ghim riêng")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(Vec2::new(380.0, 460.0))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Chỉ lưu trên máy của bạn — hoàn toàn không ảnh hưởng ghim Zalo gốc.",
+                    )
+                    .size(11.5)
+                    .color(pal.text_secondary),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.local_pin_picker_query)
+                        .hint_text("Tìm tên người hoặc nhóm…")
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(6.0);
+                let pq = self.local_pin_picker_query.trim().to_lowercase();
+                let pq_fold = crate::chat::strip_vn_for_sticker_kw(&pq);
+                let mut changed = false;
+                egui::ScrollArea::vertical()
+                    .max_height(340.0)
+                    .show(ui, |ui| {
+                        for t in &self.threads {
+                            if t.id.is_empty()
+                                || t.id == "0"
+                                || self.is_thread_hidden_locked(&t.id, t.presentation.hidden)
+                            {
+                                continue;
+                            }
+                            if !pq.is_empty()
+                                && !matches_vn_query(&t.name, &pq, &pq_fold)
+                                && !t.id.contains(&pq)
+                            {
+                                continue;
+                            }
+                            let mut checked = self.settings.local_pinned_threads.contains(&t.id);
+                            let tag = if t.is_group { "[Nhóm] " } else { "" };
+                            let label = format!("{tag}{}", t.name);
+                            if ui.checkbox(&mut checked, label).changed() {
+                                if checked {
+                                    if !self.settings.local_pinned_threads.contains(&t.id) {
+                                        self.settings.local_pinned_threads.push(t.id.clone());
+                                    }
+                                } else {
+                                    self.settings.local_pinned_threads.retain(|x| x != &t.id);
+                                }
+                                changed = true;
+                            }
+                        }
+                    });
+                if changed {
+                    self.thread_list_cache = None;
+                    self.settings.save();
+                }
+            });
+        if !open {
+            self.local_pin_picker_open = false;
+        }
+    }
+
+    fn process_pending_group_jump(&mut self, ctx: &egui::Context) {
+        let Some((tid, reference)) = self.group_jump_pending.take() else {
+            return;
+        };
+        let mut index = self
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(|thread| {
+                crate::message_navigation::unique_reference_index(&thread.messages, &reference)
+            });
+        if index.is_none() && !self.user_uin.is_empty() {
+            let db_path = crate::store::db_path_for_account(&self.user_uin);
+            if let Ok(store) = crate::store::MessageStore::open(&db_path) {
+                if let Some(thread) = self.threads.iter_mut().find(|t| t.id == tid) {
+                    let _ = store.hydrate_single_thread(thread, usize::MAX);
+                    index = crate::message_navigation::unique_reference_index(
+                        &thread.messages,
+                        &reference,
+                    );
+                }
+            }
+        }
+        if let Some(idx) = index {
+            if let Some(thread) = self.threads.iter().find(|t| t.id == tid) {
+                let needed = thread.messages.len().saturating_sub(idx) + 20;
+                if self.chat_render_window.0 != tid || self.chat_render_window.1 < needed {
+                    self.chat_render_window = (tid.clone(), needed);
+                }
+            }
+            self.filter_starred_only = false;
+            self.in_chat_search_open = false;
+            self.in_chat_search_query.clear();
+            self.quote_jump = Some(QuoteJump {
+                thread_id: tid,
+                reference,
+                highlight_until: std::time::Instant::now() + std::time::Duration::from_secs(3),
+                scroll_pending: true,
+            });
+            ctx.request_repaint();
+        } else {
+            self.show_toast(
+                "Tin nhắn ghim này chưa có trong lịch sử trên máy — hãy đồng bộ thêm tin nhắn cũ từ điện thoại.",
+            );
         }
     }
 }

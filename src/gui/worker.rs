@@ -889,6 +889,7 @@ pub enum WorkerCmd {
     RefreshBoardPins {
         thread_id: String,
         is_group: bool,
+        epoch: u64,
     },
     /// Fetch one group poll (`/api/poll/detail`); answered by `GuiEvent::PollDetailLoaded`.
     FetchPoll {
@@ -3732,6 +3733,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         WorkerCmd::RefreshBoardPins {
                             thread_id,
                             is_group,
+                            epoch,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -3744,6 +3746,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     Err(e) => (Vec::new(), Some(e.to_string())),
                                 };
                                 let _ = gui_tx_clone.send(GuiEvent::BoardPinsUpdated {
+                                    epoch,
                                     thread_id,
                                     topics,
                                     error,

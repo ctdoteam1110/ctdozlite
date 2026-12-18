@@ -2,7 +2,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use zalo_rust::chat::{
     apply_pinned_threads, is_in_stranger_box, is_stranger_thread, merge_previews,
-    parse_pinned_conversations, parse_pinned_conversations_checked,
+    parse_board_topics, parse_pinned_conversations, parse_pinned_conversations_checked,
     prune_invalid_placeholder_threads, resolve_thread_preview_source, sanitize_pinned_thread_ids,
     summarize_stranger_box, ChatMessage, Thread,
 };
@@ -106,6 +106,72 @@ fn sanitize_and_reconcile_pinned_threads_clears_stale_and_cloud_pins() {
     assert!(threads[1].presentation.pinned);
     assert!(threads[2].presentation.pinned);
     assert!(!threads[3].presentation.pinned);
+}
+
+#[test]
+fn parse_pinned_conversations_includes_other_tab_convs() {
+    let payload = json!({
+        "error_code": 0,
+        "data": {
+            "conversations": ["u111111111111111111"],
+            "otherTabConvs": ["g222222222222222222", "u111111111111111111"]
+        }
+    });
+    assert_eq!(
+        parse_pinned_conversations(&payload),
+        vec![
+            "u111111111111111111".to_string(),
+            "g222222222222222222".to_string()
+        ]
+    );
+}
+
+#[test]
+fn parse_board_topics_extracts_sender_and_preview_variants() {
+    let payload = json!({
+        "error_code": 0,
+        "data": {
+            "topics": [
+                {
+                    "id": "topic_text",
+                    "params": "{\"global_msg_id\":\"1001\",\"senderName\":\"An\",\"title\":\"Hop 9h sang\"}"
+                },
+                {
+                    "id": "topic_photo",
+                    "params": "{\"client_msg_id\":\"1002\",\"creatorName\":\"Binh\",\"thumb\":\"https://example.invalid/a.jpg\"}"
+                },
+                {
+                    "id": "topic_extra",
+                    "params": "{\"msgId\":\"1003\",\"sender\":\"Chi\",\"extra\":\"{\\\"title\\\":\\\"Tai lieu du an\\\"}\"}"
+                },
+                {
+                    "id": "topic_link",
+                    "params": "{\"msgId\":\"1004\",\"sender\":\"Dung\",\"href\":\"https://example.invalid/docs\"}"
+                }
+            ]
+        }
+    });
+    let topics = parse_board_topics(&payload);
+    assert_eq!(topics.len(), 4);
+    assert_eq!(topics[0].id, "topic_text");
+    assert_eq!(topics[0].msg_ids, vec!["1001".to_string()]);
+    assert_eq!(topics[0].sender, "An");
+    assert_eq!(topics[0].preview, "Hop 9h sang");
+
+    assert_eq!(topics[1].id, "topic_photo");
+    assert_eq!(topics[1].msg_ids, vec!["1002".to_string()]);
+    assert_eq!(topics[1].sender, "Binh");
+    assert_eq!(topics[1].preview, "📷 Ảnh");
+
+    assert_eq!(topics[2].id, "topic_extra");
+    assert_eq!(topics[2].msg_ids, vec!["1003".to_string()]);
+    assert_eq!(topics[2].sender, "Chi");
+    assert_eq!(topics[2].preview, "Tai lieu du an");
+
+    assert_eq!(topics[3].id, "topic_link");
+    assert_eq!(topics[3].msg_ids, vec!["1004".to_string()]);
+    assert_eq!(topics[3].sender, "Dung");
+    assert_eq!(topics[3].preview, "https://example.invalid/docs");
 }
 
 #[test]

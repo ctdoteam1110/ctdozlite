@@ -1218,6 +1218,7 @@ pub enum GuiEvent {
     },
     /// Server-side pinned board items for one conversation.
     BoardPinsUpdated {
+        epoch: u64,
         thread_id: String,
         topics: Vec<crate::chat::BoardTopic>,
         error: Option<String>,
@@ -2029,6 +2030,9 @@ pub(crate) struct AppSettings {
     mic_gain_percent: u32,
     // 8. Quản lý hội thoại (Context menu: Ghim, Phân loại, Tắt thông báo, Ẩn)
     pinned_threads: Vec<String>,
+    /// Local-only custom "Ghim" tab thread IDs (never synced to Zalo server).
+    #[serde(default)]
+    local_pinned_threads: Vec<String>,
     muted_threads: HashMap<String, i64>,
     hidden_threads: HashSet<String>,
     /// Nhãn phân loại thread (WaveA3 gán tay chuột phải). Sibling đang dùng nhưng thiếu khai báo.
@@ -2041,6 +2045,8 @@ pub(crate) struct AppSettings {
     active_chat_folder: String,
     #[serde(default)]
     pinned_threads_by_uin: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    local_pinned_threads_by_uin: HashMap<String, Vec<String>>,
     #[serde(default)]
     muted_threads_by_uin: HashMap<String, HashMap<String, i64>>,
     #[serde(default)]
@@ -2138,12 +2144,14 @@ impl Default for AppSettings {
             selected_camera_device: String::new(),
             mic_gain_percent: 100,
             pinned_threads: Vec::new(),
+            local_pinned_threads: Vec::new(),
             muted_threads: HashMap::new(),
             hidden_threads: HashSet::new(),
             thread_labels: HashMap::new(),
             chat_folders: Vec::new(),
             active_chat_folder: String::new(),
             pinned_threads_by_uin: HashMap::new(),
+            local_pinned_threads_by_uin: HashMap::new(),
             muted_threads_by_uin: HashMap::new(),
             hidden_threads_by_uin: HashMap::new(),
             thread_labels_by_uin: HashMap::new(),
@@ -2228,6 +2236,8 @@ impl AppSettings {
         self.pinned_threads = crate::chat::sanitize_pinned_thread_ids(&self.pinned_threads);
         self.pinned_threads_by_uin
             .insert(uin_key.clone(), self.pinned_threads.clone());
+        self.local_pinned_threads_by_uin
+            .insert(uin_key.clone(), self.local_pinned_threads.clone());
         self.muted_threads_by_uin
             .insert(uin_key.clone(), self.muted_threads.clone());
         self.hidden_threads_by_uin
@@ -2251,12 +2261,14 @@ impl AppSettings {
         }
         if crate::account_manager::is_safe_uin(next_uin) {
             let has_saved = self.pinned_threads_by_uin.contains_key(next_uin)
+                || self.local_pinned_threads_by_uin.contains_key(next_uin)
                 || self.muted_threads_by_uin.contains_key(next_uin)
                 || self.hidden_threads_by_uin.contains_key(next_uin)
                 || self.thread_labels_by_uin.contains_key(next_uin)
                 || self.chat_folders_by_uin.contains_key(next_uin)
                 || self.active_chat_folder_by_uin.contains_key(next_uin);
             let all_maps_empty = self.pinned_threads_by_uin.is_empty()
+                && self.local_pinned_threads_by_uin.is_empty()
                 && self.muted_threads_by_uin.is_empty()
                 && self.hidden_threads_by_uin.is_empty()
                 && self.thread_labels_by_uin.is_empty()
@@ -2268,6 +2280,11 @@ impl AppSettings {
                     .get(next_uin)
                     .cloned()
                     .unwrap_or_default();
+                if let Some(saved_local) = self.local_pinned_threads_by_uin.get(next_uin) {
+                    self.local_pinned_threads = saved_local.clone();
+                } else if prev_uin.is_some() {
+                    self.local_pinned_threads.clear();
+                }
                 self.muted_threads = self
                     .muted_threads_by_uin
                     .get(next_uin)
@@ -2297,6 +2314,7 @@ impl AppSettings {
                 self.save_account_preferences(next_uin);
             } else {
                 self.pinned_threads.clear();
+                self.local_pinned_threads.clear();
                 self.muted_threads.clear();
                 self.hidden_threads.clear();
                 self.thread_labels.clear();
@@ -2813,6 +2831,10 @@ pub struct ZaloGuiApp {
     loading_sticker_packs: HashSet<u64>,
     failed_sticker_packs: HashSet<u64>,
     pinned_sticker_packs: Vec<(u64, String)>,
+    board_pins_by_thread: HashMap<String, Vec<crate::chat::BoardTopic>>,
+    board_pins_fetched_at: HashMap<String, i64>,
+    local_pin_picker_open: bool,
+    local_pin_picker_query: String,
     sticker_search_query: String,
     sticker_search_results: Vec<crate::chat::StickerItem>,
     sticker_search_loading: bool,
@@ -3334,6 +3356,10 @@ impl ZaloGuiApp {
                 .iter()
                 .map(|&(cid, title)| (cid, title.to_string()))
                 .collect(),
+            board_pins_by_thread: HashMap::new(),
+            board_pins_fetched_at: HashMap::new(),
+            local_pin_picker_open: false,
+            local_pin_picker_query: String::new(),
             sticker_search_query: String::new(),
             sticker_search_results: Vec::new(),
             sticker_search_loading: false,
@@ -4752,12 +4778,34 @@ impl ZaloGuiApp {
         }
     }
 
-    /// Re-read the pinned board of the open thread, throttled.
-    ///
-    /// Parked for now: `friendboard/list` rejects the request shapes we can build (error 114), so
-    /// polling only produced a toast on every thread switch. The read-back will come from the
-    /// socket control events (`pin_message` / `unpin_topic`) instead.
-    fn maybe_refresh_board_pins(&mut self) {}
+    /// Re-read the pinned board of the open thread, throttled per thread (30s).
+    pub(super) fn maybe_refresh_board_pins(&mut self) {
+        if !self.is_logged_in {
+            return;
+        }
+        let Some(t) = self.threads.get(self.selected_thread_index) else {
+            return;
+        };
+        if t.id.is_empty() || t.id == "0" {
+            return;
+        }
+        let now = crate::login::unix_now();
+        if self
+            .board_pins_fetched_at
+            .get(&t.id)
+            .is_some_and(|last| now.saturating_sub(*last) < 30)
+        {
+            return;
+        }
+        self.board_pins_fetched_at.insert(t.id.clone(), now);
+        if let Some(tx) = WORKER_TX.get() {
+            let _ = tx.send(WorkerCmd::RefreshBoardPins {
+                thread_id: t.id.clone(),
+                is_group: t.is_group,
+                epoch: self.active_account_epoch,
+            });
+        }
+    }
 
     fn persist_threads_async(&self) {
         self.publish_known_threads();
@@ -5226,6 +5274,10 @@ impl ZaloGuiApp {
         self.group_note_loaded.clear();
         self.group_note_edited_at.clear();
         self.group_note_save_retry_at.clear();
+        self.board_pins_by_thread.clear();
+        self.board_pins_fetched_at.clear();
+        self.local_pin_picker_open = false;
+        self.local_pin_picker_query.clear();
         self.group_note_saved_label.clear();
         self.group_watch_inputs.clear();
         self.group_watch_cache.clear();
@@ -5777,6 +5829,10 @@ impl ZaloGuiApp {
                         self.reminder_due_pending.clear();
                         self.incoming_popup = None;
                         self.reaction_inbox = crate::reactions::ReactionInbox::default();
+                        self.board_pins_by_thread.clear();
+                        self.board_pins_fetched_at.clear();
+                        self.local_pin_picker_open = false;
+                        self.local_pin_picker_query.clear();
                         self.selected_thread_index = 0;
                         self.refresh_scheduled_items();
                         self.refresh_saved_items();
@@ -6610,6 +6666,10 @@ impl ZaloGuiApp {
                     self.replying_to = None;
                     self.incoming_popup = None;
                     self.reaction_inbox = crate::reactions::ReactionInbox::default();
+                    self.board_pins_by_thread.clear();
+                    self.board_pins_fetched_at.clear();
+                    self.local_pin_picker_open = false;
+                    self.local_pin_picker_query.clear();
                     let switched_uin = self.user_uin.clone();
                     self.reset_archived_chat_state(Some(&switched_uin));
                     self.refresh_scheduled_items();
@@ -8462,13 +8522,36 @@ impl ZaloGuiApp {
                         let msg = format!("⚠️ Không ghim được tin nhắn: {err}");
                         self.status_msg = msg.clone();
                         self.show_toast(msg);
-                    } else if !topic_id.is_empty() {
-                        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                            if let Some(m) = t.messages.iter_mut().find(|m| m.id == msg_id) {
-                                m.board_topic_id = topic_id;
+                    } else {
+                        let is_group = self
+                            .threads
+                            .iter()
+                            .find(|t| t.id == thread_id)
+                            .is_some_and(|t| t.is_group);
+                        if !topic_id.is_empty() {
+                            if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                                if let Some(m) = t.messages.iter_mut().find(|m| m.id == msg_id) {
+                                    m.board_topic_id = topic_id.clone();
+                                }
+                            }
+                            self.persist_threads_async();
+                        }
+                        if !pin {
+                            if let Some(cached) = self.board_pins_by_thread.get_mut(&thread_id) {
+                                cached.retain(|topic| {
+                                    topic.id != topic_id
+                                        && !topic.msg_ids.iter().any(|id| id == &msg_id)
+                                });
                             }
                         }
-                        self.persist_threads_async();
+                        self.board_pins_fetched_at.remove(&thread_id);
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::RefreshBoardPins {
+                                thread_id,
+                                is_group,
+                                epoch: self.active_account_epoch,
+                            });
+                        }
                     }
                 }
                 GuiEvent::PollDetailLoaded { poll_id, result } => {
@@ -8502,16 +8585,22 @@ impl ZaloGuiApp {
                     self.show_toast(toast);
                 }
                 GuiEvent::BoardPinsUpdated {
+                    epoch,
                     thread_id,
                     topics,
                     error,
                 } => {
+                    if epoch != self.active_account_epoch {
+                        continue;
+                    }
                     if let Some(_err) = error {
                         // Board read-back is parked (the list API rejects every shape we can build),
                         // so stay completely silent: a toast on each thread switch is unacceptable.
                     } else {
-                        // The server is authoritative: match each topic back to its bubble and drop
-                        // stale local pin flags inside this thread.
+                        // The server is authoritative: cache board topics and match each topic
+                        // back to its bubble, dropping stale local pin flags inside this thread.
+                        self.board_pins_by_thread
+                            .insert(thread_id.clone(), topics.clone());
                         let pinned_ids: Vec<String> =
                             topics.iter().map(|t| t.id.clone()).collect();
                         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
