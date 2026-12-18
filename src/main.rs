@@ -392,6 +392,8 @@ fn main() -> Result<()> {
         let app_session = s;
         // Borrowed, not moved: the guard (and its lock) must outlive the creator closure.
         let show_target = instance_guard.as_mut();
+        #[cfg(target_os = "linux")]
+        zalo_rust::x11_io_error::install();
         let res = eframe::run_native(
             "ctdozlite",
             native_options,
