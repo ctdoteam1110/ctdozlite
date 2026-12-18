@@ -10062,6 +10062,26 @@ impl ZaloGuiApp {
                                                 is_group,
                                             );
                                             let hide_vi_preedit_sel = self.ime_active && !self.ime_is_cjk;
+                                            if !emoji_candidates.is_empty() {
+                                                let len = emoji_candidates.len();
+                                                if self.composer_emoji_selected >= len {
+                                                    self.composer_emoji_selected = 0;
+                                                }
+                                                if ui.input_mut(|i| {
+                                                    i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)
+                                                }) {
+                                                    self.composer_emoji_selected =
+                                                        (self.composer_emoji_selected + len - 1) % len;
+                                                } else if ui.input_mut(|i| {
+                                                    i.consume_key(
+                                                        egui::Modifiers::NONE,
+                                                        Key::ArrowDown,
+                                                    )
+                                                }) {
+                                                    self.composer_emoji_selected =
+                                                        (self.composer_emoji_selected + 1) % len;
+                                                }
+                                            }
                                             let resp = ui.scope(|ui| {
                                                 if hide_vi_preedit_sel {
                                                     ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
