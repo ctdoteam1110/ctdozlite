@@ -2416,7 +2416,7 @@ impl ZaloGuiApp {
                                             if cell_resp
                                                 .on_hover_cursor(CursorIcon::PointingHand)
                                                 .on_hover_text(
-                                                    "Bấm để gửi nhãn dán (hoặc dùng phím ↑ ← → Enter)",
+                                                    "Bấm để gửi nhãn dán (hoặc dùng phím lên, trái, phải, Enter)",
                                                 )
                                                 .clicked()
                                             {

@@ -12083,7 +12083,7 @@ impl ZaloGuiApp {
                         ui.separator();
                         ui.add_space(2.0);
                         ui.label(
-                            RichText::new("↑↓ duyệt · Enter/Tab chèn · Esc huỷ")
+                            RichText::new("Lên/xuống duyệt · Enter/Tab chèn · Esc huỷ")
                                 .size(10.5)
                                 .color(pal.text_muted),
                         );
@@ -12258,7 +12258,7 @@ impl ZaloGuiApp {
                         ui.separator();
                         ui.add_space(2.0);
                         ui.label(
-                            RichText::new("↑↓ duyệt · Enter/Tab chèn · Esc huỷ")
+                            RichText::new("Lên/xuống duyệt · Enter/Tab chèn · Esc huỷ")
                                 .size(10.5)
                                 .color(pal.text_muted),
                         );
