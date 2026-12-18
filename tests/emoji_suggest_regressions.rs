@@ -73,11 +73,13 @@ fn filter_prefers_prefix_matches() {
         hits.iter().map(|c| c.shortcode.as_str()).collect::<Vec<_>>()
     );
     // Prefix hits must come before contains-only hits.
-    let first_non_prefix = hits.iter().position(|c| !c.shortcode.starts_with("so"));
-    if let Some(i) = first_non_prefix {
+    if let Some(first_non_prefix) = hits.iter().position(|c| !c.shortcode.starts_with("so")) {
         assert!(
-            hits[..i].iter().all(|c| c.shortcode.starts_with("so")),
-            "prefix block must precede contains block"
+            hits[first_non_prefix..]
+                .iter()
+                .all(|c| !c.shortcode.starts_with("so")),
+            "contains-only hits must not be followed by a prefix hit, got {:?}",
+            hits.iter().map(|c| c.shortcode.as_str()).collect::<Vec<_>>()
         );
     }
 }
