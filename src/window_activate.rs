@@ -5,6 +5,9 @@
 //! SNI `ProvideXdgActivationToken`, which we feed into `xdg_activation_v1.activate` on
 //! the live surface (guest connection on winit's `wl_display`). Without a token we fall
 //! back to Informational attention (compositor-issued token; weak under FSP).
+//!
+//! Activate on the tray thread with cached `wl_display`/`wl_surface` pointers: egui may
+//! not run `App::update` while the window is unfocused, so a UI-only feed misses the token.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
@@ -12,6 +15,8 @@ use std::time::Duration;
 
 static ACTIVATE_RETRIES: AtomicU8 = AtomicU8::new(0);
 static PENDING_XDG_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+/// `(wl_display*, wl_surface*)` as usize — refreshed from the UI thread.
+static WAYLAND_PTRS: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 
 /// Store an XDG activation token from the tray host (Plasma/GNOME).
 pub fn store_xdg_activation_token(token: Option<String>) {
@@ -22,21 +27,14 @@ pub fn store_xdg_activation_token(token: Option<String>) {
     }
 }
 
-/// Read ksni's current-event token (tray thread only).
-///
-/// Plasma may deliver `ProvideXdgActivationToken` after Activate/menu starts;
-/// ksni keeps the event in `Waiting` for ~20ms (`TOKEN_GRACE_PERIOD`) and can
-/// attach a late token while this callback still runs — poll that window.
+/// Read ksni's current-event token (tray thread only). Brief wait: Plasma often
+/// delivers `ProvideXdgActivationToken` a moment after Activate/menu.
 #[cfg(target_os = "linux")]
 pub fn capture_ksni_xdg_token() {
-    let mut token = ksni::current_xdg_activation_token();
-    for _ in 0..20 {
-        if token.is_some() {
-            break;
-        }
+    let token = ksni::current_xdg_activation_token().or_else(|| {
         std::thread::sleep(Duration::from_millis(1));
-        token = ksni::current_xdg_activation_token();
-    }
+        ksni::current_xdg_activation_token()
+    });
     store_xdg_activation_token(token);
 }
 
@@ -51,6 +49,28 @@ fn has_pending_xdg_token() -> bool {
         .ok()
         .and_then(|g| g.as_ref().map(|_| ()))
         .is_some()
+}
+
+/// Refresh cached Wayland display/surface pointers (UI thread).
+#[cfg(target_os = "linux")]
+pub fn cache_wayland_handles(
+    window: &(impl raw_window_handle::HasDisplayHandle + raw_window_handle::HasWindowHandle),
+) {
+    use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+    let Ok(display) = window.display_handle() else {
+        return;
+    };
+    let Ok(surface) = window.window_handle() else {
+        return;
+    };
+    let (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(s)) =
+        (display.as_raw(), surface.as_raw())
+    else {
+        return;
+    };
+    if let Ok(mut slot) = WAYLAND_PTRS.lock() {
+        *slot = Some((d.display.as_ptr() as usize, s.surface.as_ptr() as usize));
+    }
 }
 
 /// Consume one activate-retry slot (once per UI frame that retries raise/focus).
@@ -78,8 +98,8 @@ pub fn request_show_window(ctx: &eframe::egui::Context) {
         eframe::egui::viewport::WindowLevel::Normal,
     ));
     ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
-    // Wayland: Focus is a no-op. Plasma token is fed on the next UI frame; if none
-    // is pending yet, arm Informational attention as a weak fallback.
+    // Wayland: Focus is a no-op. Prefer Plasma token (tray-thread activate); else
+    // Informational attention so winit requests its own xdg_activation token.
     if std::env::var_os("WAYLAND_DISPLAY").is_some() && !has_pending_xdg_token() {
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::RequestUserAttention(
             eframe::egui::UserAttentionType::Informational,
@@ -88,42 +108,61 @@ pub fn request_show_window(ctx: &eframe::egui::Context) {
     ctx.request_repaint();
 }
 
-/// Feed a pending Plasma token into `xdg_activation_v1.activate`, if any.
-/// On failure, arms Informational attention so raise is not left dead.
+/// Activate immediately on the tray thread using cached surface pointers.
 #[cfg(target_os = "linux")]
-pub fn try_feed_pending_xdg_token(
-    ctx: &eframe::egui::Context,
-    window: &(impl raw_window_handle::HasDisplayHandle + raw_window_handle::HasWindowHandle),
-) {
+pub fn try_activate_pending_on_cached_surface() {
+    if !has_pending_xdg_token() {
+        return;
+    }
+    let Some((display, surface)) = (WAYLAND_PTRS.lock().ok().and_then(|g| *g)) else {
+        return;
+    };
     let Some(token) = take_xdg_activation_token() else {
         return;
     };
-    if activate_wayland_with_token(window, &token) {
-        return;
+    if !wayland_activate::activate_ptrs(display, surface, &token) {
+        store_xdg_activation_token(Some(token));
     }
-    // Token present but activate failed (bad handle / missing global) — don't leave
-    // the raise dead after skipping Attention in `request_show_window`.
-    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::RequestUserAttention(
-        eframe::egui::UserAttentionType::Informational,
-    ));
+}
+
+/// UI thread: cache handles; feed any leftover token if tray activate could not.
+#[cfg(target_os = "linux")]
+pub fn on_ui_frame(
+    window: &(impl raw_window_handle::HasDisplayHandle + raw_window_handle::HasWindowHandle),
+) {
+    cache_wayland_handles(window);
+    if let Some(token) = take_xdg_activation_token() {
+        let _ = activate_wayland_with_token(window, &token);
+    }
 }
 
 /// Feed a compositor-issued XDG token into `xdg_activation_v1.activate` for this window.
-///
-/// Uses a guest `wayland-client` connection on winit's `wl_display` so the surface
-/// object-id matches. `activate` is reply-less; we flush only after a one-shot registry
-/// roundtrip to bind the global. Returns whether an activate request was submitted.
 #[cfg(target_os = "linux")]
 pub fn activate_wayland_with_token(
     window: &(impl raw_window_handle::HasDisplayHandle + raw_window_handle::HasWindowHandle),
     token: &str,
 ) -> bool {
-    wayland_activate::activate(window, token)
+    use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+    let Ok(display) = window.display_handle() else {
+        return false;
+    };
+    let Ok(surface) = window.window_handle() else {
+        return false;
+    };
+    let (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(s)) =
+        (display.as_raw(), surface.as_raw())
+    else {
+        return false;
+    };
+    wayland_activate::activate_ptrs(
+        d.display.as_ptr() as usize,
+        s.surface.as_ptr() as usize,
+        token,
+    )
 }
 
 #[cfg(target_os = "linux")]
 mod wayland_activate {
-    use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
     use wayland_client::{
         delegate_noop,
         protocol::{wl_registry, wl_surface},
@@ -161,34 +200,20 @@ mod wayland_activate {
     delegate_noop!(Globals: ignore XdgActivationV1);
     delegate_noop!(Globals: ignore wl_surface::WlSurface);
 
-    pub(super) fn activate(
-        window: &(impl HasDisplayHandle + HasWindowHandle),
-        token: &str,
-    ) -> bool {
-        let Ok(display) = window.display_handle() else {
+    pub(super) fn activate_ptrs(display: usize, surface: usize, token: &str) -> bool {
+        if display == 0 || surface == 0 {
             return false;
-        };
-        let Ok(surface) = window.window_handle() else {
-            return false;
-        };
-        let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(surface)) =
-            (display.as_raw(), surface.as_raw())
-        else {
-            return false;
-        };
-
-        // SAFETY: `window` owns both handles for this call. Guest backend must not
-        // disconnect the display or destroy the surface (foreign / from_ptr objects).
+        }
+        // SAFETY: pointers from a live eframe Wayland window (UI-cached). Guest
+        // backend must not disconnect the display or destroy the surface.
         let backend = unsafe {
-            wayland_backend::client::Backend::from_foreign_display(
-                display.display.as_ptr().cast(),
-            )
+            wayland_backend::client::Backend::from_foreign_display(display as *mut _)
         };
         let connection = Connection::from_backend(backend);
         let Ok(surface_id) = (unsafe {
             wayland_backend::client::ObjectId::from_ptr(
                 wl_surface::WlSurface::interface(),
-                surface.surface.as_ptr().cast(),
+                surface as *mut _,
             )
         }) else {
             return false;
