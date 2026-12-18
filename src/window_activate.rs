@@ -175,6 +175,8 @@ pub fn activate_wayland_with_token(
 
 #[cfg(target_os = "linux")]
 mod wayland_activate {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use wayland_client::{
         delegate_noop,
         protocol::{wl_registry, wl_surface},
@@ -182,28 +184,32 @@ mod wayland_activate {
     };
     use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 
+    /// Compositor global name for `xdg_activation_v1` (0 = unknown). Reused so later
+    /// activates can bind without another blocking registry roundtrip.
+    static XDG_ACTIVATION_GLOBAL: AtomicU32 = AtomicU32::new(0);
+
     #[derive(Default)]
     struct Globals {
-        activation: Option<XdgActivationV1>,
+        activation_name: Option<u32>,
     }
 
     impl Dispatch<wl_registry::WlRegistry, ()> for Globals {
         fn event(
             state: &mut Self,
-            registry: &wl_registry::WlRegistry,
+            _: &wl_registry::WlRegistry,
             event: wl_registry::Event,
             _: &(),
             _: &Connection,
-            queue: &QueueHandle<Self>,
+            _: &QueueHandle<Self>,
         ) {
             if let wl_registry::Event::Global {
                 name,
                 interface,
-                version,
+                version: _,
             } = event
             {
                 if interface == "xdg_activation_v1" {
-                    state.activation = Some(registry.bind(name, version.min(1), queue, ()));
+                    state.activation_name = Some(name);
                 }
             }
         }
@@ -236,15 +242,29 @@ mod wayland_activate {
 
         let mut queue = connection.new_event_queue();
         let handle = queue.handle();
-        let _registry = connection.display().get_registry(&handle, ());
-        let mut globals = Globals::default();
-        if queue.roundtrip(&mut globals).is_err() {
-            return false;
-        }
-        let Some(activation) = globals.activation else {
-            return false;
+        let global_name = match XDG_ACTIVATION_GLOBAL.load(Ordering::Acquire) {
+            0 => {
+                let registry = connection.display().get_registry(&handle, ());
+                let mut globals = Globals::default();
+                if queue.roundtrip(&mut globals).is_err() {
+                    return false;
+                }
+                let Some(name) = globals.activation_name else {
+                    return false;
+                };
+                XDG_ACTIVATION_GLOBAL.store(name, Ordering::Release);
+                drop(registry);
+                name
+            }
+            name => name,
         };
+
+        let registry = connection.display().get_registry(&handle, ());
+        let activation: XdgActivationV1 = registry.bind(global_name, 1, &handle, ());
+        drop(registry);
         activation.activate(token.to_owned(), &surface);
+        // Guest Drop does not send protocol destructors — destroy explicitly.
+        activation.destroy();
         connection.flush().is_ok()
     }
 }
