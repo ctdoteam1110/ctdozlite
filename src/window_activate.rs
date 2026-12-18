@@ -90,7 +90,11 @@ pub fn take_activate_retry() -> bool {
 }
 
 /// Visible + unminimize + Normal level + Focus, then retry Focus for a few frames.
-pub fn request_show_window(ctx: &eframe::egui::Context) {
+///
+/// `arm_wayland_attention`: when true on Wayland, also send Informational attention.
+/// Callers must decide from the activation *outcome* (not from token presence): skip
+/// after a successful `xdg_activation.activate`, arm when activate did not run or failed.
+pub fn request_show_window(ctx: &eframe::egui::Context, arm_wayland_attention: bool) {
     ACTIVATE_RETRIES.store(3, Ordering::Release);
     ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
@@ -98,9 +102,7 @@ pub fn request_show_window(ctx: &eframe::egui::Context) {
         eframe::egui::viewport::WindowLevel::Normal,
     ));
     ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
-    // Wayland: Focus is a no-op. Prefer Plasma token (tray-thread activate); else
-    // Informational attention so winit requests its own xdg_activation token.
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() && !has_pending_xdg_token() {
+    if arm_wayland_attention && std::env::var_os("WAYLAND_DISPLAY").is_some() {
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::RequestUserAttention(
             eframe::egui::UserAttentionType::Informational,
         ));
@@ -109,30 +111,40 @@ pub fn request_show_window(ctx: &eframe::egui::Context) {
 }
 
 /// Activate immediately on the tray thread using cached surface pointers.
+/// Returns whether `xdg_activation.activate` was submitted successfully.
 #[cfg(target_os = "linux")]
-pub fn try_activate_pending_on_cached_surface() {
+pub fn try_activate_pending_on_cached_surface() -> bool {
     if !has_pending_xdg_token() {
-        return;
+        return false;
     }
     let Some((display, surface)) = (WAYLAND_PTRS.lock().ok().and_then(|g| *g)) else {
-        return;
+        return false;
     };
     let Some(token) = take_xdg_activation_token() else {
-        return;
+        return false;
     };
-    if !wayland_activate::activate_ptrs(display, surface, &token) {
+    if wayland_activate::activate_ptrs(display, surface, &token) {
+        true
+    } else {
         store_xdg_activation_token(Some(token));
+        false
     }
 }
 
 /// UI thread: cache handles; feed any leftover token if tray activate could not.
+/// Arms Attention when a leftover token's activate attempt fails locally.
 #[cfg(target_os = "linux")]
 pub fn on_ui_frame(
+    ctx: &eframe::egui::Context,
     window: &(impl raw_window_handle::HasDisplayHandle + raw_window_handle::HasWindowHandle),
 ) {
     cache_wayland_handles(window);
     if let Some(token) = take_xdg_activation_token() {
-        let _ = activate_wayland_with_token(window, &token);
+        if !activate_wayland_with_token(window, &token) {
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::RequestUserAttention(
+                eframe::egui::UserAttentionType::Informational,
+            ));
+        }
     }
 }
 

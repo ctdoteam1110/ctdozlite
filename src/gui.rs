@@ -8977,7 +8977,7 @@ impl ZaloGuiApp {
         }
         // Cache Wayland ptrs + leftover token feed; Focus retries for X11 YesWait.
         #[cfg(target_os = "linux")]
-        crate::window_activate::on_ui_frame(frame);
+        crate::window_activate::on_ui_frame(ctx, frame);
         #[cfg(target_os = "linux")]
         if crate::window_activate::take_activate_retry() {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(

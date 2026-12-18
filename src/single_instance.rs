@@ -370,7 +370,8 @@ pub fn show_window(ctx: &eframe::egui::Context) {
     }
     #[cfg(target_os = "linux")]
     {
-        crate::window_activate::request_show_window(ctx);
+        // No Plasma tray token on second-instance nudge — arm Attention fallback.
+        crate::window_activate::request_show_window(ctx, true);
     }
     #[cfg(all(not(windows), not(target_os = "linux")))]
     {

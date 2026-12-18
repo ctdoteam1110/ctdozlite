@@ -107,8 +107,9 @@ struct AppTray {
 impl AppTray {
     fn show_window(&self) {
         crate::window_activate::capture_ksni_xdg_token();
-        crate::window_activate::try_activate_pending_on_cached_surface();
-        crate::window_activate::request_show_window(&self.ctx);
+        let activated = crate::window_activate::try_activate_pending_on_cached_surface();
+        // Attention only when activate did not submit (no token / no ptrs / local fail).
+        crate::window_activate::request_show_window(&self.ctx, !activated);
     }
 }
 
