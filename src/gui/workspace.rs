@@ -7701,6 +7701,9 @@ impl ZaloGuiApp {
                     let contextual_stickers = if posting_restricted
                         || !emoji_candidates.is_empty()
                     {
+                        if !emoji_candidates.is_empty() {
+                            self.note_composer_text_edit();
+                        }
                         Vec::new()
                     } else {
                         self.resolve_contextual_sticker_suggestions(ctx)
