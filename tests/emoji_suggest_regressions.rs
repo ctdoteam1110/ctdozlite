@@ -1,6 +1,6 @@
 //! Composer `:shortcode` extract / replace / filter regressions.
 
-use ctdozlite::gui::emoji_suggest::{
+use zalo_rust::gui::emoji_suggest::{
     extract_active_emoji_query, filter_emoji_shortcodes, replace_active_emoji_in_text,
 };
 
