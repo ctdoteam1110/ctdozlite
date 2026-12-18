@@ -7578,7 +7578,7 @@ impl ZaloGuiApp {
                         .is_some_and(|thread| thread.is_group && thread.presentation.posting_restricted == Some(true));
 
                     let composer_id = Id::new(("chat_composer_input", &thread_id));
-                    let composer_cursor_char =
+                    let mut composer_cursor_char =
                         egui::TextEdit::load_state(ui.ctx(), composer_id)
                             .and_then(|st| st.cursor.char_range())
                             .map(|r| r.primary.index);
@@ -10318,6 +10318,40 @@ impl ZaloGuiApp {
                                             }
                                         }
                                     });
+
+                                    composer_cursor_char =
+                                        egui::TextEdit::load_state(ui.ctx(), composer_id)
+                                            .and_then(|st| st.cursor.char_range())
+                                            .map(|r| r.primary.index);
+                                    {
+                                        let post_edit_head = match composer_cursor_char {
+                                            Some(ci) => {
+                                                let b = self
+                                                    .input_message
+                                                    .char_indices()
+                                                    .nth(ci)
+                                                    .map(|(idx, _)| idx)
+                                                    .unwrap_or(self.input_message.len());
+                                                &self.input_message[..b]
+                                            }
+                                            None => self.input_message.as_str(),
+                                        };
+                                        if mention_candidates.is_empty() {
+                                            if let Some((_, q)) =
+                                                super::emoji_suggest::extract_active_emoji_query(
+                                                    post_edit_head,
+                                                )
+                                            {
+                                                if self.dismissed_emoji_suggest_for != q {
+                                                    emoji_candidates = super::emoji_suggest::filter_emoji_shortcodes(q);
+                                                } else {
+                                                    emoji_candidates.clear();
+                                                }
+                                            } else {
+                                                emoji_candidates.clear();
+                                            }
+                                        }
+                                    }
 
                                     let mut chosen_mention = None;
                                     let mut chosen_emoji: Option<String> = None;
