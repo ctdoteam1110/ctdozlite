@@ -7673,7 +7673,28 @@ impl ZaloGuiApp {
                         }
                     }
 
-                    let contextual_stickers = if posting_restricted { Vec::new() } else { self.resolve_contextual_sticker_suggestions(ctx) };
+                    let active_emoji_info = super::emoji_suggest::extract_active_emoji_query(
+                        mention_head,
+                    )
+                    .map(|(pos, q)| (pos, q.to_string()));
+                    let mut emoji_candidates: Vec<super::emoji_suggest::EmojiCandidate> =
+                        Vec::new();
+                    if mention_candidates.is_empty() {
+                        if let Some((_, ref query)) = active_emoji_info {
+                            if &self.dismissed_emoji_suggest_for != query {
+                                emoji_candidates =
+                                    super::emoji_suggest::filter_emoji_shortcodes(query);
+                            }
+                        }
+                    }
+
+                    let contextual_stickers = if posting_restricted
+                        || !emoji_candidates.is_empty()
+                    {
+                        Vec::new()
+                    } else {
+                        self.resolve_contextual_sticker_suggestions(ctx)
+                    };
                     let composer_link_preview = if posting_restricted {
                         None
                     } else {
@@ -10266,6 +10287,7 @@ impl ZaloGuiApp {
                                     });
 
                                     let mut chosen_mention = None;
+                                    let mut chosen_emoji: Option<String> = None;
                                     if !mention_candidates.is_empty() && response.has_focus() {
                                         let len = mention_candidates.len();
                                         if self.composer_mention_selected >= len {
@@ -10290,6 +10312,32 @@ impl ZaloGuiApp {
                                                 mention_candidates.get(self.composer_mention_selected)
                                             {
                                                 chosen_mention = Some(cand.name.clone());
+                                            }
+                                        }
+                                    } else if !emoji_candidates.is_empty() && response.has_focus() {
+                                        let len = emoji_candidates.len();
+                                        if self.composer_emoji_selected >= len {
+                                            self.composer_emoji_selected = 0;
+                                        }
+                                        if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                                            self.composer_emoji_selected =
+                                                (self.composer_emoji_selected + len - 1) % len;
+                                        } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                                            self.composer_emoji_selected =
+                                                (self.composer_emoji_selected + 1) % len;
+                                        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                            if let Some((_, ref q)) = active_emoji_info {
+                                                self.dismissed_emoji_suggest_for = q.clone();
+                                            }
+                                        } else if ui.input(|i| i.key_pressed(Key::Tab))
+                                            || (send_via_enter
+                                                && !is_ime_busy
+                                                && (response.has_focus() || response.lost_focus()))
+                                        {
+                                            if let Some(cand) =
+                                                emoji_candidates.get(self.composer_emoji_selected)
+                                            {
+                                                chosen_emoji = Some(cand.glyph.clone());
                                             }
                                         }
                                     } else if !contextual_stickers.is_empty() && response.has_focus() {
@@ -10333,6 +10381,28 @@ impl ZaloGuiApp {
                                             self.dismissed_mention_suggest_for.clear();
                                             response.request_focus();
                                         }
+                                    } else if let Some(ref glyph) = chosen_emoji {
+                                        if let Some((new_text, new_cursor_char)) =
+                                            super::emoji_suggest::replace_active_emoji_in_text(
+                                                &self.input_message,
+                                                composer_cursor_char,
+                                                glyph,
+                                            )
+                                        {
+                                            self.input_message = new_text;
+                                            if let Some(mut st) =
+                                                egui::TextEdit::load_state(ui.ctx(), composer_id)
+                                            {
+                                                let cc = egui::text::CCursor::new(new_cursor_char);
+                                                st.cursor.set_char_range(Some(
+                                                    egui::text::CCursorRange::one(cc),
+                                                ));
+                                                st.store(ui.ctx(), composer_id);
+                                            }
+                                            self.composer_emoji_selected = 0;
+                                            self.dismissed_emoji_suggest_for.clear();
+                                            response.request_focus();
+                                        }
                                     }
 
                                     let is_ime_busy = self.ime_is_cjk && (self.ime_active || self.ime_just_committed);
@@ -10341,6 +10411,7 @@ impl ZaloGuiApp {
                                     }
 
                                     let enter_pressed = chosen_mention.is_none()
+                                        && chosen_emoji.is_none()
                                         && (response.lost_focus()
                                             || response.has_focus())
                                         && send_via_enter
@@ -10456,8 +10527,10 @@ impl ZaloGuiApp {
                                 });
                         });
 
-                    // 4a. Floating Mention Suggestion Popover (`egui::Area`, rendered AFTER composer bar)
+                    // 4a. Floating suggest popovers (`egui::Area`, rendered AFTER composer bar)
+                    // Priority: mention → emoji shortcode → sticker strip → link preview.
                     let mut click_chosen_mention = None;
+                    let mut click_chosen_emoji: Option<String> = None;
                     if !mention_candidates.is_empty() {
                         if let Some(chosen) = self.render_mention_suggestion_popover(
                             ctx,
@@ -10467,6 +10540,16 @@ impl ZaloGuiApp {
                             pal,
                         ) {
                             click_chosen_mention = Some(chosen);
+                        }
+                    } else if !emoji_candidates.is_empty() {
+                        if let Some(glyph) = self.render_emoji_suggestion_popover(
+                            ctx,
+                            composer_frame.response.rect,
+                            &emoji_candidates,
+                            self.composer_emoji_selected,
+                            pal,
+                        ) {
+                            click_chosen_emoji = Some(glyph);
                         }
                     } else if !contextual_stickers.is_empty() && !self.sticker_picker_open {
                         self.render_contextual_sticker_popover(
@@ -10488,6 +10571,7 @@ impl ZaloGuiApp {
                     );
                     if let Some(ref link_meta) = composer_link_preview {
                         if mention_candidates.is_empty()
+                            && emoji_candidates.is_empty()
                             && contextual_stickers.is_empty()
                             && !self.sticker_picker_open
                         {
@@ -10519,6 +10603,28 @@ impl ZaloGuiApp {
                             }
                             self.composer_mention_selected = 0;
                             self.dismissed_mention_suggest_for.clear();
+                            self.composer_focus_pending = true;
+                        }
+                    } else if let Some(glyph) = click_chosen_emoji {
+                        if let Some((new_text, new_cursor_char)) =
+                            super::emoji_suggest::replace_active_emoji_in_text(
+                                &self.input_message,
+                                composer_cursor_char,
+                                &glyph,
+                            )
+                        {
+                            self.input_message = new_text;
+                            if let Some(mut st) =
+                                egui::TextEdit::load_state(ui.ctx(), composer_id)
+                            {
+                                let cc = egui::text::CCursor::new(new_cursor_char);
+                                st.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::one(cc),
+                                ));
+                                st.store(ui.ctx(), composer_id);
+                            }
+                            self.composer_emoji_selected = 0;
+                            self.dismissed_emoji_suggest_for.clear();
                             self.composer_focus_pending = true;
                         }
                     }
@@ -11720,6 +11826,140 @@ impl ZaloGuiApp {
                 self.show_toast(format!("Không gửi được thoại: {e}"));
             }
         }
+    }
+
+    pub(super) fn render_emoji_suggestion_popover(
+        &mut self,
+        ctx: &egui::Context,
+        composer_rect: Rect,
+        candidates: &[super::emoji_suggest::EmojiCandidate],
+        selected_idx: usize,
+        pal: &ThemePalette,
+    ) -> Option<String> {
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let max_visible = 6;
+        let item_h = 36.0_f32;
+        let header_h = 28.0_f32;
+        let footer_h = 24.0_f32;
+        let visible_items = candidates.len().min(max_visible);
+        let content_h = (visible_items as f32 * item_h) + header_h + footer_h + 16.0;
+        let raw_comp_w = composer_rect.width();
+        let popover_w = if raw_comp_w.is_finite() {
+            raw_comp_w.clamp(280.0, 380.0_f32.max(280.0))
+        } else {
+            320.0
+        };
+        let pos = Pos2::new(
+            composer_rect.left() + 8.0,
+            (composer_rect.top() - content_h - 4.0).max(48.0),
+        );
+
+        let mut chosen = None;
+
+        egui::Area::new(Id::new("zalo_composer_emoji_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(if pal.is_dark {
+                        Color32::from_rgb(33, 37, 43)
+                    } else {
+                        Color32::WHITE
+                    })
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .rounding(Rounding::same(10.0))
+                    .shadow(egui::epaint::Shadow {
+                        offset: Vec2::new(0.0, -4.0),
+                        blur: 16.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(if pal.is_dark { 120 } else { 35 }),
+                    })
+                    .inner_margin(Margin::symmetric(10.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.set_width(popover_w - 20.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Emoji khớp :…")
+                                    .size(11.0)
+                                    .color(pal.primary)
+                                    .strong(),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+
+                        let scroll_max_h = (visible_items as f32 * item_h) + 2.0;
+                        egui::ScrollArea::vertical()
+                            .id_salt("emoji_candidates_scroll")
+                            .max_height(scroll_max_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (idx, cand) in candidates.iter().enumerate() {
+                                    let is_sel = idx == selected_idx;
+                                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), item_h),
+                                        Sense::click(),
+                                    );
+
+                                    if is_sel || row_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            Rounding::same(6.0),
+                                            if is_sel {
+                                                pal.bg_selected
+                                            } else {
+                                                pal.bg_hover
+                                            },
+                                        );
+                                    }
+
+                                    let glyph_pos =
+                                        Pos2::new(row_rect.left() + 18.0, row_rect.center().y);
+                                    ui.painter().text(
+                                        glyph_pos,
+                                        egui::Align2::CENTER_CENTER,
+                                        &cand.glyph,
+                                        FontId::proportional(18.0),
+                                        pal.text_primary,
+                                    );
+
+                                    let name_left = row_rect.left() + 38.0;
+                                    ui.painter().text(
+                                        Pos2::new(name_left, row_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        format!(":{}:", cand.shortcode),
+                                        FontId::proportional(13.0),
+                                        if is_sel {
+                                            pal.primary
+                                        } else {
+                                            pal.text_primary
+                                        },
+                                    );
+
+                                    if row_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                                    {
+                                        chosen = Some(cand.glyph.clone());
+                                    }
+                                }
+                            });
+
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("↑↓ duyệt · Enter/Tab chèn · Esc huỷ")
+                                .size(10.5)
+                                .color(pal.text_muted),
+                        );
+                    });
+            });
+
+        chosen
     }
 
     pub(super) fn render_mention_suggestion_popover(
