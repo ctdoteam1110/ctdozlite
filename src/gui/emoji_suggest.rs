@@ -4,6 +4,60 @@
 
 use std::sync::OnceLock;
 
+/// Active incomplete `:query` before the caret, if any.
+///
+/// Returns `(byte_index_of_opening_colon, query_without_colon)`.
+/// Requires the full token (`:` + query) to be at least 3 characters; allows any
+/// predecessor (e.g. `Hello!:so`); suppresses `://` URL schemes; rejects a token
+/// that already contains whitespace or a closing colon.
+pub(crate) fn extract_active_emoji_query(text: &str) -> Option<(usize, &str)> {
+    let colon_idx = text.rfind(':')?;
+    let after = &text[colon_idx + 1..];
+    if after.starts_with("//") {
+        return None;
+    }
+    if after.is_empty()
+        || after.contains(|c: char| c.is_whitespace())
+        || after.contains(':')
+    {
+        return None;
+    }
+    // Characters: ':' + query must be >= 3 (`:so` opens; `:s` stays quiet).
+    if 1 + after.chars().count() < 3 {
+        return None;
+    }
+    if !after
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+    {
+        return None;
+    }
+    Some((colon_idx, after))
+}
+
+/// Replace the active `:query` token at/before `cursor_char` with `glyph`.
+pub(crate) fn replace_active_emoji_in_text(
+    text: &str,
+    cursor_char: Option<usize>,
+    glyph: &str,
+) -> Option<(String, usize)> {
+    let cursor_byte = match cursor_char {
+        Some(ci) => text
+            .char_indices()
+            .nth(ci)
+            .map(|(b, _)| b)
+            .unwrap_or(text.len()),
+        None => text.len(),
+    };
+    let head = &text[..cursor_byte];
+    let (colon_pos, _q) = extract_active_emoji_query(head)?;
+    let prefix = &text[..colon_pos];
+    let suffix = &text[cursor_byte..];
+    let new_cursor_char = prefix.chars().count() + glyph.chars().count();
+    let new_text = format!("{prefix}{glyph}{suffix}");
+    Some((new_text, new_cursor_char))
+}
+
 /// `(shortcode, unicode)` pairs for default-skin-tone emoji that Twemoji can paint.
 fn catalog() -> &'static [(&'static str, &'static str)] {
     static CATALOG: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
