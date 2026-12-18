@@ -7690,8 +7690,27 @@ impl ZaloGuiApp {
                             self.dismissed_emoji_suggest_for.clear();
                         }
                     }
+                    let composer_focused = ui.memory(|m| m.has_focus(composer_id));
+                    let chat_modal_open = self.settings_modal_open
+                        || self.sync_popover_open
+                        || self.phone_modal_open
+                        || self.update_modal_open
+                        || self.feed_modal_open
+                        || self.schedule_modal_open
+                        || self.saved_modal_open
+                        || self.reminder_modal_open
+                        || self.folder_modal_open
+                        || self.forward_msg.is_some()
+                        || self.mention_profile_sheet.is_some()
+                        || self.image_viewer.is_some()
+                        || self.map_viewer.is_some()
+                        || self.video_player.is_some()
+                        || self.doc_viewer.is_some()
+                        || self.edit_history_open.is_some();
                     // Dismiss before edit/voice/attachment Escape handlers below.
                     if !emoji_candidates.is_empty()
+                        && composer_focused
+                        && !chat_modal_open
                         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
                     {
                         if let Some((_, ref q)) = active_emoji_info {
@@ -10065,7 +10084,10 @@ impl ZaloGuiApp {
                                                 is_group,
                                             );
                                             let hide_vi_preedit_sel = self.ime_active && !self.ime_is_cjk;
-                                            if !emoji_candidates.is_empty() {
+                                            if !emoji_candidates.is_empty()
+                                                && composer_focused
+                                                && !chat_modal_open
+                                            {
                                                 let len = emoji_candidates.len();
                                                 if self.composer_emoji_selected >= len {
                                                     self.composer_emoji_selected = 0;
