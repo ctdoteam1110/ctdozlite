@@ -7687,6 +7687,16 @@ impl ZaloGuiApp {
                             }
                         }
                     }
+                    // Dismiss before edit/voice/attachment Escape handlers below.
+                    if !emoji_candidates.is_empty()
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+                    {
+                        if let Some((_, ref q)) = active_emoji_info {
+                            self.dismissed_emoji_suggest_for = q.clone();
+                        }
+                        emoji_candidates.clear();
+                        self.composer_focus_pending = true;
+                    }
 
                     let contextual_stickers = if posting_restricted
                         || !emoji_candidates.is_empty()
