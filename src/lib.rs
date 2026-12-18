@@ -35,6 +35,8 @@ pub mod session;
 pub mod session_vault;
 /// One GUI process per data folder: instance lock and "show window" requests.
 pub mod single_instance;
+/// Deferred raise/focus after tray or second-instance show (X11 YesWait + Wayland).
+pub mod window_activate;
 pub mod socket;
 pub mod storage_manager;
 pub mod store;

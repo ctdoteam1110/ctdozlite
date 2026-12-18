@@ -8975,6 +8975,18 @@ impl ZaloGuiApp {
         if !self.is_parked_in_windows_tray() {
             self.ensure_windows_frameless_subclass(ctx);
         }
+        // Retry raise/focus after tray/show: first-frame Focus is often ignored on X11
+        // while visibility is still YesWait; clear AlwaysOnBottom/BELOW if stuck.
+        #[cfg(target_os = "linux")]
+        if crate::window_activate::take_activate_retry() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::viewport::WindowLevel::Normal,
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // Consume Plasma token when present (future: feed into winit activate).
+            let _ = crate::window_activate::take_xdg_activation_token();
+            ctx.request_repaint();
+        }
         self.memory_compact_ticks = self.memory_compact_ticks.wrapping_add(1);
         if self.memory_compact_ticks == 16 || self.memory_compact_ticks % 128 == 0 {
             self.compact_session_memory();

@@ -1482,9 +1482,9 @@ fn process_viewport_command(
             egui::viewport::IMEPurpose::Normal => winit::window::ImePurpose::Normal,
         }),
         ViewportCommand::Focus => {
-            if !window.has_focus() {
-                window.focus_window();
-            }
+            // Always request raise/activation. Skipping when `has_focus` is true left
+            // windows stuck below others (and X11 hide→show races YesWait vs Focus).
+            window.focus_window();
         }
         ViewportCommand::RequestUserAttention(a) => {
             window.request_user_attention(match a {
