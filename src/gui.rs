@@ -4638,14 +4638,10 @@ impl ZaloGuiApp {
         }
         let text = self.draft_text_for(thread_id);
         let db = crate::store::db_path_for_account(&self.user_uin);
-        let thread_id = thread_id.to_string();
-        let reply_ref = reply_ref.to_string();
         let now = crate::login::unix_now() as i64;
-        std::thread::spawn(move || {
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                let _ = st.set_draft(&thread_id, &text, &reply_ref, now);
-            }
-        });
+        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+            let _ = st.set_draft(thread_id, &text, reply_ref, now);
+        }
     }
 
     fn clear_draft_reply_maps(&mut self, thread_id: &str) {
@@ -4719,7 +4715,11 @@ impl ZaloGuiApp {
                 apply_draft_reply_edit(quoted, new_text, new_msg_id, new_ts);
             }
         }
-        if saved_hit || banner_hit {
+        let stored_names_edited = self
+            .draft_reply_map
+            .get(thread_id)
+            .is_some_and(|reply_id| reply_id == old_msg_id);
+        if banner_hit || stored_names_edited {
             if !new_msg_id.is_empty() {
                 self.draft_reply_map
                     .insert(thread_id.to_string(), new_msg_id.to_string());
@@ -4839,11 +4839,9 @@ impl ZaloGuiApp {
         }
         let db = crate::store::db_path_for_account(&self.user_uin);
         let now = crate::login::unix_now() as i64;
-        std::thread::spawn(move || {
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                let _ = st.set_draft(&old_tid, &text, &reply_ref, now);
-            }
-        });
+        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+            let _ = st.set_draft(&old_tid, &text, &reply_ref, now);
+        }
     }
 
     /// Nạp nháp của thread mới vào composer + reply banner (WaveA1).
@@ -6877,6 +6875,9 @@ impl ZaloGuiApp {
                     self.group_stats_loading.clear();
                     self.group_summary_pending = None;
                     self.group_jump_pending = None;
+                    self.draft_reply_map.clear();
+                    self.draft_reply_msgs.clear();
+                    self.replying_to = None;
                 }
                 GuiEvent::BackgroundAccountActivity(activity) => {
                     self.handle_background_account_activity(activity);
