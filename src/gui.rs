@@ -4616,16 +4616,48 @@ impl ZaloGuiApp {
             .is_some_and(|thread| thread.id == thread_id)
     }
 
+    fn draft_text_for(&self, thread_id: &str) -> String {
+        if let Some(em) = self.editing_message.as_ref() {
+            if em.thread_id == thread_id {
+                return em.draft.clone();
+            }
+        }
+        if self.draft_reply_on_thread(thread_id) {
+            self.input_message.clone()
+        } else {
+            self.draft_map
+                .get(thread_id)
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+
+    fn persist_draft_reply_ref(&self, thread_id: &str, reply_ref: &str) {
+        if thread_id.is_empty() {
+            return;
+        }
+        let text = self.draft_text_for(thread_id);
+        let db = crate::store::db_path_for_account(&self.user_uin);
+        let thread_id = thread_id.to_string();
+        let reply_ref = reply_ref.to_string();
+        let now = crate::login::unix_now() as i64;
+        std::thread::spawn(move || {
+            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                let _ = st.set_draft(&thread_id, &text, &reply_ref, now);
+            }
+        });
+    }
+
     fn clear_draft_reply_maps(&mut self, thread_id: &str) {
         self.draft_reply_map.remove(thread_id);
         self.draft_reply_msgs.remove(thread_id);
-        if !self
-            .draft_map
-            .get(thread_id)
-            .is_some_and(|text| !text.trim().is_empty())
-        {
+        if self.draft_text_for(thread_id).trim().is_empty() {
+            self.draft_map.remove(thread_id);
             self.draft_threads.remove(thread_id);
+        } else {
+            self.draft_threads.insert(thread_id.to_string());
         }
+        self.persist_draft_reply_ref(thread_id, "");
     }
 
     /// Drop a saved quote after the target expires, is deleted, or is recalled.
@@ -4644,16 +4676,16 @@ impl ZaloGuiApp {
                 .draft_reply_map
                 .get(thread_id)
                 .is_some_and(|reply_id| reply_id == msg_id);
-        if saved_hit || map_hit {
-            self.clear_draft_reply_maps(thread_id);
-        }
-        if self.draft_reply_on_thread(thread_id)
+        let banner_hit = self.draft_reply_on_thread(thread_id)
             && self
                 .replying_to
                 .as_ref()
-                .is_some_and(|message| matches(message))
-        {
+                .is_some_and(|message| matches(message));
+        if banner_hit {
             self.replying_to = None;
+        }
+        if saved_hit || map_hit || banner_hit {
+            self.clear_draft_reply_maps(thread_id);
         }
     }
 
@@ -4668,25 +4700,31 @@ impl ZaloGuiApp {
     ) {
         let matches =
             |message: &ChatMessage| draft_reply_matches_edit(message, old_msg_id, new_ts);
-        if self
+        let saved_hit = self
             .draft_reply_msgs
             .get(thread_id)
-            .is_some_and(|message| matches(message))
-        {
+            .is_some_and(|message| matches(message));
+        if saved_hit {
             if let Some(saved) = self.draft_reply_msgs.get_mut(thread_id) {
                 apply_draft_reply_edit(saved, new_text, new_msg_id, new_ts);
             }
+        }
+        let banner_hit = self.draft_reply_on_thread(thread_id)
+            && self
+                .replying_to
+                .as_ref()
+                .is_some_and(|message| matches(message));
+        if banner_hit {
+            if let Some(quoted) = self.replying_to.as_mut() {
+                apply_draft_reply_edit(quoted, new_text, new_msg_id, new_ts);
+            }
+        }
+        if saved_hit || banner_hit {
             if !new_msg_id.is_empty() {
                 self.draft_reply_map
                     .insert(thread_id.to_string(), new_msg_id.to_string());
             }
-        }
-        if self.draft_reply_on_thread(thread_id) {
-            if let Some(quoted) = self.replying_to.as_mut() {
-                if matches(quoted) {
-                    apply_draft_reply_edit(quoted, new_text, new_msg_id, new_ts);
-                }
-            }
+            self.persist_draft_reply_ref(thread_id, new_msg_id);
         }
     }
 

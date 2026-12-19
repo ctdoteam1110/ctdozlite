@@ -5,6 +5,7 @@ use zalo_rust::gui::{
     apply_draft_reply_edit, draft_reply_from_window, draft_reply_matches_edit,
     draft_reply_matches_id, draft_reply_unavailable,
 };
+use zalo_rust::store::MessageStore;
 
 fn msg(id: &str) -> ChatMessage {
     ChatMessage {
@@ -71,4 +72,33 @@ fn draft_reply_unavailable_covers_vanish_and_recall_text() {
     assert!(draft_reply_unavailable(&quoted));
     quoted.text = "[Tin nhắn đã thu hồi]".into();
     assert!(draft_reply_unavailable(&quoted));
+}
+
+#[test]
+fn clearing_a_quote_only_reply_ref_drops_the_draft_row() {
+    let mut store = MessageStore::open(":memory:").expect("open in-memory store");
+    store
+        .set_draft("thread", "", "quote-id", 1)
+        .expect("save quote-only draft");
+    assert_eq!(store.list_draft_threads(), vec!["thread".to_string()]);
+    store
+        .set_draft("thread", "", "", 2)
+        .expect("clear quote-only draft");
+    assert!(store.get_draft("thread").is_none());
+    assert!(store.list_draft_threads().is_empty());
+}
+
+#[test]
+fn clearing_a_reply_ref_keeps_draft_text() {
+    let mut store = MessageStore::open(":memory:").expect("open in-memory store");
+    store
+        .set_draft("thread", "hello", "old-id", 1)
+        .expect("save text draft");
+    store
+        .set_draft("thread", "hello", "", 2)
+        .expect("clear reply ref");
+    let draft = store.get_draft("thread").expect("text draft remains");
+    assert_eq!(draft.text, "hello");
+    assert!(draft.reply_ref.is_empty());
+    assert_eq!(store.list_draft_threads(), vec!["thread".to_string()]);
 }
