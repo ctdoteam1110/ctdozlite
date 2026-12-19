@@ -380,6 +380,10 @@ fn main() -> Result<()> {
         }
         let native_options = eframe::NativeOptions {
             viewport,
+            vsync: gui::native_vsync_enabled(
+                cfg!(target_os = "linux"),
+                std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
+            ),
             ..Default::default()
         };
 
