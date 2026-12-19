@@ -10338,7 +10338,9 @@ impl ZaloGuiApp {
                                     }
                                     let enter_shift = ui.input(|i| i.modifiers.shift);
                                     if insert_newline_via_enter
-                                        && (emoji_candidates.is_empty() || enter_shift)
+                                        && (emoji_candidates.is_empty()
+                                            || enter_shift
+                                            || chat_modal_open)
                                         && (response.has_focus() || response.lost_focus())
                                     {
                                         if let Some(mut st) =
@@ -10553,8 +10555,7 @@ impl ZaloGuiApp {
                                         && (response.lost_focus()
                                             || response.has_focus())
                                         && send_via_enter
-                                        && !is_ime_busy
-                                        && !(chat_modal_open && !emoji_candidates.is_empty());
+                                        && !is_ime_busy;
                                     if enter_pressed {
                                         if let Some(sel) = self.composer_sticker_selected {
                                             if let Some(st) = contextual_stickers.get(sel) {
