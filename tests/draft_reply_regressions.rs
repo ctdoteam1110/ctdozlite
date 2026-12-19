@@ -1,7 +1,10 @@
 //! Draft reply restore after the in-memory thread window drops older messages.
 
 use zalo_rust::chat::ChatMessage;
-use zalo_rust::gui::draft_reply_from_window;
+use zalo_rust::gui::{
+    apply_draft_reply_edit, draft_reply_from_window, draft_reply_matches_edit,
+    draft_reply_matches_id, draft_reply_unavailable,
+};
 
 fn msg(id: &str) -> ChatMessage {
     ChatMessage {
@@ -34,4 +37,38 @@ fn draft_reply_prefers_the_live_message_over_the_saved_quote() {
 fn draft_reply_stays_missing_when_neither_window_nor_saved_quote_matches() {
     let saved = msg("other");
     assert!(draft_reply_from_window(&[msg("recent")], "gone", Some(&saved)).is_none());
+}
+
+#[test]
+fn draft_reply_match_follows_storage_id_and_edit_identity() {
+    let mut quoted = msg("server-id");
+    quoted.backup_local_id = Some("local-id".into());
+    quoted.ts = 40;
+    assert!(draft_reply_matches_id(&quoted, "local-id", 0));
+    assert!(draft_reply_matches_id(&quoted, "", 40));
+    assert!(!draft_reply_matches_id(&quoted, "other", 40));
+    assert!(draft_reply_matches_edit(&quoted, "server-id", 99));
+    assert!(!draft_reply_matches_edit(&quoted, "local-id", 40));
+}
+
+#[test]
+fn draft_reply_edit_rewrites_the_saved_quote() {
+    let mut quoted = msg("old-id");
+    apply_draft_reply_edit(&mut quoted, "new text", "new-id", 77);
+    assert_eq!(quoted.text, "new text");
+    assert_eq!(quoted.id, "new-id");
+    assert_eq!(quoted.ts, 77);
+    assert!(quoted.edited);
+}
+
+#[test]
+fn draft_reply_unavailable_covers_vanish_and_recall_text() {
+    let mut quoted = msg("quote");
+    assert!(!draft_reply_unavailable(&quoted));
+    quoted.text = "[Tin nhắn đã biến mất]".into();
+    assert!(draft_reply_unavailable(&quoted));
+    quoted.text = "[Đã thu hồi] secret".into();
+    assert!(draft_reply_unavailable(&quoted));
+    quoted.text = "[Tin nhắn đã thu hồi]".into();
+    assert!(draft_reply_unavailable(&quoted));
 }
