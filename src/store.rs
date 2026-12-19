@@ -178,7 +178,7 @@ pub struct StoredThread {
 /// metadata or original text from this row (gui.rs:1908).
 pub const VANISH_TOMBSTONE_JSON: &str = r#"{"vanished":true}"#;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 #[derive(Deserialize)]
 struct ImportedSnapshotMessage {
@@ -534,6 +534,12 @@ impl MessageStore {
                 thread_id TEXT PRIMARY KEY,
                 duration_sec INTEGER NOT NULL,
                 started_at_sec INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS deleted_messages (
+                thread_id TEXT NOT NULL,
+                msg_id TEXT NOT NULL,
+                deleted_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (thread_id, msg_id)
             );",
         )?;
         let has_snapshot_column: bool = conn.query_row(
@@ -651,6 +657,17 @@ impl MessageStore {
             }
             if version < 9 {
                 Self::migrate_v9_canonical_group_thread_ids(conn)?;
+            }
+            if version < 10 {
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS deleted_messages (
+                        thread_id TEXT NOT NULL,
+                        msg_id TEXT NOT NULL,
+                        deleted_at INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (thread_id, msg_id)
+                    );",
+                )?;
+                Self::ensure_messages_fts_schema(conn)?;
             }
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             Ok(())
@@ -2553,6 +2570,10 @@ impl MessageStore {
             }
         };
 
+        if Self::is_message_deleted_on_conn(conn, thread_id, &msg.msg_id, &incoming_cli)? {
+            return Ok(false);
+        }
+
         let mut target_msg_id = msg.msg_id.clone();
         let same_thread_exact: Option<String> = conn
             .query_row(
@@ -2805,6 +2826,70 @@ impl MessageStore {
         Ok(rows > 0)
     }
 
+    fn is_message_deleted_on_conn(
+        conn: &Connection,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+    ) -> Result<bool> {
+        let restored = restored_message_id(thread_id, msg_id);
+        let out_cli = if cli_msg_id.is_empty() {
+            String::new()
+        } else {
+            format!("out_{cli_msg_id}")
+        };
+        let deleted: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM deleted_messages
+                 WHERE thread_id = ?1
+                   AND (
+                       msg_id = ?2
+                       OR msg_id = ?3
+                       OR (?4 != '' AND msg_id IN (?4, ?5))
+                   )
+             )",
+            params![thread_id, msg_id, restored, cli_msg_id, out_cli],
+            |r| r.get(0),
+        )?;
+        Ok(deleted)
+    }
+
+    fn record_deleted_message_ids(
+        conn: &Connection,
+        thread_id: &str,
+        ids: impl IntoIterator<Item = String>,
+        deleted_at: i64,
+    ) -> Result<()> {
+        for raw in ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                conn.execute(
+                    "INSERT OR IGNORE INTO deleted_messages (thread_id, msg_id, deleted_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![thread_id, trimmed, deleted_at],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_message_ids_for_tombstone(
+        conn: &Connection,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<String>> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params, |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut ids = Vec::new();
+        for (mid, cid) in rows.flatten() {
+            ids.push(mid);
+            ids.push(cid);
+        }
+        Ok(ids)
+    }
+
     /// Delete a message from local SQLite when the user chooses to delete it for themselves.
     ///
     /// # Errors
@@ -2813,17 +2898,57 @@ impl MessageStore {
         if thread_id.is_empty() {
             return Ok(());
         }
-        if !msg_id.trim().is_empty() {
-            // A pending action can name the original ID while SQLite stores its restored alias.
-            self.conn.execute(
-                "DELETE FROM messages WHERE thread_id = ?1 AND msg_id IN (?2, ?3)",
-                params![thread_id, msg_id, restored_message_id(thread_id, msg_id)],
-            )?;
-        } else if ts > 0 {
-            self.conn.execute(
-                "DELETE FROM messages WHERE thread_id = ?1 AND ts = ?2",
-                params![thread_id, ts],
-            )?;
+        let canonical_tid = Self::prefixed_numeric_group_id(thread_id);
+        let tid = canonical_tid.as_deref().unwrap_or(thread_id);
+        let now = crate::login::unix_now() as i64;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<()> {
+            if !msg_id.trim().is_empty() {
+                let restored = restored_message_id(tid, msg_id);
+                let bare_cli = msg_id
+                    .strip_prefix("out_")
+                    .unwrap_or(msg_id)
+                    .trim();
+                let mut ids = Self::collect_message_ids_for_tombstone(
+                    &self.conn,
+                    "SELECT msg_id, COALESCE(cli_msg_id, '') FROM messages
+                     WHERE thread_id = ?1
+                       AND (msg_id IN (?2, ?3) OR (?4 != '' AND cli_msg_id = ?4))",
+                    params![tid, msg_id, &restored, bare_cli],
+                )?;
+                ids.push(msg_id.to_owned());
+                ids.push(restored.clone());
+                if !bare_cli.is_empty() {
+                    ids.push(bare_cli.to_owned());
+                }
+                Self::record_deleted_message_ids(&self.conn, tid, ids, now)?;
+                self.conn.execute(
+                    "DELETE FROM messages
+                     WHERE thread_id = ?1
+                       AND (msg_id IN (?2, ?3) OR (?4 != '' AND cli_msg_id = ?4))",
+                    params![tid, msg_id, restored, bare_cli],
+                )?;
+            } else if ts > 0 {
+                let ids = Self::collect_message_ids_for_tombstone(
+                    &self.conn,
+                    "SELECT msg_id, COALESCE(cli_msg_id, '') FROM messages
+                     WHERE thread_id = ?1 AND ts = ?2",
+                    params![tid, ts],
+                )?;
+                Self::record_deleted_message_ids(&self.conn, tid, ids, now)?;
+                self.conn.execute(
+                    "DELETE FROM messages WHERE thread_id = ?1 AND ts = ?2",
+                    params![tid, ts],
+                )?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -2850,23 +2975,79 @@ impl MessageStore {
         if thread_id.is_empty() {
             return Ok(());
         }
-        self.conn.execute(
-            "DELETE FROM messages WHERE thread_id = ?1",
-            params![thread_id],
+        let canonical_tid = Self::prefixed_numeric_group_id(thread_id);
+        let tid = canonical_tid.as_deref().unwrap_or(thread_id);
+        let now = crate::login::unix_now() as i64;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<()> {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO deleted_messages (thread_id, msg_id, deleted_at)
+                 SELECT thread_id, msg_id, ?2 FROM messages
+                 WHERE thread_id = ?1 AND COALESCE(msg_id, '') != ''",
+                params![tid, now],
+            )?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO deleted_messages (thread_id, msg_id, deleted_at)
+                 SELECT thread_id, cli_msg_id, ?2 FROM messages
+                 WHERE thread_id = ?1 AND COALESCE(cli_msg_id, '') != ''",
+                params![tid, now],
+            )?;
+            self.conn.execute(
+                "DELETE FROM messages WHERE thread_id = ?1",
+                params![tid],
+            )?;
+            self.conn.execute(
+                "DELETE FROM threads WHERE thread_id = ?1",
+                params![tid],
+            )?;
+            let _ = self.conn.execute(
+                "DELETE FROM group_notes WHERE thread_id = ?1",
+                params![tid],
+            );
+            let _ = self.conn.execute(
+                "DELETE FROM group_watch WHERE thread_id = ?1",
+                params![tid],
+            );
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_messages_fts_schema(conn: &Connection) -> Result<()> {
+        if Self::table_exists(conn, "messages_fts")? {
+            return Ok(());
+        }
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                text,
+                sender_name,
+                content='messages',
+                content_rowid='rowid',
+                tokenize='trigram'
+            );
+            CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, text, sender_name)
+                VALUES (new.rowid, COALESCE(new.text, ''), COALESCE(new.sender_name, ''));
+            END;
+            CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, text, sender_name)
+                VALUES ('delete', old.rowid, COALESCE(old.text, ''), COALESCE(old.sender_name, ''));
+            END;
+            CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF text, sender_name ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, text, sender_name)
+                VALUES ('delete', old.rowid, COALESCE(old.text, ''), COALESCE(old.sender_name, ''));
+                INSERT INTO messages_fts(rowid, text, sender_name)
+                VALUES (new.rowid, COALESCE(new.text, ''), COALESCE(new.sender_name, ''));
+            END;
+            INSERT INTO messages_fts(messages_fts) VALUES('rebuild');",
         )?;
-        self.conn.execute(
-            "DELETE FROM threads WHERE thread_id = ?1",
-            params![thread_id],
-        )?;
-        // Group Workspace: thread mất thì ghi chú + từ khóa theo dõi cũng mất.
-        let _ = self.conn.execute(
-            "DELETE FROM group_notes WHERE thread_id = ?1",
-            params![thread_id],
-        );
-        let _ = self.conn.execute(
-            "DELETE FROM group_watch WHERE thread_id = ?1",
-            params![thread_id],
-        );
         Ok(())
     }
 
@@ -2876,16 +3057,7 @@ impl MessageStore {
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-        let mut stmt = self.conn.prepare(
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
-             FROM messages
-             WHERE LOWER(text) LIKE LOWER(?1) ESCAPE '\\'
-                OR LOWER(sender_name) LIKE LOWER(?1) ESCAPE '\\'
-             ORDER BY ts DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![pattern, limit as i64], |row| {
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<StoredMessage> {
             let is_outgoing_num: i64 = row.get(7)?;
             Ok(StoredMessage {
                 msg_id: row.get(0)?,
@@ -2898,7 +3070,36 @@ impl MessageStore {
                 is_outgoing: is_outgoing_num != 0,
                 raw_json: row.get(8).unwrap_or_default(),
             })
-        })?;
+        };
+        if q.chars().count() >= 3 {
+            let fts_query = format!("\"{}\"", q.replace('"', "\"\""));
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT m.msg_id, m.thread_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts, m.is_outgoing, m.raw_json
+                 FROM messages m
+                 JOIN messages_fts f ON f.rowid = m.rowid
+                 WHERE messages_fts MATCH ?1
+                 ORDER BY m.ts DESC
+                 LIMIT ?2",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![fts_query, limit as i64], map_row) {
+                    let mut out = Vec::new();
+                    for r in rows {
+                        out.push(r?);
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+        let pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+             FROM messages
+             WHERE LOWER(text) LIKE LOWER(?1) ESCAPE '\\'
+                OR LOWER(sender_name) LIKE LOWER(?1) ESCAPE '\\'
+             ORDER BY ts DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![pattern, limit as i64], map_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);

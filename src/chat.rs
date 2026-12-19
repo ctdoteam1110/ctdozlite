@@ -1003,52 +1003,95 @@ impl Thread {
         }
     }
 
+    fn apply_sidebar_presentation_message(
+        presentation: &mut SidebarPresentation,
+        message: &ChatMessage,
+    ) {
+        let ts = crate::clock::normalize_ts_ms(message.ts);
+        if ts >= crate::clock::normalize_ts_ms(presentation.last_message_ts) {
+            let sender_id = sidebar_sender_id(message)
+                .or_else(|| {
+                    (message.id == presentation.last_message_id
+                        && ts == crate::clock::normalize_ts_ms(presentation.last_message_ts))
+                    .then(|| presentation.last_sender_id.clone())
+                })
+                .unwrap_or_default();
+            let is_placeholder_msg_sender = message.sender.trim().is_empty()
+                || message.sender.trim() == "0"
+                || message.sender.bytes().all(|b| b.is_ascii_digit())
+                || crate::sync_proto::is_opaque_global_sender_id(&message.sender);
+            let prev_is_real = !presentation.last_sender.trim().is_empty()
+                && presentation.last_sender.trim() != "0"
+                && !presentation
+                    .last_sender
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                && !crate::sync_proto::is_opaque_global_sender_id(&presentation.last_sender);
+            let keep_resolved = message.id == presentation.last_message_id
+                && ts == crate::clock::normalize_ts_ms(presentation.last_message_ts)
+                && sender_id == presentation.last_sender_id
+                && prev_is_real
+                && is_placeholder_msg_sender;
+            presentation.last_message_ts = message.ts;
+            presentation.last_message_id = message.id.clone();
+            if !keep_resolved && (!is_placeholder_msg_sender || !prev_is_real) {
+                presentation.last_sender = if is_placeholder_msg_sender && !sender_id.is_empty() {
+                    sender_id.clone()
+                } else {
+                    message.sender.clone()
+                };
+            }
+            presentation.last_sender_id = sender_id;
+            presentation.last_outgoing = message.is_outgoing;
+        }
+    }
+
     pub fn refresh_sidebar_presentation(&mut self) {
         if let Some(message) = self
             .messages
             .iter()
             .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
         {
-            let ts = crate::clock::normalize_ts_ms(message.ts);
-            if ts >= crate::clock::normalize_ts_ms(self.presentation.last_message_ts) {
-                let sender_id = sidebar_sender_id(message)
-                    .or_else(|| {
-                        (message.id == self.presentation.last_message_id
-                            && ts
-                                == crate::clock::normalize_ts_ms(self.presentation.last_message_ts))
-                        .then(|| self.presentation.last_sender_id.clone())
-                    })
-                    .unwrap_or_default();
-                let is_placeholder_msg_sender = message.sender.trim().is_empty()
-                    || message.sender.trim() == "0"
-                    || message.sender.bytes().all(|b| b.is_ascii_digit())
-                    || crate::sync_proto::is_opaque_global_sender_id(&message.sender);
-                let prev_is_real = !self.presentation.last_sender.trim().is_empty()
-                    && self.presentation.last_sender.trim() != "0"
-                    && !self
-                        .presentation
-                        .last_sender
-                        .bytes()
-                        .all(|b| b.is_ascii_digit())
-                    && !crate::sync_proto::is_opaque_global_sender_id(&self.presentation.last_sender);
-                let keep_resolved = message.id == self.presentation.last_message_id
-                    && ts == crate::clock::normalize_ts_ms(self.presentation.last_message_ts)
-                    && sender_id == self.presentation.last_sender_id
-                    && prev_is_real
-                    && is_placeholder_msg_sender;
-                self.presentation.last_message_ts = message.ts;
-                self.presentation.last_message_id = message.id.clone();
-                if !keep_resolved && (!is_placeholder_msg_sender || !prev_is_real) {
-                    self.presentation.last_sender = if is_placeholder_msg_sender && !sender_id.is_empty() {
-                        sender_id.clone()
-                    } else {
-                        message.sender.clone()
-                    };
-                }
-                self.presentation.last_sender_id = sender_id;
-                self.presentation.last_outgoing = message.is_outgoing;
+            Self::apply_sidebar_presentation_message(&mut self.presentation, message);
+        }
+    }
+
+    /// Clone sidebar/thread metadata without cloning `messages`.
+    pub fn summary_clone(&self) -> Self {
+        let mut summary = Self {
+            presentation: self.presentation.clone(),
+            id: self.id.clone(),
+            name: self.name.clone(),
+            preview: self.preview.clone(),
+            time: self.time.clone(),
+            avatar: self.avatar.clone(),
+            is_group: self.is_group,
+            messages: Vec::new(),
+            unread: self.unread.clone(),
+            vanish: self.vanish.clone(),
+        };
+        if let Some(newest) = self
+            .messages
+            .iter()
+            .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
+        {
+            Self::apply_sidebar_presentation_message(&mut summary.presentation, newest);
+            if summary.preview.trim().is_empty() && !newest.text.trim().is_empty() {
+                summary.preview =
+                    resolve_thread_preview_source(&newest.text, Some(newest)).replace('\n', " ");
+            }
+            if summary.time.trim().is_empty() && !newest.time.trim().is_empty() {
+                summary.time = newest.time.clone();
             }
         }
+        summary
+    }
+
+    /// Clone thread metadata with only a specific delta of messages attached.
+    pub fn delta_clone(&self, messages: Vec<ChatMessage>) -> Self {
+        let mut delta = self.summary_clone();
+        delta.messages = messages;
+        delta
     }
 
     pub fn sidebar_preview(&self) -> String {
@@ -2241,25 +2284,7 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
     let slim: Vec<Thread> = threads
         .iter()
         .filter(|t| !t.id.trim().is_empty() && t.id.trim() != "0")
-        .map(|t| {
-            let mut summary = t.clone();
-            summary.refresh_sidebar_presentation();
-            if let Some(newest) = summary
-                .messages
-                .iter()
-                .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
-            {
-                if summary.preview.trim().is_empty() && !newest.text.trim().is_empty() {
-                    summary.preview =
-                        resolve_thread_preview_source(&newest.text, Some(newest)).replace('\n', " ");
-                }
-                if summary.time.trim().is_empty() && !newest.time.trim().is_empty() {
-                    summary.time = newest.time.clone();
-                }
-            }
-            summary.messages.clear();
-            summary
-        })
+        .map(Thread::summary_clone)
         .collect();
     with_account_storage_lock(|| {
         if let Ok(text) = serde_json::to_string(&slim) {
@@ -2270,8 +2295,8 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
     });
 }
 
-/// Atomically persist account threads and messages to SQLite, then write the summary-only JSON cache.
-pub fn persist_account_threads_and_summary(
+/// Persist a delta of threads/messages to SQLite without rewriting the sidebar JSON cache.
+pub fn persist_account_threads_to_db(
     uin: &str,
     threads: &[Thread],
     with_user_state: bool,
@@ -2283,13 +2308,42 @@ pub fn persist_account_threads_and_summary(
         let db_path = crate::store::db_path_for_account(uin);
         let mut store = crate::store::MessageStore::open(&db_path)?;
         store.ensure_storage_owner(uin)?;
-        let written = if with_user_state {
-            crate::store::persist_threads(&mut store, threads)?
+        if with_user_state {
+            crate::store::persist_threads(&mut store, threads)
         } else {
-            crate::store::persist_received_messages(&mut store, threads)?
-        };
-        save_threads_cache_for(uin, threads);
-        Ok(written)
+            crate::store::persist_received_messages(&mut store, threads)
+        }
+    })
+}
+
+/// Delete a single message in SQLite under the account storage lock.
+pub fn delete_account_message_in_db(
+    uin: &str,
+    thread_id: &str,
+    msg_id: &str,
+    ts: i64,
+) -> anyhow::Result<()> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        anyhow::bail!("từ chối xoá tin khi thiếu UIN hợp lệ");
+    }
+    with_account_storage_lock(|| {
+        let db_path = crate::store::db_path_for_account(uin);
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        store.ensure_storage_owner(uin)?;
+        store.delete_message(thread_id, msg_id, ts)
+    })
+}
+
+/// Delete a thread and its messages in SQLite under the account storage lock.
+pub fn delete_account_thread_in_db(uin: &str, thread_id: &str) -> anyhow::Result<()> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        anyhow::bail!("từ chối xoá hội thoại khi thiếu UIN hợp lệ");
+    }
+    with_account_storage_lock(|| {
+        let db_path = crate::store::db_path_for_account(uin);
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        store.ensure_storage_owner(uin)?;
+        store.delete_thread(thread_id)
     })
 }
 
@@ -8521,7 +8575,8 @@ async fn poll_messages_and_previews(
     threads.retain(|t| !t.messages.is_empty() || !t.name.starts_with("Người dùng "));
     deduplicate_threads(threads, None);
     if let Some(uin) = self_uin.as_deref() {
-        let _ = persist_account_threads_and_summary(uin, threads, false);
+        let _ = persist_account_threads_to_db(uin, threads, false);
+        save_threads_cache_for(uin, threads);
     }
     Ok(())
 }

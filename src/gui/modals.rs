@@ -8619,28 +8619,31 @@ impl ZaloGuiApp {
                 });
             });
         if let Some(mid) = unsave {
-            let db = crate::store::db_path_for_account(&self.user_uin);
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                let _ = st.unsave_message_item(&mid);
-            }
-            // Đồng bộ star RAM: bỏ star tin tương ứng.
+            self.persist_gui_db_write_async(super::worker::GuiDbWrite::UnsaveMessageItem {
+                msg_id: mid.clone(),
+            });
+            let mut delta_threads = Vec::new();
             for t in self.threads.iter_mut() {
-                if let Some(m) = t.messages.iter_mut().find(|m| m.id == mid) {
+                let updated = t.messages.iter_mut().find(|m| m.id == mid).map(|m| {
                     m.is_starred = false;
+                    m.clone()
+                });
+                if let Some(m) = updated {
+                    delta_threads.push(t.delta_clone(vec![m]));
                 }
             }
-            self.persist_threads_async();
-            self.refresh_saved_items();
+            self.persist_message_delta_async(delta_threads);
             self.show_toast("Đã bỏ lưu tin nhắn");
         }
         if let Some((mid, tid, note, due_at)) = save_note {
-            let db = crate::store::db_path_for_account(&self.user_uin);
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                let _ = st.set_saved_note_due(&mid, &tid, &note, due_at);
-            }
+            self.persist_gui_db_write_async(super::worker::GuiDbWrite::SetSavedNoteDue {
+                msg_id: mid.clone(),
+                thread_id: tid,
+                note,
+                due_at,
+            });
             self.saved_note_drafts.remove(&mid);
             self.saved_due_drafts.remove(&mid);
-            self.refresh_saved_items();
             self.show_toast("Đã lưu ghi chú");
         }
         if let Some((idx, mid)) = jump_to {
