@@ -4617,6 +4617,10 @@ impl ZaloGuiApp {
         }
         self.dismissed_sticker_suggest_for.clear();
         self.composer_sticker_selected = None;
+        self.dismissed_emoji_suggest_for.clear();
+        self.composer_emoji_selected = 0;
+        self.composer_emoji_follow_selection = false;
+        self.composer_emoji_last_query.clear();
         self.composer_focus_pending = false;
     }
 
