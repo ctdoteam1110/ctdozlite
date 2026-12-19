@@ -3169,6 +3169,17 @@ pub fn apply_draft_reply_edit(
     message.ts = new_ts;
 }
 
+/// True when the saved draft still equals the message that was just sent.
+pub fn draft_still_matches_sent(
+    draft_text: Option<&str>,
+    reply_ref: Option<&str>,
+    sent_text: &str,
+    sent_reply_ref: Option<&str>,
+) -> bool {
+    draft_text.unwrap_or("") == sent_text
+        && reply_ref.unwrap_or("") == sent_reply_ref.unwrap_or("")
+}
+
 /// True when a quote can no longer show the text it had when the reply was saved.
 pub fn draft_reply_unavailable(message: &ChatMessage) -> bool {
     let text = message.text.trim();
@@ -4633,13 +4644,12 @@ impl ZaloGuiApp {
     }
 
     fn draft_matches_sent(&self, thread_id: &str, text: &str, reply_ref: Option<&str>) -> bool {
-        self.draft_map
-            .get(thread_id)
-            .is_none_or(|draft| draft == text)
-            && self
-                .draft_reply_map
-                .get(thread_id)
-                .is_none_or(|stored| Some(stored.as_str()) == reply_ref)
+        draft_still_matches_sent(
+            self.draft_map.get(thread_id).map(String::as_str),
+            self.draft_reply_map.get(thread_id).map(String::as_str),
+            text,
+            reply_ref,
+        )
     }
 
     fn persist_draft_reply_ref(&self, thread_id: &str, reply_ref: &str) {

@@ -3,7 +3,7 @@
 use zalo_rust::chat::ChatMessage;
 use zalo_rust::gui::{
     apply_draft_reply_edit, draft_reply_from_window, draft_reply_matches_edit,
-    draft_reply_matches_id, draft_reply_unavailable,
+    draft_reply_matches_id, draft_reply_unavailable, draft_still_matches_sent,
 };
 use zalo_rust::store::MessageStore;
 
@@ -101,4 +101,38 @@ fn clearing_a_reply_ref_keeps_draft_text() {
     assert_eq!(draft.text, "hello");
     assert!(draft.reply_ref.is_empty());
     assert_eq!(store.list_draft_threads(), vec!["thread".to_string()]);
+}
+
+#[test]
+fn sent_quote_does_not_clear_a_newer_reply_only_draft() {
+    assert!(!draft_still_matches_sent(
+        None,
+        Some("quote-id"),
+        "sent text",
+        Some("quote-id"),
+    ));
+    assert!(!draft_still_matches_sent(
+        Some("sent text"),
+        None,
+        "sent text",
+        Some("quote-id"),
+    ));
+    assert!(draft_still_matches_sent(
+        Some("sent text"),
+        Some("quote-id"),
+        "sent text",
+        Some("quote-id"),
+    ));
+}
+
+#[test]
+fn sent_plain_message_does_not_clear_a_newer_reply_draft() {
+    assert!(!draft_still_matches_sent(
+        None,
+        Some("quote-id"),
+        "",
+        None
+    ));
+    assert!(draft_still_matches_sent(None, None, "", None));
+    assert!(!draft_still_matches_sent(Some("new"), None, "old", None));
 }
