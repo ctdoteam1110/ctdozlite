@@ -3013,6 +3013,8 @@ pub struct ZaloGuiApp {
     draft_map: HashMap<String, String>,
     /// reply_to đang treo theo hội thoại (WaveA1): thread_id → msg_id được trả lời.
     draft_reply_map: HashMap<String, String>,
+    /// Quoted message kept with the draft so compaction cannot drop the reply banner.
+    draft_reply_msgs: HashMap<String, ChatMessage>,
     /// Thread đang có nháp (cache từ `list_draft_threads`, để vẽ badge "nháp") (WaveA1).
     draft_threads: HashSet<String>,
     /// Modal quản lý reminder + cache list (WaveA1).
@@ -3123,6 +3125,22 @@ enum DevTab {
     Logs,
     Scanner,
     CryptoState,
+}
+
+/// Restore a draft reply from the in-memory window, or from the saved quote if compaction dropped it.
+pub fn draft_reply_from_window(
+    messages: &[ChatMessage],
+    reply_id: &str,
+    saved: Option<&ChatMessage>,
+) -> Option<ChatMessage> {
+    if reply_id.is_empty() {
+        return None;
+    }
+    messages
+        .iter()
+        .find(|message| message.id == reply_id)
+        .cloned()
+        .or_else(|| saved.filter(|message| message.id == reply_id).cloned())
 }
 
 /// Every user-visible string in `threads` (names + message bodies), for font coverage checks.
@@ -3507,6 +3525,7 @@ impl ZaloGuiApp {
             saved_due_drafts: std::collections::HashMap::new(),
             draft_map: HashMap::new(),
             draft_reply_map: HashMap::new(),
+            draft_reply_msgs: HashMap::new(),
             draft_threads: HashSet::new(),
             reminder_modal_open: false,
             reminder_items: Vec::new(),
@@ -4572,6 +4591,7 @@ impl ZaloGuiApp {
         if text.trim().is_empty() && reply_ref.trim().is_empty() {
             self.draft_map.remove(&old_tid);
             self.draft_reply_map.remove(&old_tid);
+            self.draft_reply_msgs.remove(&old_tid);
             self.draft_threads.remove(&old_tid);
         } else {
             if !text.trim().is_empty() {
@@ -4581,8 +4601,12 @@ impl ZaloGuiApp {
             }
             if !reply_ref.trim().is_empty() {
                 self.draft_reply_map.insert(old_tid.clone(), reply_ref.clone());
+                if let Some(quoted) = self.replying_to.clone() {
+                    self.draft_reply_msgs.insert(old_tid.clone(), quoted);
+                }
             } else {
                 self.draft_reply_map.remove(&old_tid);
+                self.draft_reply_msgs.remove(&old_tid);
             }
             self.draft_threads.insert(old_tid.clone());
         }
@@ -4603,14 +4627,23 @@ impl ZaloGuiApp {
             self.input_message.clear();
         }
         if let Some(ref_id) = self.draft_reply_map.get(thread_id).cloned() {
-            let found = self
-                .threads
-                .iter()
-                .find(|t| t.id == thread_id)
-                .and_then(|t| t.messages.iter().find(|m| m.id == ref_id).cloned());
+            let found = {
+                let messages = self
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .map(|t| t.messages.as_slice())
+                    .unwrap_or(&[]);
+                draft_reply_from_window(
+                    messages,
+                    &ref_id,
+                    self.draft_reply_msgs.get(thread_id),
+                )
+            };
             self.replying_to = found;
             if self.replying_to.is_none() {
                 self.draft_reply_map.remove(thread_id);
+                self.draft_reply_msgs.remove(thread_id);
             }
         } else {
             self.replying_to = None;
@@ -5881,6 +5914,7 @@ impl ZaloGuiApp {
                         self.vanish_user_disabled.clear();
                         self.draft_map.clear();
                         self.draft_reply_map.clear();
+                        self.draft_reply_msgs.clear();
                         self.draft_threads.clear();
                         self.reminder_items.clear();
                         self.reminder_due_pending.clear();
@@ -6709,6 +6743,7 @@ impl ZaloGuiApp {
                     self.group_jump_pending = None;
                     self.draft_map.clear();
                     self.draft_reply_map.clear();
+                    self.draft_reply_msgs.clear();
                     self.draft_threads.clear();
                     self.reminder_items.clear();
                     self.reminder_due_pending.clear();
@@ -6764,6 +6799,7 @@ impl ZaloGuiApp {
                     // Gửi xong → xoá nháp thread này (RAM + SQLite).
                     self.draft_map.remove(&thread_id);
                     self.draft_reply_map.remove(&thread_id);
+                    self.draft_reply_msgs.remove(&thread_id);
                     self.draft_threads.remove(&thread_id);
                     {
                         let db = crate::store::db_path_for_account(&self.user_uin);
@@ -6881,6 +6917,7 @@ impl ZaloGuiApp {
                     }
                     self.draft_map.remove(&thread_id);
                     self.draft_reply_map.remove(&thread_id);
+                    self.draft_reply_msgs.remove(&thread_id);
                     self.draft_threads.remove(&thread_id);
                     {
                         let db = crate::store::db_path_for_account(&self.user_uin);
