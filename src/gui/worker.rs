@@ -628,6 +628,96 @@ pub(super) async fn handle_mobile_sync_controls(
     }
 }
 
+pub enum GuiDbWrite {
+    SetThreadRead {
+        thread_id: String,
+        last_msg_id: String,
+    },
+    SetDraft {
+        thread_id: String,
+        text: String,
+        reply_ref: String,
+        updated_at: i64,
+    },
+    DeleteDraft {
+        thread_id: String,
+    },
+    SaveMessageEdit {
+        msg_id: String,
+        thread_id: String,
+        old_text: String,
+        edited_at: i64,
+    },
+    SaveMessageItem {
+        msg_id: String,
+        thread_id: String,
+        saved_at: i64,
+    },
+    UnsaveMessageItem {
+        msg_id: String,
+    },
+    SetSavedNoteDue {
+        msg_id: String,
+        thread_id: String,
+        note: String,
+        due_at: i64,
+    },
+}
+
+enum StorageWriteOp {
+    SaveSummaries {
+        uin: String,
+        epoch: u64,
+        summaries: Vec<Thread>,
+    },
+    UpsertDelta {
+        uin: String,
+        epoch: u64,
+        threads: Vec<Thread>,
+        with_user_state: bool,
+    },
+    DeleteMessage {
+        uin: String,
+        epoch: u64,
+        thread_id: String,
+        msg_id: String,
+        ts: i64,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    },
+    DeleteThread {
+        uin: String,
+        epoch: u64,
+        thread_id: String,
+    },
+    GuiDbWrite {
+        uin: String,
+        epoch: u64,
+        op: GuiDbWrite,
+    },
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+async fn flush_storage_writer(persist_tx: &std::sync::mpsc::Sender<StorageWriteOp>) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if persist_tx.send(StorageWriteOp::Flush(tx)).is_ok() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rx).await;
+    }
+}
+
+fn enqueue_worker_message_delta(uin: &str, epoch: u64, threads: Vec<Thread>) {
+    if threads.is_empty() || !crate::account_manager::is_safe_uin(uin) {
+        return;
+    }
+    if let Some(wtx) = WORKER_TX.get() {
+        let _ = wtx.send(WorkerCmd::PersistMessageDelta {
+            uin: uin.to_owned(),
+            epoch,
+            threads,
+            with_user_state: false,
+        });
+    }
+}
+
 pub enum WorkerCmd {
     /// Select a Desktop backup without blocking the GUI.
     PickDesktopBackup {
@@ -859,10 +949,30 @@ pub enum WorkerCmd {
         user_id: String,
         user_name: String,
     },
-    PersistThreads {
+    /// Persist summary-only thread metadata to `accounts/<uin>_threads.json` (never writes messages to SQLite).
+    PersistThreadSummaries {
+        uin: String,
+        epoch: u64,
+        summaries: Vec<Thread>,
+    },
+    /// Persist only changed thread/message deltas to SQLite.
+    PersistMessageDelta {
         uin: String,
         epoch: u64,
         threads: Vec<Thread>,
+        with_user_state: bool,
+    },
+    /// Delete a thread and its messages from local SQLite through the serialized storage writer.
+    DeleteLocalThread {
+        uin: String,
+        epoch: u64,
+        thread_id: String,
+    },
+    /// Execute a lightweight GUI metadata write on the serialized storage writer thread.
+    PersistGuiDbWrite {
+        uin: String,
+        epoch: u64,
+        op: GuiDbWrite,
     },
     CheckForUpdates {
         silent: bool,
@@ -3158,6 +3268,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         &s_snap, &ws_uin, ws_gen,
                                                     )
                                                 {
+                                                    enqueue_worker_message_delta(
+                                                        &ws_uin,
+                                                        ws_gen,
+                                                        ws_threads.clone(),
+                                                    );
                                                     let _ = gui_tx_ws.send(
                                                         GuiEvent::LiveThreadsUpdated {
                                                             account: ws_uin.clone(),
@@ -3187,6 +3302,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             if session_matches_activation(
                                                                 &s_bg, &uin_bg, ws_gen,
                                                             ) {
+                                                                enqueue_worker_message_delta(
+                                                                    &uin_bg,
+                                                                    ws_gen,
+                                                                    resolved.clone(),
+                                                                );
                                                                 let _ = gui_tx_bg.send(
                                                                     GuiEvent::ThreadsUpdated {
                                                                         account: uin_bg,
@@ -3453,41 +3573,194 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 ));
                 let backup_image_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
                 let (persist_tx, persist_rx) =
-                    std::sync::mpsc::channel::<(String, u64, Vec<Thread>)>();
+                    std::sync::mpsc::channel::<StorageWriteOp>();
+                let gui_tx_writer = gui_tx.clone();
+                let ctx_writer = egui_ctx.clone();
                 let _ = std::thread::Builder::new()
-                    .name("persist-threads".into())
+                    .name("storage-writer".into())
                     .spawn(move || {
-                        while let Ok((mut uin, mut epoch, mut snapshot)) = persist_rx.recv() {
-                            while let Ok((next_uin, next_epoch, next_snapshot)) =
-                                persist_rx.try_recv()
-                            {
-                                if next_uin == uin && next_epoch == epoch {
-                                    snapshot = next_snapshot;
-                                } else {
-                                    if crate::account_manager::is_safe_uin(&uin)
-                                        && uin == crate::account_manager::active_uin()
-                                        && epoch == crate::account_manager::account_epoch()
-                                    {
-                                        let _ = crate::chat::persist_account_threads_and_summary(
-                                            &uin,
-                                            &snapshot,
-                                            true,
-                                        );
-                                    }
-                                    uin = next_uin;
-                                    epoch = next_epoch;
-                                    snapshot = next_snapshot;
-                                }
-                            }
-                            if crate::account_manager::is_safe_uin(&uin)
+                        let is_active = |uin: &str, epoch: u64| {
+                            crate::account_manager::is_safe_uin(uin)
                                 && uin == crate::account_manager::active_uin()
                                 && epoch == crate::account_manager::account_epoch()
-                            {
-                                let _ = crate::chat::persist_account_threads_and_summary(
-                                    &uin,
-                                    &snapshot,
-                                    true,
-                                );
+                        };
+                        let mut deferred: Option<StorageWriteOp> = None;
+                        loop {
+                            let op = match deferred.take() {
+                                Some(next) => next,
+                                None => match persist_rx.recv() {
+                                    Ok(next) => next,
+                                    Err(_) => break,
+                                },
+                            };
+                            match op {
+                                StorageWriteOp::SaveSummaries {
+                                    uin,
+                                    epoch,
+                                    mut summaries,
+                                } => {
+                                    while let Ok(next) = persist_rx.try_recv() {
+                                        match next {
+                                            StorageWriteOp::SaveSummaries {
+                                                uin: next_uin,
+                                                epoch: next_epoch,
+                                                summaries: next_summaries,
+                                            } if next_uin == uin && next_epoch == epoch => {
+                                                summaries = next_summaries;
+                                            }
+                                            other => {
+                                                deferred = Some(other);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if is_active(&uin, epoch) {
+                                        crate::chat::save_threads_cache_for(&uin, &summaries);
+                                    }
+                                }
+                                StorageWriteOp::UpsertDelta {
+                                    uin,
+                                    epoch,
+                                    threads,
+                                    with_user_state,
+                                } => {
+                                    if is_active(&uin, epoch) {
+                                        let _ = crate::chat::persist_account_threads_to_db(
+                                            &uin,
+                                            &threads,
+                                            with_user_state,
+                                        );
+                                    }
+                                }
+                                StorageWriteOp::DeleteMessage {
+                                    uin,
+                                    epoch,
+                                    thread_id,
+                                    msg_id,
+                                    ts,
+                                    reply,
+                                } => {
+                                    let res = if is_active(&uin, epoch) {
+                                        crate::chat::delete_account_message_in_db(
+                                            &uin,
+                                            &thread_id,
+                                            &msg_id,
+                                            ts,
+                                        )
+                                    } else {
+                                        Ok(())
+                                    };
+                                    let _ = reply.send(res);
+                                }
+                                StorageWriteOp::DeleteThread {
+                                    uin,
+                                    epoch,
+                                    thread_id,
+                                } => {
+                                    if is_active(&uin, epoch) {
+                                        let _ = crate::chat::delete_account_thread_in_db(
+                                            &uin,
+                                            &thread_id,
+                                        );
+                                    }
+                                }
+                                StorageWriteOp::GuiDbWrite { uin, epoch, op } => {
+                                    if is_active(&uin, epoch) {
+                                        let refreshed = crate::chat::with_account_storage_lock(|| {
+                                            let db = crate::store::db_path_for_account(&uin);
+                                            let mut st =
+                                                crate::store::MessageStore::open(&db).ok()?;
+                                            st.ensure_storage_owner(&uin).ok()?;
+                                            let mut refresh_saved = false;
+                                            match op {
+                                                GuiDbWrite::SetThreadRead {
+                                                    thread_id,
+                                                    last_msg_id,
+                                                } => {
+                                                    let _ = st.set_thread_read(
+                                                        &thread_id,
+                                                        &last_msg_id,
+                                                    );
+                                                }
+                                                GuiDbWrite::SetDraft {
+                                                    thread_id,
+                                                    text,
+                                                    reply_ref,
+                                                    updated_at,
+                                                } => {
+                                                    let _ = st.set_draft(
+                                                        &thread_id,
+                                                        &text,
+                                                        &reply_ref,
+                                                        updated_at,
+                                                    );
+                                                }
+                                                GuiDbWrite::DeleteDraft { thread_id } => {
+                                                    let _ = st.delete_draft(&thread_id);
+                                                }
+                                                GuiDbWrite::SaveMessageEdit {
+                                                    msg_id,
+                                                    thread_id,
+                                                    old_text,
+                                                    edited_at,
+                                                } => {
+                                                    let _ = st.save_message_edit(
+                                                        &msg_id,
+                                                        &thread_id,
+                                                        &old_text,
+                                                        edited_at,
+                                                    );
+                                                }
+                                                GuiDbWrite::SaveMessageItem {
+                                                    msg_id,
+                                                    thread_id,
+                                                    saved_at,
+                                                } => {
+                                                    let _ = st.save_message_item(
+                                                        &msg_id,
+                                                        &thread_id,
+                                                        saved_at,
+                                                    );
+                                                    refresh_saved = true;
+                                                }
+                                                GuiDbWrite::UnsaveMessageItem { msg_id } => {
+                                                    let _ = st.unsave_message_item(&msg_id);
+                                                    refresh_saved = true;
+                                                }
+                                                GuiDbWrite::SetSavedNoteDue {
+                                                    msg_id,
+                                                    thread_id,
+                                                    note,
+                                                    due_at,
+                                                } => {
+                                                    let _ = st.set_saved_note_due(
+                                                        &msg_id,
+                                                        &thread_id,
+                                                        &note,
+                                                        due_at,
+                                                    );
+                                                    refresh_saved = true;
+                                                }
+                                            }
+                                            refresh_saved.then(|| st.list_saved_items())
+                                        });
+                                        if let Some(items) = refreshed {
+                                            if is_active(&uin, epoch) {
+                                                let _ = gui_tx_writer.send(
+                                                    GuiEvent::SavedItemsUpdated {
+                                                        account: uin,
+                                                        epoch,
+                                                        items,
+                                                    },
+                                                );
+                                                ctx_writer.request_repaint();
+                                            }
+                                        }
+                                    }
+                                }
+                                StorageWriteOp::Flush(reply) => {
+                                    let _ = reply.send(());
+                                }
                             }
                         }
                     });
@@ -3593,10 +3866,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 });
                             });
                         }
-                        WorkerCmd::PersistThreads {
+                        WorkerCmd::PersistThreadSummaries {
                             uin,
                             epoch,
-                            threads: threads_snapshot,
+                            summaries,
                         } => {
                             if !crate::account_manager::is_safe_uin(&uin)
                                 || uin != crate::account_manager::active_uin()
@@ -3604,12 +3877,64 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             {
                                 continue;
                             }
-                            let _ = persist_tx.send((uin, epoch, threads_snapshot));
+                            let _ = persist_tx.send(StorageWriteOp::SaveSummaries {
+                                uin,
+                                epoch,
+                                summaries,
+                            });
+                        }
+                        WorkerCmd::PersistMessageDelta {
+                            uin,
+                            epoch,
+                            threads,
+                            with_user_state,
+                        } => {
+                            if threads.is_empty()
+                                || !crate::account_manager::is_safe_uin(&uin)
+                                || uin != crate::account_manager::active_uin()
+                                || epoch != crate::account_manager::account_epoch()
+                            {
+                                continue;
+                            }
+                            let _ = persist_tx.send(StorageWriteOp::UpsertDelta {
+                                uin,
+                                epoch,
+                                threads,
+                                with_user_state,
+                            });
+                        }
+                        WorkerCmd::DeleteLocalThread {
+                            uin,
+                            epoch,
+                            thread_id,
+                        } => {
+                            if thread_id.is_empty()
+                                || !crate::account_manager::is_safe_uin(&uin)
+                                || uin != crate::account_manager::active_uin()
+                                || epoch != crate::account_manager::account_epoch()
+                            {
+                                continue;
+                            }
+                            let _ = persist_tx.send(StorageWriteOp::DeleteThread {
+                                uin,
+                                epoch,
+                                thread_id,
+                            });
+                        }
+                        WorkerCmd::PersistGuiDbWrite { uin, epoch, op } => {
+                            if !crate::account_manager::is_safe_uin(&uin)
+                                || uin != crate::account_manager::active_uin()
+                                || epoch != crate::account_manager::account_epoch()
+                            {
+                                continue;
+                            }
+                            let _ = persist_tx.send(StorageWriteOp::GuiDbWrite { uin, epoch, op });
                         }
                         WorkerCmd::Logout => {
                             if let Some(operation) = backup_operation.take() {
                                 operation.cancel();
                             }
+                            flush_storage_writer(&persist_tx).await;
                             let cur_uin = {
                                 let s = session.lock().await;
                                 s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default()
@@ -3649,6 +3974,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             if let Some(operation) = backup_operation.take() {
                                 operation.cancel();
                             }
+                            flush_storage_writer(&persist_tx).await;
                             // A login left pending by "add account" must not sign in
                             // after the user went back to an existing account.
                             QR_LOGIN_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -3767,27 +4093,30 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let s = session.lock().await;
                                 s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default()
                             };
+                            flush_storage_writer(&persist_tx).await;
                             {
                                 let _wipe_lock = history_wipe_gate
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
                                 history_wipe_gen
                                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                if crate::account_manager::is_safe_uin(&cur_uin) {
-                                    let db = crate::store::db_path_for_account(&cur_uin);
-                                    let _ = std::fs::remove_file(&db);
-                                    let _ = std::fs::remove_file(format!("{db}-wal"));
-                                    let _ = std::fs::remove_file(format!("{db}-shm"));
-                                    let _ = std::fs::remove_file(
-                                        crate::account_manager::threads_snapshot_path(&cur_uin),
-                                    );
-                                    let _ = std::fs::remove_file(
-                                        crate::account_manager::pending_threads_snapshot_path(
-                                            &cur_uin,
-                                        ),
-                                    );
-                                }
-                                crate::account_manager::remove_legacy_shared_caches();
+                                crate::chat::with_account_storage_lock(|| {
+                                    if crate::account_manager::is_safe_uin(&cur_uin) {
+                                        let db = crate::store::db_path_for_account(&cur_uin);
+                                        let _ = std::fs::remove_file(&db);
+                                        let _ = std::fs::remove_file(format!("{db}-wal"));
+                                        let _ = std::fs::remove_file(format!("{db}-shm"));
+                                        let _ = std::fs::remove_file(
+                                            crate::account_manager::threads_snapshot_path(&cur_uin),
+                                        );
+                                        let _ = std::fs::remove_file(
+                                            crate::account_manager::pending_threads_snapshot_path(
+                                                &cur_uin,
+                                            ),
+                                        );
+                                    }
+                                    crate::account_manager::remove_legacy_shared_caches();
+                                });
                                 history_cloud_resume
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
@@ -4483,6 +4812,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         );
                                                         let sync_snapshot = list.clone();
                                                         if session_matches_activation(&s, &uin, login_epoch) {
+                                                            enqueue_worker_message_delta(
+                                                                &uin,
+                                                                login_epoch,
+                                                                list.clone(),
+                                                            );
                                                             let _ = gui_tx_clone
                                                                 .send(GuiEvent::ThreadsUpdated {
                                                                     account: uin.clone(),
@@ -4812,6 +5146,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         list.iter().map(|t| t.messages.len()).sum();
                                     let n_threads = list.len();
                                     if session_matches_activation(&s, &refresh_uin, req_epoch) {
+                                        enqueue_worker_message_delta(
+                                            &refresh_uin,
+                                            req_epoch,
+                                            list.clone(),
+                                        );
                                         let _ = gui_tx_clone.send(GuiEvent::ThreadsUpdated {
                                             account: refresh_uin,
                                             epoch: req_epoch,
@@ -5031,6 +5370,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         &s, &account_uin, poll_epoch,
                                                     )
                                                 {
+                                                    enqueue_worker_message_delta(
+                                                        &account_uin,
+                                                        poll_epoch,
+                                                        temp_threads.clone(),
+                                                    );
                                                     let _ = gui_tx_clone.send(
                                                         GuiEvent::LiveThreadsUpdated {
                                                             account: account_uin.clone(),
@@ -5055,6 +5399,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     if session_matches_activation(
                                                         &s, &account_uin, poll_epoch,
                                                     ) {
+                                                        enqueue_worker_message_delta(
+                                                            &account_uin,
+                                                            poll_epoch,
+                                                            temp_threads.clone(),
+                                                        );
                                                         let _ = gui_tx_clone.send(
                                                             GuiEvent::ThreadsUpdated {
                                                                 account: account_uin.clone(),
@@ -6455,6 +6804,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
+                            let persist_tx_clone = persist_tx.clone();
+                            let delete_epoch = crate::account_manager::account_epoch();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
                                 let is_restored = msg.is_restored();
@@ -6478,19 +6829,42 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 };
                                 match res {
                                     Ok(resp) if resp_error_code(&resp).is_none() => {
-                                        let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
-                                        let db_path = crate::store::db_path_for_account(uin);
-                                        let (tid, mid, ts) =
-                                            (to_id.clone(), msg.storage_message_id().to_owned(), msg.ts);
-                                        let deleted = tokio::task::spawn_blocking(move || {
-                                            anyhow::ensure!(
-                                                !restored_without_server_id || !mid.trim().is_empty(),
-                                                "Thiếu mã cục bộ của tin nhắn đã khôi phục"
-                                            );
-                                            let mut store = crate::store::MessageStore::open(&db_path)?;
-                                            store.delete_message(&tid, &mid, ts)
-                                        })
-                                        .await;
+                                        let uin = s
+                                            .login
+                                            .as_ref()
+                                            .map(|l| l.uin.clone())
+                                            .unwrap_or_default();
+                                        let (tid, mid, ts) = (
+                                            to_id.clone(),
+                                            msg.storage_message_id().to_owned(),
+                                            msg.ts,
+                                        );
+                                        let deleted: Result<anyhow::Result<()>, _> =
+                                            if restored_without_server_id && mid.trim().is_empty() {
+                                                Ok(Err(anyhow::anyhow!(
+                                                    "Thiếu mã cục bộ của tin nhắn đã khôi phục"
+                                                )))
+                                            } else {
+                                                let (reply_tx, reply_rx) =
+                                                    tokio::sync::oneshot::channel();
+                                                if persist_tx_clone
+                                                    .send(StorageWriteOp::DeleteMessage {
+                                                        uin,
+                                                        epoch: delete_epoch,
+                                                        thread_id: tid,
+                                                        msg_id: mid,
+                                                        ts,
+                                                        reply: reply_tx,
+                                                    })
+                                                    .is_ok()
+                                                {
+                                                    reply_rx.await
+                                                } else {
+                                                    Ok(Err(anyhow::anyhow!(
+                                                        "Hàng đợi lưu trữ đã đóng"
+                                                    )))
+                                                }
+                                            };
                                         if session_matches_active(&s) {
                                             let event = if restored_without_server_id && !matches!(deleted, Ok(Ok(()))) {
                                                 GuiEvent::StatusUpdate("Không thể xóa tin nhắn đã khôi phục khỏi dữ liệu cục bộ".into())
@@ -8171,6 +8545,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 );
                                                 let sync_snapshot = list.clone();
                                                 if session_matches_activation(&s, &uin, login_epoch) {
+                                                    enqueue_worker_message_delta(
+                                                        &uin,
+                                                        login_epoch,
+                                                        list.clone(),
+                                                    );
                                                     let _ = gui_tx_clone
                                                         .send(GuiEvent::ThreadsUpdated {
                                                             account: uin.clone(),
