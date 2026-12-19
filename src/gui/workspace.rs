@@ -10378,7 +10378,10 @@ impl ZaloGuiApp {
                                         response.request_focus();
                                         self.composer_focus_pending = false;
                                     }
-                                    if !emoji_candidates.is_empty() && response.has_focus() {
+                                    if !emoji_candidates.is_empty()
+                                        && response.has_focus()
+                                        && !chat_modal_open
+                                    {
                                         ui.memory_mut(|mem| {
                                             mem.set_focus_lock_filter(
                                                 composer_id,
