@@ -9258,6 +9258,8 @@ impl eframe::App for ZaloGuiApp {
         drop(self.windows_tray.take());
         #[cfg(not(windows))]
         self.settings.save();
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(crate::single_instance::SOCKET_FILE);
         std::process::exit(0);
     }
 }
@@ -12291,6 +12293,11 @@ impl ZaloGuiApp {
     }
 }
 
+
+/// Disable EGL swap-wait on Linux Wayland so occluded or closing surfaces do not stall shutdown.
+pub fn native_vsync_enabled(is_linux: bool, has_wayland_display: bool) -> bool {
+    !is_linux || !has_wayland_display
+}
 
 #[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
