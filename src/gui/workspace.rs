@@ -3346,7 +3346,7 @@ impl ZaloGuiApp {
             });
 
         // Extract lightweight metadata for Header, Right Info Drawer, and Central Chat Stream
-        let thread_meta = self.threads.get(self.selected_thread_index).map(|t| {
+        let mut thread_meta = self.threads.get(self.selected_thread_index).map(|t| {
             (
                 t.id.clone(),
                 t.name.clone(),
@@ -3356,12 +3356,12 @@ impl ZaloGuiApp {
                 t.vanish.clone(),
             )
         });
-        let selected_is_oa = self
+        let mut selected_is_oa = self
             .threads
             .get(self.selected_thread_index)
             .and_then(|t| t.presentation.is_oa)
             == Some(true);
-        let selected_is_hidden_locked = self
+        let mut selected_is_hidden_locked = self
             .threads
             .get(self.selected_thread_index)
             .is_some_and(|t| self.is_thread_hidden_locked(&t.id, t.presentation.hidden));
@@ -6304,6 +6304,25 @@ impl ZaloGuiApp {
                 self.switch_thread_with_draft(0);
                 self.persist_threads_async();
             }
+            thread_meta = self.threads.get(self.selected_thread_index).map(|t| {
+                (
+                    t.id.clone(),
+                    t.name.clone(),
+                    t.avatar.clone(),
+                    t.is_group,
+                    t.messages.len(),
+                    t.vanish.clone(),
+                )
+            });
+            selected_is_oa = self
+                .threads
+                .get(self.selected_thread_index)
+                .and_then(|t| t.presentation.is_oa)
+                == Some(true);
+            selected_is_hidden_locked = self
+                .threads
+                .get(self.selected_thread_index)
+                .is_some_and(|t| self.is_thread_hidden_locked(&t.id, t.presentation.hidden));
             self.show_toast(format!("Đã mở cuộc trò chuyện với {}", m.name));
         }
 
