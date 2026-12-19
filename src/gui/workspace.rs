@@ -7706,7 +7706,9 @@ impl ZaloGuiApp {
                         || self.map_viewer.is_some()
                         || self.video_player.is_some()
                         || self.doc_viewer.is_some()
-                        || self.edit_history_open.is_some();
+                        || self.edit_history_open.is_some()
+                        || self.pending_delete_thread.is_some()
+                        || self.pending_leave_group.is_some();
                     // Dismiss before edit/voice/attachment Escape handlers below.
                     if !emoji_candidates.is_empty()
                         && composer_focused
@@ -10433,6 +10435,7 @@ impl ZaloGuiApp {
                                             }
                                         }
                                     } else if !emoji_candidates.is_empty()
+                                        && !chat_modal_open
                                         && (response.has_focus() || response.lost_focus())
                                     {
                                         let len = emoji_candidates.len();
@@ -10542,7 +10545,8 @@ impl ZaloGuiApp {
                                         && (response.lost_focus()
                                             || response.has_focus())
                                         && send_via_enter
-                                        && !is_ime_busy;
+                                        && !is_ime_busy
+                                        && !(chat_modal_open && !emoji_candidates.is_empty());
                                     if enter_pressed {
                                         if let Some(sel) = self.composer_sticker_selected {
                                             if let Some(st) = contextual_stickers.get(sel) {
