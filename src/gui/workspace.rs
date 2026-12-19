@@ -3067,7 +3067,7 @@ impl ZaloGuiApp {
                     });
 
                 if let Some((idx, q_str)) = clicked_msg_hit {
-                    self.selected_thread_index = idx;
+                    self.switch_thread_with_draft(idx);
                     self.in_chat_search_open = true;
                     self.in_chat_search_focus_pending = true;
                     self.in_chat_search_query = q_str;
@@ -3326,7 +3326,7 @@ impl ZaloGuiApp {
                             }
                         }
                         ThreadCtxAction::OpenSchedule(idx) => {
-                            self.selected_thread_index = idx;
+                            self.switch_thread_with_draft(idx);
                             self.schedule_modal_open = true;
                         }
                         ThreadCtxAction::DeleteConv(idx, tid, tname, is_group, last_msg_id) => {
@@ -6279,8 +6279,10 @@ impl ZaloGuiApp {
 
         if let Some(m) = open_chat_member {
             if let Some(idx) = self.threads.iter().position(|t| t.id == m.id) {
-                self.selected_thread_index = idx;
+                self.switch_thread_with_draft(idx);
             } else {
+                let prev = self.selected_thread_index;
+                let had_threads = !self.threads.is_empty();
                 self.threads.insert(
                     0,
                     Thread {
@@ -6296,7 +6298,10 @@ impl ZaloGuiApp {
                         vanish: None,
                     },
                 );
-                self.selected_thread_index = 0;
+                if had_threads {
+                    self.selected_thread_index = prev.saturating_add(1);
+                }
+                self.switch_thread_with_draft(0);
                 self.persist_threads_async();
             }
             self.show_toast(format!("Đã mở cuộc trò chuyện với {}", m.name));
