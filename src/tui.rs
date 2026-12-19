@@ -980,7 +980,8 @@ impl<'a> TuiApp<'a> {
             let snapshot = self.threads.clone();
             tokio::spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = crate::chat::persist_account_threads_and_summary(&uin, &snapshot, true);
+                    let _ = crate::chat::persist_account_threads_to_db(&uin, &snapshot, true);
+                    crate::chat::save_threads_cache_for(&uin, &snapshot);
                 })
                 .await;
             });

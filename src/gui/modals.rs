@@ -8583,7 +8583,13 @@ impl ZaloGuiApp {
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new(format!("★ {}", title)).size(12.5).strong().color(pal.text_primary));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("Bỏ lưu").clicked() {
+                                        if ui
+                                            .add_enabled(
+                                                !self.account_switch_in_flight,
+                                                egui::Button::new("Bỏ lưu").small(),
+                                            )
+                                            .clicked()
+                                        {
                                             unsave = Some(item.msg_id.clone());
                                         }
                                         if ui.small_button("Nhảy tới ➜").clicked() {
@@ -8621,7 +8627,13 @@ impl ZaloGuiApp {
                                     if due_te.changed() {
                                         self.saved_due_drafts.insert(item.msg_id.clone(), due_s.clone());
                                     }
-                                    if ui.small_button("Lưu").clicked() {
+                                    if ui
+                                        .add_enabled(
+                                            !self.account_switch_in_flight,
+                                            egui::Button::new("Lưu").small(),
+                                        )
+                                        .clicked()
+                                    {
                                         let note = self.saved_note_drafts.get(&item.msg_id).cloned().unwrap_or_else(|| item.note.clone());
                                         let due_raw = self.saved_due_drafts.get(&item.msg_id).cloned().unwrap_or_default();
                                         let due_at = if due_raw.trim().is_empty() { item.due_at } else { crate::scheduler::parse_custom_schedule_input(&due_raw, chrono::Local::now().timestamp()).unwrap_or(item.due_at) };
@@ -8633,29 +8645,43 @@ impl ZaloGuiApp {
                 });
             });
         if let Some(mid) = unsave {
-            let db = crate::store::db_path_for_account(&self.user_uin);
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                let _ = st.unsave_message_item(&mid);
-            }
-            // Đồng bộ star RAM: bỏ star tin tương ứng.
-            for t in self.threads.iter_mut() {
-                if let Some(m) = t.messages.iter_mut().find(|m| m.id == mid) {
-                    m.is_starred = false;
+            if !self.account_switch_in_flight {
+                self.persist_gui_db_write_async(super::worker::GuiDbWrite::UnsaveMessageItem {
+                    msg_id: mid.clone(),
+                });
+                self.saved_items.retain(|it| it.msg_id != mid);
+                self.saved_note_drafts.remove(&mid);
+                self.saved_due_drafts.remove(&mid);
+                let mut delta_threads = Vec::new();
+                for t in self.threads.iter_mut() {
+                    let updated = t.messages.iter_mut().find(|m| m.id == mid).map(|m| {
+                        m.is_starred = false;
+                        m.clone()
+                    });
+                    if let Some(m) = updated {
+                        delta_threads.push(t.delta_clone(vec![m]));
+                    }
                 }
+                self.persist_message_delta_async(delta_threads);
+                self.show_toast("Đã bỏ lưu tin nhắn");
             }
-            self.persist_threads_async();
-            self.refresh_saved_items();
-            self.show_toast("Đã bỏ lưu tin nhắn");
         }
         if let Some((mid, tid, note, due_at)) = save_note {
-            let db = crate::store::db_path_for_account(&self.user_uin);
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                let _ = st.set_saved_note_due(&mid, &tid, &note, due_at);
+            if !self.account_switch_in_flight {
+                if let Some(item) = self.saved_items.iter_mut().find(|it| it.msg_id == mid) {
+                    item.note = note.clone();
+                    item.due_at = due_at;
+                }
+                self.persist_gui_db_write_async(super::worker::GuiDbWrite::SetSavedNoteDue {
+                    msg_id: mid.clone(),
+                    thread_id: tid,
+                    note,
+                    due_at,
+                });
+                self.saved_note_drafts.remove(&mid);
+                self.saved_due_drafts.remove(&mid);
+                self.show_toast("Đã lưu ghi chú");
             }
-            self.saved_note_drafts.remove(&mid);
-            self.saved_due_drafts.remove(&mid);
-            self.refresh_saved_items();
-            self.show_toast("Đã lưu ghi chú");
         }
         if let Some((idx, mid)) = jump_to {
             self.switch_thread_with_draft(idx);
