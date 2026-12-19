@@ -39,6 +39,45 @@ fn index() -> &'static EmojiIndex {
     })
 }
 
+/// Glyph form the painter will overpaint. Text-default singletons (e.g. `⌚`) need U+FE0F.
+pub(super) fn paintable_form(s: &str) -> Option<String> {
+    if painter_accepts(s) && pack_key(s).is_some() {
+        return Some(s.to_string());
+    }
+    let with_vs = format!("{s}{VS16}");
+    if painter_accepts(&with_vs) && pack_key(&with_vs).is_some() {
+        return Some(with_vs);
+    }
+    None
+}
+
+fn pack_key(s: &str) -> Option<&'static str> {
+    let idx = index();
+    if idx.images.is_empty() || s.is_empty() {
+        return None;
+    }
+    if let Some((&k, _)) = idx.images.get_key_value(s) {
+        return Some(k);
+    }
+    let stripped: String = s.chars().filter(|&c| c != VS16).collect();
+    if stripped.is_empty() {
+        return None;
+    }
+    idx.images.get_key_value(stripped.as_str()).map(|(&k, _)| k)
+}
+
+/// Same rule as `find_emoji`: a text-default singleton is painted only with U+FE0F.
+fn painter_accepts(s: &str) -> bool {
+    let mut chars = s.chars().filter(|&c| c != VS16);
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        return true;
+    }
+    !text_by_default(first) || s.contains(VS16)
+}
+
 fn parse_pack(pack: &'static [u8]) -> Option<EmojiIndex> {
     let rest = pack.strip_prefix(PACK_MAGIC)?;
     let read_u32 = |b: &[u8], at: usize| -> Option<u32> {

@@ -25,6 +25,7 @@ mod app_lock_ui;
 pub(crate) mod attachments;
 mod color_emoji;
 pub mod i18n;
+pub mod emoji_suggest;
 pub(crate) mod messages;
 mod modals;
 mod poll_card;
@@ -2859,6 +2860,10 @@ pub struct ZaloGuiApp {
     composer_sticker_selected: Option<usize>,
     composer_mention_selected: usize,
     dismissed_mention_suggest_for: String,
+    composer_emoji_selected: usize,
+    composer_emoji_follow_selection: bool,
+    composer_emoji_last_query: String,
+    dismissed_emoji_suggest_for: String,
     composer_focus_pending: bool,
     /// Composer attachment queue (paste, drop, pickers, screenshots), capped at
     /// [`attachments::MAX_PENDING_ATTACHMENTS`].
@@ -3008,6 +3013,8 @@ pub struct ZaloGuiApp {
     draft_map: HashMap<String, String>,
     /// reply_to đang treo theo hội thoại (WaveA1): thread_id → msg_id được trả lời.
     draft_reply_map: HashMap<String, String>,
+    /// Quoted message kept with the draft so compaction cannot drop the reply banner.
+    draft_reply_msgs: HashMap<String, ChatMessage>,
     /// Thread đang có nháp (cache từ `list_draft_threads`, để vẽ badge "nháp") (WaveA1).
     draft_threads: HashSet<String>,
     /// Modal quản lý reminder + cache list (WaveA1).
@@ -3118,6 +3125,68 @@ enum DevTab {
     Logs,
     Scanner,
     CryptoState,
+}
+
+/// Restore a draft reply from the in-memory window, or from the saved quote if compaction dropped it.
+pub fn draft_reply_from_window(
+    messages: &[ChatMessage],
+    reply_id: &str,
+    saved: Option<&ChatMessage>,
+) -> Option<ChatMessage> {
+    if reply_id.is_empty() {
+        return None;
+    }
+    messages
+        .iter()
+        .find(|message| message.id == reply_id)
+        .cloned()
+        .or_else(|| saved.filter(|message| message.id == reply_id).cloned())
+}
+
+/// Match a saved quote the way delete and recall identify a message.
+pub fn draft_reply_matches_id(message: &ChatMessage, msg_id: &str, ts: i64) -> bool {
+    (!msg_id.is_empty()
+        && (message.id == msg_id || message.storage_message_id() == msg_id))
+        || (msg_id.is_empty() && message.ts == ts)
+}
+
+/// Match a saved quote the way an edit identifies the previous message.
+pub fn draft_reply_matches_edit(message: &ChatMessage, old_msg_id: &str, new_ts: i64) -> bool {
+    (!old_msg_id.is_empty() && message.id == old_msg_id)
+        || (old_msg_id.is_empty() && message.ts == new_ts)
+}
+
+/// Apply the same in-place edit the thread window stores on the quoted message.
+pub fn apply_draft_reply_edit(
+    message: &mut ChatMessage,
+    new_text: &str,
+    new_msg_id: &str,
+    new_ts: i64,
+) {
+    message.text = new_text.to_string();
+    message.edited = true;
+    message.id = new_msg_id.to_string();
+    message.ts = new_ts;
+}
+
+/// True when the saved draft still equals the message that was just sent.
+pub fn draft_still_matches_sent(
+    draft_text: Option<&str>,
+    reply_ref: Option<&str>,
+    sent_text: &str,
+    sent_reply_ref: Option<&str>,
+) -> bool {
+    draft_text.unwrap_or("") == sent_text
+        && reply_ref.unwrap_or("") == sent_reply_ref.unwrap_or("")
+}
+
+/// True when a quote can no longer show the text it had when the reply was saved.
+pub fn draft_reply_unavailable(message: &ChatMessage) -> bool {
+    let text = message.text.trim();
+    crate::chat::is_vanished_message(message)
+        || text == "[Tin nhắn đã thu hồi]"
+        || text.starts_with("[Đã thu hồi]")
+        || text == "[Tin nhắn đã bị xóa]"
 }
 
 /// Every user-visible string in `threads` (names + message bodies), for font coverage checks.
@@ -3381,6 +3450,10 @@ impl ZaloGuiApp {
             composer_sticker_selected: None,
             composer_mention_selected: 0,
             dismissed_mention_suggest_for: String::new(),
+            composer_emoji_selected: 0,
+            composer_emoji_follow_selection: false,
+            composer_emoji_last_query: String::new(),
+            dismissed_emoji_suggest_for: String::new(),
             composer_focus_pending: false,
             pending_attachments: Vec::new(),
             unread_counts: HashMap::new(),
@@ -3498,6 +3571,7 @@ impl ZaloGuiApp {
             saved_due_drafts: std::collections::HashMap::new(),
             draft_map: HashMap::new(),
             draft_reply_map: HashMap::new(),
+            draft_reply_msgs: HashMap::new(),
             draft_threads: HashSet::new(),
             reminder_modal_open: false,
             reminder_items: Vec::new(),
@@ -4547,6 +4621,243 @@ impl ZaloGuiApp {
             self.show_toast(format!("⏰ Đã lưu tới hạn ({}): {}", crate::scheduler::format_schedule_time(s.due_at), s.text.chars().take(60).collect::<String>()));
         }
     }
+    fn draft_reply_on_thread(&self, thread_id: &str) -> bool {
+        self.threads
+            .get(self.selected_thread_index)
+            .is_some_and(|thread| thread.id == thread_id)
+    }
+
+    fn draft_text_for(&self, thread_id: &str) -> String {
+        if let Some(em) = self.editing_message.as_ref() {
+            if em.thread_id == thread_id {
+                return em.draft.clone();
+            }
+        }
+        if self.draft_reply_on_thread(thread_id) {
+            self.input_message.clone()
+        } else {
+            self.draft_map
+                .get(thread_id)
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+
+    fn draft_matches_sent(&self, thread_id: &str, text: &str, reply_ref: Option<&str>) -> bool {
+        draft_still_matches_sent(
+            self.draft_map.get(thread_id).map(String::as_str),
+            self.draft_reply_map.get(thread_id).map(String::as_str),
+            text,
+            reply_ref,
+        )
+    }
+
+    fn persist_draft_reply_ref(&self, thread_id: &str, reply_ref: &str) {
+        if thread_id.is_empty() {
+            return;
+        }
+        let text = self.draft_text_for(thread_id);
+        let db = crate::store::db_path_for_account(&self.user_uin);
+        let now = crate::login::unix_now() as i64;
+        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+            let _ = st.set_draft(thread_id, &text, reply_ref, now);
+        }
+    }
+
+    fn clear_draft_reply_maps(&mut self, thread_id: &str) {
+        self.draft_reply_map.remove(thread_id);
+        self.draft_reply_msgs.remove(thread_id);
+        if self.draft_text_for(thread_id).trim().is_empty() {
+            self.draft_map.remove(thread_id);
+            self.draft_threads.remove(thread_id);
+        } else {
+            self.draft_threads.insert(thread_id.to_string());
+        }
+        self.persist_draft_reply_ref(thread_id, "");
+    }
+
+    /// Drop a saved quote after the target expires, is deleted, or is recalled.
+    fn drop_draft_reply_quote(
+        &mut self,
+        thread_id: &str,
+        msg_id: &str,
+        matches: impl Fn(&ChatMessage) -> bool,
+    ) {
+        let saved_hit = self
+            .draft_reply_msgs
+            .get(thread_id)
+            .is_some_and(|message| matches(message));
+        let map_hit = !msg_id.is_empty()
+            && self
+                .draft_reply_map
+                .get(thread_id)
+                .is_some_and(|reply_id| reply_id == msg_id);
+        let banner_hit = self.draft_reply_on_thread(thread_id)
+            && self
+                .replying_to
+                .as_ref()
+                .is_some_and(|message| matches(message));
+        if banner_hit {
+            self.replying_to = None;
+        }
+        if saved_hit || map_hit || banner_hit {
+            self.clear_draft_reply_maps(thread_id);
+        }
+    }
+
+    /// Keep a saved quote on the edited text and the replacement message id.
+    fn rewrite_draft_reply_edit(
+        &mut self,
+        thread_id: &str,
+        old_msg_id: &str,
+        new_text: &str,
+        new_msg_id: &str,
+        new_ts: i64,
+    ) {
+        let matches =
+            |message: &ChatMessage| draft_reply_matches_edit(message, old_msg_id, new_ts);
+        let saved_hit = self
+            .draft_reply_msgs
+            .get(thread_id)
+            .is_some_and(|message| matches(message));
+        if saved_hit {
+            if let Some(saved) = self.draft_reply_msgs.get_mut(thread_id) {
+                apply_draft_reply_edit(saved, new_text, new_msg_id, new_ts);
+            }
+        }
+        let banner_hit = self.draft_reply_on_thread(thread_id)
+            && self
+                .replying_to
+                .as_ref()
+                .is_some_and(|message| matches(message));
+        if banner_hit {
+            if let Some(quoted) = self.replying_to.as_mut() {
+                apply_draft_reply_edit(quoted, new_text, new_msg_id, new_ts);
+            }
+        }
+        let stored_names_edited = self
+            .draft_reply_map
+            .get(thread_id)
+            .is_some_and(|reply_id| reply_id == old_msg_id);
+        if self.draft_reply_on_thread(thread_id) {
+            if banner_hit || stored_names_edited {
+                let current_ref = self
+                    .replying_to
+                    .as_ref()
+                    .map(|message| message.id.clone())
+                    .unwrap_or_default();
+                if current_ref.is_empty() {
+                    self.draft_reply_map.remove(thread_id);
+                } else {
+                    self.draft_reply_map
+                        .insert(thread_id.to_string(), current_ref.clone());
+                }
+                self.persist_draft_reply_ref(thread_id, &current_ref);
+            }
+        } else if stored_names_edited {
+            if !new_msg_id.is_empty() {
+                self.draft_reply_map
+                    .insert(thread_id.to_string(), new_msg_id.to_string());
+            }
+            self.persist_draft_reply_ref(thread_id, new_msg_id);
+        }
+    }
+
+    /// Follow quotes that a thread merge recalled, vanished, or otherwise replaced.
+    fn reconcile_draft_reply_quotes(&mut self) {
+        let saved: Vec<(String, ChatMessage)> = self
+            .draft_reply_msgs
+            .iter()
+            .map(|(thread_id, message)| (thread_id.clone(), message.clone()))
+            .collect();
+        for (thread_id, quote) in saved {
+            let live = self
+                .threads
+                .iter()
+                .find(|thread| thread.id == thread_id)
+                .and_then(|thread| {
+                    thread.messages.iter().find(|message| {
+                        message.id == quote.id || message.storage_message_id() == quote.id
+                    })
+                })
+                .cloned();
+            let Some(live) = live else {
+                continue;
+            };
+            if draft_reply_unavailable(&live) && !draft_reply_unavailable(&quote) {
+                self.clear_draft_reply_maps(&thread_id);
+                if self.draft_reply_on_thread(&thread_id)
+                    && self
+                        .replying_to
+                        .as_ref()
+                        .is_some_and(|message| message.id == quote.id)
+                {
+                    self.replying_to = None;
+                }
+            } else {
+                let id_changed = live.id != quote.id;
+                self.draft_reply_msgs.insert(thread_id.clone(), live.clone());
+                if id_changed
+                    && self
+                        .draft_reply_map
+                        .get(&thread_id)
+                        .is_some_and(|reply_id| reply_id == &quote.id)
+                {
+                    self.draft_reply_map
+                        .insert(thread_id.clone(), live.id.clone());
+                    self.persist_draft_reply_ref(&thread_id, &live.id);
+                }
+                if self.draft_reply_on_thread(&thread_id)
+                    && self
+                        .replying_to
+                        .as_ref()
+                        .is_some_and(|message| message.id == quote.id)
+                {
+                    self.replying_to = Some(live);
+                }
+            }
+        }
+        let Some(thread_id) = self
+            .threads
+            .get(self.selected_thread_index)
+            .map(|thread| thread.id.clone())
+        else {
+            return;
+        };
+        let Some(quoted) = self.replying_to.clone() else {
+            return;
+        };
+        let live = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .and_then(|thread| {
+                thread.messages.iter().find(|message| {
+                    message.id == quoted.id || message.storage_message_id() == quoted.id
+                })
+            })
+            .cloned();
+        let Some(live) = live else {
+            return;
+        };
+        if draft_reply_unavailable(&live) && !draft_reply_unavailable(&quoted) {
+            self.replying_to = None;
+            self.clear_draft_reply_maps(&thread_id);
+        } else {
+            if live.id != quoted.id
+                && self
+                    .draft_reply_map
+                    .get(&thread_id)
+                    .is_some_and(|reply_id| reply_id == &quoted.id)
+            {
+                self.draft_reply_map
+                    .insert(thread_id.clone(), live.id.clone());
+                self.persist_draft_reply_ref(&thread_id, &live.id);
+            }
+            self.replying_to = Some(live);
+        }
+    }
+
     /// Lưu nháp composer hiện tại của thread cũ vào RAM + SQLite (WaveA1).
     /// Gọi trước mọi đổi thread. Text rỗng + không reply → xoá row.
     pub(super) fn save_current_draft(&mut self) {
@@ -4563,6 +4874,7 @@ impl ZaloGuiApp {
         if text.trim().is_empty() && reply_ref.trim().is_empty() {
             self.draft_map.remove(&old_tid);
             self.draft_reply_map.remove(&old_tid);
+            self.draft_reply_msgs.remove(&old_tid);
             self.draft_threads.remove(&old_tid);
         } else {
             if !text.trim().is_empty() {
@@ -4572,18 +4884,20 @@ impl ZaloGuiApp {
             }
             if !reply_ref.trim().is_empty() {
                 self.draft_reply_map.insert(old_tid.clone(), reply_ref.clone());
+                if let Some(quoted) = self.replying_to.clone() {
+                    self.draft_reply_msgs.insert(old_tid.clone(), quoted);
+                }
             } else {
                 self.draft_reply_map.remove(&old_tid);
+                self.draft_reply_msgs.remove(&old_tid);
             }
             self.draft_threads.insert(old_tid.clone());
         }
         let db = crate::store::db_path_for_account(&self.user_uin);
         let now = crate::login::unix_now() as i64;
-        std::thread::spawn(move || {
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                let _ = st.set_draft(&old_tid, &text, &reply_ref, now);
-            }
-        });
+        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+            let _ = st.set_draft(&old_tid, &text, &reply_ref, now);
+        }
     }
 
     /// Nạp nháp của thread mới vào composer + reply banner (WaveA1).
@@ -4594,20 +4908,33 @@ impl ZaloGuiApp {
             self.input_message.clear();
         }
         if let Some(ref_id) = self.draft_reply_map.get(thread_id).cloned() {
-            let found = self
-                .threads
-                .iter()
-                .find(|t| t.id == thread_id)
-                .and_then(|t| t.messages.iter().find(|m| m.id == ref_id).cloned());
+            let found = {
+                let messages = self
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .map(|t| t.messages.as_slice())
+                    .unwrap_or(&[]);
+                draft_reply_from_window(
+                    messages,
+                    &ref_id,
+                    self.draft_reply_msgs.get(thread_id),
+                )
+            };
             self.replying_to = found;
             if self.replying_to.is_none() {
                 self.draft_reply_map.remove(thread_id);
+                self.draft_reply_msgs.remove(thread_id);
             }
         } else {
             self.replying_to = None;
         }
         self.dismissed_sticker_suggest_for.clear();
         self.composer_sticker_selected = None;
+        self.dismissed_emoji_suggest_for.clear();
+        self.composer_emoji_selected = 0;
+        self.composer_emoji_follow_selection = false;
+        self.composer_emoji_last_query.clear();
         self.composer_focus_pending = false;
     }
 
@@ -5868,6 +6195,7 @@ impl ZaloGuiApp {
                         self.vanish_user_disabled.clear();
                         self.draft_map.clear();
                         self.draft_reply_map.clear();
+                        self.draft_reply_msgs.clear();
                         self.draft_threads.clear();
                         self.reminder_items.clear();
                         self.reminder_due_pending.clear();
@@ -5912,20 +6240,31 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::StartupThreadsLoaded { .. } | GuiEvent::SyncThreadsUpdated { .. } => {}
                 GuiEvent::LocalHistoryLoaded { request, thread } => {
-                    let Some(selected) = self.threads.get_mut(self.selected_thread_index) else {
+                    let Some(selected_id) = self
+                        .threads
+                        .get(self.selected_thread_index)
+                        .map(|selected| selected.id.clone())
+                    else {
                         continue;
                     };
                     if !request.is_current(
                         self.local_history_request.as_ref(),
                         &self.user_uin,
-                        &selected.id,
+                        &selected_id,
                         crate::account_manager::account_epoch(),
                     ) {
                         continue;
                     }
                     if let Some(page) = thread {
                         ensure_cjk_font(ctx, thread_texts(std::slice::from_ref(&page)));
-                        crate::chat::merge_thread_into(selected, page, true);
+                        if let Some(selected) = self
+                            .threads
+                            .iter_mut()
+                            .find(|selected| selected.id == selected_id)
+                        {
+                            crate::chat::merge_thread_into(selected, page, true);
+                        }
+                        self.reconcile_draft_reply_quotes();
                     } else {
                         self.local_history_failed = true;
                         self.show_toast(
@@ -6519,6 +6858,7 @@ impl ZaloGuiApp {
                         // A pin/unpin from another device arrives only as an event message, so the
                         // board has to be re-read before the banner/chips can match the server.
                         self.maybe_refresh_board_pins();
+                        self.reconcile_draft_reply_quotes();
                     }
                     self.status_msg = format!("Trực tuyến · Cập nhật {}", crate::ui::clock());
                 }
@@ -6591,6 +6931,9 @@ impl ZaloGuiApp {
                     self.group_stats_loading.clear();
                     self.group_summary_pending = None;
                     self.group_jump_pending = None;
+                    self.draft_reply_map.clear();
+                    self.draft_reply_msgs.clear();
+                    self.replying_to = None;
                 }
                 GuiEvent::BackgroundAccountActivity(activity) => {
                     self.handle_background_account_activity(activity);
@@ -6696,6 +7039,7 @@ impl ZaloGuiApp {
                     self.group_jump_pending = None;
                     self.draft_map.clear();
                     self.draft_reply_map.clear();
+                    self.draft_reply_msgs.clear();
                     self.draft_threads.clear();
                     self.reminder_items.clear();
                     self.reminder_due_pending.clear();
@@ -6724,6 +7068,7 @@ impl ZaloGuiApp {
                     text,
                     msg_id,
                 } => {
+                    let sent_matches_draft = self.draft_matches_sent(&thread_id, &text, None);
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         t.preview = text.clone();
                         let now = crate::ui::clock();
@@ -6749,10 +7094,11 @@ impl ZaloGuiApp {
                         self.persist_threads_async();
                     }
                     // Gửi xong → xoá nháp thread này (RAM + SQLite).
-                    self.draft_map.remove(&thread_id);
-                    self.draft_reply_map.remove(&thread_id);
-                    self.draft_threads.remove(&thread_id);
-                    {
+                    if sent_matches_draft {
+                        self.draft_map.remove(&thread_id);
+                        self.draft_reply_map.remove(&thread_id);
+                        self.draft_reply_msgs.remove(&thread_id);
+                        self.draft_threads.remove(&thread_id);
                         let db = crate::store::db_path_for_account(&self.user_uin);
                         if let Ok(mut st) = crate::store::MessageStore::open(&db) {
                             let _ = st.delete_draft(&thread_id);
@@ -6820,6 +7166,8 @@ impl ZaloGuiApp {
                     msg_id,
                     quoted,
                 } => {
+                    let sent_matches_draft =
+                        self.draft_matches_sent(&thread_id, &text, Some(quoted.id.as_str()));
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         t.preview = text.clone();
                         let now = crate::ui::clock();
@@ -6866,10 +7214,11 @@ impl ZaloGuiApp {
                         );
                         self.persist_threads_async();
                     }
-                    self.draft_map.remove(&thread_id);
-                    self.draft_reply_map.remove(&thread_id);
-                    self.draft_threads.remove(&thread_id);
-                    {
+                    if sent_matches_draft {
+                        self.draft_map.remove(&thread_id);
+                        self.draft_reply_map.remove(&thread_id);
+                        self.draft_reply_msgs.remove(&thread_id);
+                        self.draft_threads.remove(&thread_id);
                         let db = crate::store::db_path_for_account(&self.user_uin);
                         if let Ok(mut st) = crate::store::MessageStore::open(&db) {
                             let _ = st.delete_draft(&thread_id);
@@ -7207,6 +7556,9 @@ impl ZaloGuiApp {
                         }
                         self.persist_threads_async();
                     }
+                    self.drop_draft_reply_quote(&thread_id, &msg_id, |message| {
+                        draft_reply_matches_id(message, &msg_id, ts)
+                    });
                     self.status_msg = "Đã xóa tin nhắn ở phía bạn".into();
                 }
                 GuiEvent::MessageRecalled {
@@ -7238,6 +7590,9 @@ impl ZaloGuiApp {
                     } else {
                         self.status_msg = "Có tin nhắn vừa bị thu hồi (đã lưu lại)".into();
                     }
+                    self.drop_draft_reply_quote(&thread_id, &msg_id, |message| {
+                        draft_reply_matches_id(message, &msg_id, ts)
+                    });
                 }
                 GuiEvent::MessageEdited {
                     thread_id,
@@ -7272,6 +7627,13 @@ impl ZaloGuiApp {
                             let _ = st.save_message_edit(&old_msg_id, &thread_id, &old_text, new_ts);
                         }
                     }
+                    self.rewrite_draft_reply_edit(
+                        &thread_id,
+                        &old_msg_id,
+                        &new_text,
+                        &new_msg_id,
+                        new_ts,
+                    );
                     self.status_msg = format!("Đã sửa tin nhắn lúc {}", crate::ui::clock());
                 }
                 GuiEvent::VanishSettingChanged {
@@ -7332,6 +7694,11 @@ impl ZaloGuiApp {
                                 }
                                 self.persist_threads_async();
                             }
+                        }
+                        for expired_id in &expired_ids {
+                            self.drop_draft_reply_quote(&thread_id, expired_id, |message| {
+                                draft_reply_matches_id(message, expired_id, 0)
+                            });
                         }
                     }
                 }
