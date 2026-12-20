@@ -22,7 +22,6 @@ pub fn extract_active_emoji_query(text: &str) -> Option<(usize, &str)> {
     {
         return None;
     }
-    // Characters: ':' + query must be >= 3 (`:so` opens; `:s` stays quiet).
     if 1 + after.chars().count() < 3 {
         return None;
     }

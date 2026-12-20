@@ -7733,7 +7733,6 @@ impl ZaloGuiApp {
                         || self.edit_history_open.is_some()
                         || self.pending_delete_thread.is_some()
                         || self.pending_leave_group.is_some();
-                    // Dismiss before edit/voice/attachment Escape handlers below.
                     if !emoji_candidates.is_empty()
                         && composer_focused
                         && !chat_modal_open
@@ -10666,6 +10665,11 @@ impl ZaloGuiApp {
                                                     });
                                                 }
                                             } else if let Some(quoted) = quoted {
+                                                self.sync_draft_maps_for_send(
+                                                    &thread_id,
+                                                    &text,
+                                                    Some(quoted.id.as_str()),
+                                                );
                                                 let _ = tx.send(WorkerCmd::SendQuote {
                                                     to_id: thread_id.clone(),
                                                     text,
@@ -10673,6 +10677,11 @@ impl ZaloGuiApp {
                                                     is_group,
                                                 });
                                             } else {
+                                                self.sync_draft_maps_for_send(
+                                                    &thread_id,
+                                                    &text,
+                                                    None,
+                                                );
                                                 let _ = tx.send(WorkerCmd::SendMessage {
                                                     to_id: thread_id.clone(),
                                                     text,
@@ -10687,7 +10696,6 @@ impl ZaloGuiApp {
                         });
 
                     // 4a. Floating suggest popovers (`egui::Area`, rendered AFTER composer bar)
-                    // Priority: mention → emoji shortcode → sticker strip → link preview.
                     let mut click_chosen_mention = None;
                     let mut click_chosen_emoji: Option<String> = None;
                     if !mention_candidates.is_empty() {
