@@ -4652,6 +4652,34 @@ impl ZaloGuiApp {
         )
     }
 
+    /// Point the saved draft at the text and reply target just dispatched.
+    /// The send ack compares these maps, and the composer is already cleared.
+    pub(super) fn sync_draft_maps_for_send(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+        reply_ref: Option<&str>,
+    ) {
+        if thread_id.is_empty() {
+            return;
+        }
+        if text.is_empty() {
+            self.draft_map.remove(thread_id);
+        } else {
+            self.draft_map
+                .insert(thread_id.to_string(), text.to_string());
+        }
+        match reply_ref.filter(|id| !id.is_empty()) {
+            Some(id) => {
+                self.draft_reply_map
+                    .insert(thread_id.to_string(), id.to_string());
+            }
+            None => {
+                self.draft_reply_map.remove(thread_id);
+            }
+        }
+    }
+
     fn persist_draft_reply_ref(&self, thread_id: &str, reply_ref: &str) {
         if thread_id.is_empty() {
             return;
