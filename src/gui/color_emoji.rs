@@ -205,13 +205,14 @@ fn hide_glyphs(galley: &mut Galley, row: usize, glyphs: std::ops::Range<usize>) 
     };
     // Each visible glyph adds one quad (4 vertices) to the row mesh, in glyph order
     // (`epaint::text::text_layout::tessellate_glyphs`); invisible glyphs add none.
-    let mut vertex = row.visuals.glyph_vertex_range.start;
-    for (i, glyph) in row.glyphs.iter().enumerate() {
+    let row_mut = std::sync::Arc::make_mut(&mut row.row);
+    let mut vertex = row_mut.visuals.glyph_vertex_range.start;
+    for (i, glyph) in row_mut.glyphs.iter().enumerate() {
         if glyph.uv_rect.is_nothing() {
             continue;
         }
         if glyphs.contains(&i) {
-            if let Some(quad) = row.visuals.mesh.vertices.get_mut(vertex..vertex + 4) {
+            if let Some(quad) = row_mut.visuals.mesh.vertices.get_mut(vertex..vertex + 4) {
                 let anchor = quad[0].pos;
                 for v in quad {
                     v.pos = anchor;

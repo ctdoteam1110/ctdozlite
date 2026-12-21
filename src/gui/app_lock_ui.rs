@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontId, Id, Key, Layout, Margin, Pos2, Rect,
-    RichText, Rounding, Sense, Stroke, Vec2,
+    RichText, CornerRadius, Sense, Stroke, Vec2,
 };
 
 use super::theme::{
@@ -539,7 +539,7 @@ fn render_show_toggle_button(
         pal.bg_hover.linear_multiply(0.8)
     })
     .stroke(Stroke::new(1.0_f32, pal.border.linear_multiply(0.75)))
-    .rounding(Rounding::same(6.0))
+    .corner_radius(CornerRadius::same(6))
     .min_size(Vec2::new(42.0, 22.0));
     let resp = ui
         .add(btn)
@@ -592,10 +592,10 @@ fn render_field_header(
                 if bg == Color32::TRANSPARENT {
                     ui.label(RichText::new(&st.text).color(fg).size(11.3));
                 } else {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(bg)
-                        .rounding(Rounding::same(6.0))
-                        .inner_margin(Margin::symmetric(7.0, 2.0))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(7, 2))
                         .show(ui, |ui| {
                             ui.label(RichText::new(&st.text).color(fg).size(11.3).strong());
                         });
@@ -620,11 +620,11 @@ fn render_segmented_mode_selector(
             .color(pal.text_primary),
     );
     ui.add_space(4.0);
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(pal.bg_input)
         .stroke(Stroke::new(1.0_f32, pal.border))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::same(3.0))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(3))
         .show(ui, |ui| {
             let gap = 4.0_f32;
             let seg_w = ((ui.available_width() - gap) * 0.5).max(88.0);
@@ -645,7 +645,7 @@ fn render_segmented_mode_selector(
                         Color32::TRANSPARENT
                     };
                     if bg != Color32::TRANSPARENT {
-                        ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
+                        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
                     }
                     let fg = if active {
                         pal.primary_fg
@@ -696,7 +696,7 @@ fn render_passcode_field(
             let r = ui.add(
                 egui::TextEdit::singleline(buf)
                     .id(field_id)
-                    .frame(false)
+                    .frame(egui::Frame::NONE)
                     .password(!*show_passcode)
                     .hint_text(hint)
                     .desired_width(input_w),
@@ -745,11 +745,12 @@ fn render_pin4_lockout_boxes(ui: &mut egui::Ui, pal: &ThemePalette) {
         for _ in 0..4 {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(box_w, box_h), Sense::hover());
             ui.painter()
-                .rect_filled(rect, Rounding::same(9.0), pal.bg_input.linear_multiply(0.75));
+                .rect_filled(rect, CornerRadius::same(9), pal.bg_input.linear_multiply(0.75));
             ui.painter().rect_stroke(
                 rect,
-                Rounding::same(9.0),
+                CornerRadius::same(9),
                 Stroke::new(1.0_f32, pal.border.linear_multiply(0.7)),
+                egui::StrokeKind::Middle,
             );
             ui.painter().text(
                 rect.center(),
@@ -812,11 +813,11 @@ fn render_pin4_entry(
             let digit = entered_chars.get(idx).copied();
 
             ui.painter()
-                .rect_filled(rect, Rounding::same(9.0), pal.bg_input);
+                .rect_filled(rect, CornerRadius::same(9), pal.bg_input);
             if is_active {
                 ui.painter().rect_filled(
                     rect,
-                    Rounding::same(9.0),
+                    CornerRadius::same(9),
                     pal.primary.linear_multiply(if pal.is_dark { 0.14 } else { 0.08 }),
                 );
             }
@@ -837,7 +838,7 @@ fn render_pin4_entry(
             } else {
                 Stroke::new(1.0_f32, pal.border)
             };
-            ui.painter().rect_stroke(rect, Rounding::same(9.0), stroke);
+            ui.painter().rect_stroke(rect, CornerRadius::same(9), stroke, egui::StrokeKind::Middle);
 
             if let Some(ch) = digit {
                 if *show_pin {
@@ -939,7 +940,7 @@ fn render_pin4_entry(
     let r = backing_ui.add(
         egui::TextEdit::singleline(buf)
             .id(field_id)
-            .frame(false)
+            .frame(egui::Frame::NONE)
             .password(!*show_pin)
             .text_color(Color32::TRANSPARENT)
             .desired_width(2.0),
@@ -1030,7 +1031,7 @@ fn render_submit_button(
     )
     .fill(fill)
     .stroke(stroke)
-    .rounding(Rounding::same(6.0));
+    .corner_radius(CornerRadius::same(6));
     let mut resp = ui.add(btn).on_hover_cursor(CursorIcon::PointingHand);
     if let Some(reason) = readiness_hint {
         resp = resp.on_hover_text(reason);
@@ -1164,11 +1165,11 @@ fn render_setup_quick_defaults(
         state.idle_timeout_secs,
         state.hide_notifications_when_locked,
     );
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(pal.bg_chat_canvas)
         .stroke(Stroke::new(1.0_f32, pal.border))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             let hdr_h = 22.0_f32;
             let (hdr_rect, hdr_resp) =
@@ -1176,7 +1177,7 @@ fn render_setup_quick_defaults(
             if hdr_resp.hovered() {
                 ui.painter().rect_filled(
                     hdr_rect.expand2(Vec2::new(4.0, 2.0)),
-                    Rounding::same(6.0),
+                    CornerRadius::same(6),
                     pal.bg_hover.linear_multiply(0.55),
                 );
             }
@@ -1247,7 +1248,7 @@ fn render_setup_quick_defaults(
                             1.0_f32,
                             if active { pal.primary } else { pal.border },
                         ))
-                        .rounding(Rounding::same(6.0));
+                        .corner_radius(CornerRadius::same(6));
                         if ui
                             .add(btn)
                             .on_hover_cursor(CursorIcon::PointingHand)
@@ -1318,7 +1319,7 @@ impl ZaloGuiApp {
             return;
         }
 
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let max_w = (screen.width() - 32.0).max(260.0);
         let card_w = max_w.min(392.0);
         let max_h = (screen.height() - 48.0).max(240.0);
@@ -1333,7 +1334,7 @@ impl ZaloGuiApp {
                     ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
                 ui.painter().rect_filled(
                     bg_rect,
-                    Rounding::ZERO,
+                    CornerRadius::ZERO,
                     if pal.is_dark {
                         Color32::from_rgba_unmultiplied(6, 9, 16, 178)
                     } else {
@@ -1349,17 +1350,17 @@ impl ZaloGuiApp {
             .order(egui::Order::Tooltip)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(pal.bg_elevated)
                     .stroke(Stroke::new(1.2_f32, pal.border))
-                    .rounding(Rounding::same(14.0))
+                    .corner_radius(CornerRadius::same(14))
                     .shadow(egui::epaint::Shadow {
-                        offset: Vec2::new(0.0, 12.0),
-                        blur: 32.0,
-                        spread: 0.0,
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
                         color: Color32::from_black_alpha(if pal.is_dark { 150 } else { 70 }),
                     })
-                    .inner_margin(Margin::symmetric(20.0, 18.0))
+                    .inner_margin(Margin::symmetric(20, 18))
                     .show(ui, |ui| {
                         let inner_w = (card_w - 40.0).max(220.0);
                         ui.set_width(inner_w);
@@ -1405,7 +1406,7 @@ impl ZaloGuiApp {
                                         if x_resp.hovered() {
                                             ui.painter().rect_filled(
                                                 x_r,
-                                                Rounding::same(6.0),
+                                                CornerRadius::same(6),
                                                 pal.bg_hover,
                                             );
                                         }
@@ -1566,7 +1567,8 @@ impl ZaloGuiApp {
     }
 
     /// Render the full-screen passcode lock gate blocking workspace and login panels.
-    pub(super) fn render_lock_screen(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+    pub(super) fn render_lock_screen(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+        let ctx = &ui.ctx().clone();
         scrub_transient_ctx_state_except_unlock(ctx);
         let cmd_label = if cfg!(target_os = "macos") {
             "Cmd+L"
@@ -1579,8 +1581,8 @@ impl ZaloGuiApp {
         let mut show_unlock_passcode: bool = load_ctx_temp(ctx, APP_LOCK_UNLOCK_SHOW_KEY);
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(pal.bg_chat_canvas))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::NONE.fill(pal.bg_chat_canvas))
+            .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1589,11 +1591,11 @@ impl ZaloGuiApp {
                         ui.vertical_centered(|ui| {
                             ui.add_space(((avail.y - 360.0) * 0.42).max(24.0));
 
-                            egui::Frame::none()
+                            egui::Frame::NONE
                                 .fill(pal.bg_elevated)
                                 .stroke(Stroke::new(1.0_f32, pal.border))
-                                .rounding(Rounding::same(14.0))
-                                .inner_margin(Margin::symmetric(26.0, 24.0))
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::symmetric(26, 24))
                                 .show(ui, |ui| {
                                     ui.set_width(card_w);
                                     ui.vertical_centered(|ui| {
@@ -1631,11 +1633,11 @@ impl ZaloGuiApp {
                                         ui.add_space(16.0);
 
                                         if self.app_lock_ui.corrupted_config {
-                                            egui::Frame::none()
+                                            egui::Frame::NONE
                                                 .fill(pal.danger.linear_multiply(0.10))
                                                 .stroke(Stroke::new(1.0_f32, pal.danger_text))
-                                                .rounding(Rounding::same(8.0))
-                                                .inner_margin(Margin::symmetric(12.0, 10.0))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(12, 10))
                                                 .show(ui, |ui| {
                                                     ui.label(
                                                         RichText::new(
@@ -1648,11 +1650,11 @@ impl ZaloGuiApp {
                                             ui.add_space(12.0);
                                         } else if lockout_rem > 0 {
                                             ctx.request_repaint_after(Duration::from_millis(500));
-                                            egui::Frame::none()
+                                            egui::Frame::NONE
                                                 .fill(pal.danger.linear_multiply(0.10))
                                                 .stroke(Stroke::new(1.0_f32, pal.danger_text))
-                                                .rounding(Rounding::same(8.0))
-                                                .inner_margin(Margin::symmetric(12.0, 10.0))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(12, 10))
                                                 .show(ui, |ui| {
                                                     ui.label(
                                                         RichText::new(format!(
@@ -1778,7 +1780,7 @@ impl ZaloGuiApp {
                                                             } else {
                                                                 Stroke::new(1.0_f32, pal.border)
                                                             })
-                                                            .rounding(Rounding::same(8.0))
+                                                            .corner_radius(CornerRadius::same(8))
                                                             .min_size(Vec2::new(
                                                                 ui.available_width(),
                                                                 36.0,
@@ -1843,11 +1845,11 @@ impl ZaloGuiApp {
                                             } else {
                                                 ("📞 Cuộc gọi đang diễn ra", "Kết thúc")
                                             };
-                                            egui::Frame::none()
+                                            egui::Frame::NONE
                                                 .fill(pal.bg_chat_canvas)
                                                 .stroke(Stroke::new(1.0_f32, pal.border))
-                                                .rounding(Rounding::same(8.0))
-                                                .inner_margin(Margin::symmetric(12.0, 9.0))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(12, 9))
                                                 .show(ui, |ui| {
                                                     ui.set_min_width(ui.available_width());
                                                     let mut call_action_clicked = false;
@@ -1859,7 +1861,7 @@ impl ZaloGuiApp {
                                                                 .strong(),
                                                         )
                                                         .fill(pal.danger)
-                                                        .rounding(Rounding::same(6.0))
+                                                        .corner_radius(CornerRadius::same(6))
                                                     };
                                                     if ui.available_width() < 320.0 {
                                                         ui.vertical(|ui| {
@@ -1952,11 +1954,11 @@ impl ZaloGuiApp {
 
                                         if self.app_lock_ui.confirm_forgot_open {
                                             ui.add_space(8.0);
-                                            egui::Frame::none()
+                                            egui::Frame::NONE
                                                 .fill(pal.bg_chat_canvas)
                                                 .stroke(Stroke::new(1.0_f32, pal.border))
-                                                .rounding(Rounding::same(8.0))
-                                                .inner_margin(Margin::symmetric(12.0, 10.0))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(12, 10))
                                                 .show(ui, |ui| {
                                                     ui.label(
                                                         RichText::new(
@@ -1974,7 +1976,7 @@ impl ZaloGuiApp {
                                                                 .strong(),
                                                         )
                                                         .fill(pal.danger)
-                                                        .rounding(Rounding::same(6.0));
+                                                        .corner_radius(CornerRadius::same(6));
                                                         if ui
                                                             .add(confirm_btn)
                                                             .on_hover_cursor(
@@ -2091,11 +2093,11 @@ impl ZaloGuiApp {
             pal.bg_input_track
         };
 
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(pal.bg_elevated)
             .stroke(Stroke::new(1.0_f32, pal.border))
-            .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::symmetric(16.0, 12.0))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
 
@@ -2122,7 +2124,7 @@ impl ZaloGuiApp {
                                 )
                                 .fill(pal.primary)
                                 .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(8.0))
+                                .corner_radius(CornerRadius::same(8))
                                 .min_size(Vec2::new(136.0, 30.0));
                                 if ui
                                     .add(enable_btn)
@@ -2225,7 +2227,7 @@ impl ZaloGuiApp {
                             )
                             .fill(secondary_fill)
                             .stroke(Stroke::new(1.0_f32, pal.border))
-                            .rounding(Rounding::same(8.0))
+                            .corner_radius(CornerRadius::same(8))
                             .min_size(Vec2::new(0.0, 30.0));
                             if ui
                                 .add(cancel_btn)
@@ -2269,7 +2271,7 @@ impl ZaloGuiApp {
                         )
                         .fill(pal.primary)
                         .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(8.0))
+                        .corner_radius(CornerRadius::same(8))
                         .min_size(Vec2::new(0.0, 30.0));
                         if ui
                             .add(lock_btn)
@@ -2297,7 +2299,7 @@ impl ZaloGuiApp {
                             1.0_f32,
                             if changing_active { pal.primary } else { pal.border },
                         ))
-                        .rounding(Rounding::same(8.0))
+                        .corner_radius(CornerRadius::same(8))
                         .min_size(Vec2::new(0.0, 30.0));
                         if ui
                             .add(change_btn)
@@ -2339,7 +2341,7 @@ impl ZaloGuiApp {
                                 pal.border
                             },
                         ))
-                        .rounding(Rounding::same(8.0))
+                        .corner_radius(CornerRadius::same(8))
                         .min_size(Vec2::new(0.0, 30.0));
                         if ui
                             .add(disable_btn)
@@ -2518,7 +2520,7 @@ impl ZaloGuiApp {
                             )
                             .fill(secondary_fill)
                             .stroke(Stroke::new(1.0_f32, pal.border))
-                            .rounding(Rounding::same(8.0))
+                            .corner_radius(CornerRadius::same(8))
                             .min_size(Vec2::new(0.0, 30.0));
                             if ui
                                 .add(cancel_btn)
@@ -2643,7 +2645,7 @@ impl ZaloGuiApp {
                             )
                             .fill(secondary_fill)
                             .stroke(Stroke::new(1.0_f32, pal.border))
-                            .rounding(Rounding::same(8.0))
+                            .corner_radius(CornerRadius::same(8))
                             .min_size(Vec2::new(0.0, 30.0));
                             if ui
                                 .add(cancel_btn)

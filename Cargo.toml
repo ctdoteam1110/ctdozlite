@@ -9,9 +9,6 @@ repository = "https://github.com/ctdoteam1110/ctdozlite"
 license = "MIT OR Apache-2.0"
 default-run = "ctdozlite"
 
-[patch.crates-io]
-egui-winit = { path = "vendor/egui-winit" }
-
 [dependencies]
 aes = "0.8"
 cbc = "0.1"
@@ -37,7 +34,7 @@ anyhow = "1"
 qrcode = { version = "0.14.1", default-features = false }
 # `wayland` / `x11` compile egui-winit's Linux window attributes. Without `wayland` the xdg_toplevel app_id is
 # never sent, so docks cannot match the window to ctdozlite.desktop (enforced by R13 in scripts/check_invariants.py).
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm"] }
 ratatui = "0.30"
 crossterm = "0.29"
@@ -83,8 +80,8 @@ x11-dl = "2.21"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-# Drives the vendored IME translation in tests/ime_commit_integration.rs.
-egui-winit = { version = "0.29", default-features = false }
+# Drives the IME translation in tests/ime_commit_integration.rs.
+egui-winit = { version = "0.38.1", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

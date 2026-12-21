@@ -16,12 +16,13 @@ fn typed(frames: Vec<Vec<Event>>) -> String {
             focused: true,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut text).id(id))
                     .request_focus();
             });
         });
+        out.textures_delta.clear();
     }
     text
 }
@@ -43,13 +44,12 @@ fn backspace() -> Event {
 }
 
 #[test]
-fn commit_is_dropped_when_no_composition_started() {
+fn commit_without_prior_composition_is_inserted() {
     let mut frames = letters("th");
     frames.push(vec![
         Event::Ime(ImeEvent::Commit("ư".to_string())),
-        Event::Ime(ImeEvent::Disabled),
     ]);
-    assert_eq!(typed(frames), "th");
+    assert_eq!(typed(frames), "thư");
 }
 
 #[cfg(target_os = "linux")]
