@@ -41,16 +41,16 @@ eframe = { version = "0.29", default-features = false, features = ["default_font
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm"] }
 ratatui = "0.29"
 crossterm = "0.28"
-rusqlite = { version = "0.32", features = ["bundled", "blob"] }
+rusqlite = { version = "0.44", features = ["bundled", "blob"] }
 cpal = "0.15"
 opus = "0.3"
 rusty_mp3 = "1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
-rsa = "0.9.10"
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 lzma-rs = "0.3.0"
 zstd = "0.14.3"
-wasmtime = { version = "50.0.1", optional = true, default-features = false, features = ["runtime", "cranelift", "std", "anyhow"] }
-getrandom = { version = "0.4", features = ["std"] }
+wasmtime = { version = "51.0.2", optional = true, default-features = false, features = ["runtime", "cranelift", "std", "anyhow"] }
+getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 zip = "9.4.2"
 quick-xml = "0.42.0"
 pdf-extract = "0.12.1"
@@ -91,13 +91,14 @@ egui-winit = { version = "0.29", default-features = false }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Printing",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
