@@ -50,7 +50,7 @@ rsa = "0.9.10"
 lzma-rs = "0.3.0"
 zstd = "0.14.3"
 wasmtime = { version = "50.0.1", optional = true, default-features = false, features = ["runtime", "cranelift", "std", "anyhow"] }
-getrandom = { version = "0.3", features = ["std"] }
+getrandom = { version = "0.4", features = ["std"] }
 zip = "9.4.2"
 quick-xml = "0.42.0"
 pdf-extract = "0.12.1"
