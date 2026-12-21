@@ -46,7 +46,7 @@ cpal = "0.15"
 opus = "0.3"
 rusty_mp3 = "1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
-rsa = "0.9.10"
+rsa = "0.10.0"
 lzma-rs = "0.3.0"
 zstd = "0.14.3"
 wasmtime = { version = "50.0.1", optional = true, default-features = false, features = ["runtime", "cranelift", "std", "anyhow"] }
