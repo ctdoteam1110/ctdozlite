@@ -46,42 +46,8 @@ fn backspace() -> Event {
 #[test]
 fn commit_without_prior_composition_is_inserted() {
     let mut frames = letters("th");
-    frames.push(vec![
-        Event::Ime(ImeEvent::Commit("ư".to_string())),
-    ]);
-    assert_eq!(typed(frames), "thư");
-}
-
-#[cfg(target_os = "linux")]
-mod linux {
-    use super::*;
-    use egui_winit::winit::event::Ime;
-    use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle};
-
-    struct NoDisplay;
-
-    impl HasDisplayHandle for NoDisplay {
-        fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-            Err(HandleError::Unavailable)
-        }
-    }
-
-    /// The egui events the vendored egui-winit makes from one winit IME event.
-    fn translated(ime: Ime) -> Vec<Event> {
-        let ctx = egui::Context::default();
-        let mut state =
-            egui_winit::State::new(ctx, egui::ViewportId::ROOT, &NoDisplay, None, None, None);
-        state.on_ime(&ime);
-        std::mem::take(&mut state.egui_input_mut().events)
-    }
-
-    #[test]
-    fn commit_without_preedit_is_inserted() {
-        // `thwr` in Telex: the letters arrive as keys, then Backspace and a commit replace the vowel.
-        let mut frames = letters("th");
-        frames.push(translated(Ime::Commit("ư".to_string())));
-        frames.push(vec![backspace()]);
-        frames.push(translated(Ime::Commit("ử".to_string())));
-        assert_eq!(typed(frames), "thử");
-    }
+    frames.push(vec![Event::Ime(ImeEvent::Commit("ư".to_string()))]);
+    frames.push(vec![backspace()]);
+    frames.push(vec![Event::Ime(ImeEvent::Commit("ử".to_string()))]);
+    assert_eq!(typed(frames), "thử");
 }

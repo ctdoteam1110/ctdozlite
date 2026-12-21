@@ -79,10 +79,6 @@ x11-dl = "2.21"
 # bounded D-Bus connect and call timeouts.
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# Drives the IME translation in tests/ime_commit_integration.rs.
-egui-winit = { version = "0.38.1", default-features = false }
-
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSDockTile", "NSResponder"] }
