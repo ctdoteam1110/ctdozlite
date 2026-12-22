@@ -10,7 +10,8 @@
 use anyhow::Result;
 use session::Session;
 pub use zalo_rust::{
-    account_manager, agent, api_mcp, audio, auth, call, chat, clock, crypto, data_dir, endpoints,
+    account_manager, agent, api_mcp, audio, auth, call, chat, cli, clock, crypto, data_dir,
+    endpoints,
     feed, gui, history_sync, llm, logger, login, media, media_resources, message_model, os_theme,
     param_cipher, qr, reactions, scheduler, session, single_instance, socket, storage_manager,
     store, tg_bridge, tui, ui, unread, updater, voip_log,
@@ -87,6 +88,43 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--print-data-dir") {
         println!("{}", data_path.display());
         return Ok(());
+    }
+    if cli::is_cli_invocation(&args) {
+        let accounts = data_path.join("accounts");
+        let mut db_path = data_path.join("zalo_history.db");
+        if let Ok(entries) = std::fs::read_dir(&accounts) {
+            let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("_history.db"))
+                {
+                    let modified = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
+                        newest = Some((modified, path));
+                    }
+                }
+            }
+            if let Some((_, path)) = newest {
+                db_path = path;
+            }
+        }
+        let context = cli::CliContext::new(db_path)
+            .with_ledger_path(data_path.join("cli-send-ledger.json"))
+            .with_allowlist_path(data_path.join("cli-allowlist.txt"));
+        let outcome = cli::run(&args, &context);
+        if !outcome.stdout.is_empty() {
+            print!("{}", outcome.stdout);
+        }
+        if !outcome.stderr.is_empty() {
+            eprint!("{}", outcome.stderr);
+        }
+        std::process::exit(outcome.exit_code.code());
     }
     let crash_log_path = data_path.join("crash.log");
     let crash_log_for_panic = crash_log_path.clone();
