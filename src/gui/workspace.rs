@@ -11700,8 +11700,15 @@ impl ZaloGuiApp {
                                                 };
                                             let resp = ui.scope(|ui| {
                                                 if hide_vi_preedit_sel {
+                                                    // Hide only the selection background. Keep the stroke
+                                                    // at the normal text colour: egui paints selected text
+                                                    // with the selection stroke, so `Stroke::NONE` made the
+                                                    // IME preedit text invisible until composition ended.
+                                                    let text_col =
+                                                        ui.visuals().widgets.noninteractive.fg_stroke.color;
                                                     ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
-                                                    ui.visuals_mut().selection.stroke = Stroke::NONE;
+                                                    ui.visuals_mut().selection.stroke =
+                                                        Stroke::new(1.0_f32, text_col);
                                                 }
                                                 if vis_lines <= 1 {
                                                     ui.allocate_ui_with_layout(
