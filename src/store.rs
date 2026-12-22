@@ -2826,6 +2826,77 @@ impl MessageStore {
             .flatten()
     }
 
+    pub fn backfill_state_get(&self, thread_id: &str, source: &str) -> Option<(String, bool, String)> {
+        use rusqlite::OptionalExtension;
+        let _ = self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS history_backfill_state (
+                thread_id TEXT NOT NULL, source TEXT NOT NULL, cursor TEXT NOT NULL DEFAULT '',
+                is_old INTEGER NOT NULL DEFAULT 0, pages_done INTEGER NOT NULL DEFAULT 0,
+                messages_inserted INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending',
+                last_error TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(thread_id, source))",
+        );
+        self.conn.query_row(
+            "SELECT cursor,is_old,status FROM history_backfill_state WHERE thread_id=?1 AND source=?2",
+            params![thread_id, source], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
+        ).optional().ok().flatten()
+    }
+
+    pub fn backfill_state_set(&mut self, thread_id: &str, source: &str, cursor: &str, is_old: bool, pages_delta: i64, inserted_delta: i64, status: &str, last_error: &str) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS history_backfill_state (
+                thread_id TEXT NOT NULL, source TEXT NOT NULL, cursor TEXT NOT NULL DEFAULT '',
+                is_old INTEGER NOT NULL DEFAULT 0, pages_done INTEGER NOT NULL DEFAULT 0,
+                messages_inserted INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending',
+                last_error TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(thread_id, source))",
+        )?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        self.conn.execute(
+            "INSERT INTO history_backfill_state(thread_id,source,cursor,is_old,pages_done,messages_inserted,status,last_error,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(thread_id,source) DO UPDATE SET cursor=excluded.cursor,is_old=excluded.is_old,
+             pages_done=history_backfill_state.pages_done+excluded.pages_done,
+             messages_inserted=history_backfill_state.messages_inserted+excluded.messages_inserted,
+             status=excluded.status,last_error=excluded.last_error,updated_at=excluded.updated_at",
+            params![thread_id, source, cursor, is_old as i64, pages_delta, inserted_delta, status, last_error, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn backfill_state_delete(&mut self, thread_id: &str, source: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM history_backfill_state WHERE thread_id=?1 AND source=?2", params![thread_id, source])?;
+        Ok(())
+    }
+
+    pub fn thread_meta(&self, thread_id: &str) -> Option<(String, bool)> {
+        use rusqlite::OptionalExtension;
+        self.conn.query_row(
+            "SELECT COALESCE(name,''),COALESCE(is_group,0) FROM threads WHERE thread_id=?1",
+            [thread_id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+        ).optional().ok().flatten()
+    }
+
+    pub fn meta_get(&self, key: &str) -> Option<String> {
+        use rusqlite::OptionalExtension;
+        self.conn
+            .query_row("SELECT value FROM storage_meta WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn meta_set(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO storage_meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     /// Insert a message. Returns `true` if a new row was inserted, `false` if already existed.
     /// Expiry tombstones (`[Tin nhắn đã biến mất]`, empty raw_json) MUST overwrite the
     /// original row — otherwise the sweep re-persists expiry every 2s tick and a

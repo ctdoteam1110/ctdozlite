@@ -58,6 +58,8 @@ pub static RUNNING: AtomicBool = AtomicBool::new(false);
 pub static PHONE_SYNC_CANCEL: AtomicBool = AtomicBool::new(false);
 /// True while a phone message sync (`sync_phone_messages`) is active (#68).
 pub static PHONE_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
+pub static BACKFILL_V2_QUERY: std::sync::Mutex<Option<(String, i64, i64)>> = std::sync::Mutex::new(None);
+pub static BACKFILL_ALL_OLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// True when the active phone sync was explicitly triggered by the user (`send_phone_prompt = true`).
 pub static PHONE_SYNC_IS_MANUAL: AtomicBool = AtomicBool::new(false);
 pub(crate) static PHONE_SYNC_V1_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -157,6 +159,24 @@ async fn persist_thread_snapshot(db_path: &str, snapshot: Thread) -> Result<usiz
 /// runs on the blocking pool; no connection is held across an await.
 /// Returns how many messages were new to the database.
 pub async fn sync_thread(s: &Session, t: &mut Thread) -> Result<usize> {
+    sync_thread_pages(s, t, MAX_PAGES).await
+}
+
+async fn save_backfill_state(db_path: &str, thread_id: &str, cursor: &str, is_old: bool, pages: i64, inserted: i64, status: &str) {
+    let db = db_path.to_string(); let tid = thread_id.to_string(); let cur = cursor.to_string(); let st = status.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(mut store) = MessageStore::open(&db) {
+            let _ = store.backfill_state_set(&tid, "cloud", &cur, is_old, pages, inserted, &st, "");
+        }
+    }).await;
+}
+
+pub async fn sync_thread_pages(s: &Session, t: &mut Thread, max_pages: usize) -> Result<usize> {
+    let is_send2me = s.login.as_ref().is_some_and(|l| !l.send2me_id.is_empty() && l.send2me_id == t.id.trim_start_matches("group_").trim_start_matches('g'));
+    if !t.is_group && !is_send2me {
+        crate::logger::log_sync(&format!("backfill skip direct thread={} source=cloud", t.id));
+        return Ok(0);
+    }
     let id = t.id.clone();
     let uin = s
         .login
@@ -169,24 +189,39 @@ pub async fn sync_thread(s: &Session, t: &mut Thread) -> Result<usize> {
     let db_for_load = db_path.clone();
     let id_for_load = id.clone();
     let mut loaded_thread = t.clone();
-    let (loaded_thread, oldest_db) = tokio::task::spawn_blocking(move || {
+    let (loaded_thread, oldest_db, saved_state) = tokio::task::spawn_blocking(move || {
+        let mut state = None;
         let oldest = MessageStore::open(&db_for_load).ok().and_then(|st| {
             let _ = st.hydrate_single_thread(&mut loaded_thread, 1000);
+            state = st.backfill_state_get(&id_for_load, "cloud");
             st.oldest_msg_id(&id_for_load)
         });
-        (loaded_thread, oldest)
+        (loaded_thread, oldest, state)
     })
     .await?;
     *t = loaded_thread;
+    if saved_state.as_ref().is_some_and(|(_, _, status)| status == "exhausted") {
+        crate::logger::log_sync(&format!("backfill skip exhausted thread={}", t.id));
+        return Ok(0);
+    }
 
     let mut added = 0;
-    let mut is_old = false;
-    let mut cursor = oldest_db.unwrap_or_default();
+    let mut is_old = saved_state.as_ref().map(|(_, old, _)| *old).unwrap_or(false);
+    let mut cursor = saved_state
+        .as_ref()
+        .map(|(cur, _, _)| cur.clone())
+        .filter(|cur| !cur.is_empty())
+        .unwrap_or_else(|| oldest_db.unwrap_or_default());
+    let mut pages_done = 0usize;
+    let mut exhausted = false;
 
     if t.messages.is_empty() {
         let resp = match chat::get_cloud_messages(s, &t.id, "0", false, PAGE).await {
             Ok(r) => r,
-            Err(e) if chat::is_cloud_stop_retry(&e) => return Ok(0),
+            Err(e) if chat::is_cloud_stop_retry(&e) => {
+                crate::logger::log_sync(&format!("backfill stop_retry thread={} source=cloud", t.id));
+                return Ok(0);
+            }
             Err(e) => return Err(e),
         };
         let before = t.messages.len();
@@ -195,31 +230,41 @@ pub async fn sync_thread(s: &Session, t: &mut Thread) -> Result<usize> {
             added += persist_thread_snapshot(&db_path, t.clone()).await?;
         }
         let (has_more, next_is_old, resp_cursor) = chat::parse_cloud_page_meta(&resp);
+        pages_done += 1;
         if !has_more {
+            crate::logger::log_sync(&format!("backfill has_more=0 thread={} source=cloud", t.id));
+            save_backfill_state(&db_path, &t.id, &cursor, next_is_old, 1, added as i64, "exhausted").await;
             return Ok(added);
         }
         is_old = next_is_old;
         cursor = require_next_cursor(resp_cursor.or_else(|| next_cursor(t, "")), "")?;
+        save_backfill_state(&db_path, &t.id, &cursor, is_old, 1, added as i64, "paused").await;
         tokio::time::sleep(PAUSE).await;
     } else if cursor.is_empty() {
         cursor = next_cursor(t, "").unwrap_or_else(|| "0".to_string());
     }
 
-    for _ in 0..MAX_PAGES {
+    for _ in 0..max_pages {
         if CANCEL.load(Ordering::Relaxed) {
             break;
         }
         let resp = match chat::get_cloud_messages(s, &t.id, &cursor, is_old, PAGE).await {
             Ok(r) => r,
-            Err(e) if chat::is_cloud_stop_retry(&e) => break,
+            Err(e) if chat::is_cloud_stop_retry(&e) => {
+                crate::logger::log_sync(&format!("backfill stop_retry thread={} source=cloud", t.id));
+                break;
+            }
             Err(e) => return Err(e),
         };
         let (has_more, next_is_old, resp_cursor) = chat::parse_cloud_page_meta(&resp);
         let before = t.messages.len();
         chat::merge_group_history(t, &resp);
+        let mut page_added = 0;
         if t.messages.len() > before {
-            added += persist_thread_snapshot(&db_path, t.clone()).await?;
+            page_added = persist_thread_snapshot(&db_path, t.clone()).await?;
+            added += page_added;
         }
+        pages_done += 1;
         if t.messages.len() == before && !is_old && next_is_old && has_more {
             // Server signaled cold-storage pagination (`isOld = 1`) for this cursor; retry page once via getoldv2.
             is_old = true;
@@ -228,11 +273,19 @@ pub async fn sync_thread(s: &Session, t: &mut Thread) -> Result<usize> {
         }
         is_old = next_is_old;
         if !has_more {
+            exhausted = true;
+            crate::logger::log_sync(&format!("backfill has_more=0 thread={} source=cloud", t.id));
+            save_backfill_state(&db_path, &t.id, &cursor, is_old, 1, page_added as i64, "exhausted").await;
             break;
         }
         cursor = require_next_cursor(resp_cursor.or_else(|| next_cursor(t, &cursor)), &cursor)?;
+        save_backfill_state(&db_path, &t.id, &cursor, is_old, 1, page_added as i64, "paused").await;
         tokio::time::sleep(PAUSE).await;
     }
+    crate::logger::log_sync(&format!(
+        "backfill thread={} pages={} added={} exhausted={} cursor_set={}",
+        t.id, pages_done, added, exhausted, !cursor.is_empty()
+    ));
     Ok(added)
 }
 
@@ -1928,19 +1981,48 @@ where
 
         if !should_fallback_v1 && !v2_aborted {
             let mut targets = resolve_discovered_conversations(s, &discovered_raw).await;
-            conversations_discovered = targets.len();
-
-            let known_partitions = chat::resolve_thread_partitions(s, threads).await;
-            for part in known_partitions {
-                let (tid, _) = map_sync_v2_partition_id(&part);
-                if !targets.iter().any(|t| t.partition == part || t.thread_id == tid) {
-                    targets.push(SyncV2PartitionTarget {
-                        partition: part,
-                        thread_id: tid,
-                        remote_last_ts: chat::SYNC2_MAX_TS_RANGE_END,
-                    });
+            let backfill_query = BACKFILL_V2_QUERY.lock().ok().and_then(|mut g| g.take());
+            let backfill_scope = BACKFILL_ALL_OLD.swap(0, Ordering::SeqCst);
+            let backfill_all = backfill_scope != 0;
+            if backfill_all {
+                let local_threads = threads.clone();
+                let resolved = chat::resolve_thread_partition_map(s, &local_threads).await;
+                crate::logger::log_sync(&format!("backfill_all resolved partitions={}", resolved.len()));
+                if backfill_scope == 2 {
+                    let group_ids: std::collections::HashSet<&str> = local_threads
+                        .iter()
+                        .filter(|t| t.is_group)
+                        .map(|t| t.id.as_str())
+                        .collect();
+                    targets.retain(|t| group_ids.contains(t.thread_id.as_str()));
+                }
+                for (partition, tid, is_group) in resolved {
+                    if backfill_scope == 2 && !is_group {
+                        continue;
+                    }
+                    if !targets.iter().any(|t| t.thread_id == tid) {
+                        targets.push(SyncV2PartitionTarget { partition, thread_id: tid, remote_last_ts: 0 });
+                    }
                 }
             }
+            if let Some((tid, _, _)) = &backfill_query {
+                if !targets.iter().any(|t| &t.thread_id == tid) {
+                    let probe = Thread { id: tid.clone(), ..Default::default() };
+                    let partitions = chat::resolve_thread_partitions(s, &[probe]).await;
+                    if let Some(partition) = partitions.into_iter().next() {
+                        crate::logger::log_sync(&format!("backfill_v2 resolved partition for thread={tid}"));
+                        targets.push(SyncV2PartitionTarget {
+                            partition,
+                            thread_id: tid.clone(),
+                            remote_last_ts: 0,
+                        });
+                    } else {
+                        crate::logger::log_sync(&format!("backfill_v2 unresolved partition thread={tid}"));
+                    }
+                }
+                crate::logger::log_sync(&format!("backfill_v2 queued thread={tid}"));
+            }
+            conversations_discovered = targets.len();
 
             let db_for_bounds = store::db_path_for_account(&uin);
             let local_bounds = tokio::task::spawn_blocking(move || {
@@ -1951,15 +2033,78 @@ where
             .await
             .unwrap_or_default();
 
+            let db_for_wm = store::db_path_for_account(&uin);
+            let mut watermarks: std::collections::HashMap<String, i64> =
+                tokio::task::spawn_blocking(move || {
+                    MessageStore::open(&db_for_wm)
+                        .ok()
+                        .and_then(|st| st.meta_get("sync_v2_watermarks"))
+                        .and_then(|v| serde_json::from_str(&v).ok())
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default();
+            let remote_by_partition: std::collections::HashMap<String, i64> = targets
+                .iter()
+                .map(|t| (t.partition.clone(), t.remote_last_ts))
+                .collect();
             let mut preview_queries = Vec::new();
             let mut full_queries = Vec::new();
+            let mut skip_db_caught_up = 0usize;
+            let mut skip_watermark = 0usize;
+            let mut no_local_bound = 0usize;
+            let mut remote_zero = 0usize;
+            let mut remote_sentinel = 0usize;
             for target in &targets {
+                if backfill_all {
+                    if let Some(&(min_ts, _)) = local_bounds.get(&target.thread_id) {
+                        if min_ts > 1 {
+                            full_queries.push(Sync2QuerySpec {
+                                partition: target.partition.clone(),
+                                from: 0,
+                                to: min_ts - 1,
+                                limit: SYNC_V2_FULL_LIMIT,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                if let Some((tid, win_from, win_to)) = &backfill_query {
+                    if &target.thread_id == tid {
+                        full_queries.push(Sync2QuerySpec {
+                            partition: target.partition.clone(),
+                            from: *win_from,
+                            to: *win_to,
+                            limit: SYNC_V2_FULL_LIMIT,
+                        });
+                        continue;
+                    }
+                }
                 let (from_ts, is_incremental) = local_bounds
                     .get(&target.thread_id)
                     .copied()
                     .filter(|&(_, max_ts)| max_ts > 0)
                     .map_or((0_i64, false), |(_, max_ts)| (max_ts.saturating_add(1), true));
+                if !is_incremental {
+                    no_local_bound += 1;
+                }
+                if target.remote_last_ts == 0 {
+                    remote_zero += 1;
+                }
+                if target.remote_last_ts >= chat::SYNC2_MAX_TS_RANGE_END {
+                    remote_sentinel += 1;
+                }
                 if is_incremental && target.remote_last_ts > 0 && from_ts > target.remote_last_ts {
+                    skip_db_caught_up += 1;
+                    continue;
+                }
+                if target.remote_last_ts > 0
+                    && target.remote_last_ts < chat::SYNC2_MAX_TS_RANGE_END
+                    && watermarks
+                        .get(&target.partition)
+                        .is_some_and(|&wm| target.remote_last_ts <= wm)
+                {
+                    skip_watermark += 1;
                     continue;
                 }
                 preview_queries.push(Sync2QuerySpec {
@@ -1976,9 +2121,21 @@ where
                 });
             }
 
-            let stages: [(&[Sync2QuerySpec], u8, f32); 2] = [
-                (&preview_queries, chat::SYNC2_PRIORITY_HIGH, 0.22),
-                (&full_queries, chat::SYNC2_PRIORITY_NORMAL, 0.32),
+            crate::logger::log_sync(&format!(
+                "V2 plan targets={} queries={} local_bounds={} skip_db={} skip_watermark={} no_local={} remote_zero={} remote_sentinel={} watermarks={}",
+                targets.len(),
+                full_queries.len(),
+                local_bounds.len(),
+                skip_db_caught_up,
+                skip_watermark,
+                no_local_bound,
+                remote_zero,
+                remote_sentinel,
+                watermarks.len()
+            ));
+            let _ = &preview_queries;
+            let stages: [(&[Sync2QuerySpec], u8, f32); 1] = [
+                (&full_queries, chat::SYNC2_PRIORITY_HIGH, 0.22),
             ];
             let mut consecutive_chunk_timeouts = 0u8;
             let mut consecutive_ws_recoveries = 0u8;
@@ -2008,6 +2165,15 @@ where
                     .collect();
                 let n_chunks = chunks.len().max(1);
                 for (cidx, chunk) in chunks.into_iter().enumerate() {
+                    let chunk_started = std::time::Instant::now();
+                    let imported_before = sync_v2_imported_count();
+                    crate::logger::log_sync(&format!(
+                        "V2 chunk {}/{} start queries={} imported_before={}",
+                        cidx + 1,
+                        n_chunks,
+                        chunk.len(),
+                        imported_before
+                    ));
                     let mut chunk_ws_retries = 0u8;
                     loop {
                         if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
@@ -2037,7 +2203,44 @@ where
                                 .await
                                 {
                                     V2SessionWaitOutcome::Fulfilled => {
+                                        for q in chunk {
+                                            if let Some(&remote) =
+                                                remote_by_partition.get(&q.partition)
+                                            {
+                                                if remote > 0
+                                                    && remote < chat::SYNC2_MAX_TS_RANGE_END
+                                                {
+                                                    let e = watermarks
+                                                        .entry(q.partition.clone())
+                                                        .or_insert(0);
+                                                    *e = (*e).max(remote);
+                                                }
+                                            }
+                                        }
+                                        if let Ok(json) = serde_json::to_string(&watermarks) {
+                                            let db_for_wm =
+                                                store::db_path_for_account(&uin);
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                if let Ok(mut st) =
+                                                    MessageStore::open(&db_for_wm)
+                                                {
+                                                    let _ = st.meta_set(
+                                                        "sync_v2_watermarks",
+                                                        &json,
+                                                    );
+                                                }
+                                            })
+                                            .await;
+                                        }
                                         protocol = PhoneSyncProtocol::V2;
+                                        crate::logger::log_sync(&format!(
+                                            "V2 chunk {}/{} done elapsed_ms={} imported_delta={} imported_total={}",
+                                            cidx + 1,
+                                            n_chunks,
+                                            chunk_started.elapsed().as_millis(),
+                                            sync_v2_imported_count().saturating_sub(imported_before),
+                                            sync_v2_imported_count()
+                                        ));
                                         fulfilled_message_chunks += 1;
                                         consecutive_chunk_timeouts = 0;
                                         consecutive_ws_recoveries = 0;
@@ -2468,7 +2671,15 @@ where
             }
         })
         .collect();
-    let chunks: Vec<&[String]> = known_ids.chunks(25).collect();
+    let phone_v2_done = protocol == PhoneSyncProtocol::V2;
+    if phone_v2_done {
+        crate::logger::log_sync("V2 done: skip get-last-msgs chunks and group cloud walk");
+    }
+    let chunks: Vec<&[String]> = if phone_v2_done {
+        Vec::new()
+    } else {
+        known_ids.chunks(25).collect()
+    };
     let total_chunks = chunks.len().max(1);
     for (idx, chunk) in chunks.into_iter().enumerate() {
         if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
@@ -2505,7 +2716,7 @@ where
         .enumerate()
         .filter(|(_, t)| {
             !t.id.is_empty()
-                && (t.is_group
+                && ((t.is_group && !(protocol == PhoneSyncProtocol::V2))
                     || t.name.contains("Cloud của tôi")
                     || (!send2me_id.is_empty() && t.id == send2me_id))
         })
@@ -3400,7 +3611,7 @@ const SYNC_V2_DOWNLOAD_MAX_RETRIES: usize = 3;
 const SYNC_V2_DOWNLOAD_RETRY_BACKOFF: Duration = Duration::from_millis(1_000);
 /// Concurrency limit for parallel Sync V2 batch downloads.
 static SYNC_V2_DOWNLOAD_SEM: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(6));
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct SyncV2Keys {
@@ -4427,6 +4638,15 @@ fn persist_sync_v2_message_chunk_blocking(
         seed_display_names_from_threads(&cached_threads, &mut uid_to_name);
         let mut stored_threads: Vec<StoredThread> = Vec::new();
         let mut all_messages: Vec<StoredMessage> = Vec::new();
+        let mut thread_index: HashMap<String, usize> = HashMap::with_capacity(cached_threads.len());
+        for (idx, t) in cached_threads.iter().enumerate() {
+            thread_index.entry(t.id.clone()).or_insert(idx);
+            if t.is_group {
+                thread_index
+                    .entry(chat::canonical_group_id(&t.id))
+                    .or_insert(idx);
+            }
+        }
 
         for part in &msg_chunk.partitions {
             let (thread_id, is_group) = match parse_partition_conv_id(&part.id, noise_map) {
@@ -4445,12 +4665,9 @@ fn persist_sync_v2_message_chunk_blocking(
                 }
             };
 
-            let cached_matches = |t: &Thread| {
-                t.id == thread_id
-                    || (is_group && t.is_group && chat::canonical_group_id(&t.id) == thread_id)
-            };
-            if !thread_id.is_empty() && !cached_threads.iter().any(cached_matches) {
+            if !thread_id.is_empty() && !thread_index.contains_key(&thread_id) {
                 let short: String = thread_id.chars().take(8).collect();
+                thread_index.insert(thread_id.clone(), cached_threads.len());
                 cached_threads.push(Thread {
                     id: thread_id.clone(),
                     name: format!("Hội thoại {short}"),
@@ -4458,10 +4675,11 @@ fn persist_sync_v2_message_chunk_blocking(
                     ..Default::default()
                 });
             }
+            let cached_idx = thread_index.get(&thread_id).copied();
 
-            let peer_thread_name = cached_threads
-                .iter()
-                .find(|t| cached_matches(t) && !t.is_group)
+            let peer_thread_name = cached_idx
+                .and_then(|idx| cached_threads.get(idx))
+                .filter(|t| !t.is_group)
                 .map(|t| t.name.trim().to_owned())
                 .filter(|name| {
                     !name.is_empty()
@@ -4490,18 +4708,33 @@ fn persist_sync_v2_message_chunk_blocking(
                 }
             }
 
-            let cached_ref = cached_threads.iter().find(|t| cached_matches(t));
+            let cached_ref = cached_idx.and_then(|idx| cached_threads.get(idx));
             backfill_sync2_partition_quotes(&mut decoded_batch, cached_ref);
 
             if !decoded_batch.is_empty() {
-                let t_name = cached_threads
-                    .iter()
-                    .find(|t| cached_matches(t))
+                let t_name = cached_idx
+                    .and_then(|idx| cached_threads.get(idx))
                     .map(|t| t.name.clone())
                     .unwrap_or_else(|| {
                         let short: String = thread_id.chars().take(8).collect();
                         format!("Hội thoại {short}")
                     });
+                if let Some(idx) = cached_idx {
+                    if let Some(newest) = decoded_batch.iter().map(|(sm, _)| sm).max_by_key(|sm| sm.ts) {
+                        if let Some(thread) = cached_threads.get_mut(idx) {
+                            if newest.ts >= thread.presentation.last_message_ts {
+                                thread.presentation.last_message_ts = newest.ts;
+                                thread.presentation.last_message_id = newest.msg_id.clone();
+                                thread.presentation.last_sender = newest.sender_name.clone();
+                                thread.presentation.last_sender_id = newest.sender_id.clone();
+                                thread.presentation.last_outgoing = newest.is_outgoing;
+                                if !newest.text.trim().is_empty() {
+                                    thread.preview = newest.text.replace('\n', " ");
+                                }
+                            }
+                        }
+                    }
+                }
                 stored_threads.push(StoredThread {
                     thread_id: thread_id.clone(),
                     name: t_name,
@@ -4526,8 +4759,6 @@ fn persist_sync_v2_message_chunk_blocking(
         } else {
             store.upsert_sync_batch(&stored_threads, &all_messages)?
         };
-        let _ = store.hydrate_threads(&mut cached_threads, 50);
-        chat::save_threads_cache_for(uin, &cached_threads);
         Ok(imported)
     })
 }
@@ -4782,7 +5013,7 @@ pub(crate) async fn import_sync_v2_messages_inner(
     let mut noise_map = snapshot_sync_v2_noise_map();
     let uin_decode = uin.clone();
 
-    let (decoded, mut known_names) = tokio::task::spawn_blocking(move || -> Result<(DecodedSyncV2Batch, HashMap<String, String>)> {
+    let (decoded, known_names) = tokio::task::spawn_blocking(move || -> Result<(DecodedSyncV2Batch, HashMap<String, String>)> {
         let frames = split_sync_v2_frames(&bytes)?;
         if frames.is_empty() {
             anyhow::bail!("gói sync rỗng (không có frame nào)");
@@ -4816,10 +5047,6 @@ pub(crate) async fn import_sync_v2_messages_inner(
             if !unresolved_gids.is_empty() {
                 let _ = decrypt_missing_global_ids(s, unresolved_gids, &mut noise_map).await;
             }
-            let candidate_uids = collect_numeric_uids_in_chunk(&msg_chunk, &uin, &noise_map);
-            let fetched_names =
-                fetch_missing_sender_display_names(s, &candidate_uids, &known_names).await;
-            known_names.extend(fetched_names);
 
             let _batch_guard = SYNC_V2_BATCH_LOCK.lock().await;
             let imported = tokio::task::spawn_blocking(move || -> Result<usize> {

@@ -1,9 +1,10 @@
 //! Regression tests for 2-way mute snapshot and control event sync.
 
 use serde_json::json;
+use std::collections::HashMap;
 use zalo_rust::call::decode_polled_control_events;
 use zalo_rust::chat::{extract_mute_controls, has_mute_control_items, Thread};
-use zalo_rust::unread::{extract_mute_map, merge_mute_metadata_at};
+use zalo_rust::unread::{extract_mute_map, is_thread_muted, merge_mute_metadata_at, MuteIndex};
 
 fn make_thread(id: &str, is_group: bool) -> Thread {
     Thread {
@@ -281,4 +282,45 @@ fn has_mute_control_items_returns_false_when_no_mute_controls_present() {
     });
 
     assert!(!has_mute_control_items(&payload));
+}
+
+#[test]
+fn mute_index_matches_linear_lookup_for_aliases_and_expiry() {
+    let now = 1_700_000_000;
+    let muted: HashMap<String, i64> = [
+        ("group_1001".to_string(), -1),
+        ("u1002".to_string(), now + 3600),
+        ("1003".to_string(), now - 10),
+        ("g1004".to_string(), now - 10),
+        ("1005".to_string(), -1),
+        ("gg1006".to_string(), -1),
+        ("UU1007".to_string(), -1),
+    ]
+    .into_iter()
+    .collect();
+    let index = MuteIndex::new(&muted, now);
+
+    for (id, is_group, presentation_muted) in [
+        ("g1001", true, false),
+        ("1001", true, false),
+        ("1001", false, false),
+        ("1002", false, false),
+        ("g1002", true, false),
+        ("1003", false, true),
+        ("g1004", true, true),
+        ("1004", false, true),
+        ("g1005", true, false),
+        ("1005", false, false),
+        ("g1006", true, false),
+        ("1007", false, false),
+        ("9999", false, true),
+    ] {
+        let mut thread = make_thread(id, is_group);
+        thread.presentation.muted = presentation_muted;
+        assert_eq!(
+            index.is_thread_muted(&thread, now),
+            is_thread_muted(&muted, &thread, now),
+            "thread {id} is_group={is_group} presentation_muted={presentation_muted}"
+        );
+    }
 }

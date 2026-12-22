@@ -1356,6 +1356,49 @@ pub async fn handle_rest_request(
             )
             .await
         }
+        ("POST", "/api/v1/backfill") => {
+            let payload: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+            let pages = payload.get("pages").and_then(Value::as_u64).unwrap_or(20).min(100) as usize;
+            let ids: Vec<String> = payload.get("thread_ids").and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+            let guard = session.lock().await;
+            let mut results = Vec::new();
+            for tid in ids {
+                let (name, is_group) = crate::store::MessageStore::open(db_path).ok()
+                    .and_then(|st| st.thread_meta(&tid)).unwrap_or_default();
+                let mut t = crate::chat::Thread { id: tid.clone(), name, is_group, ..Default::default() };
+                match crate::history_sync::sync_thread_pages(&guard, &mut t, pages).await {
+                    Ok(n) => results.push(json!({"thread_id": tid, "added": n})),
+                    Err(e) => results.push(json!({"thread_id": tid, "error": e.to_string()})),
+                }
+            }
+            (200, json!({"ok": true, "results": results}))
+        }
+        ("POST", "/api/v1/backfill-v2") => {
+            let payload: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+            let tid = payload.get("thread_id").and_then(Value::as_str).unwrap_or_default().to_string();
+            let from = payload.get("from").and_then(Value::as_i64).unwrap_or(0);
+            let to = payload.get("to").and_then(Value::as_i64).unwrap_or(0);
+            if tid.is_empty() || to <= from {
+                (400, json!({"ok": false, "error": "thread_id/from/to không hợp lệ"}))
+            } else {
+                if let Ok(mut st) = crate::store::MessageStore::open(db_path) {
+                    let _ = st.backfill_state_delete(&tid, "cloud");
+                }
+                if let Ok(mut g) = crate::history_sync::BACKFILL_V2_QUERY.lock() {
+                    *g = Some((tid.clone(), from, to));
+                }
+                (200, json!({"ok": true, "queued": tid, "from": from, "to": to}))
+            }
+        }
+        ("POST", "/api/v1/backfill-all") => {
+            crate::history_sync::BACKFILL_ALL_OLD.store(1, std::sync::atomic::Ordering::SeqCst);
+            (200, json!({"ok": true, "queued": "all_old_windows"}))
+        }
+        ("POST", "/api/v1/backfill-groups") => {
+            crate::history_sync::BACKFILL_ALL_OLD.store(2, std::sync::atomic::Ordering::SeqCst);
+            (200, json!({"ok": true, "queued": "group_old_windows"}))
+        }
         ("POST", "/api/v1/messages/send") => {
             let payload: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
             execute_tool_call(session, "zalo_send_message", &payload, db_path, &None).await

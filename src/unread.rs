@@ -196,7 +196,8 @@ fn entry_is_group(entry: &Value, default_is_group: bool) -> bool {
     entry.get("isGroup").map_or(default_is_group, |v| {
         v.as_bool() == Some(true)
             || v.as_i64() == Some(1)
-            || v.as_str().is_some_and(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
+            || v.as_str()
+                .is_some_and(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
     })
 }
 
@@ -404,9 +405,9 @@ pub fn is_muted_state(
         return false;
     }
     let has_expired_settings = !muted_threads.is_empty()
-        && muted_threads
-            .iter()
-            .any(|(k, &u)| !is_mute_until_active(u, now_unix) && mute_key_matches(k, thread_id, is_group));
+        && muted_threads.iter().any(|(k, &u)| {
+            !is_mute_until_active(u, now_unix) && mute_key_matches(k, thread_id, is_group)
+        });
     !has_expired_settings
 }
 
@@ -425,6 +426,113 @@ pub fn is_thread_muted(
         thread.unread.muted_until,
         now_unix,
     )
+}
+
+/// Preclassified mute lookup for rendering many threads in one frame.
+///
+/// Building the index costs one pass over `muted_threads`. Each lookup then
+/// classifies only the thread id, instead of rescanning and reclassifying
+/// every mute key for every rendered thread. Alias semantics match
+/// [`mute_key_matches`] and [`is_muted_state`] exactly.
+pub struct MuteIndex {
+    active: HashMap<String, [Option<i64>; 3]>,
+    expired: HashMap<String, [bool; 3]>,
+}
+
+impl MuteIndex {
+    pub fn new(muted_threads: &HashMap<String, i64>, now_unix: i64) -> Self {
+        let mut active: HashMap<String, [Option<i64>; 3]> = HashMap::new();
+        let mut expired: HashMap<String, [bool; 3]> = HashMap::new();
+        for (key, &until) in muted_threads {
+            let (kind, clean) = classify_mute_key(key);
+            if clean.is_empty() || clean == "0" {
+                continue;
+            }
+            let slot = match kind {
+                MuteKeyKind::Group => 0,
+                MuteKeyKind::User => 1,
+                MuteKeyKind::Bare => 2,
+            };
+            if is_mute_until_active(until, now_unix) {
+                let entry = active.entry(clean.to_string()).or_insert([None; 3]);
+                entry[slot] = Some(match entry[slot] {
+                    Some(prev) => stronger_mute_until(prev, until),
+                    None => until,
+                });
+            } else {
+                expired.entry(clean.to_string()).or_insert([false; 3])[slot] = true;
+            }
+        }
+        Self { active, expired }
+    }
+
+    fn allowed_slots(thread_id: &str, is_group: bool) -> Option<(&str, [usize; 2])> {
+        let (kind, clean) = classify_mute_key(thread_id);
+        if clean.is_empty() || clean == "0" {
+            return None;
+        }
+        if is_group {
+            if kind == MuteKeyKind::User {
+                return None;
+            }
+            Some((clean, [0, 2]))
+        } else {
+            if kind == MuteKeyKind::Group {
+                return None;
+            }
+            Some((clean, [1, 2]))
+        }
+    }
+
+    pub fn active_until(&self, thread_id: &str, is_group: bool) -> Option<i64> {
+        let (clean, slots) = Self::allowed_slots(thread_id, is_group)?;
+        let entry = self.active.get(clean)?;
+        let mut best: Option<i64> = None;
+        for slot in slots {
+            if let Some(until) = entry[slot] {
+                best = Some(match best {
+                    Some(prev) => stronger_mute_until(prev, until),
+                    None => until,
+                });
+            }
+        }
+        best
+    }
+
+    fn has_expired(&self, thread_id: &str, is_group: bool) -> bool {
+        let Some((clean, slots)) = Self::allowed_slots(thread_id, is_group) else {
+            return false;
+        };
+        self.expired
+            .get(clean)
+            .is_some_and(|entry| slots.iter().any(|&slot| entry[slot]))
+    }
+
+    /// Indexed equivalent of [`is_thread_muted`].
+    pub fn is_thread_muted(&self, thread: &Thread, now_unix: i64) -> bool {
+        if self.active_until(&thread.id, thread.is_group).is_some() {
+            return true;
+        }
+        if thread.unread.muted
+            && thread
+                .unread
+                .muted_until
+                .is_none_or(|until| until > now_unix)
+        {
+            return true;
+        }
+        if !thread.presentation.muted {
+            return false;
+        }
+        if thread
+            .unread
+            .muted_until
+            .is_some_and(|until| until <= now_unix)
+        {
+            return false;
+        }
+        !self.has_expired(&thread.id, thread.is_group)
+    }
 }
 
 /// Insert or update a mute entry under the canonical key while removing stale alias duplicates.
@@ -761,7 +869,6 @@ pub fn extract_mute_map(data: &Value, now_unix: i64) -> Option<HashMap<String, i
     }
     Some(map)
 }
-
 
 /// Complete read-only manual-mark snapshot. No conversations are created by this adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]

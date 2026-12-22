@@ -166,6 +166,10 @@ fn main() -> Result<()> {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(30);
     let tg_bridge = args.iter().any(|a| a == "--tg-bridge");
+    let backfill_threads: Vec<String> = args.iter().position(|a| a == "--backfill-threads")
+        .and_then(|i| args.get(i + 1)).map(|v| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+    let backfill_pages: usize = args.iter().position(|a| a == "--backfill-pages")
+        .and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(20);
     let tg_map: String = args
         .iter()
         .position(|a| a == "--tg-map")
@@ -207,7 +211,7 @@ fn main() -> Result<()> {
         qr: force_qr,
         logout: force_logout,
         mcp: force_mcp,
-        agent: agent_mode,
+        agent: agent_mode || !backfill_threads.is_empty(),
         tg_bridge,
         headless_api: api_port.is_some() && args.iter().any(|a| a == "--api-only"),
         phone: args.iter().any(|a| a.starts_with("--phone")),
@@ -310,6 +314,36 @@ fn main() -> Result<()> {
         };
         let db = store::db_path_for_account(s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or(""));
         return run_async(agent::run_agent_loop(s, db, tid, agent_poll, agent_send));
+    }
+
+    if !backfill_threads.is_empty() {
+        if s.login.is_none() {
+            if let Ok(entries) = std::fs::read_dir("accounts") {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                    if name.ends_with(".json") && !name.ends_with("_threads.json") {
+                        if s.load_from_file(&path.to_string_lossy()).is_ok() && s.login.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+        let db = store::db_path_for_account(&uin);
+        return run_async(async move {
+            for tid in backfill_threads {
+                let (name, is_group) = store::MessageStore::open(&db).ok()
+                    .and_then(|st| st.thread_meta(&tid)).unwrap_or_default();
+                let mut t = chat::Thread { id: tid.clone(), name, is_group, ..Default::default() };
+                match history_sync::sync_thread_pages(&s, &mut t, backfill_pages).await {
+                    Ok(n) => println!("backfill thread={tid} added={n}"),
+                    Err(e) => println!("backfill thread={tid} error={e}"),
+                }
+            }
+            Ok(())
+        });
     }
 
     if tg_bridge {

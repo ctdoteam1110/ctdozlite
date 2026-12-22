@@ -14810,6 +14810,10 @@ pub async fn resolve_znoise_ids(
 /// `getmg-v2` → `groupInfo.globalId` cho nhóm; KHÔNG dùng `/api/znoise` vì `znoise` trả ID khác
 /// khiến iPhone báo `transfer_error` `err=999` cho mọi partition).
 pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<String> {
+    resolve_thread_partition_map(s, threads).await.into_iter().map(|(p, _, _)| p).collect()
+}
+
+pub async fn resolve_thread_partition_map(s: &Session, threads: &[Thread]) -> Vec<(String, String, bool)> {
     let own_uin = s
         .login
         .as_ref()
@@ -14936,7 +14940,7 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
         }
     }
 
-    let mut partitions = Vec::new();
+    let mut partitions: Vec<(String, String, bool)> = Vec::new();
     let mut noised_to_real: Vec<(String, String, bool)> = Vec::new();
 
     if !own_uin.is_empty() {
@@ -14950,26 +14954,35 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
             continue;
         }
         if let Some(gid) = resolved_users.get(fid) {
-            partitions.push(format!("oneone/{gid}"));
+            partitions.push((format!("oneone/{gid}"), fid.clone(), false));
             noised_to_real.push((gid.clone(), fid.clone(), false));
         }
     }
 
     if !gids.is_empty() {
-        let raw_gids: Vec<String> = gids.iter().map(|(c, _)| c.clone()).collect();
-        if let Ok((info_map, _)) = fetch_group_profiles(s, &raw_gids).await {
-            for (clean_gid, orig_tid) in &gids {
-                if let Some(gval) = info_map
-                    .get(clean_gid)
-                    .or_else(|| info_map.get(&group_wire_id(clean_gid)))
-                {
-                    if let Some(gid) = extract_gid(gval) {
-                        partitions.push(format!("group/{gid}"));
-                        noised_to_real.push((gid, orig_tid.clone(), true));
+        let mut resolved_groups = 0usize;
+        for chunk in gids.chunks(50) {
+            let raw_gids: Vec<String> = chunk.iter().map(|(c, _)| c.clone()).collect();
+            if let Ok((info_map, _)) = fetch_group_profiles(s, &raw_gids).await {
+                for (clean_gid, orig_tid) in chunk {
+                    if let Some(gval) = info_map
+                        .get(clean_gid)
+                        .or_else(|| info_map.get(&group_wire_id(clean_gid)))
+                    {
+                        if let Some(gid) = extract_gid(gval) {
+                            partitions.push((format!("group/{gid}"), orig_tid.clone(), true));
+                            noised_to_real.push((gid, orig_tid.clone(), true));
+                            resolved_groups += 1;
+                        }
                     }
                 }
             }
         }
+        crate::logger::log_sync(&format!(
+            "partition resolve groups requested={} resolved={}",
+            gids.len(),
+            resolved_groups
+        ));
     }
 
     if !noised_to_real.is_empty() {

@@ -6,6 +6,72 @@ pub(super) static KNOWN_THREADS: std::sync::Mutex<(String, u64, Vec<(String, Str
 pub(super) static VANISH_THREADS: std::sync::Mutex<(String, u64, Vec<String>)> =
     std::sync::Mutex::new((String::new(), 0, Vec::new()));
 
+static SYNC_UI_LAST_EMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SYNC_UI_FLUSH_SCHEDULED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static SYNC_UI_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn sync_ui_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn emit_sync_threads_updated(s: &Session, uin: &str, gui_tx: &GuiTx, ctx: &egui::Context) {
+    SYNC_UI_DIRTY.store(false, std::sync::atomic::Ordering::Relaxed);
+    SYNC_UI_LAST_EMIT_MS.store(sync_ui_now_ms(), std::sync::atomic::Ordering::Relaxed);
+    let epoch = crate::account_manager::account_epoch();
+    let updated = load_hydrated_threads_for_account(uin, 50);
+    crate::chat::save_threads_cache_for(uin, &updated);
+    if session_matches_activation(s, uin, epoch) {
+        let _ = gui_tx.send(GuiEvent::SyncThreadsUpdated {
+            account: uin.to_string(),
+            epoch,
+            threads: updated,
+        });
+        ctx.request_repaint();
+    }
+}
+
+fn schedule_sync_threads_updated(
+    s: &Session,
+    uin: &str,
+    gui_tx: &GuiTx,
+    ctx: &egui::Context,
+    force: bool,
+    imported: usize,
+) {
+    if imported > 0 {
+        SYNC_UI_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if !SYNC_UI_DIRTY.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let now = sync_ui_now_ms();
+    let last = SYNC_UI_LAST_EMIT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if force || now.saturating_sub(last) >= 2_500 {
+        emit_sync_threads_updated(s, uin, gui_tx, ctx);
+        return;
+    }
+    if SYNC_UI_FLUSH_SCHEDULED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let s = s.clone();
+    let uin = uin.to_string();
+    let gui_tx = gui_tx.clone();
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        SYNC_UI_FLUSH_SCHEDULED.store(false, std::sync::atomic::Ordering::Relaxed);
+        if session_matches_active(&s)
+            && SYNC_UI_DIRTY.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            emit_sync_threads_updated(&s, &uin, &gui_tx, &ctx);
+        }
+    });
+}
+
 static RECEIVE_BETA_UPDATES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -35,12 +101,6 @@ async fn process_sync_v2_msg_batch(
     ctx: &egui::Context,
     inflight: Option<crate::history_sync::SyncV2InflightGuard>,
 ) {
-    let note = "📥 Đang tải và giải mã gói tin nhắn từ điện thoại…".to_string();
-    if session_matches_active(s) {
-        let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
-        ctx.request_repaint();
-    }
-
     crate::logger::log_sync(&format!("batch msg về: sync={} last={}", sync_id, is_last));
     match crate::history_sync::import_sync_v2_messages_inner(s, url, Some(sync_id), is_last).await {
         Ok(count) => {
@@ -60,16 +120,10 @@ async fn process_sync_v2_msg_batch(
                 "📥 Đã giải mã {total} tin nhắn (+{count} tin) từ điện thoại…"
             );
             if session_matches_active(s) {
-                let epoch = crate::account_manager::account_epoch();
-                let _ = gui_tx.send(GuiEvent::StatusUpdate(fin));
-                let updated = load_hydrated_threads_for_account(uin, 50);
-                if session_matches_activation(s, uin, epoch) {
-                    let _ = gui_tx.send(GuiEvent::SyncThreadsUpdated {
-                        account: uin.to_string(),
-                        epoch,
-                        threads: updated,
-                    });
+                if count > 0 || is_last {
+                    let _ = gui_tx.send(GuiEvent::StatusUpdate(fin));
                 }
+                schedule_sync_threads_updated(s, uin, gui_tx, ctx, is_last, count);
             }
         }
         Err(e) => {
@@ -143,6 +197,19 @@ pub(super) async fn handle_mobile_sync_controls(
         } => (2u8, idx.unwrap_or(u32::MAX)),
         SyncControlEventV2::SyncV2EmptyDone { .. } => (3u8, u32::MAX),
         _ => (1u8, 0u32),
+    });
+
+    events.retain(|ev| match ev {
+        SyncControlEventV2::SyncV2Batch {
+            url,
+            sync_id,
+            batch_type,
+            ..
+        } => {
+            crate::history_sync::active_v2_sync_id().as_deref() != Some(sync_id.as_str())
+                || crate::history_sync::mark_sync_v2_batch_seen(sync_id, *batch_type, url)
+        }
+        _ => true,
     });
 
     for sync_ev in events {
@@ -411,14 +478,6 @@ pub(super) async fn handle_mobile_sync_controls(
                             crate::socket::SYNC_DISPOSE_OUTDATED,
                         );
                     }
-                    continue;
-                }
-
-                if !crate::history_sync::mark_sync_v2_batch_seen(&sync_id, batch_type, &url) {
-                    crate::logger::log_sync(&format!(
-                        "bỏ qua batch trùng: sync={} type={}",
-                        sync_id, batch_type
-                    ));
                     continue;
                 }
 
@@ -2133,7 +2192,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(4)
                 .thread_stack_size(8 * 1024 * 1024)
                 .enable_all()
                 .build()
