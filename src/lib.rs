@@ -95,3 +95,15 @@ pub mod startup_diagnostics;
 
 /// Clipboard DIB/PNG encoding & checked decoding across platforms.
 pub mod clipboard_dib;
+
+pub mod markdown_doc;
+
+pub mod emoji_pack;
+
+pub mod theme_package;
+
+pub mod cli;
+
+pub mod p2p_secret;
+
+pub mod ai_outbox;

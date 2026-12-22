@@ -2132,7 +2132,46 @@ pub(super) fn render_chat_markdown_block_styled(
                         continue;
                     }
                     let t_start = trimmed.trim_start();
-                    let line_hit = if let Some(h3) = t_start.strip_prefix("### ") {
+                    let line_hit = if let Some(callout) = t_start.strip_prefix("> [!") {
+                        let (kind, rest) = match callout.split_once("]") {
+                            Some((k, r)) => (k.trim().to_uppercase(), r.trim()),
+                            None => ("NOTE".to_string(), callout),
+                        };
+                        egui::Frame::NONE
+                            .fill(pal.bg_input)
+                            .stroke(Stroke::new(1.0_f32, pal.primary_hover))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(kind).size(style.base_size).color(pal.primary_hover).strong());
+                                if !rest.is_empty() {
+                                    render_markdown_inline_rich_styled(ui, rest, style, style.base_size, pal, zalo_bold);
+                                }
+                            });
+                        None
+                    } else if (t_start.starts_with("$$") && t_start.ends_with("$$") && t_start.len() > 4)
+                        || (t_start.starts_with("\\[") && t_start.ends_with("\\]"))
+                    {
+                        let tex = t_start.trim_start_matches("$$").trim_end_matches("$$").trim_start_matches("\\[").trim_end_matches("\\]").trim();
+                        let valid = crate::markdown_doc::validate_latex(tex).is_ok();
+                        egui::Frame::NONE
+                            .fill(pal.code_bg)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(RichText::new(crate::markdown_doc::latex_to_unicode(tex)).size(style.base_size + 2.0).color(style.color));
+                                    if !valid {
+                                        ui.label(RichText::new("⚠ LaTeX chưa hợp lệ").size(11.0).color(pal.warning));
+                                    }
+                                });
+                            });
+                        None
+                    } else if let Some(task) = t_start.strip_prefix("- [ ] ").or_else(|| t_start.strip_prefix("- [x] ")).or_else(|| t_start.strip_prefix("- [X] ")) {
+                        let done = !t_start.starts_with("- [ ]");
+                        let label = format!("{} {task}", if done { "☑" } else { "☐" });
+                        render_markdown_inline_rich_styled(ui, &label, style, style.base_size, pal, zalo_bold)
+                    } else if let Some(h3) = t_start.strip_prefix("### ") {
                         render_markdown_inline_rich_styled(
                             ui,
                             h3,
