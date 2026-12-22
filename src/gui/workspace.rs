@@ -821,7 +821,7 @@ impl ZaloGuiApp {
                         .load(std::sync::atomic::Ordering::Relaxed);
                     let sync_busy = phone_busy || history_busy;
                     if sync_busy {
-                        ctx.request_repaint_after(Duration::from_millis(120));
+                        ctx.request_repaint_after(Duration::from_millis(500));
                     }
                     if self.sync_popover_open {
                         ui.painter().rect_filled(
@@ -2049,40 +2049,28 @@ impl ZaloGuiApp {
                         .map(|(i, _)| i)
                         .collect();
 
-                    filtered_indices.sort_by(|&a, &b| {
-                        let ta = &self.threads[a];
-                        let tb = &self.threads[b];
-                        let a_pinned = ta.presentation.pinned
-                            || self.settings.pinned_threads.contains(&ta.id)
-                            || crate::chat::is_pinned_in_list(
-                                &ta.id,
-                                ta.is_group,
-                                &self.settings.pinned_threads,
-                            );
-                        let b_pinned = tb.presentation.pinned
-                            || self.settings.pinned_threads.contains(&tb.id)
-                            || crate::chat::is_pinned_in_list(
-                                &tb.id,
-                                tb.is_group,
-                                &self.settings.pinned_threads,
-                            );
-                        if a_pinned != b_pinned {
-                            return b_pinned.cmp(&a_pinned);
-                        }
-                        let ts_a = ta
-                            .messages
-                            .iter()
-                            .map(|m| normalize_ts_ms(m.ts))
-                            .max()
-                            .unwrap_or(0);
-                        let ts_b = tb
-                            .messages
-                            .iter()
-                            .map(|m| normalize_ts_ms(m.ts))
-                            .max()
-                            .unwrap_or(0);
-                        ts_b.cmp(&ts_a)
-                    });
+                    let mut sort_keys: Vec<(usize, bool, i64)> = filtered_indices
+                        .iter()
+                        .map(|&idx| {
+                            let t = &self.threads[idx];
+                            let pinned = t.presentation.pinned
+                                || self.settings.pinned_threads.contains(&t.id)
+                                || crate::chat::is_pinned_in_list(
+                                    &t.id,
+                                    t.is_group,
+                                    &self.settings.pinned_threads,
+                                );
+                            let latest_ts = t
+                                .messages
+                                .iter()
+                                .map(|m| normalize_ts_ms(m.ts))
+                                .max()
+                                .unwrap_or(0);
+                            (idx, pinned, latest_ts)
+                        })
+                        .collect();
+                    sort_keys.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+                    filtered_indices = sort_keys.into_iter().map(|(idx, _, _)| idx).collect();
 
                     let msg_hits: crate::gui::MsgHits =
                         if query.chars().count() >= 2 && !pin_query_matched {
@@ -2179,6 +2167,7 @@ impl ZaloGuiApp {
                 }
                 let mut pending_ctx_action: Option<ThreadCtxAction> = None;
                 let now_unix = crate::login::unix_now() as i64;
+                let mute_index = crate::unread::MuteIndex::new(&self.settings.muted_threads, now_unix);
                 egui::ScrollArea::vertical()
                     .id_salt("threads_list_scroll")
                     .auto_shrink([false, false])
@@ -2232,11 +2221,7 @@ impl ZaloGuiApp {
                             let t = &self.threads[i];
                             let is_selected = i == self.selected_thread_index;
                             let is_pinned_cloud = is_user_pinned;
-                            let is_muted = crate::unread::is_thread_muted(
-                                &self.settings.muted_threads,
-                                t,
-                                now_unix,
-                            );
+                            let is_muted = mute_index.is_thread_muted(t, now_unix);
                             let is_hidden = self.settings.hidden_threads.contains(&t.id)
                                 || t.presentation.hidden;
                             let is_archived_now = self.is_thread_archived(&t.id, t.is_group);
