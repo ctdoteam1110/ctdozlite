@@ -2613,7 +2613,16 @@ pub fn merge_thread_into(
     }
     if latest_incoming_ts > 0 {
         for m in target.messages.iter_mut() {
-            if m.is_outgoing && m.ts > 0 && m.ts <= latest_incoming_ts {
+            if m.is_outgoing
+                && m.ts > 0
+                && m.ts <= latest_incoming_ts
+                && !matches!(
+                    m.delivery,
+                    crate::message_model::DeliveryState::Failed
+                        | crate::message_model::DeliveryState::Pending
+                        | crate::message_model::DeliveryState::DeliveryUnknown
+                )
+            {
                 m.delivery = crate::message_model::DeliveryState::Read;
             }
         }
@@ -11791,7 +11800,10 @@ pub fn merge_previews_for_account(
         }
     }
 
-    let mut reaction_events = Vec::new();
+    let has_self_uin = self_uin
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty() && s != "0");
+    let mut reaction_events: Vec<(String, bool, crate::reactions::ReactionEvent)> = Vec::new();
     let mut incoming_threads: Vec<Thread> = Vec::new();
     let mut incoming_pos: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -11833,8 +11845,49 @@ pub fn merge_previews_for_account(
         }
 
         for (m_val, is_grp, is_page) in raw_msgs {
+            let resolve_thread = |is_grp: bool, is_page: bool| -> Option<(String, bool)> {
+                if is_page {
+                    pick_str(m_val, &["uidFrom", "fromUid", "fromId", "senderId"])
+                        .or_else(|| pick_str(entry, &["uidFrom", "fromUid", "fromId", "senderId"]))
+                        .filter(|s| !s.is_empty() && s != "0" && Some(s.as_str()) != self_uin)
+                        .map(|u| (u, false))
+                        .or_else(|| {
+                            extract_message_thread_id_for_account(
+                                entry,
+                                m_val,
+                                is_grp,
+                                cloud_tid.as_deref(),
+                                self_uin,
+                            )
+                        })
+                } else {
+                    extract_message_thread_id_for_account(
+                        entry,
+                        m_val,
+                        is_grp,
+                        cloud_tid.as_deref(),
+                        self_uin,
+                    )
+                }
+            };
+
             if m_val.get("msgType").and_then(Value::as_str) == Some("chat.reaction") {
-                reaction_events.extend(crate::reactions::parse_reaction_events(m_val));
+                let has_nested_params = m_val.get("content").and_then(|c| c.get("params")).is_some();
+                let (target_tid, allow_sender_fallback) = has_nested_params
+                    .then(|| pick_str(m_val, &["msgKey"]))
+                    .flatten()
+                    .filter(|k| !k.is_empty() && k != "0" && self_uin.map(str::trim) != Some(k.as_str()))
+                    .map(|k| (canonical_thread_id(&k, is_grp), false))
+                    .unwrap_or_else(|| match resolve_thread(is_grp, is_page) {
+                        Some((tid, grp)) => (
+                            canonical_thread_id(&tid, grp),
+                            !has_self_uin && !grp && !has_nested_params && !is_page,
+                        ),
+                        None => (String::new(), !has_self_uin && !is_grp && !has_nested_params && !is_page),
+                    });
+                for ev in crate::reactions::parse_reaction_events(m_val) {
+                    reaction_events.push((target_tid.clone(), allow_sender_fallback, ev));
+                }
                 continue;
             }
 
@@ -11842,29 +11895,7 @@ pub fn merge_previews_for_account(
                 continue;
             };
 
-            let Some((tid, thread_is_group)) = (if is_page {
-                pick_str(m_val, &["uidFrom", "fromUid", "fromId", "senderId"])
-                    .or_else(|| pick_str(entry, &["uidFrom", "fromUid", "fromId", "senderId"]))
-                    .filter(|s| !s.is_empty() && s != "0" && Some(s.as_str()) != self_uin)
-                    .map(|u| (u, false))
-                    .or_else(|| {
-                        extract_message_thread_id_for_account(
-                            entry,
-                            m_val,
-                            is_grp,
-                            cloud_tid.as_deref(),
-                            self_uin,
-                        )
-                    })
-            } else {
-                extract_message_thread_id_for_account(
-                    entry,
-                    m_val,
-                    is_grp,
-                    cloud_tid.as_deref(),
-                    self_uin,
-                )
-            }) else {
+            let Some((tid, thread_is_group)) = resolve_thread(is_grp, is_page) else {
                 continue;
             };
             if parsed.oa_card.is_none() {
@@ -11962,18 +11993,55 @@ pub fn merge_previews_for_account(
         }
     }
 
-    for ev in reaction_events {
+    for (target_tid, allow_sender_fallback, ev) in reaction_events {
+        let ev_tid = (!target_tid.is_empty()).then_some(target_tid.as_str());
+        let alt_peer = allow_sender_fallback
+            .then(|| canonical_thread_id(&ev.sender_id, false))
+            .filter(|s| !s.is_empty());
         for t in threads.iter_mut() {
-            for m in t.messages.iter_mut() {
-                if (!ev.message_id.is_empty() && m.id == ev.message_id)
-                    || (!ev.client_message_id.is_empty()
-                        && m.client_message_id == ev.client_message_id)
+            let thread_canon = canonical_thread_id(&t.id, t.is_group);
+            let fallback = canonical_thread_id(&ev.thread_id, t.is_group);
+            if let Some(exp) = ev_tid.or_else(|| (!fallback.is_empty()).then_some(fallback.as_str())) {
+                if thread_canon != exp
+                    && !(!t.is_group && alt_peer.as_deref() == Some(thread_canon.as_str()))
                 {
+                    continue;
+                }
+            }
+            for m in t.messages.iter_mut() {
+                if reaction_event_matches_message(m, &ev) {
                     m.apply_reaction(&ev);
                 }
             }
         }
     }
+}
+
+fn reaction_event_matches_message(
+    m: &ChatMessage,
+    ev: &crate::reactions::ReactionEvent,
+) -> bool {
+    let ev_srv = (!ev.message_id.is_empty() && ev.message_id != "0").then_some(ev.message_id.as_str());
+    let ev_cli = (!ev.client_message_id.is_empty() && ev.client_message_id != "0")
+        .then_some(ev.client_message_id.as_str());
+    let wire_srv = wire_identity(m.wire_ref.server_id.as_ref());
+    let msg_srv = wire_srv.clone().or_else(|| server_message_id(m));
+    let msg_cli = client_message_id(m);
+    if let Some(e_srv) = ev_srv {
+        if msg_srv.as_deref() == Some(e_srv) || (msg_srv.is_none() && m.id == e_srv) {
+            return true;
+        }
+        if msg_srv
+            .as_deref()
+            .is_some_and(|s| wire_srv.is_some() || msg_cli.is_some() || ev_cli != Some(s))
+        {
+            return false;
+        }
+    }
+    ev_cli.is_some_and(|e_cli| {
+        msg_cli.as_deref() == Some(e_cli)
+            || (msg_cli.is_none() && (m.id == e_cli || m.id.strip_prefix("out_") == Some(e_cli)))
+    })
 }
 
 /// Resolve sidebar preview source text, upgrading bare URLs to `[Link] <title>` and cached photo-as-file items to `[Hình ảnh]`.
