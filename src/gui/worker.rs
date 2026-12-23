@@ -1681,6 +1681,49 @@ fn spawn_archived_chat_sync_for_session(s: &Session, gui_tx: &GuiTx, ctx: &egui:
     });
 }
 
+/// Show group membership control events (join, leave, remove, block) as system notices in
+/// their group thread. The acting member's name comes from the known 1-1 conversations.
+fn dispatch_group_member_events(
+    events: &[crate::group_events::GroupMemberEvent],
+    s_snap: &Session,
+    uin: &str,
+    activation_gen: u64,
+    gui_tx: &GuiTx,
+    ctx: &egui::Context,
+) {
+    if events.is_empty() || !session_matches_activation(s_snap, uin, activation_gen) {
+        return;
+    }
+    let contacts: std::collections::HashMap<String, String> = KNOWN_THREADS
+        .lock()
+        .ok()
+        .filter(|known| known.0 == uin && known.1 == activation_gen)
+        .map(|known| {
+            known
+                .2
+                .iter()
+                .filter(|(_, name, is_group)| !is_group && !name.trim().is_empty())
+                .map(|(id, name, _)| (id.clone(), name.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let threads = crate::group_events::notice_threads(
+        events,
+        uin,
+        crate::login::unix_now().saturating_mul(1000),
+        |id| contacts.get(id).cloned(),
+    );
+    if threads.is_empty() {
+        return;
+    }
+    let _ = gui_tx.send(GuiEvent::LiveThreadsUpdated {
+        account: uin.to_string(),
+        epoch: activation_gen,
+        threads,
+    });
+    ctx.request_repaint();
+}
+
 fn dispatch_archived_control_events(
     archived_evs: Vec<crate::chat::ArchivedChatControlEvent>,
     status_evs: Vec<crate::chat::ArchivedChatStatusEvent>,
@@ -3138,6 +3181,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 );
                                             }
 
+                                            dispatch_group_member_events(
+                                                &crate::group_events::extract_group_member_controls(data_node),
+                                                &s_snap,
+                                                &ws_uin,
+                                                ws_gen,
+                                                &gui_tx_ws,
+                                                &ctx_ws,
+                                            );
+
                                             let sync_evs =
                                                 crate::chat::extract_sync_control_events_v2(data_node);
                                             if !sync_evs.is_empty() {
@@ -3376,6 +3428,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             &ctx_ctrl,
                                         );
                                     }
+                                    dispatch_group_member_events(
+                                        &batch.group_members,
+                                        &s_snap,
+                                        &cur_uin,
+                                        poll_gen,
+                                        &gui_tx_ctrl,
+                                        &ctx_ctrl,
+                                    );
                                     if batch.archived_status_needs_resync
                                         && session_matches_activation(&s_snap, &cur_uin, poll_gen)
                                     {

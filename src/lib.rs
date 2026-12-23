@@ -16,6 +16,8 @@ pub mod doc_preview;
 pub mod download;
 pub mod endpoints;
 pub mod feed;
+/// Group membership notices built from `act_type: "group"` control events.
+pub mod group_events;
 pub mod gui;
 pub mod history_sync;
 pub mod hydrate_match;
