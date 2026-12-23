@@ -1400,11 +1400,13 @@ thread_local! {
     /// `mentions` pos/len). Lets the inline parser underline only the name, not the words after.
     static MENTION_NAMES: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
-    /// Clickable tags drawn so far in that message, and which of them was clicked.
-    static DRAWN_MENTIONS: std::cell::RefCell<DrawnMentions> =
-        const { std::cell::RefCell::new(DrawnMentions { names: Vec::new(), clicked: None }) };
+    /// Clickable tags drawn so far in that message, and which of them was clicked. `None` outside
+    /// [`mention_click_action`], so text drawn without it records nothing.
+    static DRAWN_MENTIONS: std::cell::RefCell<Option<DrawnMentions>> =
+        const { std::cell::RefCell::new(None) };
 }
 
+#[derive(Default)]
 struct DrawnMentions {
     names: Vec<String>,
     /// Name and how many tags with that name were drawn before it.
@@ -1414,16 +1416,17 @@ struct DrawnMentions {
 /// Count a drawn tag; returns how many with the same name came before it.
 fn note_mention_drawn(name: &str) -> usize {
     DRAWN_MENTIONS.with(|d| {
-        let names = &mut d.borrow_mut().names;
-        let nth = names.iter().filter(|n| *n == name).count();
-        names.push(name.to_string());
+        let mut drawn = d.borrow_mut();
+        let Some(drawn) = drawn.as_mut() else { return 0 };
+        let nth = drawn.names.iter().filter(|n| *n == name).count();
+        drawn.names.push(name.to_string());
         nth
     })
 }
 
 /// User ID of the `nth` drawn `@name` of `msg`, where `drawn` tags show that name. Members can share
 /// a name, so the ID comes from the tag's place in `text`. `None` when what was drawn does not match
-/// `text` and the name alone does not settle it.
+/// `text`, or code spans may hide a name, and the name alone does not settle it.
 pub fn clicked_mention_uid(
     msg: &ChatMessage,
     text: &str,
@@ -1471,12 +1474,16 @@ pub fn clicked_mention_uid(
         }
         at = start + 1 + found.map_or(0, String::len);
     }
-    if places.len() == drawn {
+    if places.len() == drawn && !text.contains('`') {
         return places.get(nth).copied().flatten().map(str::to_string);
     }
-    let mut uids = places.into_iter().flatten();
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut uids = tags.iter().filter_map(|(range, uid)| {
+        let label = String::from_utf16(units.get(range.clone())?).ok()?;
+        (label.trim().trim_start_matches('@').trim() == name).then_some(uid)
+    });
     let first = uids.next()?;
-    uids.all(|uid| uid == first).then(|| first.to_string())
+    uids.all(|uid| uid == first).then(|| first.clone())
 }
 
 /// Draw text of `msg` that came from `text`; a clicked tag opens the profile of its own member.
@@ -1485,10 +1492,9 @@ fn mention_click_action(
     text: &str,
     draw: impl FnOnce() -> Option<String>,
 ) -> Option<BubbleAction> {
-    let reset = || DrawnMentions { names: Vec::new(), clicked: None };
-    DRAWN_MENTIONS.with(|d| *d.borrow_mut() = reset());
+    DRAWN_MENTIONS.with(|d| *d.borrow_mut() = Some(DrawnMentions::default()));
     let name = with_mention_names(msg, text, draw);
-    let drawn = DRAWN_MENTIONS.with(|d| std::mem::replace(&mut *d.borrow_mut(), reset()));
+    let drawn = DRAWN_MENTIONS.with(|d| d.borrow_mut().take()).unwrap_or_default();
     let name = name?;
     let uid = drawn.clicked.filter(|(clicked, _)| *clicked == name).and_then(|(_, nth)| {
         let same = drawn.names.iter().filter(|n| **n == name).count();
@@ -2045,7 +2051,8 @@ fn render_markdown_inline_rich_styled(
         .iter()
         .any(|r| matches!(r, InlineMdRun::Mention(s) if !is_all_mention(s)));
 
-    if links.len() <= 1 && !has_clickable_mention {
+    let is_pure_single_link = links.len() == 1 && runs.len() == 1;
+    if (links.is_empty() || is_pure_single_link) && !has_clickable_mention {
         let mut job = egui::text::LayoutJob::default();
         for run in &runs {
             append_md_run_to_job(&mut job, run, style, size_override, pal);
@@ -2122,7 +2129,11 @@ fn render_markdown_inline_rich_styled(
                         .on_hover_text(format!("Xem thông tin {clean}"))
                         .clicked()
                     {
-                        DRAWN_MENTIONS.with(|d| d.borrow_mut().clicked = Some((clean.clone(), nth)));
+                        DRAWN_MENTIONS.with(|d| {
+                            if let Some(drawn) = d.borrow_mut().as_mut() {
+                                drawn.clicked = Some((clean.clone(), nth));
+                            }
+                        });
                         clicked_mention = Some(clean);
                     }
                 }
@@ -2222,13 +2233,66 @@ pub(super) fn render_chat_markdown_block_styled(
                 }
             }
             MdBlock::Lines(lines) => {
+                let mut plain_job = egui::text::LayoutJob::default();
+                let mut plain_lines = 0usize;
+                let flush_plain_job = |ui: &mut egui::Ui, job: &mut egui::text::LayoutJob, count: &mut usize| {
+                    if *count > 0 {
+                        ui.add(egui::Label::new(std::mem::take(job)).wrap());
+                        *count = 0;
+                    }
+                };
                 for line in &lines {
                     let trimmed = line.trim_end();
+                    let t_start = trimmed.trim_start();
+                    let is_block_prefix = t_start.starts_with("### ")
+                        || t_start.starts_with("## ")
+                        || t_start.starts_with("# ")
+                        || t_start.starts_with("> ")
+                        || t_start.starts_with("- ")
+                        || t_start.starts_with("* ")
+                        || parse_ordered_item(trimmed).is_some();
+                    if !is_block_prefix {
+                        let runs = if trimmed.is_empty() {
+                            Vec::new()
+                        } else {
+                            let converted = crate::chat::text_emoticons_to_emoji(trimmed);
+                            parse_inline_md_runs(&converted, zalo_bold)
+                        };
+                        let has_interactive = runs.iter().any(|r| match r {
+                            InlineMdRun::Link { url, .. } => {
+                                url.starts_with("http://") || url.starts_with("https://")
+                            }
+                            InlineMdRun::Mention(s) => !is_all_mention(s),
+                            _ => false,
+                        });
+                        if !has_interactive {
+                            if plain_lines > 0 {
+                                append_md_run_to_job(
+                                    &mut plain_job,
+                                    &InlineMdRun::Plain("\n".to_string()),
+                                    style,
+                                    style.base_size,
+                                    pal,
+                                );
+                            }
+                            for run in &runs {
+                                append_md_run_to_job(
+                                    &mut plain_job,
+                                    run,
+                                    style,
+                                    style.base_size,
+                                    pal,
+                                );
+                            }
+                            plain_lines += 1;
+                            continue;
+                        }
+                    }
+                    flush_plain_job(ui, &mut plain_job, &mut plain_lines);
                     if trimmed.is_empty() {
                         ui.label(RichText::new(" ").size(style.base_size));
                         continue;
                     }
-                    let t_start = trimmed.trim_start();
                     let line_hit = if let Some(h3) = t_start.strip_prefix("### ") {
                         render_markdown_inline_rich_styled(
                             ui,
@@ -2321,6 +2385,7 @@ pub(super) fn render_chat_markdown_block_styled(
                         clicked_mention = line_hit;
                     }
                 }
+                flush_plain_job(ui, &mut plain_job, &mut plain_lines);
             }
         }
     }
@@ -6622,6 +6687,13 @@ fn check_bubble_double_click_reply(
     if !bubble_rect.contains(pos) {
         return false;
     }
+    if ui
+        .ctx()
+        .plugin_opt::<egui::text_selection::LabelSelectionState>()
+        .is_some_and(|p| p.lock().has_selection())
+    {
+        return false;
+    }
     ui.ctx()
         .layer_id_at(pos)
         .is_none_or(|layer| layer == ui.layer_id())
@@ -7850,7 +7922,6 @@ pub(super) fn bubble_context_menu(
     let open_time_key = Id::new(BUBBLE_CTX_OPEN_TIME_KEY);
     let translate_sub_key = Id::new(BUBBLE_TRANSLATE_SUB_KEY);
     let flyout_rect_key = Id::new(BUBBLE_FLYOUT_RECT_KEY);
-    let this_key = format!("{}_{}", msg.id, msg.ts);
 
     let (pointer_pos, secondary_clicked, current_time) = ui.ctx().input(|i| {
         (
@@ -7861,14 +7932,23 @@ pub(super) fn bubble_context_menu(
             i.time,
         )
     });
-    let in_bubble = pointer_pos.map_or(false, |p| bubble.rect.contains(p));
+    let in_bubble = pointer_pos.is_some_and(|p| bubble.rect.contains(p));
+    let active_menu: Option<(String, Pos2, usize)> = ui.ctx().data(|d| d.get_temp(ctx_menu_key));
+    if !secondary_clicked && active_menu.is_none() {
+        return None;
+    }
+    let this_key = format!("{}_{}", msg.id, msg.ts);
 
     if in_bubble && secondary_clicked {
         let click_pos = pointer_pos.unwrap_or(bubble.rect.left_top());
         open_bubble_context_menu(ui.ctx(), this_key.clone(), click_pos, idx, current_time);
     }
 
-    let active_menu: Option<(String, Pos2, usize)> = ui.ctx().data(|d| d.get_temp(ctx_menu_key));
+    let active_menu: Option<(String, Pos2, usize)> = if in_bubble && secondary_clicked {
+        ui.ctx().data(|d| d.get_temp(ctx_menu_key))
+    } else {
+        active_menu
+    };
     let Some((_, menu_pos, _)) = active_menu.filter(|(k, _, _)| k == &this_key) else {
         return None;
     };
@@ -8734,15 +8814,22 @@ pub(super) fn render_quote_block_with_media(
             });
         });
     let reference = crate::message_navigation::message_reply_reference(msg);
-    let response = ui.interact(
-        frame.response.rect,
-        frame.response.id.with("quote_jump"),
-        Sense::click(),
-    );
-    let clicked = response
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Đi tới tin nhắn gốc đã tải")
-        .clicked();
+    let (clicked, hovered_quote) = ui.ctx().input(|i| {
+        let pos = i.pointer.hover_pos().or(i.pointer.interact_pos());
+        let inside = pos.is_some_and(|p| frame.response.rect.contains(p));
+        let clean_click = inside
+            && i.pointer.button_clicked(egui::PointerButton::Primary)
+            && !i.pointer.is_decidedly_dragging();
+        (clean_click, inside)
+    });
+    let has_text_selection = ui
+        .ctx()
+        .plugin_opt::<egui::text_selection::LabelSelectionState>()
+        .is_some_and(|p| p.lock().has_selection());
+    let clicked = clicked && !has_text_selection;
+    if hovered_quote && !has_text_selection {
+        frame.response.on_hover_text("Bấm để đi tới tin nhắn gốc đã tải");
+    }
     ui.add_space(5.0);
     clicked.then(|| BubbleAction::JumpToQuoted(reference.unwrap_or_default()))
 }
@@ -8818,14 +8905,17 @@ pub(super) fn render_hover_reaction_bar(
     let bar_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(bar_w, bar_h));
     // The unified hover zone covers both the message bubble and the floating bar + 10px buffer
     let hover_zone = bubble_rect.union(bar_rect).expand2(Vec2::new(10.0, 10.0));
+    let pointer_pos = ui
+        .ctx()
+        .input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+    let active_key: Option<String> = ui.ctx().data(|d| d.get_temp(hover_id));
+    if active_key.is_none() && !pointer_pos.is_some_and(|p| hover_zone.contains(p)) {
+        return None;
+    }
 
     let msg_key = format!("{}_{}", msg.id, msg.ts);
     let bar_area_id = Id::new(("hover_reaction_bar", idx, msg.ts, &msg.id));
     let bar_layer_id = egui::LayerId::new(egui::Order::Foreground, bar_area_id);
-
-    let pointer_pos = ui
-        .ctx()
-        .input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
     let top_layer = pointer_pos.and_then(|p| ui.ctx().layer_id_at(p));
     let pointer_hits_chat = top_layer.is_none_or(|l| l == ui.layer_id());
     let pointer_hits_chat_or_bar =
@@ -8840,7 +8930,6 @@ pub(super) fn render_hover_reaction_bar(
     // the bar vanished as soon as the pointer reached it.
     let frame_now = ui.ctx().cumulative_pass_nr();
     let active_state: Option<(String, Rect, u64)> = ui.ctx().data(|d| d.get_temp(hover_state_id));
-    let active_key: Option<String> = ui.ctx().data(|d| d.get_temp(hover_id));
 
     let pointer_on_other_bar = match (&active_state, pointer_pos) {
         (Some((key, rect, seen)), Some(p)) => {

@@ -233,7 +233,7 @@ pub struct StoredThread {
 /// metadata or original text from this row (gui.rs:1908).
 pub const VANISH_TOMBSTONE_JSON: &str = r#"{"vanished":true}"#;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// FTS5 index over `messages.text` / `messages.sender_name`, keyed by `messages.rowid`.
 const FTS_TABLE: &str = "messages_fts";
@@ -527,7 +527,11 @@ fn should_upgrade_oa_card(
             && existing.is_some_and(|e| e.description != incoming.description))
 }
 
-fn merge_raw_json_preserving_oa_card(existing_raw: &str, incoming_raw: &str) -> String {
+fn merge_raw_json_preserving_oa_card(
+    existing_raw: &str,
+    incoming_raw: &str,
+    preserve_local_flags: bool,
+) -> String {
     let Ok(mut incoming_obj) =
         serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(incoming_raw.trim())
     else {
@@ -551,6 +555,52 @@ fn merge_raw_json_preserving_oa_card(existing_raw: &str, incoming_raw: &str) -> 
                 .filter(|v| !v.is_null() && !v.as_str().is_some_and(str::is_empty))
             {
                 incoming_obj.insert(key.into(), val.clone());
+            }
+        }
+    }
+    if incoming_obj
+        .get("text_effect")
+        .is_none_or(|v| v.is_null())
+    {
+        if let Some(val) = existing_obj.get("text_effect").filter(|v| v.is_object()) {
+            incoming_obj.insert("text_effect".into(), val.clone());
+        }
+    }
+    if preserve_local_flags {
+        for flag_key in ["is_starred", "is_pinned", "is_edited"] {
+            if !incoming_obj.contains_key(flag_key) {
+                if let Some(val) = existing_obj
+                    .get(flag_key)
+                    .filter(|v| v.as_bool() == Some(true))
+                {
+                    incoming_obj.insert(flag_key.into(), val.clone());
+                }
+            }
+        }
+        if incoming_obj
+            .get("board_topic_id")
+            .and_then(|v| v.as_str())
+            .is_none_or(str::is_empty)
+            && incoming_obj.get("is_pinned").and_then(|v| v.as_bool()) != Some(false)
+        {
+            if let Some(val) = existing_obj
+                .get("board_topic_id")
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+            {
+                incoming_obj.insert("board_topic_id".into(), val.clone());
+            }
+        }
+        for arr_key in ["reactions", "reaction_summaries"] {
+            let missing_or_empty = incoming_obj
+                .get(arr_key)
+                .is_none_or(|v| v.as_array().is_none_or(Vec::is_empty));
+            if missing_or_empty {
+                if let Some(val) = existing_obj
+                    .get(arr_key)
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    incoming_obj.insert(arr_key.into(), val.clone());
+                }
             }
         }
     }
@@ -616,7 +666,7 @@ impl MessageStore {
         // Best effort: switching the journal needs a lock another writer may hold, and
         // the mode is persistent, so a later open applies it. `:memory:` stays "memory".
         let _ = conn.execute_batch(
-            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -2000; PRAGMA mmap_size = 0; PRAGMA wal_autocheckpoint = 400;",
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -2000; PRAGMA mmap_size = 0; PRAGMA wal_autocheckpoint = 400;",
         );
     }
 
@@ -686,6 +736,12 @@ impl MessageStore {
                 thread_id TEXT PRIMARY KEY,
                 duration_sec INTEGER NOT NULL,
                 started_at_sec INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS deleted_messages (
+                thread_id TEXT NOT NULL,
+                msg_id TEXT NOT NULL,
+                deleted_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (thread_id, msg_id)
             );",
         )?;
         let has_snapshot_column: bool = conn.query_row(
@@ -937,6 +993,16 @@ impl MessageStore {
             if version < 9 {
                 Self::migrate_v9_canonical_group_thread_ids(conn)?;
             }
+            if version < 10 {
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS deleted_messages (
+                        thread_id TEXT NOT NULL,
+                        msg_id TEXT NOT NULL,
+                        deleted_at INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (thread_id, msg_id)
+                    );",
+                )?;
+            }
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             Ok(())
         })();
@@ -1100,7 +1166,7 @@ impl MessageStore {
                         merged_raw = dup.raw_json.clone();
                         srv_dirty = true;
                     } else if !merged_raw.trim().is_empty() && !dup.raw_json.trim().is_empty() {
-                        let combined = merge_raw_json_preserving_oa_card(&dup.raw_json, &merged_raw);
+                        let combined = merge_raw_json_preserving_oa_card(&dup.raw_json, &merged_raw, true);
                         if combined != merged_raw {
                             merged_raw = combined;
                             srv_dirty = true;
@@ -2829,11 +2895,30 @@ impl MessageStore {
     /// original row — otherwise the sweep re-persists expiry every 2s tick and a
     /// restart restores the original content from the stale row (gui.rs:1908).
     pub fn upsert_message(&mut self, msg: &StoredMessage) -> Result<bool> {
-        Self::upsert_message_on_conn(&self.conn, msg)
+        Self::upsert_message_on_conn(&self.conn, msg, true)
+    }
+
+    fn extract_incoming_cli_msg_id(msg: &StoredMessage) -> String {
+        let from_json = extract_cli_msg_id(&msg.raw_json);
+        if !from_json.is_empty() {
+            from_json
+        } else if is_epoch_ms_client_id(&msg.msg_id) {
+            msg.msg_id.clone()
+        } else {
+            msg.msg_id
+                .strip_prefix("out_")
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or("")
+                .to_string()
+        }
     }
 
     /// Upsert a single message directly on a `Connection` or `Transaction`.
-    fn upsert_message_on_conn(conn: &Connection, msg: &StoredMessage) -> Result<bool> {
+    fn upsert_message_on_conn(
+        conn: &Connection,
+        msg: &StoredMessage,
+        preserve_local_flags: bool,
+    ) -> Result<bool> {
         use rusqlite::OptionalExtension;
 
         let canonical_tid = Self::prefixed_numeric_group_id(&msg.thread_id);
@@ -2851,20 +2936,11 @@ impl MessageStore {
             && (trimmed == "[Tin nhắn đã thu hồi]"
                 || msg.msg_type == "chat.undo"
                 || msg.msg_type == "undo");
-        let incoming_cli = {
-            let from_json = extract_cli_msg_id(&msg.raw_json);
-            if !from_json.is_empty() {
-                from_json
-            } else if is_epoch_ms_client_id(&msg.msg_id) {
-                msg.msg_id.clone()
-            } else {
-                msg.msg_id
-                    .strip_prefix("out_")
-                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                    .unwrap_or("")
-                    .to_string()
-            }
-        };
+        let incoming_cli = Self::extract_incoming_cli_msg_id(msg);
+
+        if Self::is_message_deleted_on_conn(conn, thread_id, &msg.msg_id, &incoming_cli)? {
+            return Ok(false);
+        }
 
         let mut target_msg_id = msg.msg_id.clone();
         let same_thread_exact: Option<String> = conn
@@ -3035,7 +3111,7 @@ impl MessageStore {
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
                     params![&target_msg_id, thread_id],
                 )?;
-            } else if !msg.raw_json.is_empty() {
+            } else if !msg.raw_json.is_empty() || !preserve_local_flags {
                 let existing_raw = conn
                     .query_row(
                         "SELECT COALESCE(raw_json, '') FROM messages
@@ -3045,7 +3121,16 @@ impl MessageStore {
                     )
                     .optional()?
                     .unwrap_or_default();
-                let merged_raw = merge_raw_json_preserving_oa_card(&existing_raw, &msg.raw_json);
+                let incoming_raw = if msg.raw_json.is_empty() {
+                    "{}"
+                } else {
+                    msg.raw_json.as_str()
+                };
+                let merged_raw = merge_raw_json_preserving_oa_card(
+                    &existing_raw,
+                    incoming_raw,
+                    preserve_local_flags,
+                );
                 conn.execute(
                     "UPDATE messages
                      SET raw_json = CASE
@@ -3118,6 +3203,63 @@ impl MessageStore {
         Ok(rows > 0)
     }
 
+    fn is_message_deleted_on_conn(
+        conn: &Connection,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+    ) -> Result<bool> {
+        let restored = restored_message_id(thread_id, msg_id);
+        let cli_opt = (!cli_msg_id.is_empty()).then_some(cli_msg_id);
+        let out_cli_opt = cli_opt.map(|c| format!("out_{c}"));
+        let deleted: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM deleted_messages
+                 WHERE thread_id = ?1
+                   AND msg_id IN (?2, ?3, ?4, ?5)
+             )",
+            params![thread_id, msg_id, restored, cli_opt, out_cli_opt],
+            |r| r.get(0),
+        )?;
+        Ok(deleted)
+    }
+
+    fn record_deleted_message_ids(
+        conn: &Connection,
+        thread_id: &str,
+        ids: impl IntoIterator<Item = String>,
+        deleted_at: i64,
+    ) -> Result<()> {
+        for raw in ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                conn.execute(
+                    "INSERT OR IGNORE INTO deleted_messages (thread_id, msg_id, deleted_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![thread_id, trimmed, deleted_at],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_message_ids_for_tombstone(
+        conn: &Connection,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<String>> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params, |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut ids = Vec::new();
+        for (mid, cid) in rows.flatten() {
+            ids.push(mid);
+            ids.push(cid);
+        }
+        Ok(ids)
+    }
+
     /// Delete a message from local SQLite when the user chooses to delete it for themselves.
     ///
     /// # Errors
@@ -3126,17 +3268,57 @@ impl MessageStore {
         if thread_id.is_empty() {
             return Ok(());
         }
-        if !msg_id.trim().is_empty() {
-            // A pending action can name the original ID while SQLite stores its restored alias.
-            self.conn.execute(
-                "DELETE FROM messages WHERE thread_id = ?1 AND msg_id IN (?2, ?3)",
-                params![thread_id, msg_id, restored_message_id(thread_id, msg_id)],
-            )?;
-        } else if ts > 0 {
-            self.conn.execute(
-                "DELETE FROM messages WHERE thread_id = ?1 AND ts = ?2",
-                params![thread_id, ts],
-            )?;
+        let canonical_tid = Self::prefixed_numeric_group_id(thread_id);
+        let tid = canonical_tid.as_deref().unwrap_or(thread_id);
+        let now = crate::login::unix_now() as i64;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<()> {
+            if !msg_id.trim().is_empty() {
+                let restored = restored_message_id(tid, msg_id);
+                let bare_cli = msg_id
+                    .strip_prefix("out_")
+                    .unwrap_or(msg_id)
+                    .trim();
+                let mut ids = Self::collect_message_ids_for_tombstone(
+                    &self.conn,
+                    "SELECT msg_id, COALESCE(cli_msg_id, '') FROM messages
+                     WHERE thread_id = ?1
+                       AND (msg_id IN (?2, ?3) OR (?4 != '' AND cli_msg_id = ?4))",
+                    params![tid, msg_id, &restored, bare_cli],
+                )?;
+                ids.push(msg_id.to_owned());
+                ids.push(restored.clone());
+                if !bare_cli.is_empty() {
+                    ids.push(bare_cli.to_owned());
+                }
+                Self::record_deleted_message_ids(&self.conn, tid, ids, now)?;
+                self.conn.execute(
+                    "DELETE FROM messages
+                     WHERE thread_id = ?1
+                       AND (msg_id IN (?2, ?3) OR (?4 != '' AND cli_msg_id = ?4))",
+                    params![tid, msg_id, restored, bare_cli],
+                )?;
+            } else if ts > 0 {
+                let ids = Self::collect_message_ids_for_tombstone(
+                    &self.conn,
+                    "SELECT msg_id, COALESCE(cli_msg_id, '') FROM messages
+                     WHERE thread_id = ?1 AND ts = ?2",
+                    params![tid, ts],
+                )?;
+                Self::record_deleted_message_ids(&self.conn, tid, ids, now)?;
+                self.conn.execute(
+                    "DELETE FROM messages WHERE thread_id = ?1 AND ts = ?2",
+                    params![tid, ts],
+                )?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -3163,23 +3345,48 @@ impl MessageStore {
         if thread_id.is_empty() {
             return Ok(());
         }
-        self.conn.execute(
-            "DELETE FROM messages WHERE thread_id = ?1",
-            params![thread_id],
-        )?;
-        self.conn.execute(
-            "DELETE FROM threads WHERE thread_id = ?1",
-            params![thread_id],
-        )?;
-        // Group Workspace: thread mất thì ghi chú + từ khóa theo dõi cũng mất.
-        let _ = self.conn.execute(
-            "DELETE FROM group_notes WHERE thread_id = ?1",
-            params![thread_id],
-        );
-        let _ = self.conn.execute(
-            "DELETE FROM group_watch WHERE thread_id = ?1",
-            params![thread_id],
-        );
+        let canonical_tid = Self::prefixed_numeric_group_id(thread_id);
+        let tid = canonical_tid.as_deref().unwrap_or(thread_id);
+        let now = crate::login::unix_now() as i64;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<()> {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO deleted_messages (thread_id, msg_id, deleted_at)
+                 SELECT thread_id, msg_id, ?2 FROM messages
+                 WHERE thread_id = ?1 AND COALESCE(msg_id, '') != ''",
+                params![tid, now],
+            )?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO deleted_messages (thread_id, msg_id, deleted_at)
+                 SELECT thread_id, cli_msg_id, ?2 FROM messages
+                 WHERE thread_id = ?1 AND COALESCE(cli_msg_id, '') != ''",
+                params![tid, now],
+            )?;
+            self.conn.execute(
+                "DELETE FROM messages WHERE thread_id = ?1",
+                params![tid],
+            )?;
+            self.conn.execute(
+                "DELETE FROM threads WHERE thread_id = ?1",
+                params![tid],
+            )?;
+            let _ = self.conn.execute(
+                "DELETE FROM group_notes WHERE thread_id = ?1",
+                params![tid],
+            );
+            let _ = self.conn.execute(
+                "DELETE FROM group_watch WHERE thread_id = ?1",
+                params![tid],
+            );
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(err);
+            }
+        }
         Ok(())
     }
 
@@ -3489,7 +3696,7 @@ impl MessageStore {
         }
         let mut inserted = 0usize;
         for msg in messages {
-            if Self::upsert_message_on_conn(&tx, msg)? {
+            if Self::upsert_message_on_conn(&tx, msg, true)? {
                 inserted += 1;
             }
         }
@@ -5128,7 +5335,16 @@ pub fn merge_stored_read_point(unread: &mut crate::unread::UnreadState, stored: 
 
 /// Persist threads and their messages to SQLite store, returning the count of newly inserted messages.
 pub fn persist_threads(store: &mut MessageStore, threads: &[Thread]) -> Result<usize> {
-    persist_threads_in_transaction(store, threads, true)
+    persist_threads_in_transaction(store, threads, true, true)
+}
+
+/// Persist GUI-authored message deltas where local flags (`is_starred`, `is_pinned`, reactions)
+/// are authoritative and allowed to clear previous SQLite metadata.
+pub fn persist_user_message_deltas(
+    store: &mut MessageStore,
+    threads: &[Thread],
+) -> Result<usize> {
+    persist_threads_in_transaction(store, threads, true, false)
 }
 
 /// Persist received messages without touching per-thread user state.
@@ -5140,17 +5356,18 @@ pub fn persist_threads(store: &mut MessageStore, threads: &[Thread]) -> Result<u
 /// # Errors
 /// Returns an error when the transaction or any row write fails.
 pub fn persist_received_messages(store: &mut MessageStore, threads: &[Thread]) -> Result<usize> {
-    persist_threads_in_transaction(store, threads, false)
+    persist_threads_in_transaction(store, threads, false, true)
 }
 
 fn persist_threads_in_transaction(
     store: &mut MessageStore,
     threads: &[Thread],
     with_user_state: bool,
+    preserve_local_flags: bool,
 ) -> Result<usize> {
-    // One transaction for the whole snapshot: in autocommit every row was its own fsync.
-    store.conn.execute_batch("BEGIN")?;
-    let res = persist_threads_inner(store, threads, with_user_state);
+    // Use BEGIN IMMEDIATE so WAL honors busy_timeout instead of failing read->write upgrades.
+    store.conn.execute_batch("BEGIN IMMEDIATE")?;
+    let res = persist_threads_inner(store, threads, with_user_state, preserve_local_flags);
     store
         .conn
         .execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
@@ -5160,11 +5377,50 @@ fn persist_threads_inner(
     store: &mut MessageStore,
     threads: &[Thread],
     with_user_state: bool,
+    preserve_local_flags: bool,
 ) -> Result<usize> {
     let mut new_count = 0;
     for t in threads {
         if t.id.is_empty() || t.id == "0" {
             continue;
+        }
+        let mut stored_msgs = Vec::new();
+        for m in t.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
+            let mut sm = StoredMessage::from(m);
+            sm.thread_id = t.id.clone();
+            if sm.msg_id.is_empty() {
+                sm.msg_id = format!("{}_{}", t.id, sm.ts);
+            }
+            if !t.is_group
+                && !sm.is_outgoing
+                && (sm.sender_id.is_empty() || !sm.sender_id.bytes().all(|b| b.is_ascii_digit()))
+            {
+                sm.sender_id = t.id.clone();
+            }
+            if !t.is_group
+                && sm.is_outgoing
+                && !t.name.contains("Cloud của tôi")
+                && !t.name.trim().is_empty()
+                && sm.sender_name.trim() == t.name.trim()
+            {
+                sm.sender_name = "Tôi".to_string();
+            }
+            stored_msgs.push(sm);
+        }
+        if !stored_msgs.is_empty() {
+            let canonical_tid = MessageStore::prefixed_numeric_group_id(&t.id);
+            let tid: &str = canonical_tid.as_deref().unwrap_or(&t.id);
+            let mut any_live = false;
+            for sm in &stored_msgs {
+                let cli = MessageStore::extract_incoming_cli_msg_id(sm);
+                if !MessageStore::is_message_deleted_on_conn(&store.conn, tid, &sm.msg_id, &cli)? {
+                    any_live = true;
+                    break;
+                }
+            }
+            if !any_live {
+                continue;
+            }
         }
         let last_ts = t
             .messages
@@ -5187,27 +5443,8 @@ fn persist_threads_inner(
             },
         };
         store.upsert_thread_inner(&st, with_user_state, t.presentation.contact_name)?;
-        for m in t.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
-            let mut sm = StoredMessage::from(m);
-            sm.thread_id = t.id.clone();
-            if sm.msg_id.is_empty() {
-                sm.msg_id = format!("{}_{}", t.id, sm.ts);
-            }
-            if !t.is_group
-                && !sm.is_outgoing
-                && (sm.sender_id.is_empty() || !sm.sender_id.bytes().all(|b| b.is_ascii_digit()))
-            {
-                sm.sender_id = t.id.clone();
-            }
-            if !t.is_group
-                && sm.is_outgoing
-                && !t.name.contains("Cloud của tôi")
-                && !t.name.trim().is_empty()
-                && sm.sender_name.trim() == t.name.trim()
-            {
-                sm.sender_name = "Tôi".to_string();
-            }
-            if store.upsert_message(&sm)? {
+        for sm in &stored_msgs {
+            if MessageStore::upsert_message_on_conn(&store.conn, sm, preserve_local_flags)? {
                 new_count += 1;
             }
         }

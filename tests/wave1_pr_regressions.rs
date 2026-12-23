@@ -334,6 +334,10 @@ fn a_clicked_tag_opens_its_own_member() {
     // Only one was drawn (the other is in a code block): do not guess between two members.
     assert_eq!(uid(&same, 0, 1), None);
 
+    // Equal counts prove nothing when a code span may hide one of the names.
+    let code = msg("_@An `@An`", json!([{"pos": 1, "len": 3, "uid": "11"}, {"pos": 6, "len": 3, "uid": "22"}]));
+    assert_ne!(uid(&code, 0, 1).as_deref(), Some("22"));
+
     // A typed name before the tag keeps its place; `@Anh` is another name.
     let typed = msg("@An @Anh @An", json!([{"pos": 9, "len": 3, "uid": "22"}]));
     assert_eq!(uid(&typed, 0, 2), None);

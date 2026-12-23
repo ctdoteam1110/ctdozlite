@@ -91,6 +91,8 @@ pub mod llm;
 /// (DailyNotifier is intentionally NOT used: its payload is hardcoded generic).
 pub mod os_notify;
 pub mod outgoing_mentions;
+/// Native Windows 11 WinRT Toast Notifications with rounded avatar and inline Quick Reply (#288).
+pub mod windows_toast;
 /// OS light/dark preference for the GUI "system" theme mode (Linux via gsettings).
 pub mod os_theme;
 pub mod thread_script;
@@ -104,3 +106,4 @@ pub mod startup_diagnostics;
 
 /// Clipboard DIB/PNG encoding & checked decoding across platforms.
 pub mod clipboard_dib;
+mod native_video_session;

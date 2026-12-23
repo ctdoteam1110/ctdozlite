@@ -423,8 +423,9 @@ pub(crate) fn replace_active_mention_in_text(
     Some((new_text, new_cursor_char))
 }
 
-/// Cached sidebar filter+sort result (query, filter, len, fingerprint, selected, indices, at).
-pub(crate) type ThreadListCache = Option<(String, String, usize, u64, usize, Vec<usize>, std::time::Instant)>;
+/// Cached sidebar filter+sort result (query, filter, len, fingerprint, selected, indices, msg_hits).
+pub(crate) type ThreadListCache =
+    Option<(String, String, usize, u64, usize, Vec<usize>, crate::gui::MsgHits)>;
 
 impl ZaloGuiApp {
     /// Start loading the full-resolution texture the image viewer shows. Message bubbles and
@@ -567,6 +568,11 @@ impl ZaloGuiApp {
                         if self.profile_menu_open {
                             self.sync_popover_open = false;
                             self.refresh_account_menu_accounts();
+                            let frame_nr = ui.ctx().cumulative_frame_nr();
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(Id::new("profile_menu_opened_frame"), frame_nr);
+                            });
+                            ui.ctx().request_repaint();
                         }
                     }
 
@@ -991,6 +997,7 @@ impl ZaloGuiApp {
         if self.contacts_view_open {
             self.render_contacts_page(ui, pal);
             self.render_profile_popover(ctx, pal);
+            self.render_account_profile_modal(ctx, pal);
             self.render_sync_popover(ctx, pal);
             self.render_wipe_confirm(ctx, pal);
             self.render_logout_confirm(ctx, pal);
@@ -1011,6 +1018,7 @@ impl ZaloGuiApp {
         if self.feed_modal_open {
             self.render_feed_page(ui, pal);
             self.render_profile_popover(ctx, pal);
+            self.render_account_profile_modal(ctx, pal);
             self.render_sync_popover(ctx, pal);
             self.render_wipe_confirm(ctx, pal);
             self.render_logout_confirm(ctx, pal);
@@ -1939,7 +1947,10 @@ impl ZaloGuiApp {
                         t.messages.len().hash(&mut h);
                         t.messages.last().map(|m| m.ts).hash(&mut h);
                     }
-                    self.settings.pinned_threads.len().hash(&mut h);
+                    self.settings.pinned_threads.hash(&mut h);
+                    self.settings.active_chat_folder.hash(&mut h);
+                    self.settings.show_all_contacts.hash(&mut h);
+                    self.active_account_epoch.hash(&mut h);
                     self.friend_ids.len().hash(&mut h);
                     self.settings.hidden_threads.len().hash(&mut h);
                     self.unlocked_hidden_threads.len().hash(&mut h);
@@ -1958,30 +1969,25 @@ impl ZaloGuiApp {
                     cache_key_fingerprint,
                     self.selected_thread_index,
                 );
-                let cached_indices: Option<Vec<usize>> = if query.chars().count() < 2 {
+                let cached_result: Option<(Vec<usize>, crate::gui::MsgHits)> =
                     match &self.thread_list_cache {
-                        Some((q, f, len, fp, sel, idx, at))
+                        Some((q, f, len, fp, sel, idx, hits))
                             if q == &cache_key.0
                                 && f == &cache_key.1
                                 && *len == cache_key.2
                                 && *fp == cache_key.3
-                                && *sel == cache_key.4
-                                && at.elapsed() < std::time::Duration::from_millis(500) =>
+                                && *sel == cache_key.4 =>
                         {
-                            Some(idx.clone())
+                            Some((idx.clone(), hits.clone()))
                         }
                         _ => None,
-                    }
-                } else {
-                    None
-                };
+                    };
                 let (filtered_indices, msg_hits): (Vec<usize>, crate::gui::MsgHits) =
-                    if let Some(idx) = cached_indices {
-                        // msg_hits depend only on query; recompute cheaply only when querying
-                        (idx, Vec::new())
+                    if let Some(pair) = cached_result {
+                        pair
                     } else {
                 let search_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut filtered_indices: Vec<usize> = self
+                    let filtered_indices: Vec<usize> = self
                         .threads
                         .iter()
                         .enumerate()
@@ -2049,40 +2055,28 @@ impl ZaloGuiApp {
                         .map(|(i, _)| i)
                         .collect();
 
-                    filtered_indices.sort_by(|&a, &b| {
-                        let ta = &self.threads[a];
-                        let tb = &self.threads[b];
-                        let a_pinned = ta.presentation.pinned
-                            || self.settings.pinned_threads.contains(&ta.id)
-                            || crate::chat::is_pinned_in_list(
-                                &ta.id,
-                                ta.is_group,
-                                &self.settings.pinned_threads,
-                            );
-                        let b_pinned = tb.presentation.pinned
-                            || self.settings.pinned_threads.contains(&tb.id)
-                            || crate::chat::is_pinned_in_list(
-                                &tb.id,
-                                tb.is_group,
-                                &self.settings.pinned_threads,
-                            );
-                        if a_pinned != b_pinned {
-                            return b_pinned.cmp(&a_pinned);
-                        }
-                        let ts_a = ta
-                            .messages
-                            .iter()
-                            .map(|m| normalize_ts_ms(m.ts))
-                            .max()
-                            .unwrap_or(0);
-                        let ts_b = tb
-                            .messages
-                            .iter()
-                            .map(|m| normalize_ts_ms(m.ts))
-                            .max()
-                            .unwrap_or(0);
-                        ts_b.cmp(&ts_a)
-                    });
+                    let mut keyed: Vec<(usize, bool, i64)> = filtered_indices
+                        .into_iter()
+                        .map(|idx| {
+                            let t = &self.threads[idx];
+                            let is_pinned = t.presentation.pinned
+                                || self.settings.pinned_threads.contains(&t.id)
+                                || crate::chat::is_pinned_in_list(
+                                    &t.id,
+                                    t.is_group,
+                                    &self.settings.pinned_threads,
+                                );
+                            let latest_ts = t
+                                .messages
+                                .iter()
+                                .map(|m| normalize_ts_ms(m.ts))
+                                .max()
+                                .unwrap_or(0);
+                            (idx, is_pinned, latest_ts)
+                        })
+                        .collect();
+                    keyed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+                    let filtered_indices: Vec<usize> = keyed.into_iter().map(|k| k.0).collect();
 
                     let msg_hits: crate::gui::MsgHits =
                         if query.chars().count() >= 2 && !pin_query_matched {
@@ -2155,7 +2149,7 @@ impl ZaloGuiApp {
                     cache_key.3,
                     cache_key.4,
                     filtered_indices.clone(),
-                    std::time::Instant::now(),
+                    msg_hits.clone(),
                 ));
                 (filtered_indices, msg_hits)
                 };
@@ -3152,6 +3146,7 @@ impl ZaloGuiApp {
                         if switched_thread {
                             self.switch_thread_with_draft(resolved_idx);
                         }
+                        self.user_engaged_active_thread = true;
                         self.reaction_unread_counts.remove(&tid);
                         if self.unread_counts.remove(&tid).is_some() {
                             let total_unread: usize = self.unread_counts.values().sum();
@@ -3170,14 +3165,12 @@ impl ZaloGuiApp {
                                 }
                             }
                             if let Some(mid) = crate::gui::advance_thread_read_point(t) {
-                                let tid_c = tid.clone();
-                                let uin_c = self.user_uin.clone();
-                                std::thread::spawn(move || {
-                                    let db = crate::store::db_path_for_account(&uin_c);
-                                    if let Ok(mut store) = crate::store::MessageStore::open(&db) {
-                                        let _ = store.set_thread_read(&tid_c, &mid);
-                                    }
-                                });
+                                self.persist_gui_db_write_async(
+                                    super::worker::GuiDbWrite::SetThreadRead {
+                                        thread_id: tid.clone(),
+                                        last_msg_id: mid,
+                                    },
+                                );
                             }
                         }
                         self.maybe_send_seen_receipt(resolved_idx);
@@ -3994,11 +3987,16 @@ impl ZaloGuiApp {
                                             if save_clicked || enter {
                                                 let trimmed = buf.trim().to_string();
                                                 if !trimmed.is_empty() {
+                                                    let mut renamed = None;
                                                     if let Some(th) =
                                                         self.threads.iter_mut().find(|t| &t.id == d_id)
                                                     {
                                                         th.name = trimmed.clone();
                                                         th.presentation.contact_name = true;
+                                                        renamed = Some(th.summary_clone());
+                                                    }
+                                                    if let Some(delta) = renamed {
+                                                        self.persist_message_delta_async(vec![delta]);
                                                     }
                                                     self.persist_threads_async();
                                                     self.show_toast(format!(
@@ -6196,14 +6194,7 @@ impl ZaloGuiApp {
                                     );
                                 });
                                 if del_resp.clicked() {
-                                    let uin = self.user_uin.clone();
-                                    let del_tid = d_id.clone();
-                                    std::thread::spawn(move || {
-                                        let db = crate::store::db_path_for_account(&uin);
-                                        if let Ok(mut store) = crate::store::MessageStore::open(&db) {
-                                            let _ = store.delete_thread(&del_tid);
-                                        }
-                                    });
+                                    self.delete_local_thread_async(d_id);
                                     if let Some(th) =
                                         self.threads.iter_mut().find(|t| &t.id == d_id)
                                     {
@@ -8064,13 +8055,19 @@ impl ZaloGuiApp {
                             board_topic_id: topic_id.clone(),
                             ..Default::default()
                         };
-                        if let Some(real) = uidx.and_then(|i| {
-                            self.threads
-                                .get_mut(self.selected_thread_index)
-                                .and_then(|t| t.messages.get_mut(i))
-                        }) {
-                            real.is_pinned = false;
-                            unpin_msg = real.clone();
+                        let mut delta = None;
+                        if let Some(t) = self.threads.get_mut(self.selected_thread_index) {
+                            let updated =
+                                if let Some(real) = uidx.and_then(|i| t.messages.get_mut(i)) {
+                                    real.is_pinned = false;
+                                    Some(real.clone())
+                                } else {
+                                    None
+                                };
+                            if let Some(u) = updated {
+                                unpin_msg = u.clone();
+                                delta = Some(t.delta_clone(vec![u]));
+                            }
                         }
                         if let Some(list) = self.board_pins_by_thread.get_mut(&thread_id) {
                             list.retain(|topic| {
@@ -8089,6 +8086,9 @@ impl ZaloGuiApp {
                                 pin: false,
                                 topic_id,
                             });
+                        }
+                        if let Some(d) = delta {
+                            self.persist_message_delta_async(vec![d]);
                         }
                         self.persist_threads_async();
                     }
@@ -8720,6 +8720,11 @@ impl ZaloGuiApp {
                         .max_width(chat_host_w)
                         .max_height(msg_area_height)
                         .auto_shrink([false, false])
+                        .scroll_source(egui::scroll_area::ScrollSource {
+                            scroll_bar: true,
+                            drag: egui::scroll_area::DragScroll::Never,
+                            mouse_wheel: true,
+                        })
                         .scroll_bar_visibility(
                             egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                         )
@@ -8884,6 +8889,27 @@ impl ZaloGuiApp {
                                                 .iter()
                                                 .map(|&i| &thread.messages[i])
                                                 .collect();
+                                            let has_any_reply = visible_msgs
+                                                .iter()
+                                                .any(|m| m.reply_to_id.is_some());
+                                            let reply_lookup: HashMap<&str, &crate::chat::ChatMessage> =
+                                                if has_any_reply {
+                                                    let mut map = HashMap::with_capacity(
+                                                        thread.messages.len().saturating_mul(2),
+                                                    );
+                                                    for m in &thread.messages {
+                                                        if !m.id.is_empty() {
+                                                            map.entry(m.id.as_str()).or_insert(m);
+                                                        }
+                                                        if !m.client_message_id.is_empty() {
+                                                            map.entry(m.client_message_id.as_str())
+                                                                .or_insert(m);
+                                                        }
+                                                    }
+                                                    map
+                                                } else {
+                                                    HashMap::new()
+                                                };
                                             let album_runs = album_run_lengths(&visible_msgs);
                                             // Each poll's card sits under its newest visible event
                                             // (Zalo Web `getLastMessagePoll`); index -> (poll id, question, ts).
@@ -9051,12 +9077,18 @@ impl ZaloGuiApp {
                                                         &thread_name
                                                     };
                                                     let quoted_target = msg.reply_to_id.as_deref().and_then(|rid| {
-                                                        thread.messages.iter().find(|m| {
-                                                            crate::message_navigation::message_matches_reference(
-                                                                m,
-                                                                rid,
-                                                            )
-                                                        })
+                                                        let trimmed = rid.trim();
+                                                        reply_lookup
+                                                            .get(trimmed)
+                                                            .copied()
+                                                            .or_else(|| {
+                                                                thread.messages.iter().find(|m| {
+                                                                    crate::message_navigation::message_matches_reference(
+                                                                        m,
+                                                                        rid,
+                                                                    )
+                                                                })
+                                                            })
                                                     });
                                                     let mut map_cache = MapCacheState {
                                                         textures: &self.map_textures,
@@ -9376,40 +9408,63 @@ impl ZaloGuiApp {
                                 BubbleAction::TogglePin | BubbleAction::ToggleStar => {
                                     let mut pin_now = false;
                                     let mut topic_id = String::new();
-                                    if let Some(real) = self
-                                        .threads
-                                        .get_mut(self.selected_thread_index)
-                                        .and_then(|t| t.messages.get_mut(idx))
+                                    let mut star_sync: Option<(String, String, bool)> = None;
+                                    let mut status_next: Option<String> = None;
+                                    let mut delta = None;
+                                    if let Some(t) =
+                                        self.threads.get_mut(self.selected_thread_index)
                                     {
-                                        if action == BubbleAction::TogglePin {
-                                            real.is_pinned = !real.is_pinned;
-                                            pin_now = real.is_pinned;
-                                            topic_id = real.board_topic_id.clone();
-                                            self.status_msg = if real.is_pinned {
-                                                "Đang ghim tin nhắn…".into()
-                                            } else {
-                                                "Đang bỏ ghim tin nhắn…".into()
-                                            };
-                                        } else {
-                                            real.is_starred = !real.is_starred;
-                                            let (tid2, mid2) = (thread_id.clone(), real.id.clone());
-                                            let starred2 = real.is_starred;
-                                            self.status_msg = if real.is_starred {
-                                                "Đã lưu tin nhắn".into()
-                                            } else {
-                                                "Đã bỏ lưu tin nhắn".into()
-                                            };
-                                            // Đồng bộ 2 chiều star = saved (WaveA2).
-                                            let db = crate::store::db_path_for_account(&self.user_uin);
-                                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-                                            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                                                if starred2 {
-                                                    let _ = st.save_message_item(&mid2, &tid2, now);
+                                        let updated = t.messages.get_mut(idx).map(|real| {
+                                            if action == BubbleAction::TogglePin {
+                                                real.is_pinned = !real.is_pinned;
+                                                pin_now = real.is_pinned;
+                                                topic_id = real.board_topic_id.clone();
+                                                status_next = Some(if real.is_pinned {
+                                                    "Đang ghim tin nhắn…".into()
                                                 } else {
-                                                    let _ = st.unsave_message_item(&mid2);
-                                                }
+                                                    "Đang bỏ ghim tin nhắn…".into()
+                                                });
+                                            } else {
+                                                real.is_starred = !real.is_starred;
+                                                star_sync = Some((
+                                                    thread_id.clone(),
+                                                    real.id.clone(),
+                                                    real.is_starred,
+                                                ));
+                                                status_next = Some(if real.is_starred {
+                                                    "Đã lưu tin nhắn".into()
+                                                } else {
+                                                    "Đã bỏ lưu tin nhắn".into()
+                                                });
                                             }
-                                            self.refresh_saved_items();
+                                            real.clone()
+                                        });
+                                        if let Some(u) = updated {
+                                            delta = Some(t.delta_clone(vec![u]));
+                                        }
+                                    }
+                                    if let Some(st_msg) = status_next {
+                                        self.status_msg = st_msg;
+                                    }
+                                    if let Some((tid2, mid2, starred2)) = star_sync {
+                                        let now = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs() as i64)
+                                            .unwrap_or(0);
+                                        if starred2 {
+                                            self.persist_gui_db_write_async(
+                                                super::worker::GuiDbWrite::SaveMessageItem {
+                                                    msg_id: mid2,
+                                                    thread_id: tid2,
+                                                    saved_at: now,
+                                                },
+                                            );
+                                        } else {
+                                            self.persist_gui_db_write_async(
+                                                super::worker::GuiDbWrite::UnsaveMessageItem {
+                                                    msg_id: mid2,
+                                                },
+                                            );
                                         }
                                     }
                                     if action == BubbleAction::TogglePin {
@@ -9424,7 +9479,9 @@ impl ZaloGuiApp {
                                             });
                                         }
                                     }
-                                    self.persist_threads_async();
+                                    if let Some(d) = delta {
+                                        self.persist_message_delta_async(vec![d]);
+                                    }
                                 }
                                 BubbleAction::EditMessage => {
                                     // Mở editor với text cũ; giữ draft trước đó trong `em.draft`.
@@ -10478,7 +10535,9 @@ impl ZaloGuiApp {
                                 };
 
                             if has_hovered_files {
-                                ui.ctx().request_repaint();
+                                if ui.ctx().input(|i| i.pointer.is_moving()) {
+                                    ui.ctx().request_repaint();
+                                }
                                 let area_left = (screen.left() + 64.0).min(screen.right() - 120.0);
                                 let area_top = screen.top() + 36.0;
                                 let area_w = (screen.right() - area_left - 8.0).max(120.0);
@@ -11678,7 +11737,8 @@ impl ZaloGuiApp {
                                                 hint_name,
                                                 is_group,
                                             );
-                                            let hide_vi_preedit_sel = self.ime_active && !self.ime_is_cjk;
+                                            let hide_vi_preedit_sel =
+                                                self.ime_preedit_active && !self.ime_is_cjk;
                                             if !emoji_candidates.is_empty()
                                                 && composer_focused
                                                 && !chat_modal_open
@@ -12551,6 +12611,7 @@ impl ZaloGuiApp {
             });
 
         self.render_profile_popover(ctx, pal);
+        self.render_account_profile_modal(ctx, pal);
         self.render_sync_popover(ctx, pal);
         self.render_wipe_confirm(ctx, pal);
         self.render_logout_confirm(ctx, pal);
@@ -12646,14 +12707,7 @@ impl ZaloGuiApp {
                     });
                 });
             if confirmed_delete {
-                let uin = self.user_uin.clone();
-                let tid_bg = del_tid.clone();
-                std::thread::spawn(move || {
-                    let db = crate::store::db_path_for_account(&uin);
-                    if let Ok(mut store) = crate::store::MessageStore::open(&db) {
-                        let _ = store.delete_thread(&tid_bg);
-                    }
-                });
+                self.delete_local_thread_async(&del_tid);
                 if let Some(pos) = self.threads.iter().position(|t| t.id == del_tid).or_else(|| {
                     if del_idx < self.threads.len() {
                         Some(del_idx)
@@ -12760,14 +12814,7 @@ impl ZaloGuiApp {
                     });
                 });
             if confirmed_leave {
-                let uin = self.user_uin.clone();
-                let tid_bg = del_tid.clone();
-                std::thread::spawn(move || {
-                    let db = crate::store::db_path_for_account(&uin);
-                    if let Ok(mut store) = crate::store::MessageStore::open(&db) {
-                        let _ = store.delete_thread(&tid_bg);
-                    }
-                });
+                self.delete_local_thread_async(&del_tid);
                 if let Some(pos) = self.threads.iter().position(|t| t.id == del_tid).or_else(|| {
                     if del_idx < self.threads.len() {
                         Some(del_idx)

@@ -247,15 +247,61 @@ fn legacy_candidates(target: &Path, cwd: &Path, home: Option<&Path>) -> Vec<Path
     out
 }
 
+/// Top-level directory containing user plugins (`plugin/extension` and `plugin/theme`).
+pub const PLUGIN_ROOT_DIR: &str = "plugin";
+
+/// Directory for installed extensions (`plugin/extension`).
+pub fn plugin_extension_dir() -> PathBuf {
+    Path::new(PLUGIN_ROOT_DIR).join("extension")
+}
+
+/// Directory for custom theme manifests (`plugin/theme`).
+pub fn plugin_theme_dir() -> PathBuf {
+    Path::new(PLUGIN_ROOT_DIR).join("theme")
+}
+
+/// Ensure `plugin/extension` and `plugin/theme` exist, migrating any non-empty legacy
+/// top-level `extensions/` or `themes/` entries into the unified layout without overwriting.
+pub fn ensure_plugin_dirs() {
+    let ext_dir = plugin_extension_dir();
+    let theme_dir = plugin_theme_dir();
+    let _ = std::fs::create_dir_all(&ext_dir);
+    let _ = std::fs::create_dir_all(&theme_dir);
+    migrate_dir_entries(Path::new("extensions"), &ext_dir);
+    migrate_dir_entries(Path::new("themes"), &theme_dir);
+}
+
+fn migrate_dir_entries(legacy_dir: &Path, dest_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(legacy_dir) else {
+        return;
+    };
+    let mut moved_all = true;
+    for entry in entries.flatten() {
+        let src = entry.path();
+        let dst = dest_dir.join(entry.file_name());
+        if dst.exists() {
+            moved_all = false;
+            continue;
+        }
+        if std::fs::rename(&src, &dst).is_err() {
+            moved_all = false;
+        }
+    }
+    if moved_all {
+        let _ = std::fs::remove_dir(legacy_dir);
+    }
+}
+
 /// Top-level entries that make up a data folder. Logs and crash dumps stay behind.
 fn is_data_entry(name: &str) -> bool {
-    const NAMES: [&str; 20] = [
+    const NAMES: [&str; 21] = [
         "zalo_history.db",
         "zalo_history.db-wal",
         "zalo_history.db-shm",
         "app_settings.json",
         "app_lock.json",
         "theme.json",
+        "plugin",
         "themes",
         "plugins",
         "extensions",

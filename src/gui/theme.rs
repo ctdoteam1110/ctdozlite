@@ -170,7 +170,11 @@ impl ThemePalette {
         visuals.faint_bg_color = self.bg_hover;
         visuals.override_text_color = Some(self.text_primary);
         visuals.widgets.noninteractive.weak_bg_fill = self.bg_app;
-        visuals.selection.bg_fill = self.bg_selected;
+        visuals.selection.bg_fill = if self.is_dark {
+            Color32::from_rgba_unmultiplied(59, 130, 246, 128)
+        } else {
+            Color32::from_rgba_unmultiplied(0, 104, 255, 76)
+        };
         visuals.selection.stroke = Stroke::new(1.5_f32, self.primary);
 
         let r = CornerRadius::same(8);
