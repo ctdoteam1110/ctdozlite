@@ -3645,6 +3645,9 @@ pub struct ZaloGuiApp {
     quote_jump: Option<QuoteJump>,
     /// Twemoji textures painted over emoji glyphs at the end of each frame.
     color_emoji: color_emoji::ColorEmoji,
+    /// Input time of the last UI pass.
+    ui_clock_secs: f64,
+    hidden_pass_asked: bool,
     ime_active: bool,
     ime_just_committed: bool,
     ime_is_cjk: bool,
@@ -4228,6 +4231,8 @@ impl ZaloGuiApp {
             local_history_failed: false,
             quote_jump: None,
             color_emoji: Default::default(),
+            ui_clock_secs: 0.0,
+            hidden_pass_asked: false,
             ime_active: false,
             ime_just_committed: false,
             ime_is_cjk: false,
@@ -10481,6 +10486,9 @@ fn file_uri(path: &str) -> String {
 
 // Main eframe::App Implementation
 
+/// Longest wait of a hidden window for its next UI pass.
+const HIDDEN_HEARTBEAT: Duration = Duration::from_millis(400);
+
 impl eframe::App for ZaloGuiApp {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         let scroll_scale = self.settings.normalized_scroll_speed();
@@ -10498,6 +10506,7 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.ui_clock_secs = ui.input(|i| i.time);
         self.update_frame(ui, frame);
         let ctx = ui.ctx();
         if !ctx.will_discard() && !self.is_parked_in_windows_tray() {
@@ -10511,8 +10520,7 @@ impl eframe::App for ZaloGuiApp {
         // be handled here so they still work while the window is parked or minimized.
         #[cfg(windows)]
         self.update_windows_close(ctx);
-        #[cfg(not(windows))]
-        let _ = ctx;
+        self.request_hidden_ui_pass(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -10551,6 +10559,25 @@ impl eframe::App for ZaloGuiApp {
 }
 
 impl ZaloGuiApp {
+    /// Ask for a UI pass while the window is hidden or minimized: eframe skips it there, but
+    /// messages and notifications are handled in it.
+    ///
+    /// The input clock only moves with a UI pass, so an unmoved clock means none follows this
+    /// call. The request itself wakes the window; answering that echo at once would never end,
+    /// so the next request waits for `HIDDEN_HEARTBEAT` or for other work.
+    fn request_hidden_ui_pass(&mut self, ctx: &egui::Context) {
+        let (hidden, time) = ctx.input(|i| (i.viewport().visible() == Some(false), i.time));
+        if !hidden || time > self.ui_clock_secs {
+            return;
+        }
+        if std::mem::take(&mut self.hidden_pass_asked) {
+            ctx.request_repaint_after(HIDDEN_HEARTBEAT);
+            return;
+        }
+        self.hidden_pass_asked = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+    }
+
     fn update_frame(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         crate::os_notify::set_app_lock_state(
