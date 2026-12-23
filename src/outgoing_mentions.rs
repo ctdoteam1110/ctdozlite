@@ -209,10 +209,11 @@ impl MentionDraft {
 }
 
 /// The tags still present in `text`: byte position, label and user ID, in text order and without
-/// overlaps.
+/// overlaps. Text is sent line by line, so a label with a line break in it is not a tag.
 pub(crate) fn locate<'a>(text: &str, mentions: &'a [OutgoingMention]) -> Vec<(usize, &'a str, &'a str)> {
     let mut found: Vec<(usize, &str, &str)> = mentions
         .iter()
+        .filter(|m| !m.label.contains('\n'))
         .filter_map(|m| {
             let (byte, _) = text.match_indices(m.label.as_str()).nth(m.nth)?;
             Some((byte, m.label.as_str(), m.uid.as_str()))

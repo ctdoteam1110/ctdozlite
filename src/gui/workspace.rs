@@ -12020,6 +12020,8 @@ impl ZaloGuiApp {
                                         egui::TextEdit::load_state(ui.ctx(), composer_id)
                                             .and_then(|st| st.cursor.char_range())
                                             .map(|r| r.primary.index.0);
+                                    // Take the edit with its cursor now: a send in this same frame reads the tags.
+                                    self.mention_draft.sync_at(&self.user_uin, &thread_id, &self.input_message, composer_cursor_char);
                                     let mut emoji_query_now = String::new();
                                     {
                                         let post_edit_head = match composer_cursor_char {

@@ -318,3 +318,33 @@ fn pr213_save_app_settings_persists_before_writer_start_and_is_idempotent_across
     );
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn a_clicked_tag_opens_its_own_member() {
+    let msg = |text: &str, mentions: serde_json::Value| {
+        let mut m = ChatMessage { text: text.into(), ..Default::default() };
+        m.wire_ref.fields.insert("mentions".into(), mentions);
+        m
+    };
+    let two = "😀 @An và @An";
+    let same = msg(two, json!([{"pos": 3, "len": 3, "uid": "11"}, {"pos": 10, "len": 3, "uid": "22"}]));
+    let uid = |m: &ChatMessage, nth, drawn| zalo_rust::gui::clicked_mention_uid(m, &m.text, "An", nth, drawn);
+    assert_eq!(uid(&same, 0, 2).as_deref(), Some("11"));
+    assert_eq!(uid(&same, 1, 2).as_deref(), Some("22"));
+    // Only one was drawn (the other is in a code block): do not guess between two members.
+    assert_eq!(uid(&same, 0, 1), None);
+
+    // A typed name before the tag keeps its place; `@Anh` is another name.
+    let typed = msg("@An @Anh @An", json!([{"pos": 9, "len": 3, "uid": "22"}]));
+    assert_eq!(uid(&typed, 0, 2), None);
+    assert_eq!(uid(&typed, 1, 2).as_deref(), Some("22"));
+    assert_eq!(uid(&typed, 0, 1).as_deref(), Some("22"));
+
+    // A link caption highlights the recorded name, not the capitalized word after it.
+    let link = msg("@An Please https://example.com", json!([{"pos": 0, "len": 3, "uid": "11"}]));
+    assert_eq!(
+        parse_inline_md_runs_for_message(&link, "@An Please", false)[0],
+        InlineMdRun::Mention("@An".into())
+    );
+    assert_eq!(uid(&link, 0, 1).as_deref(), Some("11"));
+}

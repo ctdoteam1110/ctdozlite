@@ -310,3 +310,15 @@ fn a_group_reply_names_the_tagged_member_too() {
     let group = quote.split_once("/api/group/quote").expect("group request").0;
     assert!(group.contains("extract_tagged_rtf_text(text, None, mentions)") && group.contains("\"mentionInfo\""));
 }
+
+#[test]
+fn a_label_with_a_line_break_is_sent_as_plain_text() {
+    let text = "**@An\nB** @Chi";
+    let odd = OutgoingMention::at_chars(text, 2..7, "100");
+    let chi = tag(text, "@Chi", "200");
+    let mentions: Vec<_> = odd.into_iter().chain([chi]).collect();
+    let info = extract_tagged_rtf_text(text, None, &mentions).2.unwrap();
+    let info: Value = serde_json::from_str(&info).unwrap();
+    assert_eq!(info.as_array().unwrap().len(), 1);
+    assert_eq!(info[0]["uid"], "200");
+}

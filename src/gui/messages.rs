@@ -1400,6 +1400,101 @@ thread_local! {
     /// `mentions` pos/len). Lets the inline parser underline only the name, not the words after.
     static MENTION_NAMES: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
+    /// Clickable tags drawn so far in that message, and which of them was clicked.
+    static DRAWN_MENTIONS: std::cell::RefCell<DrawnMentions> =
+        const { std::cell::RefCell::new(DrawnMentions { names: Vec::new(), clicked: None }) };
+}
+
+struct DrawnMentions {
+    names: Vec<String>,
+    /// Name and how many tags with that name were drawn before it.
+    clicked: Option<(String, usize)>,
+}
+
+/// Count a drawn tag; returns how many with the same name came before it.
+fn note_mention_drawn(name: &str) -> usize {
+    DRAWN_MENTIONS.with(|d| {
+        let names = &mut d.borrow_mut().names;
+        let nth = names.iter().filter(|n| *n == name).count();
+        names.push(name.to_string());
+        nth
+    })
+}
+
+/// User ID of the `nth` drawn `@name` of `msg`, where `drawn` tags show that name. Members can share
+/// a name, so the ID comes from the tag's place in `text`. `None` when what was drawn does not match
+/// `text` and the name alone does not settle it.
+pub fn clicked_mention_uid(
+    msg: &ChatMessage,
+    text: &str,
+    name: &str,
+    nth: usize,
+    drawn: usize,
+) -> Option<String> {
+    let raw = msg.wire_ref.fields.get("mentions").or_else(|| {
+        msg.history_source.as_ref().and_then(|s| s.pointer("/meta/mentionsList"))
+    })?;
+    let list: Vec<serde_json::Value> = match raw {
+        serde_json::Value::Array(a) => a.clone(),
+        serde_json::Value::String(s) => serde_json::from_str(s).ok()?,
+        _ => return None,
+    };
+    let num = |v: Option<&serde_json::Value>| {
+        v.and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .and_then(|n| usize::try_from(n).ok())
+    };
+    let tags: Vec<(std::ops::Range<usize>, String)> = list
+        .iter()
+        .filter_map(|m| {
+            let pos = num(m.get("pos"))?;
+            let end = pos.checked_add(num(m.get("len"))?)?;
+            let uid = m.get("uid").or_else(|| m.get("userId"))?;
+            let uid = uid.as_str().map(str::to_string).or_else(|| uid.as_u64().map(|n| n.to_string()))?;
+            (!uid.is_empty()).then_some((pos..end, uid))
+        })
+        .collect();
+    let names = mention_names(msg, text)?;
+    // Every `@name` the inline parser would recognize, tagged or only typed.
+    let mut places: Vec<Option<&str>> = Vec::new();
+    let mut at = 0;
+    while let Some(rel) = find_next_mention(&text[at..]) {
+        let start = at + rel;
+        let after = &text[start + 1..];
+        let found = names.iter().find(|n| {
+            after.strip_prefix(n.as_str()).is_some_and(|rest| {
+                rest.chars().next().is_none_or(|ch| !ch.is_alphanumeric() && ch != '_')
+            })
+        });
+        if found.is_some_and(|n| n == name) {
+            let unit = text[..start].encode_utf16().count();
+            places.push(tags.iter().find(|(r, _)| r.contains(&unit)).map(|(_, uid)| uid.as_str()));
+        }
+        at = start + 1 + found.map_or(0, String::len);
+    }
+    if places.len() == drawn {
+        return places.get(nth).copied().flatten().map(str::to_string);
+    }
+    let mut uids = places.into_iter().flatten();
+    let first = uids.next()?;
+    uids.all(|uid| uid == first).then(|| first.to_string())
+}
+
+/// Draw text of `msg` that came from `text`; a clicked tag opens the profile of its own member.
+fn mention_click_action(
+    msg: &ChatMessage,
+    text: &str,
+    draw: impl FnOnce() -> Option<String>,
+) -> Option<BubbleAction> {
+    let reset = || DrawnMentions { names: Vec::new(), clicked: None };
+    DRAWN_MENTIONS.with(|d| *d.borrow_mut() = reset());
+    let name = with_mention_names(msg, text, draw);
+    let drawn = DRAWN_MENTIONS.with(|d| std::mem::replace(&mut *d.borrow_mut(), reset()));
+    let name = name?;
+    let uid = drawn.clicked.filter(|(clicked, _)| *clicked == name).and_then(|(_, nth)| {
+        let same = drawn.names.iter().filter(|n| **n == name).count();
+        clicked_mention_uid(msg, text, &name, nth, same)
+    });
+    Some(BubbleAction::OpenMentionProfile { name, uid })
 }
 
 /// Returns `true` when `name` is a real displayable sender name rather than empty,
@@ -2005,6 +2100,7 @@ fn render_markdown_inline_rich_styled(
                         ui.add(egui::Label::new(std::mem::take(&mut chunk)).wrap());
                     }
                     let clean = s.trim_start_matches('@').to_string();
+                    let nth = note_mention_drawn(&clean);
                     let mut m_job = egui::text::LayoutJob::default();
                     append_md_run_to_job(
                         &mut m_job,
@@ -2026,6 +2122,7 @@ fn render_markdown_inline_rich_styled(
                         .on_hover_text(format!("Xem thông tin {clean}"))
                         .clicked()
                     {
+                        DRAWN_MENTIONS.with(|d| d.borrow_mut().clicked = Some((clean.clone(), nth)));
                         clicked_mention = Some(clean);
                     }
                 }
@@ -3179,10 +3276,9 @@ pub(super) fn render_message_body(
         let mut mention_action = None;
         if has_extra_text {
             let shown = crate::chat::text_emoticons_to_emoji(display_text);
-            let clicked = with_mention_names(msg, display_text, || {
+            mention_action = mention_click_action(msg, display_text, || {
                 render_chat_markdown_block_opts(ui, &shown, text_col, pal, md.enabled, md.zalo_bold)
             });
-            mention_action = clicked.map(|name| BubbleAction::OpenMentionProfile { name, uid: None });
             ui.add_space(6.0);
         }
         let sender_label = if outgoing {
@@ -3380,7 +3476,7 @@ pub(super) fn render_message_body(
             ui.add(egui::Label::new(job).wrap());
             return None;
         }
-        let clicked = with_mention_names(msg, display_text, || {
+        return mention_click_action(msg, display_text, || {
             render_chat_markdown_block_styled(
                 ui,
                 &shown,
@@ -3390,7 +3486,6 @@ pub(super) fn render_message_body(
                 md.zalo_bold,
             )
         });
-        return clicked.map(|name| BubbleAction::OpenMentionProfile { name, uid: None });
     };
 
     let link_col = pal.link_text;
@@ -3417,12 +3512,12 @@ pub(super) fn render_message_body(
 
     if !caption.is_empty() && caption != url {
         let caption = crate::chat::text_emoticons_to_emoji(&caption);
-        if let Some(name) =
+        let source = msg.text.strip_prefix("[Đã thu hồi] ").unwrap_or(&msg.text);
+        let clicked = mention_click_action(msg, source, || {
             render_chat_markdown_block_opts(ui, &caption, text_col, pal, md.enabled, md.zalo_bold)
-        {
-            if body_action.is_none() {
-                body_action = Some(BubbleAction::OpenMentionProfile { name, uid: None });
-            }
+        });
+        if body_action.is_none() {
+            body_action = clicked;
         }
         ui.add_space(4.0);
     }
