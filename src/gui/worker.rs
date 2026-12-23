@@ -683,6 +683,8 @@ pub enum WorkerCmd {
         to_id: String,
         text: String,
         is_group: bool,
+        /// Members tagged in `text` (groups only).
+        mentions: Vec<crate::outgoing_mentions::OutgoingMention>,
     },
     /// Send a text message with rich [`crate::chat::TextEffect`] (`Aa` font/color/size).
     SendStyledMessage {
@@ -690,12 +692,14 @@ pub enum WorkerCmd {
         text: String,
         is_group: bool,
         text_effect: crate::chat::TextEffect,
+        mentions: Vec<crate::outgoing_mentions::OutgoingMention>,
     },
     SendQuote {
         to_id: String,
         text: String,
         quoted: ChatMessage,
         is_group: bool,
+        mentions: Vec<crate::outgoing_mentions::OutgoingMention>,
     },
     Forward {
         target_id: String,
@@ -726,6 +730,7 @@ pub enum WorkerCmd {
         is_group: bool,
         old_msg: ChatMessage,
         new_text: String,
+        mentions: Vec<crate::outgoing_mentions::OutgoingMention>,
     },
     SendSticker {
         to_id: String,
@@ -745,12 +750,14 @@ pub enum WorkerCmd {
     /// Upload and send queued files one after another. Still photos are moved together to
     /// the first photo's position (see `attachments::album_send_order`) so they form one
     /// album; everything else keeps its order. `caption` goes on the first photo, or, when
-    /// the queue has no photo, is sent as a text message after the files.
+    /// the queue has no photo or the caption tags a group member (a photo description cannot),
+    /// is sent as a text message after the files.
     SendAttachments {
         to_id: String,
         is_group: bool,
         paths: Vec<std::path::PathBuf>,
         caption: String,
+        mentions: Vec<crate::outgoing_mentions::OutgoingMention>,
         original_hd: bool,
     },
     TriggerScreenshot,
@@ -2631,7 +2638,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             for item in due {
                                 let client_id = crate::chat::next_client_message_id();
                                 let send_res = if item.is_group {
-                                    crate::chat::send_group_message_with_client_id(&s, &item.thread_id, &item.text, client_id)
+                                    crate::chat::send_group_message_with_client_id(&s, &item.thread_id, &item.text, &[], client_id)
                                         .await
                                 } else {
                                     crate::chat::send_message_with_client_id(&s, &item.thread_id, &item.text, client_id).await
@@ -2920,6 +2927,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         to_id: o.thread_id.clone(),
                                                         text: o.text.clone(),
                                                         is_group,
+                                                        mentions: Vec::new(),
                                                     });
                                                 }
                                             }
@@ -5137,7 +5145,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                     let reply_text = matched.reply_text;
                                                                     let client_id = crate::chat::next_client_message_id();
                                                                     let res = if t.is_group {
-                                                                        crate::chat::send_group_message_with_client_id(&s, &t.id, &reply_text, client_id).await
+                                                                        crate::chat::send_group_message_with_client_id(&s, &t.id, &reply_text, &[], client_id).await
                                                                     } else {
                                                                         crate::chat::send_message_with_client_id(&s, &t.id, &reply_text, client_id).await
                                                                     };
@@ -6192,6 +6200,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             text,
                             is_group,
                             text_effect,
+                            mentions,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -6204,6 +6213,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         &s,
                                         &to_id,
                                         &text,
+                                        &mentions,
                                         client_id,
                                         Some(&text_effect),
                                     )
@@ -6247,6 +6257,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             to_id,
                             text,
                             is_group,
+                            mentions,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -6267,7 +6278,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ =
                                         gui_tx_clone.send(GuiEvent::LinkPreviewReady(meta.clone()));
                                     match crate::chat::send_link_message_with_client_id(
-                                        &s, &to_id, &text, &meta, is_group, client_id)
+                                        &s, &to_id, &text, &meta, is_group, &mentions, client_id)
                                     .await
                                     {
                                         Ok(resp) => {
@@ -6332,7 +6343,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
 
                                 let res = if is_group {
-                                    crate::chat::send_group_message_with_client_id(&s, &to_id, &text, client_id).await
+                                    crate::chat::send_group_message_with_client_id(&s, &to_id, &text, &mentions, client_id).await
                                 } else {
                                     crate::chat::send_message_with_client_id(&s, &to_id, &text, client_id).await
                                 };
@@ -6394,6 +6405,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             text,
                             quoted,
                             is_group,
+                            mentions,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -6402,7 +6414,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let s = session_clone.lock().await.clone();
                                 let client_id = crate::chat::next_client_message_id();
                                 match crate::chat::send_quote_message_with_client_id(
-                                    &s, &to_id, &text, &quoted, is_group, client_id)
+                                    &s, &to_id, &text, &quoted, is_group, &mentions, client_id)
                                 .await
                                 {
                                     Ok(resp) => {
@@ -6718,6 +6730,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             is_group,
                             old_msg,
                             new_text,
+                            mentions,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -6738,7 +6751,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let client_id = crate::chat::next_client_message_id();
                                 let res = if is_group {
                                     crate::chat::send_group_message_with_client_id(
-                                        &s, &to_id, &new_text, client_id,
+                                        &s, &to_id, &new_text, &mentions, client_id,
                                     )
                                     .await
                                 } else {
@@ -7563,6 +7576,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             is_group,
                             paths,
                             caption,
+                            mentions,
                             original_hd,
                         } => {
                             let session_clone = session.clone();
@@ -7575,10 +7589,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 // and files are sent standalone (same split as Zalo Web).
                                 let album_slots = super::attachments::plan_album_slots(&paths);
                                 // Only photo sends carry a description; for a queue without
-                                // photos the caption goes out as its own text message.
+                                // photos, or a caption with tags, it goes out as its own message.
+                                let own_message = is_group && !mentions.is_empty();
                                 let caption_idx = paths.iter().position(|p| {
-                                    super::attachments::is_image_path(p)
-                                        || super::attachments::is_video_path(p)
+                                    !own_message
+                                        && (super::attachments::is_image_path(p)
+                                            || super::attachments::is_video_path(p))
                                 });
                                 let album_id = std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
@@ -7643,7 +7659,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let client_id = crate::chat::next_client_message_id();
                                     let res = if is_group {
                                         crate::chat::send_group_message_with_client_id(
-                                            &s, &to_id, &caption, client_id,
+                                            &s, &to_id, &caption, &mentions, client_id,
                                         )
                                         .await
                                     } else {

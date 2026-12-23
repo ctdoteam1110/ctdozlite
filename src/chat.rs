@@ -3447,9 +3447,10 @@ pub(crate) async fn send_message_with_client_id_and_effect(
     Ok(resp)
 }
 
-/// Send a group text message: `POST {domains.group}/api/group/sendmsg?{common}`
+/// Send a group text message: `POST {domains.group}/api/group/sendmsg?{common}`, or
+/// `/api/group/mention`, which takes no `imei`, when it tags someone (`docs/re-notes/46_group_mention.md`).
 pub async fn send_group_message(s: &Session, grid: &str, text: &str) -> Result<Value> {
-    send_group_message_with_client_id(s, grid, text, next_client_message_id()).await
+    send_group_message_with_client_id(s, grid, text, &[], next_client_message_id()).await
 }
 
 /// Preserve the request client ID for reconciliation with a later server echo.
@@ -3457,9 +3458,10 @@ pub(crate) async fn send_group_message_with_client_id(
     s: &Session,
     grid: &str,
     text: &str,
+    mentions: &[crate::outgoing_mentions::OutgoingMention],
     now: u64,
 ) -> Result<Value> {
-    send_group_message_with_client_id_and_effect(s, grid, text, now, None).await
+    send_group_message_with_client_id_and_effect(s, grid, text, mentions, now, None).await
 }
 
 /// Send a group text message with an explicit client ID and optional [`TextEffect`].
@@ -3467,6 +3469,7 @@ pub(crate) async fn send_group_message_with_client_id_and_effect(
     s: &Session,
     grid: &str,
     text: &str,
+    mentions: &[crate::outgoing_mentions::OutgoingMention],
     now: u64,
     text_effect: Option<&TextEffect>,
 ) -> Result<Value> {
@@ -3488,12 +3491,17 @@ pub(crate) async fn send_group_message_with_client_id_and_effect(
     if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
         map.insert("textProperties".into(), json!(tp));
     }
+    let mut path = "/api/group/sendmsg";
+    if let (Some(info), Some(map)) =
+        (crate::outgoing_mentions::mention_info(&clean_text, mentions), body.as_object_mut())
+    {
+        path = "/api/group/mention";
+        map.insert("mentionInfo".into(), json!(info));
+        map.insert("language".into(), json!("vi"));
+        map.remove("imei");
+    }
     let params = s.encoded_params(&body)?;
-    let url = format!(
-        "{}/api/group/sendmsg?{}",
-        s.domains.group,
-        s.common_params()
-    );
+    let url = format!("{}{path}?{}", s.domains.group, s.common_params());
     let form = format!("params={params}");
     let resp = s.post_form(&url, form).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -5548,7 +5556,7 @@ pub async fn send_link_message(
     meta: &LinkMetadata,
     is_group: bool,
 ) -> Result<Value> {
-    send_link_message_with_client_id(s, to_id, text, meta, is_group, next_client_message_id()).await
+    send_link_message_with_client_id(s, to_id, text, meta, is_group, &[], next_client_message_id()).await
 }
 
 /// Preserve the request client ID for reconciliation with a later server echo.
@@ -5558,6 +5566,7 @@ pub async fn send_link_message_with_client_id(
     text: &str,
     meta: &LinkMetadata,
     is_group: bool,
+    mentions: &[crate::outgoing_mentions::OutgoingMention],
     now: u64,
 ) -> Result<Value> {
     if s.login.is_none() {
@@ -5585,6 +5594,8 @@ pub async fn send_link_message_with_client_id(
 
     let res: Result<Value> = async {
         if is_group {
+            let mention_info = crate::outgoing_mentions::mention_info(msg_str, mentions)
+                .unwrap_or_else(|| "[]".into());
             let clean_grid = to_id
                 .trim_start_matches("group_")
                 .trim_start_matches('g')
@@ -5600,7 +5611,7 @@ pub async fn send_link_message_with_client_id(
                 ("type", json!(0)),
                 ("media", json!(media_json)),
                 ("clientId", json!(now)),
-                ("mentionInfo", json!("[]")),
+                ("mentionInfo", json!(mention_info)),
                 ("language", json!("vi")),
                 ("ttl", json!(0)),
                 ("imei", json!(s.imei)),
@@ -5673,7 +5684,7 @@ pub async fn send_link_message_with_client_id(
                 format!("{msg_str}\n{}", meta.url)
             };
             if is_group {
-                send_group_message_with_client_id(s, to_id, &fallback_text, now).await
+                send_group_message_with_client_id(s, to_id, &fallback_text, mentions, now).await
             } else {
                 send_message_with_client_id(s, to_id, &fallback_text, now).await
             }
@@ -6438,7 +6449,7 @@ pub async fn send_quote_message(
     quoted: &ChatMessage,
     is_group: bool,
 ) -> Result<Value> {
-    send_quote_message_with_client_id(s, to_id, text, quoted, is_group, next_client_message_id())
+    send_quote_message_with_client_id(s, to_id, text, quoted, is_group, &[], next_client_message_id())
         .await
 }
 
@@ -7224,6 +7235,7 @@ pub(crate) async fn send_quote_message_with_client_id(
     text: &str,
     quoted: &ChatMessage,
     is_group: bool,
+    mentions: &[crate::outgoing_mentions::OutgoingMention],
     now: u64,
 ) -> Result<Value> {
     if s.login.is_none() {
@@ -7284,6 +7296,11 @@ pub(crate) async fn send_quote_message_with_client_id(
             ]);
             if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
                 map.insert("textProperties".into(), json!(tp));
+            }
+            if let (Some(info), Some(map)) =
+                (crate::outgoing_mentions::mention_info(&clean_text, mentions), body.as_object_mut())
+            {
+                map.insert("mentionInfo".into(), json!(info));
             }
             let params = s.encoded_params(&body)?;
             let url = format!("{}/api/group/quote?{}", s.domains.group, s.common_params());
@@ -7355,7 +7372,7 @@ pub(crate) async fn send_quote_message_with_client_id(
                 &format!("quote failed, sending without reply link: {err}"),
             );
             if is_group {
-                send_group_message_with_client_id(s, to_id, text, now).await
+                send_group_message_with_client_id(s, to_id, text, mentions, now).await
             } else {
                 send_message_with_client_id(s, to_id, text, now).await
             }
@@ -7502,7 +7519,7 @@ pub async fn forward_message_with_client_id(
             clean_text.trim()
         };
         if let Ok(resp) =
-            send_link_message_with_client_id(s, target_id, text, &meta, target_is_group, now).await
+            send_link_message_with_client_id(s, target_id, text, &meta, target_is_group, &[], now).await
         {
             return Ok(resp);
         }
@@ -7539,7 +7556,7 @@ pub async fn forward_message_with_client_id(
 
     let forward_text = forward_content_for_message(msg);
     if target_is_group {
-        send_group_message_with_client_id(s, target_id, &forward_text, now).await
+        send_group_message_with_client_id(s, target_id, &forward_text, &[], now).await
     } else {
         send_message_with_client_id(s, target_id, &forward_text, now).await
     }

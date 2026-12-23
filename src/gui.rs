@@ -3341,6 +3341,8 @@ pub struct ZaloGuiApp {
     thread_filter: ThreadFilter,
     search_query: String,
     input_message: String,
+    /// Members tagged in `input_message`.
+    mention_draft: crate::outgoing_mentions::MentionDraft,
     status_msg: String,
     pub(crate) voice_recorder: Option<crate::audio::VoiceRecorder>,
     pub(crate) voice_player: Option<crate::audio::VoicePlaybackHandle>,
@@ -3984,6 +3986,7 @@ impl ZaloGuiApp {
             selected_thread_index,            thread_filter: ThreadFilter::All,
             search_query: String::new(),
             input_message: String::new(),
+            mention_draft: Default::default(),
             voice_recorder: None,
             voice_player: None,
             voice_loading_msg_id: None,
@@ -5939,6 +5942,7 @@ impl ZaloGuiApp {
                                     to_id: o.thread_id.clone(),
                                     text: o.text.clone(),
                                     is_group,
+                                    mentions: Vec::new(),
                                 });
                             }
                         }
@@ -10178,6 +10182,7 @@ impl ZaloGuiApp {
                                 to_id: o.thread_id.clone(),
                                 text: o.text.clone(),
                                 is_group,
+                                mentions: Vec::new(),
                             });
                         }
                     }

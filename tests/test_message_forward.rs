@@ -354,6 +354,7 @@ async fn test_rich_link_forward_fallback_preserves_url() {
         "Đọc bài báo này hay lắm!",
         &meta,
         false,
+        &[],
         1700000000100,
     )
     .await;
