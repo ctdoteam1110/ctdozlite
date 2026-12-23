@@ -3124,7 +3124,7 @@ pub(super) fn render_message_body(
                     render_chat_markdown_block_opts(ui, &cap, text_col, pal, md.enabled, md.zalo_bold)
                 {
                     if body_action.is_none() {
-                        body_action = Some(BubbleAction::OpenMentionProfile { name });
+                        body_action = Some(BubbleAction::OpenMentionProfile { name, uid: None });
                     }
                 }
             }
@@ -3182,7 +3182,7 @@ pub(super) fn render_message_body(
             let clicked = with_mention_names(msg, display_text, || {
                 render_chat_markdown_block_opts(ui, &shown, text_col, pal, md.enabled, md.zalo_bold)
             });
-            mention_action = clicked.map(|name| BubbleAction::OpenMentionProfile { name });
+            mention_action = clicked.map(|name| BubbleAction::OpenMentionProfile { name, uid: None });
             ui.add_space(6.0);
         }
         let sender_label = if outgoing {
@@ -3390,7 +3390,7 @@ pub(super) fn render_message_body(
                 md.zalo_bold,
             )
         });
-        return clicked.map(|name| BubbleAction::OpenMentionProfile { name });
+        return clicked.map(|name| BubbleAction::OpenMentionProfile { name, uid: None });
     };
 
     let link_col = pal.link_text;
@@ -3421,7 +3421,7 @@ pub(super) fn render_message_body(
             render_chat_markdown_block_opts(ui, &caption, text_col, pal, md.enabled, md.zalo_bold)
         {
             if body_action.is_none() {
-                body_action = Some(BubbleAction::OpenMentionProfile { name });
+                body_action = Some(BubbleAction::OpenMentionProfile { name, uid: None });
             }
         }
         ui.add_space(4.0);
@@ -7227,6 +7227,7 @@ pub(super) fn render_chat_bubble(
                                 if sender_resp.clicked() {
                                     sender_action = Some(BubbleAction::OpenMentionProfile {
                                         name: display_sender.to_string(),
+                                        uid: crate::chat::sidebar_sender_id(msg),
                                     });
                                 }
                                 ui.add_space(if is_frameless_photo { 4.0 } else { 2.0 });
@@ -7433,8 +7434,10 @@ pub(super) enum BubbleAction {
         key: String,
         url: String,
     },
+    /// `uid` is known for a sender's name; a tag in the text only has its name.
     OpenMentionProfile {
         name: String,
+        uid: Option<String>,
     },
     /// An action picked on one photo of an album row; `idx` is that photo's message index.
     AlbumMember {

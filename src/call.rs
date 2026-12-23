@@ -3036,6 +3036,7 @@ impl CallBridge {
                                         )
                                     },
                                     msg_id: format!("call_{}", crate::login::unix_now()),
+                                    mentions: Vec::new(),
                                 });
                                 ctx_clone.request_repaint();
                                 return;
@@ -3375,6 +3376,7 @@ impl CallBridge {
                                             "📞 Cuộc gọi đến (Đã từ chối)".into()
                                         },
                                         msg_id: format!("call_{}", crate::login::unix_now()),
+                                        mentions: Vec::new(),
                                     });
                                 }
                                 drop(guard);
@@ -3704,6 +3706,7 @@ impl CallBridge {
                                     thread_id: thread_id.clone(),
                                     text: label,
                                     msg_id: format!("call_{}", crate::login::unix_now()),
+                                    mentions: Vec::new(),
                                 });
                             }
                             let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
@@ -4371,6 +4374,7 @@ impl CallBridge {
                                                 format!("📞 Cuộc gọi đi (0s) — {reason}")
                                             },
                                             msg_id: format!("call_{}", crate::login::unix_now()),
+                                            mentions: Vec::new(),
                                         });
                                     }
                                 }
@@ -4521,6 +4525,7 @@ impl CallBridge {
                                         thread_id: st.thread_id.clone(),
                                         text: label,
                                         msg_id: format!("call_{}", crate::login::unix_now()),
+                                        mentions: Vec::new(),
                                     });
                                 }
                                 let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));

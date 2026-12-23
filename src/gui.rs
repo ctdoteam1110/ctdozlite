@@ -1440,6 +1440,7 @@ pub enum GuiEvent {
         thread_id: String,
         text: String,
         msg_id: String,
+        mentions: Vec<crate::outgoing_mentions::OutgoingMention>,
     },
     StyledMessageSent {
         client_message_id: String,
@@ -1447,6 +1448,7 @@ pub enum GuiEvent {
         text: String,
         msg_id: String,
         text_effect: crate::chat::TextEffect,
+        mentions: Vec<crate::outgoing_mentions::OutgoingMention>,
     },
     StickerSent {
         client_message_id: String,
@@ -1542,6 +1544,7 @@ pub enum GuiEvent {
         text: String,
         msg_id: String,
         quoted: ChatMessage,
+        mentions: Vec<crate::outgoing_mentions::OutgoingMention>,
     },
     Reacted {
         thread_id: String,
@@ -1569,6 +1572,7 @@ pub enum GuiEvent {
         new_text: String,
         new_msg_id: String,
         new_ts: i64,
+        mentions: Vec<crate::outgoing_mentions::OutgoingMention>,
     },
     /// Tin nhắn tự xoá đã hết hạn (worker sweep 2s) — apply text biến mất vào GUI.
     VanishExpired {
@@ -2425,6 +2429,8 @@ pub(crate) struct EditingMessage {
     pub msg_ts: i64,
     pub old_text: String,
     pub draft: String,
+    /// Tags of `draft`, put back with it.
+    pub draft_tags: Vec<crate::outgoing_mentions::Tag>,
 }
 /// Display mode for the floating notification bubble near the system tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -5669,6 +5675,7 @@ impl ZaloGuiApp {
         }
         self.local_history_request = None;
         if let Some(em) = self.editing_message.take() {
+            self.mention_draft.restore(&em.draft, em.draft_tags);
             self.input_message = em.draft;
         }
         self.save_current_draft();
@@ -7853,6 +7860,7 @@ impl ZaloGuiApp {
                     text,
                     msg_id,
                     text_effect,
+                    mentions,
                 } => {
                     let sent_matches_draft = self.draft_matches_sent(&thread_id, &text, None);
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -7864,24 +7872,23 @@ impl ZaloGuiApp {
                         } else {
                             msg_id
                         };
-                        merge_sent_message(
-                            t,
-                            ChatMessage {
-                                id: final_id,
-                                client_message_id,
-                                sender: "Tôi".into(),
-                                text,
-                                time: now,
-                                is_outgoing: true,
-                                ts: (crate::login::unix_now() * 1000) as i64,
-                                text_effect: if text_effect.is_empty() {
-                                    None
-                                } else {
-                                    Some(text_effect)
-                                },
-                                ..Default::default()
+                        let mut message = ChatMessage {
+                            id: final_id,
+                            client_message_id,
+                            sender: "Tôi".into(),
+                            text,
+                            time: now,
+                            is_outgoing: true,
+                            ts: (crate::login::unix_now() * 1000) as i64,
+                            text_effect: if text_effect.is_empty() {
+                                None
+                            } else {
+                                Some(text_effect)
                             },
-                        );
+                            ..Default::default()
+                        };
+                        crate::outgoing_mentions::record(&mut message, &mentions);
+                        merge_sent_message(t, message);
                         self.persist_threads_async();
                     }
                     if sent_matches_draft {
@@ -7901,6 +7908,7 @@ impl ZaloGuiApp {
                     thread_id,
                     text,
                     msg_id,
+                    mentions,
                 } => {
                     let sent_matches_draft = self.draft_matches_sent(&thread_id, &text, None);
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -7912,19 +7920,18 @@ impl ZaloGuiApp {
                         } else {
                             msg_id
                         };
-                        merge_sent_message(
-                            t,
-                            ChatMessage {
-                                id: final_id,
-                                client_message_id,
-                                sender: "Tôi".into(),
-                                text,
-                                time: now,
-                                is_outgoing: true,
-                                ts: (crate::login::unix_now() * 1000) as i64,
-                                ..Default::default()
-                            },
-                        );
+                        let mut message = ChatMessage {
+                            id: final_id,
+                            client_message_id,
+                            sender: "Tôi".into(),
+                            text,
+                            time: now,
+                            is_outgoing: true,
+                            ts: (crate::login::unix_now() * 1000) as i64,
+                            ..Default::default()
+                        };
+                        crate::outgoing_mentions::record(&mut message, &mentions);
+                        merge_sent_message(t, message);
                         self.persist_threads_async();
                     }
                     // Gửi xong → xoá nháp thread này (RAM + SQLite).
@@ -7999,6 +8006,7 @@ impl ZaloGuiApp {
                     text,
                     msg_id,
                     quoted,
+                    mentions,
                 } => {
                     let sent_matches_draft =
                         self.draft_matches_sent(&thread_id, &text, Some(quoted.id.as_str()));
@@ -8029,23 +8037,22 @@ impl ZaloGuiApp {
                                 Some(preview)
                             }
                         };
-                        merge_sent_message(
-                            t,
-                            ChatMessage {
-                                id: final_id,
-                                client_message_id,
-                                sender: "Tôi".into(),
-                                text,
-                                time: now,
-                                is_outgoing: true,
-                                ts: (crate::login::unix_now() * 1000) as i64,
-                                reply_to_id: Some(quoted.id.clone()),
-                                reply_to_sender: Some(quoted.sender.clone()),
-                                reply_to_text,
-                                reply_to_thumb,
-                                ..Default::default()
-                            },
-                        );
+                        let mut message = ChatMessage {
+                            id: final_id,
+                            client_message_id,
+                            sender: "Tôi".into(),
+                            text,
+                            time: now,
+                            is_outgoing: true,
+                            ts: (crate::login::unix_now() * 1000) as i64,
+                            reply_to_id: Some(quoted.id.clone()),
+                            reply_to_sender: Some(quoted.sender.clone()),
+                            reply_to_text,
+                            reply_to_thumb,
+                            ..Default::default()
+                        };
+                        crate::outgoing_mentions::record(&mut message, &mentions);
+                        merge_sent_message(t, message);
                         self.persist_threads_async();
                     }
                     if sent_matches_draft {
@@ -8435,6 +8442,7 @@ impl ZaloGuiApp {
                     new_text,
                     new_msg_id,
                     new_ts,
+                    mentions,
                 } => {
                     // Sửa tin xong (WaveA3): thay text ngay tại chỗ, gắn cờ edited,
                     // lưu bản cũ vào SQLite. Hạn chế đã nói rõ: bên kia thấy
@@ -8446,6 +8454,7 @@ impl ZaloGuiApp {
                         }) {
                             m.text = new_text.clone();
                             m.edited = true;
+                            crate::outgoing_mentions::record(m, &mentions);
                             m.id = new_msg_id.clone();
                             m.ts = new_ts;
                         }

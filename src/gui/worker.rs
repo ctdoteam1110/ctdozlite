@@ -2638,7 +2638,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             for item in due {
                                 let client_id = crate::chat::next_client_message_id();
                                 let send_res = if item.is_group {
-                                    crate::chat::send_group_message_with_client_id(&s, &item.thread_id, &item.text, &[], client_id)
+                                    crate::chat::send_group_message_with_client_id(&s, &item.thread_id, &item.text, &item.mentions, client_id)
                                         .await
                                 } else {
                                     crate::chat::send_message_with_client_id(&s, &item.thread_id, &item.text, client_id).await
@@ -2662,6 +2662,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: item.thread_id.clone(),
                                                 text: item.text.clone(),
                                                 msg_id,
+                                                mentions: item.mentions.clone(),
                                             });
                                         }
                                     }
@@ -5157,6 +5158,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                                 thread_id: t.id.clone(),
                                                                                 text: reply_text,
                                                                                 msg_id,
+                                                                                mentions: Vec::new(),
                                                                             });
                                                                         }
                                                                     }
@@ -6237,6 +6239,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             text,
                                             msg_id,
                                             text_effect,
+                                            mentions,
                                         });
                                         ctx_clone.request_repaint();
                                     }
@@ -6289,7 +6292,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             } else {
                                                 msg_id
                                             };
-                                            let msg = ChatMessage {
+                                            let mut msg = ChatMessage {
                                                 id: final_id,
                                                 client_message_id: client_id.to_string(),
                                                 sender: "Tôi".into(),
@@ -6321,6 +6324,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 },
                                                 ..Default::default()
                                             };
+                                            crate::outgoing_mentions::record(&mut msg, &mentions);
                                             let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
                                                 thread_id: to_id,
                                                 msg,
@@ -6355,6 +6359,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             thread_id: to_id,
                                             text,
                                             msg_id,
+                                            mentions,
                                         });
                                         ctx_clone.request_repaint();
                                     }
@@ -6424,6 +6429,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             text,
                                             msg_id: extract_msg_id(&resp),
                                             quoted,
+                                            mentions,
                                         });
                                     }
                                     Err(e) => {
@@ -6504,6 +6510,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: target_id.clone(),
                                                 text: clean_text.to_string(),
                                                 msg_id,
+                                                mentions: Vec::new(),
                                             });
                                         }
                                         let _ = gui_tx_clone.send(GuiEvent::ForwardFinished {
@@ -6775,6 +6782,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             new_text,
                                             new_msg_id: final_id,
                                             new_ts: (crate::login::unix_now() * 1000) as i64,
+                                            mentions,
                                         });
                                     }
                                     Ok(resp) => {
@@ -7601,6 +7609,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .map(|d| d.as_millis())
                                     .unwrap_or(0)
                                     .to_string();
+                                let batch_uin = session_clone.lock().await.login.as_ref().map(|l| l.uin.clone());
+                                let same_account = |s: &Session| s.login.as_ref().map(|l| &l.uin) == batch_uin.as_ref();
+                                let stopped = "Đã đổi tài khoản khi đang gửi, phần còn lại chưa được gửi.";
+                                let mut failed = 0usize;
                                 // Sequential on purpose: concurrent uploads reorder the
                                 // resulting messages in the conversation.
                                 for (idx, path) in paths.into_iter().enumerate() {
@@ -7622,6 +7634,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let item_caption =
                                         if Some(idx) == caption_idx { caption.as_str() } else { "" };
                                     let s = session_clone.lock().await.clone();
+                                    if !same_account(&s) {
+                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(stopped.into()));
+                                        ctx_clone.request_repaint();
+                                        return;
+                                    }
                                     let layout = album_slots[idx].map(|(slot, of)| {
                                         crate::chat::MediaGroupLayout::new(album_id.clone(), slot, of)
                                     });
@@ -7643,6 +7660,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             });
                                         }
                                         Err(e) => {
+                                            failed += 1;
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_attachment", &err_s);
                                             let _ = gui_tx_clone.send(GuiEvent::SendFailed {
@@ -7656,6 +7674,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                                 if caption_idx.is_none() && !caption.trim().is_empty() {
                                     let s = session_clone.lock().await.clone();
+                                    if !same_account(&s) {
+                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(stopped.into()));
+                                        ctx_clone.request_repaint();
+                                        return;
+                                    }
                                     let client_id = crate::chat::next_client_message_id();
                                     let res = if is_group {
                                         crate::chat::send_group_message_with_client_id(
@@ -7675,7 +7698,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: to_id,
                                                 text: caption,
                                                 msg_id: extract_msg_id(&resp),
+                                                mentions,
                                             });
+                                            if failed > 0 {
+                                                let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
+                                                    "Đã gửi chú thích, nhưng {failed}/{total} tập tin gửi lỗi."
+                                                )));
+                                            }
                                         }
                                         Err(e) => {
                                             let err_s = e.to_string();

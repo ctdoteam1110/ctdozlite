@@ -189,7 +189,7 @@ pub(super) fn render_photo_album_grid(
         ui.add_space(5.0);
         if let Some(name) = render_chat_markdown_block(ui, cap, text_col, pal) {
             if action.is_none() {
-                action = Some(BubbleAction::OpenMentionProfile { name });
+                action = Some(BubbleAction::OpenMentionProfile { name, uid: None });
             }
         }
     }

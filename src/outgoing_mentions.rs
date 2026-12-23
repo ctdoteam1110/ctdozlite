@@ -7,13 +7,14 @@
 //! A tag is kept as its label and which occurrence of that label it is, not as an offset: the
 //! text is trimmed and its Markdown markers are removed before it is sent, which moves offsets.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// User ID that stands for the whole group (`@All`).
 pub const MENTION_ALL_UID: &str = "-1";
 
 /// One tagged member of an outgoing message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutgoingMention {
     uid: String,
     /// Visible text, with the leading `@`.
@@ -64,11 +65,20 @@ pub struct MentionDraft {
 }
 
 /// Character range of `@Name` and the user ID it stands for.
-type Tag = (std::ops::Range<usize>, String);
+pub type Tag = (std::ops::Range<usize>, String);
 
 impl MentionDraft {
-    /// Follow the draft to `text`; another account or conversation switches to its own tags.
+    /// [`Self::sync_at`] when the place of the edit is not known.
     pub fn sync(&mut self, account: &str, thread: &str, text: &str) {
+        self.sync_at(account, thread, text, None);
+    }
+
+    /// Follow the draft to `text`; another account or conversation switches to its own tags.
+    ///
+    /// Repeated text can hide where the edit was: `@An @An ` becomes `@An ` whichever name is
+    /// deleted. `cursor`, the character position after the edit, settles it; without it a tag
+    /// is kept only when the first and the last place the edit can start agree on it.
+    pub fn sync_at(&mut self, account: &str, thread: &str, text: &str, cursor: Option<usize>) {
         if self.owner.0 != account || self.owner.1 != thread {
             let owner = (account.to_owned(), thread.to_owned());
             let (parked_text, parked_ranges) = self.parked.remove(&owner).unwrap_or_default();
@@ -84,27 +94,73 @@ impl MentionDraft {
         }
         let old: Vec<char> = self.text.chars().collect();
         let new: Vec<char> = text.chars().collect();
+        let shorter = old.len().min(new.len());
         let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-        let suffix = old[prefix..]
-            .iter()
-            .rev()
-            .zip(new[prefix..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let old_end = old.len() - suffix;
-        let new_end = new.len() - suffix;
-        self.ranges.retain_mut(|(range, _)| {
-            if range.end <= prefix {
-                true
-            } else if range.start >= old_end {
-                range.start = range.start - old_end + new_end;
-                range.end = range.end - old_end + new_end;
-                true
-            } else {
-                false
-            }
-        });
+        let suffix = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
+        let kept = shorter.min(prefix + suffix);
+        let (removed, added) = (old.len() - kept, new.len() - kept);
+        let first = kept - suffix.min(kept);
+        let at_cursor = cursor
+            .and_then(|at| at.checked_sub(added))
+            .filter(|start| (first..=prefix).contains(start));
+        let after = |start: usize| -> Vec<Tag> {
+            self.ranges
+                .iter()
+                .filter_map(|(range, uid)| {
+                    let moved = if range.end <= start {
+                        range.clone()
+                    } else if range.start >= start + removed {
+                        range.start - removed + added..range.end - removed + added
+                    } else {
+                        return None;
+                    };
+                    Some((moved, uid.clone()))
+                })
+                .collect()
+        };
+        let mut ranges = after(at_cursor.unwrap_or(prefix));
+        if at_cursor.is_none() && first < prefix {
+            let earliest = after(first);
+            ranges.retain(|tag| earliest.contains(tag));
+        }
+        self.ranges = ranges;
         self.text = text.to_owned();
+    }
+
+    /// Replace the draft with `text` and its known `tags`.
+    pub fn restore(&mut self, text: &str, tags: Vec<Tag>) {
+        self.text = text.to_owned();
+        self.ranges = tags;
+    }
+
+    /// Tag member `uid` from outside the composer: keep their tag, else use an `@name` already
+    /// typed, else append one.
+    pub fn tag_member(&mut self, text: &mut String, name: &str, uid: &str) {
+        let (account, thread) = self.owner.clone();
+        self.sync(&account, &thread, text);
+        if self.ranges.iter().any(|(_, tagged)| tagged == uid) {
+            return;
+        }
+        let label: Vec<char> = format!("@{name}").chars().collect();
+        let chars: Vec<char> = text.chars().collect();
+        let typed = (0..chars.len()).find(|&start| {
+            let end = start + label.len();
+            let in_word = |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric());
+            chars[start..].starts_with(&label)
+                && !in_word(chars.get(end))
+                && !in_word(start.checked_sub(1).and_then(|before| chars.get(before)))
+                && self.ranges.iter().all(|(r, _)| r.end <= start || end <= r.start)
+        });
+        let start = typed.unwrap_or_else(|| {
+            if chars.last().is_some_and(|c| !c.is_whitespace()) {
+                text.push(' ');
+            }
+            let start = text.chars().count();
+            text.push_str(&format!("@{name} "));
+            self.sync_at(&account, &thread, text, Some(text.chars().count()));
+            start
+        });
+        self.confirm(text, start, start + label.len(), uid);
     }
 
     /// Record that characters `start..end` of `text` were picked as the tag of `uid`.
@@ -115,13 +171,25 @@ impl MentionDraft {
         self.ranges.push((start..end, uid.to_owned()));
     }
 
-    /// [`Self::confirm`] for `@name` inserted by the suggestion list, which leaves the cursor
-    /// after the name and one space.
+    /// [`Self::confirm`] for `@name` inserted by the suggestion list. The cursor is after the
+    /// name, or after the space added to it.
     pub fn confirm_replaced(&mut self, text: &str, cursor: usize, name: &str, uid: &str) {
-        let end = cursor.saturating_sub(1);
-        if let Some(start) = end.checked_sub(name.chars().count() + 1) {
-            self.confirm(text, start, end, uid);
+        let label = format!("@{name}");
+        let len = label.chars().count();
+        for end in [cursor, cursor.saturating_sub(1)] {
+            let Some(start) = end.checked_sub(len) else {
+                continue;
+            };
+            if text.chars().skip(start).take(len).eq(label.chars()) {
+                self.confirm(text, start, end, uid);
+                return;
+            }
         }
+    }
+
+    /// Copy of the tags, for [`Self::restore`].
+    pub fn snapshot(&self) -> Vec<Tag> {
+        self.ranges.clone()
     }
 
     /// Tags of the current draft: character range and user ID.
@@ -140,31 +208,43 @@ impl MentionDraft {
     }
 }
 
-/// The tags still present in `text`, as the server reads them: UTF-16 `pos`/`len`, in text order
-/// and without overlaps.
-pub fn wire_mentions(text: &str, mentions: &[OutgoingMention]) -> Vec<Value> {
-    let mut found: Vec<(usize, usize, &str)> = mentions
+/// The tags still present in `text`: byte position, label and user ID, in text order and without
+/// overlaps.
+pub(crate) fn locate<'a>(text: &str, mentions: &'a [OutgoingMention]) -> Vec<(usize, &'a str, &'a str)> {
+    let mut found: Vec<(usize, &str, &str)> = mentions
         .iter()
         .filter_map(|m| {
             let (byte, _) = text.match_indices(m.label.as_str()).nth(m.nth)?;
-            let pos = text[..byte].encode_utf16().count();
-            Some((pos, m.label.encode_utf16().count(), m.uid.as_str()))
+            Some((byte, m.label.as_str(), m.uid.as_str()))
         })
         .collect();
-    found.sort_unstable();
+    found.sort_by_key(|(byte, ..)| *byte);
     let mut end = 0;
-    found.retain(|(pos, len, _)| {
-        let free = *pos >= end;
+    found.retain(|(byte, label, _)| {
+        let free = *byte >= end;
         if free {
-            end = pos + len;
+            end = byte + label.len();
         }
         free
     });
     found
+}
+
+/// One entry of `mentionInfo`; `pos` and `len` count UTF-16 units.
+pub(crate) fn wire_mention(pos: usize, label: &str, uid: &str) -> Value {
+    json!({
+        "pos": pos,
+        "len": label.encode_utf16().count(),
+        "uid": uid,
+        "type": i32::from(uid == MENTION_ALL_UID),
+    })
+}
+
+/// The tags still present in `text`, as the server reads them.
+pub fn wire_mentions(text: &str, mentions: &[OutgoingMention]) -> Vec<Value> {
+    locate(text, mentions)
         .into_iter()
-        .map(|(pos, len, uid)| {
-            json!({ "pos": pos, "len": len, "uid": uid, "type": i32::from(uid == MENTION_ALL_UID) })
-        })
+        .map(|(byte, label, uid)| wire_mention(text[..byte].encode_utf16().count(), label, uid))
         .collect()
 }
 
@@ -172,6 +252,26 @@ pub fn wire_mentions(text: &str, mentions: &[OutgoingMention]) -> Vec<Value> {
 pub fn mention_info(text: &str, mentions: &[OutgoingMention]) -> Option<String> {
     let items = wire_mentions(text, mentions);
     (!items.is_empty()).then(|| Value::Array(items).to_string())
+}
+
+/// The tags still present in `text`, for [`MentionDraft::restore`].
+pub fn draft_tags(text: &str, mentions: &[OutgoingMention]) -> Vec<Tag> {
+    locate(text, mentions)
+        .into_iter()
+        .map(|(byte, label, uid)| {
+            let start = text[..byte].chars().count();
+            (start..start + label.chars().count(), uid.to_owned())
+        })
+        .collect()
+}
+
+/// Keep the tags of a sent text on its local message, so it can be edited before the server's
+/// copy arrives. An edit that removed every tag replaces the old list with an empty one.
+pub fn record(message: &mut crate::chat::ChatMessage, mentions: &[OutgoingMention]) {
+    let items = wire_mentions(&message.text, mentions);
+    if !items.is_empty() || message.edited {
+        message.wire_ref.fields.insert("mentions".into(), Value::Array(items));
+    }
 }
 
 /// The tags recorded on a message, for sending its text again (an edit). A tag stays while

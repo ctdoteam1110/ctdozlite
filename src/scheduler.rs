@@ -9,6 +9,8 @@ use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Tim
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+use crate::outgoing_mentions::OutgoingMention;
+
 pub const DEFAULT_DB_PATH: &str = "zalo_history.db";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +50,38 @@ pub struct ScheduledMessage {
     /// `'pending'`, `'sending'`, `'sent'`, `'cancelled'`, `'failed'`.
     pub status: String,
     pub error_msg: String,
+    /// Members tagged in `text`, notified when it is delivered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<OutgoingMention>,
+}
+
+/// Text to schedule, with the members tagged in it.
+#[derive(Debug, Clone, Copy)]
+pub struct ScheduledText<'a> {
+    pub text: &'a str,
+    pub mentions: &'a [OutgoingMention],
+}
+
+impl<'a> From<&'a str> for ScheduledText<'a> {
+    fn from(text: &'a str) -> Self {
+        Self { text, mentions: &[] }
+    }
+}
+
+impl<'a> From<&'a String> for ScheduledText<'a> {
+    fn from(text: &'a String) -> Self {
+        Self::from(text.as_str())
+    }
+}
+
+impl ScheduledText<'_> {
+    /// Column value: a JSON list, or empty when nobody is tagged.
+    fn mentions_column(&self) -> Result<String> {
+        if self.mentions.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(serde_json::to_string(self.mentions)?)
+    }
 }
 
 fn open_scheduler_db(db_path: &str) -> Result<Connection> {
@@ -71,12 +105,27 @@ pub fn init_scheduler_schema(conn: &Connection) -> Result<()> {
             deliver_at INTEGER NOT NULL,
             created_at INTEGER NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
-            error_msg TEXT NOT NULL DEFAULT ''
+            error_msg TEXT NOT NULL DEFAULT '',
+            mentions TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_sched_status_deliver
             ON scheduled_messages(status, deliver_at);",
     )?;
+    if !has_mentions_column(conn)? {
+        conn.execute_batch(
+            "ALTER TABLE scheduled_messages ADD COLUMN mentions TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
     Ok(())
+}
+
+/// `false` for a table created by a version that did not store tags. Reading leaves it as it is.
+fn has_mentions_column(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('scheduled_messages') WHERE name = 'mentions')",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 /// Compute a target Unix timestamp (seconds) from a quick preset relative to `now_ts`.
@@ -297,16 +346,17 @@ pub fn format_reminder_time(due_at: i64, now_ts: i64) -> String {
 }
 
 /// Insert a new scheduled message into SQLite.
-pub fn schedule_message(
+pub fn schedule_message<'a>(
     db_path: &str,
     thread_id: &str,
     thread_name: &str,
     is_group: bool,
-    text: &str,
+    text: impl Into<ScheduledText<'a>>,
     deliver_at: i64,
     now_ts: i64,
 ) -> Result<ScheduledMessage> {
-    validate_scheduled_message(thread_id, text, deliver_at, now_ts)?;
+    let text = text.into();
+    validate_scheduled_message(thread_id, text.text, deliver_at, now_ts)?;
     let conn = open_scheduler_db(db_path)?;
     insert_scheduled_message(
         &conn,
@@ -337,19 +387,20 @@ pub(crate) fn validate_scheduled_message(
     Ok(())
 }
 
-pub(crate) fn insert_scheduled_message(
+pub(crate) fn insert_scheduled_message<'a>(
     conn: &Connection,
     thread_id: &str,
     thread_name: &str,
     is_group: bool,
-    text: &str,
+    text: impl Into<ScheduledText<'a>>,
     deliver_at: i64,
     now_ts: i64,
 ) -> Result<ScheduledMessage> {
-    let trimmed = text.trim();
+    let text = text.into();
+    let trimmed = text.text.trim();
     conn.execute(
-        "INSERT INTO scheduled_messages (thread_id, thread_name, is_group, text, deliver_at, created_at, status, error_msg)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', '')",
+        "INSERT INTO scheduled_messages (thread_id, thread_name, is_group, text, deliver_at, created_at, status, error_msg, mentions)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', '', ?7)",
         params![
             thread_id,
             thread_name,
@@ -357,6 +408,7 @@ pub(crate) fn insert_scheduled_message(
             trimmed,
             deliver_at,
             now_ts,
+            text.mentions_column()?,
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -370,6 +422,7 @@ pub(crate) fn insert_scheduled_message(
         created_at: now_ts,
         status: "pending".into(),
         error_msg: String::new(),
+        mentions: text.mentions.to_vec(),
     })
 }
 
@@ -394,29 +447,18 @@ pub(crate) fn list_pending_scheduled_on(
     if !has_table {
         return Ok(Vec::new());
     }
+    let mentions = if has_mentions_column(conn)? { "mentions" } else { "''" };
+    let filter = if thread_id.is_some() { "thread_id = ?1 AND" } else { "" };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, thread_id, thread_name, is_group, text, deliver_at, created_at, status, error_msg, {mentions}
+         FROM scheduled_messages
+         WHERE {filter} status IN ('pending', 'sending', 'failed')
+         ORDER BY deliver_at ASC, id ASC",
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(thread_id), map_scheduled_row)?;
     let mut out = Vec::new();
-    if let Some(tid) = thread_id {
-        let mut stmt = conn.prepare(
-            "SELECT id, thread_id, thread_name, is_group, text, deliver_at, created_at, status, error_msg
-             FROM scheduled_messages
-             WHERE thread_id = ?1 AND status IN ('pending', 'sending', 'failed')
-             ORDER BY deliver_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![tid], map_scheduled_row)?;
-        for r in rows {
-            out.push(r?);
-        }
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT id, thread_id, thread_name, is_group, text, deliver_at, created_at, status, error_msg
-             FROM scheduled_messages
-             WHERE status IN ('pending', 'sending', 'failed')
-             ORDER BY deliver_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([], map_scheduled_row)?;
-        for r in rows {
-            out.push(r?);
-        }
+    for r in rows {
+        out.push(r?);
     }
     Ok(out)
 }
@@ -433,26 +475,29 @@ fn map_scheduled_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledMessa
         created_at: row.get(6).unwrap_or(0),
         status: row.get(7).unwrap_or_else(|_| "pending".into()),
         error_msg: row.get(8).unwrap_or_default(),
+        mentions: serde_json::from_str(&row.get::<_, String>(9).unwrap_or_default())
+            .unwrap_or_default(),
     })
 }
 
 /// Update text and/or delivery timestamp of a pending scheduled message (#38).
-pub fn update_scheduled_message(
+pub fn update_scheduled_message<'a>(
     db_path: &str,
     id: i64,
-    new_text: &str,
+    new_text: impl Into<ScheduledText<'a>>,
     new_deliver_at: i64,
 ) -> Result<bool> {
-    let trimmed = new_text.trim();
+    let new_text = new_text.into();
+    let trimmed = new_text.text.trim();
     if trimmed.is_empty() {
         anyhow::bail!("Nội dung tin nhắn hẹn giờ không được để trống");
     }
     let conn = open_scheduler_db(db_path)?;
     let updated = conn.execute(
         "UPDATE scheduled_messages
-         SET text = ?1, deliver_at = ?2, status = 'pending', error_msg = ''
+         SET text = ?1, deliver_at = ?2, status = 'pending', error_msg = '', mentions = ?4
          WHERE id = ?3 AND status IN ('pending', 'failed')",
-        params![trimmed, new_deliver_at, id],
+        params![trimmed, new_deliver_at, id, new_text.mentions_column()?],
     )?;
     Ok(updated > 0)
 }
@@ -488,7 +533,7 @@ pub fn claim_due_scheduled_messages(db_path: &str, now_ts: i64) -> Result<Vec<Sc
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let res = (|| -> Result<Vec<ScheduledMessage>> {
         let mut stmt = conn.prepare(
-            "SELECT id, thread_id, thread_name, is_group, text, deliver_at, created_at, status, error_msg
+            "SELECT id, thread_id, thread_name, is_group, text, deliver_at, created_at, status, error_msg, mentions
              FROM scheduled_messages
              WHERE status = 'pending' AND deliver_at <= ?1
              ORDER BY deliver_at ASC, id ASC",

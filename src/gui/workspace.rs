@@ -8422,7 +8422,7 @@ impl ZaloGuiApp {
                         }
                         None => self.input_message.as_str(),
                     };
-                    self.mention_draft.sync(&self.user_uin, &thread_id, &self.input_message);
+                    self.mention_draft.sync_at(&self.user_uin, &thread_id, &self.input_message, composer_cursor_char);
                     let active_mention_info = if self.settings.suggest_mentions {
                         extract_active_mention_query(mention_head)
                             .map(|(pos, q)| (pos, q.to_string()))
@@ -9430,12 +9430,19 @@ impl ZaloGuiApp {
                                     // Mở editor với text cũ; giữ draft trước đó trong `em.draft`.
                                     let now_ms = crate::login::unix_now() * 1000;
                                     if crate::chat::can_edit_message(&m, now_ms) {
-                                        let saved_draft = self
-                                            .editing_message
-                                            .take()
-                                            .map(|prev| prev.draft)
-                                            .unwrap_or_else(|| std::mem::take(&mut self.input_message));
+                                        let (saved_draft, saved_tags) = match self.editing_message.take() {
+                                            Some(prev) => (prev.draft, prev.draft_tags),
+                                            None => {
+                                                let draft = std::mem::take(&mut self.input_message);
+                                                self.mention_draft.sync(&self.user_uin, &thread_id, &draft);
+                                                (draft, self.mention_draft.snapshot())
+                                            }
+                                        };
                                         self.input_message = m.text.clone();
+                                        self.mention_draft.restore(
+                                            &m.text,
+                                            crate::outgoing_mentions::draft_tags(&m.text, &crate::outgoing_mentions::of_message(&m)),
+                                        );
                                         self.editing_message = Some(EditingMessage {
                                             thread_id: thread_id.clone(),
                                             is_group,
@@ -9443,6 +9450,7 @@ impl ZaloGuiApp {
                                             msg_ts: m.ts,
                                             old_text: m.text.clone(),
                                             draft: saved_draft,
+                                            draft_tags: saved_tags,
                                         });
                                         self.composer_focus_pending = true;
                                     } else {
@@ -9707,12 +9715,13 @@ impl ZaloGuiApp {
                                     );
                                     ctx.request_repaint();
                                 }
-                                BubbleAction::OpenMentionProfile { name } => {
+                                BubbleAction::OpenMentionProfile { name, uid } => {
                                     let sheet = self.resolve_mention_profile(
                                         &thread_id,
                                         is_group,
                                         &m,
                                         &name,
+                                        uid,
                                     );
                                     self.mention_profile_sheet = Some(sheet);
                                 }
@@ -10042,6 +10051,7 @@ impl ZaloGuiApp {
                         }
                         if cancel_edit || (mention_candidates.is_empty() && ui.input(|i| i.key_pressed(Key::Escape))) {
                             if let Some(em) = self.editing_message.take() {
+                                self.mention_draft.restore(&em.draft, em.draft_tags);
                                 self.input_message = em.draft;
                                 self.composer_focus_pending = true;
                             }
@@ -12324,7 +12334,7 @@ impl ZaloGuiApp {
                                             });
                                         }
                                     } else if (send_clicked || enter_pressed) && can_send {
-                                        let mut mentions = self.mention_draft.outgoing(&self.user_uin, &thread_id, &self.input_message);
+                                        let mentions = self.mention_draft.outgoing(&self.user_uin, &thread_id, &self.input_message);
                                         let text = self.input_message.trim().to_string();
                                         self.input_message.clear();
                                         self.dismissed_sticker_suggest_for.clear();
@@ -12354,7 +12364,6 @@ impl ZaloGuiApp {
                                                             is_outgoing: true,
                                                             ..Default::default()
                                                         });
-                                                    mentions.extend(crate::outgoing_mentions::of_message(&old_msg));
                                                     let _ = tx.send(WorkerCmd::EditMessageCommit {
                                                         to_id: thread_id.clone(),
                                                         is_group: em.is_group,
@@ -14080,9 +14089,10 @@ impl ZaloGuiApp {
         is_group: bool,
         msg: &ChatMessage,
         mention_name: &str,
+        known_uid: Option<String>,
     ) -> MentionProfileSheet {
         let clean_name = mention_name.trim().trim_start_matches('@').trim();
-        let mut uid = String::new();
+        let mut uid = known_uid.unwrap_or_default();
         let mut name = clean_name.to_string();
         let mut avatar: Option<String> = None;
         let mut role_kind = String::new();
@@ -14092,7 +14102,7 @@ impl ZaloGuiApp {
                 .as_ref()
                 .and_then(|s| s.pointer("/meta/mentionsList"))
         });
-        if let Some(raw) = raw_mentions {
+        if let Some(raw) = raw_mentions.filter(|_| uid.is_empty()) {
             let parsed_vec: Option<Vec<serde_json::Value>> = match raw {
                 serde_json::Value::Array(a) => Some(a.clone()),
                 serde_json::Value::String(s) => serde_json::from_str(s).ok(),
