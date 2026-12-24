@@ -42,8 +42,9 @@ pub(super) struct Tray {
     icon: HICON,
     /// Owned icon carrying the unread badge; null while the static `icon` is shown.
     badge_icon: HICON,
-    /// Unread count the shell last accepted; `None` retries on the next pass.
-    shown_unread: Option<usize>,
+    /// Unread count the shell last accepted; it always matches the icon being shown, so a
+    /// failed update leaves it unchanged and is retried on the next pass.
+    shown_unread: usize,
     callbacks: Rc<Callbacks>,
     parked_window: ParkedWindow,
     parked_since_ms: i64,
@@ -193,7 +194,7 @@ impl Tray {
                 hwnd,
                 icon,
                 badge_icon: null_mut(),
-                shown_unread: Some(0),
+                shown_unread: 0,
                 callbacks,
                 parked_window,
                 parked_since_ms: crate::clock::normalize_ts_ms(crate::login::unix_now()),
@@ -238,7 +239,7 @@ impl Tray {
             self.badge_icon
         };
         add_data.uCallbackMessage = TRAY_MESSAGE;
-        let tip = tooltip(self.shown_unread.unwrap_or(0));
+        let tip = tooltip(self.shown_unread);
         add_data.szTip = wide_text(&tip);
         // SAFETY: The callback window is live, and structs are initialized for Shell_NotifyIconW.
         unsafe {
@@ -260,10 +261,13 @@ impl Tray {
 
     /// Show the unread count on the notification-area icon and its tooltip.
     pub(super) fn set_unread(&mut self, count: usize) {
-        if self.shown_unread == Some(count) {
+        if self.shown_unread == count {
             return;
         }
         let badge_icon = create_badge_icon(count);
+        if count > 0 && badge_icon.is_null() {
+            return;
+        }
         let mut data = icon_data(self.hwnd);
         data.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.hIcon = if badge_icon.is_null() {
@@ -279,12 +283,9 @@ impl Tray {
                 if !old.is_null() {
                     DestroyIcon(old);
                 }
-                self.shown_unread = Some(count);
-            } else {
-                if !badge_icon.is_null() {
-                    DestroyIcon(badge_icon);
-                }
-                self.shown_unread = None;
+                self.shown_unread = count;
+            } else if !badge_icon.is_null() {
+                DestroyIcon(badge_icon);
             }
         }
     }
