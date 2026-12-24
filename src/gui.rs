@@ -65,7 +65,7 @@ pub use modals::{
 pub use i18n::UiLang;
 pub use theme::{
     clickable_row_with_bg, emoji_to_tex_key, load_app_icon, load_app_icon_with_badge, lucide,
-    REACTION_LIST,
+    render_tray_icon_with_badge, REACTION_LIST,
 };
 pub use worker::WorkerCmd;
 #[cfg(windows)]
@@ -11473,15 +11473,6 @@ impl ZaloGuiApp {
             }
             self.drain_windows_toast_actions(ctx);
         }
-        #[cfg(target_os = "windows")]
-        if !self.is_parked_in_windows_tray() {
-            let hwnd = self.resolve_windows_hwnd();
-            if hwnd != 0 {
-                let total_unread = self.unread_counts.values().sum::<usize>()
-                    + self.background_unread.values().sum::<usize>();
-                crate::os_notify::set_windows_taskbar_badge(hwnd, total_unread);
-            }
-        }
         if !self.app_locked
             && self.app_lock_config.enabled
             && ctx.input(|i| {
@@ -11544,6 +11535,20 @@ impl ZaloGuiApp {
         );
 
         self.check_events(ctx);
+        // After the events, so a parked window shows the message that woke this pass.
+        #[cfg(target_os = "windows")]
+        {
+            let total_unread = self.unread_counts.values().sum::<usize>()
+                + self.background_unread.values().sum::<usize>();
+            if let Some(tray) = &mut self.windows_tray {
+                tray.set_unread(total_unread);
+            } else {
+                let hwnd = self.resolve_windows_hwnd();
+                if hwnd != 0 {
+                    crate::os_notify::set_windows_taskbar_badge(hwnd, total_unread);
+                }
+            }
+        }
         if self
             .voice_player
             .as_ref()
