@@ -829,6 +829,13 @@ fn url_allowlist_enforces_trusted_https_zalo_domains() {
         "https://cdn.zadn.vn/backup.tar",
         "https://wpa.zaloapp.com/download",
         "https://f1.zdn.vn:443/sync/batch",
+        // (#363) Incoming file/video attachments are served from the storage CDN
+        // siblings of zdn.vn: file-stal-*.dlfl.vn, *.dlfl.me, video-stal-*.dlmd.me.
+        "https://file-stal-6.dlfl.vn/file/report.pdf",
+        "https://do36.dlfl.vn/file/table.xlsx",
+        "https://bfg28.dlfl.me/file/report.pdf",
+        "https://video-stal-13.dlmd.me/video/clip.mp4",
+        "https://f124-zvc.dlmd.me/video/clip.mp4",
     ];
     for url in accepted {
         // (INV-6) Trusted HTTPS Zalo domains on port 443 are accepted.
@@ -854,6 +861,12 @@ fn url_allowlist_enforces_trusted_https_zalo_domains() {
         "https://f1.zdn.vn:8443/sync/batch.bin",
         "https://f1.zdn.vn:80/sync/batch.bin",
         "ftp://f1.zdn.vn/sync/batch.bin",
+        // (#363) Look-alikes of the storage CDN suffixes must stay rejected.
+        "https://evil-dlfl.vn/file/report.pdf",
+        "https://dlfl.vn.evil.com/file/report.pdf",
+        "http://file-stal-6.dlfl.vn/file/report.pdf",
+        "https://evil-dlmd.me/video/clip.mp4",
+        "https://dlmd.me.evil.com/video/clip.mp4",
         "",
         "https://f1.zdn.vn/\nnewline",
     ];

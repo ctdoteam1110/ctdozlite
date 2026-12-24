@@ -83,7 +83,18 @@ pub fn service(key: &str) -> Option<&'static str> {
 }
 
 /// Trusted Zalo domain suffixes eligible for authenticated downloads and cookie attachment.
-const TRUSTED_ZALO_SUFFIXES: &[&str] = &["zalo.me", "zdn.vn", "zadn.vn", "zaloapp.com"];
+/// `zdn.vn` serves the photo/file CDN (`photo-stal-*`, `f*-zfcloud-*`); its storage siblings
+/// `dlfl.vn`/`dlfl.me` (`file-stal-*`) and `dlmd.me` (`video-stal-*`) serve incoming
+/// file/video attachments and resolve into the same Zalo serving ranges (#363).
+const TRUSTED_ZALO_SUFFIXES: &[&str] = &[
+    "zalo.me",
+    "zdn.vn",
+    "zadn.vn",
+    "zaloapp.com",
+    "dlfl.vn",
+    "dlfl.me",
+    "dlmd.me",
+];
 
 /// Maximum number of validated HTTPS hops allowed for trusted Zalo downloads.
 const MAX_TRUSTED_REDIRECTS: usize = 5;
@@ -121,7 +132,8 @@ fn is_trusted_zalo_parsed_url(parsed: &reqwest::Url) -> bool {
 }
 
 /// Return whether `url` is a trusted HTTPS Zalo download URL (`*.zalo.me`, `*.zdn.vn`,
-/// `*.zadn.vn`, `*.zaloapp.com`, exact or subdomain) safe for authenticated sync/backup downloads.
+/// `*.zadn.vn`, `*.zaloapp.com`, `*.dlfl.vn`, `*.dlfl.me`, `*.dlmd.me`, exact or subdomain)
+/// safe for authenticated sync/backup downloads.
 pub fn is_trusted_zalo_download_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
