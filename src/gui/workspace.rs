@@ -10651,6 +10651,9 @@ impl ZaloGuiApp {
                                     || ((i.modifiers.command || i.modifiers.ctrl) && i.modifiers.shift && i.key_pressed(Key::X))
                             });
                             if trigger_screenshot_hotkey {
+                                #[cfg(target_os = "windows")]
+                                self.begin_screenshot_capture(ui.ctx());
+                                #[cfg(not(target_os = "windows"))]
                                 if let Some(tx) = WORKER_TX.get() {
                                     let _ = tx.send(WorkerCmd::TriggerScreenshot);
                                     self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");
@@ -11568,9 +11571,12 @@ impl ZaloGuiApp {
                                 );
                                 if cam_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Chụp ảnh màn hình (Alt+A hoặc click)")
+                                    .on_hover_text("Chụp ảnh màn hình (Ctrl+Alt+S hoặc click)")
                                     .clicked()
                                 {
+                                    #[cfg(target_os = "windows")]
+                                    self.begin_screenshot_capture(ui.ctx());
+                                    #[cfg(not(target_os = "windows"))]
                                     if let Some(tx) = WORKER_TX.get() {
                                         let _ = tx.send(WorkerCmd::TriggerScreenshot);
                                         self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");

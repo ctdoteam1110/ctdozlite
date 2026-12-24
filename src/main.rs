@@ -28,12 +28,15 @@ fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> 
 }
 
 fn main() -> Result<()> {
-    #[cfg(target_os = "windows")]
-    zalo_rust::windows_toast::init_aumid();
     let full_args: Vec<String> = std::env::args().collect();
     if ctdozlite_native_video_capture::run_helper_if_requested(&full_args)? {
         return Ok(());
     }
+    if gui::run_screenshot_helper_if_requested(&full_args)? {
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    zalo_rust::windows_toast::init_aumid();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));

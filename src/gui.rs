@@ -31,6 +31,8 @@ pub(crate) mod messages;
 mod modals;
 mod poll_card;
 mod reactions_dialog;
+mod screenshot_helper;
+mod screenshot_overlay;
 mod stickers;
 mod theme;
 #[cfg(target_os = "linux")]
@@ -3561,6 +3563,9 @@ pub struct ZaloGuiApp {
     thread_filter: ThreadFilter,
     search_query: String,
     input_message: String,
+    screenshot_overlay: Option<screenshot_overlay::ScreenshotOverlay>,
+    screenshot_helper: Option<screenshot_helper::ScreenshotHelper>,
+    screenshot_helper_busy: bool,
     status_msg: String,
     pub(crate) voice_recorder: Option<crate::audio::VoiceRecorder>,
     pub(crate) voice_player: Option<crate::audio::VoicePlaybackHandle>,
@@ -4227,6 +4232,9 @@ impl ZaloGuiApp {
             selected_thread_index,            thread_filter: ThreadFilter::All,
             search_query: String::new(),
             input_message: String::new(),
+            screenshot_overlay: None,
+            screenshot_helper: None,
+            screenshot_helper_busy: false,
             voice_recorder: None,
             voice_player: None,
             voice_loading_msg_id: None,
@@ -4529,6 +4537,8 @@ impl ZaloGuiApp {
         worker::set_receive_beta_updates(app.settings.receive_beta_updates);
         spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
         ensure_cjk_font(&cc.egui_ctx, thread_texts(&app.threads));
+        app.screenshot_helper = screenshot_helper::ScreenshotHelper::spawn(cc.egui_ctx.clone());
+        screenshot_overlay::install_global_hotkey(cc.egui_ctx.clone());
 
         if let Some(wtx) = WORKER_TX.get() {
             if is_logged_in {
@@ -11317,9 +11327,21 @@ impl eframe::App for ZaloGuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.ui_clock_secs = ui.input(|i| i.time);
         self.update_frame(ui, frame);
-        let ctx = ui.ctx();
+        let ctx = ui.ctx().clone();
+        if self.screenshot_overlay.is_some() {
+            let outcome = self
+                .screenshot_overlay
+                .as_mut()
+                .and_then(|overlay| overlay.show(&ctx));
+            if let Some(outcome) = outcome {
+                self.screenshot_overlay = None;
+                self.finish_screenshot_overlay(&ctx, outcome);
+            } else if self.screenshot_overlay.is_some() {
+                ctx.request_repaint();
+            }
+        }
         if !ctx.will_discard() && !self.is_parked_in_windows_tray() {
-            self.color_emoji.paint(ctx);
+            self.color_emoji.paint(&ctx);
         }
     }
 
@@ -11329,10 +11351,15 @@ impl eframe::App for ZaloGuiApp {
         // be handled here so they still work while the window is parked or minimized.
         #[cfg(windows)]
         self.update_windows_close(ctx);
+        self.poll_screenshot_helper(ctx);
+        self.poll_screenshot_hotkey(ctx);
         self.request_hidden_ui_pass(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(mut helper) = self.screenshot_helper.take() {
+            helper.shutdown();
+        }
         #[cfg(target_os = "linux")]
         crate::window_activate::clear_wayland_handles();
         crate::os_theme::shutdown();
@@ -14056,6 +14083,165 @@ impl ZaloGuiApp {
             0,
         );
     }
+
+    fn poll_screenshot_hotkey(&mut self, ctx: &egui::Context) {
+        let pressed = screenshot_overlay::take_hotkey_pressed();
+        if self.screenshot_overlay.is_some() || self.screenshot_helper_busy || !pressed {
+            return;
+        }
+        self.begin_screenshot_capture(ctx);
+    }
+
+    fn poll_screenshot_helper(&mut self, ctx: &egui::Context) {
+        let mut results = Vec::new();
+        if let Some(helper) = self.screenshot_helper.as_ref() {
+            while let Some(result) = helper.try_result() {
+                results.push(result);
+            }
+        }
+        for result in results {
+            match result {
+                screenshot_helper::HelperResult::Image { kind, png } => {
+                    self.screenshot_helper_busy = false;
+                    let Some(rgba) = image::load_from_memory_with_format(
+                        &png,
+                        image::ImageFormat::Png,
+                    )
+                    .ok()
+                    .map(|image| image.to_rgba8())
+                    else {
+                        self.show_toast("Không thể xử lý ảnh chụp màn hình");
+                        continue;
+                    };
+                    match kind {
+                        crate::screenshot_ipc::HelperResultKind::Copy => {
+                            self.finish_screenshot_overlay(
+                                ctx,
+                                screenshot_overlay::OverlayOutcome::Copy { png, rgba },
+                            );
+                        }
+                        crate::screenshot_ipc::HelperResultKind::Attach => {
+                            self.finish_screenshot_overlay(
+                                ctx,
+                                screenshot_overlay::OverlayOutcome::Attach { rgba },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                screenshot_helper::HelperResult::Empty { kind } => {
+                    self.screenshot_helper_busy = false;
+                    match kind {
+                        crate::screenshot_ipc::HelperResultKind::Cancel => {
+                            self.finish_screenshot_overlay(
+                                ctx,
+                                screenshot_overlay::OverlayOutcome::Cancel,
+                            );
+                        }
+                        crate::screenshot_ipc::HelperResultKind::Error => {
+                            self.show_toast("Không thể chụp màn hình lúc này");
+                        }
+                        _ => {}
+                    }
+                }
+                screenshot_helper::HelperResult::Disconnected => {
+                    let was_busy = self.screenshot_helper_busy;
+                    self.screenshot_helper_busy = false;
+                    self.screenshot_helper = None;
+                    if was_busy {
+                        self.show_toast("Công cụ chụp màn hình đã dừng");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Capture the whole desktop now and open the selection/annotation overlay.
+    pub(crate) fn begin_screenshot_capture(&mut self, ctx: &egui::Context) {
+        if self.screenshot_overlay.is_some() || self.screenshot_helper_busy {
+            return;
+        }
+        if let Some(helper) = self.screenshot_helper.as_mut() {
+            if helper.show(ctx.zoom_factor()) {
+                self.screenshot_helper_busy = true;
+                self.status_msg = "Đang mở công cụ chụp màn hình…".into();
+                return;
+            }
+        }
+        let Some(capture) = crate::screen_capture::capture_virtual_screen() else {
+            self.show_toast("Không thể chụp màn hình lúc này");
+            return;
+        };
+        let Some(overlay) = screenshot_overlay::ScreenshotOverlay::begin(capture, ctx) else {
+            self.show_toast("Không thể mở ảnh chụp màn hình");
+            return;
+        };
+        self.screenshot_overlay = Some(overlay);
+        self.prepare_main_window_for_screenshot(ctx);
+        self.show_toast("Kéo chuột để chọn vùng cần chụp · Esc để huỷ");
+        ctx.request_repaint();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn prepare_main_window_for_screenshot(&mut self, ctx: &egui::Context) {
+        if self.is_parked_in_windows_tray() {
+            self.restore_windows_tray(ctx);
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn prepare_main_window_for_screenshot(&mut self, _ctx: &egui::Context) {}
+
+    fn finish_screenshot_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        outcome: screenshot_overlay::OverlayOutcome,
+    ) {
+        match outcome {
+            screenshot_overlay::OverlayOutcome::Copy { png, rgba } => {
+                if crate::screen_capture::copy_image_to_clipboard(&png, &rgba) {
+                    self.show_toast("Đã copy ảnh chụp màn hình vào clipboard");
+                } else {
+                    self.show_toast("Không thể copy ảnh vào clipboard");
+                }
+            }
+            screenshot_overlay::OverlayOutcome::Attach { rgba } => {
+                if let Some((path, width, height, image)) = finalize_clipboard_rgba_image(rgba) {
+                    self.queue_decoded_image(ctx, path, width, height, image);
+                    self.show_toast("Đã thêm ảnh chụp màn hình vào ô soạn tin nhắn");
+                    self.status_msg = "Đã thêm ảnh chụp màn hình vào ô soạn tin nhắn".into();
+                    self.focus_main_window_for_screenshot(ctx);
+                } else {
+                    self.show_toast("Không thể chèn ảnh chụp màn hình");
+                }
+            }
+            screenshot_overlay::OverlayOutcome::Cancel => {
+                self.status_msg = "Đã huỷ chụp màn hình".into();
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn focus_main_window_for_screenshot(&mut self, ctx: &egui::Context) {
+        if self.is_parked_in_windows_tray() {
+            self.restore_windows_tray(ctx);
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn focus_main_window_for_screenshot(&mut self, _ctx: &egui::Context) {}
+}
+
+/// Run the private resident screenshot helper when requested by the executable arguments.
+pub fn run_screenshot_helper_if_requested(args: &[String]) -> anyhow::Result<bool> {
+    screenshot_helper::run_if_requested(args)
 }
 
 fn settings_default_animation_speed() -> f32 {
