@@ -13,6 +13,7 @@ const OVERLAY_VIEWPORT: &str = "ctdozlite_screenshot_overlay";
 const RED: Color32 = Color32::from_rgb(220, 38, 38);
 const TOOLBAR_BG: Color32 = Color32::from_rgb(24, 24, 28);
 const TOOLBAR_BORDER: Color32 = Color32::from_rgb(75, 75, 85);
+const MAX_UNDO_STATES: usize = 64;
 
 static HOTKEY_PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -121,6 +122,7 @@ pub(super) struct ScreenshotOverlay {
     selection_current: Option<(f32, f32)>,
     tool: Tool,
     annotations: Vec<Annotation>,
+    undo_stack: Vec<Vec<Annotation>>,
     box_start: Option<(f32, f32)>,
     box_current: Option<(f32, f32)>,
     arrow_start: Option<(f32, f32)>,
@@ -128,12 +130,14 @@ pub(super) struct ScreenshotOverlay {
     text_anchor: Option<(f32, f32)>,
     text_input: String,
     text_focus: bool,
+    text_edit_from_existing: bool,
     text_editor_rect: Option<Rect>,
     hover_text: Option<usize>,
     drag_text: Option<usize>,
     drag_offset: (f32, f32),
     drag_start_pointer: Option<(f32, f32)>,
     drag_moved: bool,
+    drag_text_before: Option<Vec<Annotation>>,
     toolbar_rect: Option<Rect>,
 }
 
@@ -160,6 +164,7 @@ impl ScreenshotOverlay {
             selection_current: None,
             tool: Tool::RedBox,
             annotations: Vec::new(),
+            undo_stack: Vec::new(),
             box_start: None,
             box_current: None,
             arrow_start: None,
@@ -167,12 +172,14 @@ impl ScreenshotOverlay {
             text_anchor: None,
             text_input: String::new(),
             text_focus: false,
+            text_edit_from_existing: false,
             text_editor_rect: None,
             hover_text: None,
             drag_text: None,
             drag_offset: (0.0, 0.0),
             drag_start_pointer: None,
             drag_moved: false,
+            drag_text_before: None,
             toolbar_rect: None,
         })
     }
@@ -231,7 +238,7 @@ impl ScreenshotOverlay {
                 && i.key_pressed(Key::Z)
         });
         if undo && self.text_anchor.is_none() && self.drag_text.is_none() {
-            self.annotations.pop();
+            self.undo_last_change();
         }
         let mut outcome: Option<OverlayOutcome> = None;
         {
@@ -292,9 +299,15 @@ impl ScreenshotOverlay {
                         }
                         if primary_released {
                             let clicked_without_drag = !self.drag_moved;
+                            let moved = self.drag_moved;
                             self.drag_text = None;
                             self.drag_start_pointer = None;
                             self.drag_moved = false;
+                            if let Some(before) = self.drag_text_before.take() {
+                                if moved && self.annotations != before {
+                                    self.push_undo_snapshot(before);
+                                }
+                            }
                             if clicked_without_drag {
                                 if let Some((text, tx, ty)) = self.take_text_for_edit(index) {
                                     self.text_anchor = Some((tx, ty));
@@ -312,6 +325,7 @@ impl ScreenshotOverlay {
                                 self.drag_offset = (px - tx, py - ty);
                                 self.drag_start_pointer = Some((px, py));
                                 self.drag_moved = false;
+                                self.drag_text_before = Some(self.annotations.clone());
                             }
                         }
                     }
@@ -372,6 +386,7 @@ impl ScreenshotOverlay {
                                                 crop.contains(rect.x, rect.y)
                                                     && crop.contains(rect.right(), rect.bottom())
                                             }) {
+                                                self.record_undo_snapshot();
                                                 self.annotations.push(Annotation::Box { rect });
                                             }
                                         }
@@ -399,6 +414,7 @@ impl ScreenshotOverlay {
                                             + (end.1 - start.1).powi(2))
                                         .sqrt();
                                         if length >= 4.0 {
+                                            self.record_undo_snapshot();
                                             self.annotations.push(Annotation::Arrow {
                                                 x1: start.0,
                                                 y1: start.1,
@@ -420,6 +436,7 @@ impl ScreenshotOverlay {
                                         self.text_anchor = Some((px, py));
                                         self.text_input.clear();
                                         self.text_focus = true;
+                                        self.text_edit_from_existing = false;
                                     }
                                 }
                             }
@@ -666,7 +683,7 @@ impl ScreenshotOverlay {
                                 clicked = Some(Action::Reselect);
                             }
                             ui.separator();
-                            if toolbar_button(ui, "Copy", false) {
+                            if toolbar_button(ui, "Sao chép", false) {
                                 clicked = Some(Action::Copy);
                             }
                             if toolbar_button(ui, "Vào chat", false) {
@@ -698,18 +715,29 @@ impl ScreenshotOverlay {
                 self.commit_text_annotation();
             }
             Some(Action::Undo) => {
-                self.annotations.pop();
+                if self.text_anchor.is_none() && self.drag_text.is_none() {
+                    self.undo_last_change();
+                }
             }
             Some(Action::Reselect) => {
                 self.stage = Stage::Selecting;
                 self.crop = None;
                 self.annotations.clear();
+                self.undo_stack.clear();
                 self.box_start = None;
                 self.box_current = None;
                 self.arrow_start = None;
                 self.arrow_current = None;
                 self.text_anchor = None;
                 self.text_input.clear();
+                self.text_focus = false;
+                self.text_edit_from_existing = false;
+                self.drag_text = None;
+                self.drag_offset = (0.0, 0.0);
+                self.drag_start_pointer = None;
+                self.drag_moved = false;
+                self.drag_text_before = None;
+                self.hover_text = None;
             }
             Some(Action::Copy) => {
                 self.commit_text_annotation();
@@ -732,9 +760,13 @@ impl ScreenshotOverlay {
     }
 
     fn commit_text_annotation(&mut self) {
+        let from_existing = self.text_edit_from_existing;
         if let Some((x, y)) = self.text_anchor.take() {
             let text = self.text_input.trim().to_string();
             if !text.is_empty() {
+                if !from_existing {
+                    self.record_undo_snapshot();
+                }
                 self.annotations.push(Annotation::Text {
                     x,
                     y,
@@ -743,8 +775,29 @@ impl ScreenshotOverlay {
                 });
             }
         }
+        self.text_edit_from_existing = false;
         self.text_input.clear();
         self.text_focus = false;
+    }
+
+    fn record_undo_snapshot(&mut self) {
+        self.push_undo_snapshot(self.annotations.clone());
+    }
+
+    fn push_undo_snapshot(&mut self, snapshot: Vec<Annotation>) {
+        if self.undo_stack.len() >= MAX_UNDO_STATES {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snapshot);
+    }
+
+    fn undo_last_change(&mut self) -> bool {
+        if let Some(previous) = self.undo_stack.pop() {
+            self.annotations = previous;
+            true
+        } else {
+            false
+        }
     }
 
     fn text_origin(&self, index: usize) -> Option<(f32, f32)> {
@@ -759,8 +812,12 @@ impl ScreenshotOverlay {
         if !is_text {
             return None;
         }
+        self.record_undo_snapshot();
         match self.annotations.remove(index) {
-            Annotation::Text { x, y, text, .. } => Some((text, x, y)),
+            Annotation::Text { x, y, text, .. } => {
+                self.text_edit_from_existing = true;
+                Some((text, x, y))
+            }
             _ => None,
         }
     }

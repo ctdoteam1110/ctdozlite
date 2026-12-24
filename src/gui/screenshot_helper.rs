@@ -69,10 +69,21 @@ enum HelperPhase {
     Finishing,
 }
 
+#[derive(Clone, Copy)]
+struct CaptureGeometry {
+    width: u32,
+    height: u32,
+    left: i32,
+    top: i32,
+    zoom: f32,
+}
+
 struct OverlayHelperApp {
     requests: Receiver<HelperRequest>,
     overlay: Option<ScreenshotOverlay>,
     pending_capture: Option<(ScreenImage, f32)>,
+    active_geometry: Option<CaptureGeometry>,
+    geometry_scale: Option<f32>,
     pending_result: Option<(HelperResultKind, Vec<u8>)>,
     phase: HelperPhase,
 }
@@ -86,6 +97,8 @@ impl OverlayHelperApp {
             requests: spawn_request_thread(ctx),
             overlay: None,
             pending_capture: None,
+            active_geometry: None,
+            geometry_scale: None,
             pending_result: None,
             phase: HelperPhase::Idle,
         }
@@ -103,6 +116,8 @@ impl OverlayHelperApp {
         self.pending_result = Some((kind, png));
         self.overlay = None;
         self.pending_capture = None;
+        self.active_geometry = None;
+        self.geometry_scale = None;
         self.phase = HelperPhase::Finishing;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
@@ -129,11 +144,20 @@ impl OverlayHelperApp {
                     return;
                 }
                 let zoom_changed = (ctx.zoom_factor() - zoom).abs() > 0.0001;
+                let geometry = CaptureGeometry {
+                    width: capture.width,
+                    height: capture.height,
+                    left: capture.left,
+                    top: capture.top,
+                    zoom,
+                };
+                self.active_geometry = Some(geometry);
                 if zoom_changed {
                     ctx.set_zoom_factor(zoom);
+                    self.geometry_scale = None;
                     self.phase = HelperPhase::Zooming;
                 } else {
-                    self.prepare_geometry(ctx, &capture, zoom);
+                    self.geometry_scale = Some(self.prepare_geometry(ctx, geometry));
                     self.phase = HelperPhase::Preparing;
                 }
                 self.pending_capture = Some((capture, zoom));
@@ -143,24 +167,29 @@ impl OverlayHelperApp {
         }
     }
 
-    fn prepare_geometry(&self, ctx: &egui::Context, capture: &ScreenImage, zoom: f32) {
+    fn pixel_scale(ctx: &egui::Context, zoom: f32) -> f32 {
         let native = ctx
             .native_pixels_per_point()
             .filter(|value| value.is_finite() && *value > 0.0)
             .unwrap_or(1.0);
-        let scale = if zoom.is_finite() && zoom > 0.0 {
+        if zoom.is_finite() && zoom > 0.0 {
             native * zoom
         } else {
             native
-        };
+        }
+    }
+
+    fn prepare_geometry(&self, ctx: &egui::Context, geometry: CaptureGeometry) -> f32 {
+        let scale = Self::pixel_scale(ctx, geometry.zoom);
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-            capture.width as f32 / scale,
-            capture.height as f32 / scale,
+            geometry.width as f32 / scale,
+            geometry.height as f32 / scale,
         )));
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
-            capture.left as f32 / scale,
-            capture.top as f32 / scale,
+            geometry.left as f32 / scale,
+            geometry.top as f32 / scale,
         )));
+        scale
     }
 }
 
@@ -176,11 +205,22 @@ impl eframe::App for OverlayHelperApp {
             }
         }
         if self.phase == HelperPhase::Zooming {
-            if let Some((capture, _zoom)) = self.pending_capture.as_ref() {
-                self.prepare_geometry(ctx, capture, ctx.zoom_factor());
+            if let Some(geometry) = self.active_geometry {
+                self.geometry_scale = Some(self.prepare_geometry(ctx, geometry));
                 self.phase = HelperPhase::Sizing;
                 ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
                 ctx.request_repaint();
+            }
+        }
+        if self.phase == HelperPhase::Showing {
+            if let (Some(geometry), Some(applied_scale)) =
+                (self.active_geometry, self.geometry_scale)
+            {
+                let current_scale = Self::pixel_scale(ctx, geometry.zoom);
+                if (current_scale - applied_scale).abs() > 0.0001 {
+                    self.geometry_scale = Some(self.prepare_geometry(ctx, geometry));
+                    ctx.request_repaint();
+                }
             }
         }
         while let Ok(request) = self.requests.try_recv() {
@@ -222,6 +262,8 @@ impl eframe::App for OverlayHelperApp {
             self.overlay = ScreenshotOverlay::begin(capture, &ctx);
             if self.overlay.is_none() {
                 self.pending_result = Some((HelperResultKind::Error, Vec::new()));
+                self.active_geometry = None;
+                self.geometry_scale = None;
                 self.phase = HelperPhase::Finishing;
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 ctx.request_repaint();
@@ -247,6 +289,8 @@ impl eframe::App for OverlayHelperApp {
 
 fn spawn_request_thread(ctx: egui::Context) -> Receiver<HelperRequest> {
     let (tx, rx) = mpsc::channel();
+    let failure_tx = tx.clone();
+    let failure_ctx = ctx.clone();
     let spawn = std::thread::Builder::new()
         .name("ctdozlite-screenshot-helper-ipc".into())
         .spawn(move || {
@@ -283,6 +327,8 @@ fn spawn_request_thread(ctx: egui::Context) -> Receiver<HelperRequest> {
         });
     if let Err(err) = spawn {
         eprintln!("screenshot helper request thread failed: {err}");
+        let _ = failure_tx.send(HelperRequest::Quit);
+        failure_ctx.request_repaint();
     }
     rx
 }

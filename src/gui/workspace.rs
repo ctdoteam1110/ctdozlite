@@ -11569,9 +11569,14 @@ impl ZaloGuiApp {
                                         pal.text_secondary
                                     },
                                 );
+                                let screenshot_tooltip = if cfg!(target_os = "windows") {
+                                    "Chụp ảnh màn hình (Ctrl+Alt+S hoặc click)"
+                                } else {
+                                    "Chụp ảnh màn hình (Alt+A hoặc click)"
+                                };
                                 if cam_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Chụp ảnh màn hình (Ctrl+Alt+S hoặc click)")
+                                    .on_hover_text(screenshot_tooltip)
                                     .clicked()
                                 {
                                     #[cfg(target_os = "windows")]

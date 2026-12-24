@@ -1,7 +1,9 @@
 use image::Rgba;
 use zalo_rust::screen_capture::{
-    capture_virtual_screen, compose_selection, encode_png, Annotation, RectPx, ScreenImage,
+    compose_selection, encode_png, Annotation, RectPx, ScreenImage,
 };
+#[cfg(target_os = "windows")]
+use zalo_rust::screen_capture::capture_virtual_screen;
 
 #[test]
 fn rect_from_drag_normalizes_direction() {
@@ -97,11 +99,10 @@ fn arrow_annotation_draws_shaft_and_head() {
 }
 
 #[test]
+#[cfg(target_os = "windows")]
 #[ignore = "requires an interactive Windows desktop"]
 fn live_virtual_screen_capture_has_pixels() {
-    let Some(capture) = capture_virtual_screen() else {
-        return;
-    };
+    let capture = capture_virtual_screen().expect("virtual-screen capture should succeed");
     assert!(capture.width > 0);
     assert!(capture.height > 0);
     assert_eq!(

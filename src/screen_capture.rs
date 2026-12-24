@@ -271,7 +271,7 @@ fn draw_line(
 fn font() -> Option<&'static FontArc> {
     static FONT: std::sync::OnceLock<Option<FontArc>> = std::sync::OnceLock::new();
     FONT.get_or_init(|| {
-        FontArc::try_from_slice(include_bytes!("assets/fonts/OpenSans-Regular.ttf")).ok()
+        FontArc::try_from_slice(include_bytes!("assets/fonts/BeVietnamPro-Regular.ttf")).ok()
     })
     .as_ref()
 }
@@ -290,7 +290,7 @@ fn draw_text(image: &mut RgbaImage, x: f32, y: f32, size: f32, text: &str) {
     };
     let scale = PxScale::from(size);
     let scaled = font.as_scaled(scale);
-    let line_height = (scaled.ascent() - scaled.descent() + scaled.line_gap()).max(size);
+    let line_height = scaled.ascent() - scaled.descent() + scaled.line_gap();
     let mut cursor_x = x;
     let mut cursor_y = y;
     for ch in text.chars() {
@@ -392,14 +392,14 @@ pub fn capture_virtual_screen() -> Option<ScreenImage> {
 }
 
 /// Put an image on the system clipboard as DIB and PNG (Windows only).
-pub fn copy_image_to_clipboard(png: &[u8], image: &RgbaImage) -> bool {
+pub fn copy_image_to_clipboard(png: &[u8], image: &RgbaImage, owner_hwnd: usize) -> bool {
     #[cfg(target_os = "windows")]
     {
-        win::copy_image_to_clipboard(png, image)
+        win::copy_image_to_clipboard(png, image, owner_hwnd)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (png, image);
+        let _ = (png, image, owner_hwnd);
         false
     }
 }
@@ -526,6 +526,7 @@ mod win {
             }
             let old = SelectObject(mem_dc, bitmap);
             let mut result = None;
+            let mut bitmap_deselected = false;
             if BitBlt(
                 mem_dc,
                 0,
@@ -538,6 +539,10 @@ mod win {
                 SRCCOPY | CAPTUREBLT,
             ) != 0
             {
+                if !old.is_null() {
+                    SelectObject(mem_dc, old);
+                    bitmap_deselected = true;
+                }
                 let mut info = BitmapInfo {
                     bmi_header: BitmapInfoHeader {
                         bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
@@ -578,7 +583,7 @@ mod win {
                     });
                 }
             }
-            if !old.is_null() {
+            if !old.is_null() && !bitmap_deselected {
                 SelectObject(mem_dc, old);
             }
             DeleteObject(bitmap);
@@ -626,7 +631,15 @@ mod win {
         }
     }
 
-    pub(super) fn copy_image_to_clipboard(png: &[u8], image: &RgbaImage) -> bool {
+    pub(super) fn copy_image_to_clipboard(
+        png: &[u8],
+        image: &RgbaImage,
+        owner_hwnd: usize,
+    ) -> bool {
+        let owner = owner_hwnd as *mut c_void;
+        if owner.is_null() {
+            return false;
+        }
         let (width, height) = image.dimensions();
         if width == 0 || height == 0 || width > 32768 || height > 32768 {
             return false;
@@ -664,7 +677,7 @@ mod win {
         // SAFETY: Clipboard access and ownership transfer follow the Win32 clipboard contract.
         unsafe {
             let png_format = RegisterClipboardFormatA(b"PNG\0".as_ptr());
-            if OpenClipboard(null_mut()) == 0 {
+            if OpenClipboard(owner) == 0 {
                 return false;
             }
             if EmptyClipboard() == 0 {

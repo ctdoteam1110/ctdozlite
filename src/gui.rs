@@ -3566,6 +3566,7 @@ pub struct ZaloGuiApp {
     screenshot_overlay: Option<screenshot_overlay::ScreenshotOverlay>,
     screenshot_helper: Option<screenshot_helper::ScreenshotHelper>,
     screenshot_helper_busy: bool,
+    screenshot_helper_spawn_failed: bool,
     status_msg: String,
     pub(crate) voice_recorder: Option<crate::audio::VoiceRecorder>,
     pub(crate) voice_player: Option<crate::audio::VoicePlaybackHandle>,
@@ -4235,6 +4236,7 @@ impl ZaloGuiApp {
             screenshot_overlay: None,
             screenshot_helper: None,
             screenshot_helper_busy: false,
+            screenshot_helper_spawn_failed: false,
             voice_recorder: None,
             voice_player: None,
             voice_loading_msg_id: None,
@@ -4537,7 +4539,7 @@ impl ZaloGuiApp {
         worker::set_receive_beta_updates(app.settings.receive_beta_updates);
         spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
         ensure_cjk_font(&cc.egui_ctx, thread_texts(&app.threads));
-        app.screenshot_helper = screenshot_helper::ScreenshotHelper::spawn(cc.egui_ctx.clone());
+        app.ensure_screenshot_helper(&cc.egui_ctx);
         screenshot_overlay::install_global_hotkey(cc.egui_ctx.clone());
 
         if let Some(wtx) = WORKER_TX.get() {
@@ -6414,6 +6416,8 @@ impl ZaloGuiApp {
     /// masked before they are sent.
     pub(super) fn lock_now(&mut self, ctx: &egui::Context) {
         self.app_locked = true;
+        self.invalidate_screenshot_capture();
+        self.pending_attachments.clear();
         crate::os_notify::set_app_lock_state(
             true,
             self.app_lock_config.hide_notifications_when_locked,
@@ -6736,6 +6740,9 @@ impl ZaloGuiApp {
     /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
     fn reset_session_ui_after_logout(&mut self) {
         let prev_uin = self.user_uin.clone();
+        self.invalidate_screenshot_capture();
+        self.pending_attachments.clear();
+        self.screenshot_helper_spawn_failed = false;
         self.reset_backup_ui();
         self.phone_sync_progress = 0.0;
         self.phone_sync_status.clear();
@@ -7460,6 +7467,12 @@ impl ZaloGuiApp {
                 GuiEvent::LoginSuccess { name, uin, avatar } => {
                     // Đổi acc: flush note pending của acc cũ TRƯỚC khi đổi identity,
                     // rồi clear cache workspace để acc mới không thấy/đè state cũ.
+                    let is_refresh = self.is_logged_in && self.user_uin == uin;
+                    if !is_refresh {
+                        self.invalidate_screenshot_capture();
+                        self.pending_attachments.clear();
+                        self.screenshot_helper_spawn_failed = false;
+                    }
                     if self.user_uin != uin {
                         self.reset_backup_ui();
                     self.phone_sync_progress = 0.0;
@@ -7500,7 +7513,6 @@ impl ZaloGuiApp {
                         self.restore_split_priority_inbox_for_uin(Some(&uin));
                     }
                     let prev_uin = self.user_uin.clone();
-                    let is_refresh = self.is_logged_in && self.user_uin == uin;
                     self.is_logged_in = true;
                     self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
@@ -8361,6 +8373,9 @@ impl ZaloGuiApp {
                     {
                         continue;
                     }
+                    self.invalidate_screenshot_capture();
+                    self.pending_attachments.clear();
+                    self.screenshot_helper_spawn_failed = false;
                     let prev_uin = self.user_uin.clone();
                     self.flush_group_note_pending();
                     self.clear_map_cache_and_viewer();
@@ -11352,6 +11367,7 @@ impl eframe::App for ZaloGuiApp {
         #[cfg(windows)]
         self.update_windows_close(ctx);
         self.poll_screenshot_helper(ctx);
+        self.ensure_screenshot_helper(ctx);
         self.poll_screenshot_hotkey(ctx);
         self.request_hidden_ui_pass(ctx);
     }
@@ -13998,7 +14014,7 @@ impl ZaloGuiApp {
         ctx: &egui::Context,
         items: Vec<attachments::PreparedAttachment>,
         truncated: usize,
-    ) {
+    ) -> usize {
         let mut queued_paths: Vec<std::path::PathBuf> =
             self.pending_attachments.iter().map(|a| a.path.clone()).collect();
         let mut rejected = truncated;
@@ -14044,6 +14060,7 @@ impl ZaloGuiApp {
             ),
         };
         self.show_toast(msg);
+        added
     }
 
     /// Queue whatever the clipboard holds: copied files first (decoded on the worker),
@@ -14073,7 +14090,7 @@ impl ZaloGuiApp {
         width: u32,
         height: u32,
         image: egui::ColorImage,
-    ) {
+    ) -> usize {
         self.queue_attachments(
             ctx,
             vec![attachments::PreparedAttachment {
@@ -14081,12 +14098,39 @@ impl ZaloGuiApp {
                 preview: Some((width, height, image)),
             }],
             0,
-        );
+        )
+    }
+
+    fn ensure_screenshot_helper(&mut self, ctx: &egui::Context) {
+        if self.screenshot_helper.is_some()
+            || self.screenshot_helper_spawn_failed
+            || !self.is_logged_in
+            || self.app_locked
+        {
+            return;
+        }
+        match screenshot_helper::ScreenshotHelper::spawn(ctx.clone()) {
+            Some(helper) => self.screenshot_helper = Some(helper),
+            None => self.screenshot_helper_spawn_failed = true,
+        }
+    }
+
+    fn invalidate_screenshot_capture(&mut self) {
+        self.screenshot_overlay = None;
+        self.screenshot_helper_busy = false;
+        if let Some(mut helper) = self.screenshot_helper.take() {
+            helper.shutdown();
+        }
     }
 
     fn poll_screenshot_hotkey(&mut self, ctx: &egui::Context) {
         let pressed = screenshot_overlay::take_hotkey_pressed();
-        if self.screenshot_overlay.is_some() || self.screenshot_helper_busy || !pressed {
+        if self.screenshot_overlay.is_some()
+            || self.screenshot_helper_busy
+            || !pressed
+            || !self.is_logged_in
+            || self.app_locked
+        {
             return;
         }
         self.begin_screenshot_capture(ctx);
@@ -14148,8 +14192,16 @@ impl ZaloGuiApp {
                     let was_busy = self.screenshot_helper_busy;
                     self.screenshot_helper_busy = false;
                     self.screenshot_helper = None;
+                    self.screenshot_helper_spawn_failed = true;
                     if was_busy {
-                        self.show_toast("Công cụ chụp màn hình đã dừng");
+                        self.begin_screenshot_capture(ctx);
+                        if self.screenshot_overlay.is_some() {
+                            self.show_toast(
+                                "Công cụ chụp màn hình đã dừng — đã chuyển sang chế độ dự phòng",
+                            );
+                        } else {
+                            self.show_toast("Công cụ chụp màn hình đã dừng");
+                        }
                     }
                 }
             }
@@ -14158,15 +14210,26 @@ impl ZaloGuiApp {
 
     /// Capture the whole desktop now and open the selection/annotation overlay.
     pub(crate) fn begin_screenshot_capture(&mut self, ctx: &egui::Context) {
-        if self.screenshot_overlay.is_some() || self.screenshot_helper_busy {
+        if self.screenshot_overlay.is_some()
+            || self.screenshot_helper_busy
+            || !self.is_logged_in
+            || self.app_locked
+        {
             return;
         }
+        self.ensure_screenshot_helper(ctx);
+        let mut helper_failed = false;
         if let Some(helper) = self.screenshot_helper.as_mut() {
             if helper.show(ctx.zoom_factor()) {
                 self.screenshot_helper_busy = true;
                 self.status_msg = "Đang mở công cụ chụp màn hình…".into();
                 return;
             }
+            helper_failed = true;
+        }
+        if helper_failed {
+            self.screenshot_helper = None;
+            self.screenshot_helper_spawn_failed = true;
         }
         let Some(capture) = crate::screen_capture::capture_virtual_screen() else {
             self.show_toast("Không thể chụp màn hình lúc này");
@@ -14202,18 +14265,33 @@ impl ZaloGuiApp {
     ) {
         match outcome {
             screenshot_overlay::OverlayOutcome::Copy { png, rgba } => {
-                if crate::screen_capture::copy_image_to_clipboard(&png, &rgba) {
-                    self.show_toast("Đã copy ảnh chụp màn hình vào clipboard");
+                #[cfg(target_os = "windows")]
+                let owner_hwnd = self.resolve_windows_hwnd();
+                #[cfg(not(target_os = "windows"))]
+                let owner_hwnd = 0usize;
+                if crate::screen_capture::copy_image_to_clipboard(&png, &rgba, owner_hwnd) {
+                    self.show_toast("Đã sao chép ảnh chụp màn hình vào clipboard");
                 } else {
-                    self.show_toast("Không thể copy ảnh vào clipboard");
+                    self.show_toast("Không thể sao chép ảnh vào clipboard");
                 }
             }
             screenshot_overlay::OverlayOutcome::Attach { rgba } => {
+                if !self.is_logged_in || self.app_locked {
+                    self.show_toast(
+                        "Vui lòng đăng nhập và mở khoá trước khi đưa ảnh vào chat",
+                    );
+                    self.status_msg =
+                        "Vui lòng đăng nhập và mở khoá trước khi đưa ảnh vào chat".into();
+                    return;
+                }
                 if let Some((path, width, height, image)) = finalize_clipboard_rgba_image(rgba) {
-                    self.queue_decoded_image(ctx, path, width, height, image);
-                    self.show_toast("Đã thêm ảnh chụp màn hình vào ô soạn tin nhắn");
-                    self.status_msg = "Đã thêm ảnh chụp màn hình vào ô soạn tin nhắn".into();
-                    self.focus_main_window_for_screenshot(ctx);
+                    let added = self.queue_decoded_image(ctx, path, width, height, image);
+                    if added > 0 {
+                        self.show_toast("Đã thêm ảnh chụp màn hình vào ô soạn tin nhắn");
+                        self.status_msg =
+                            "Đã thêm ảnh chụp màn hình vào ô soạn tin nhắn".into();
+                        self.focus_main_window_for_screenshot(ctx);
+                    }
                 } else {
                     self.show_toast("Không thể chèn ảnh chụp màn hình");
                 }
