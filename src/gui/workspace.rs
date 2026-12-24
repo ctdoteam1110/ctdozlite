@@ -10491,7 +10491,7 @@ impl ZaloGuiApp {
                                         full_url: String::new(),
                                         title: fname.clone(),
                                         sender: "Ảnh đính kèm (chưa gửi)".to_string(),
-                                        time: dims_label.clone(),
+                                        time: String::new(),
                                     }];
                                     self.image_viewer = Some(ImageViewerModal {
                                         tex_key: key.clone(),
@@ -10499,7 +10499,7 @@ impl ZaloGuiApp {
                                         full_url: String::new(),
                                         title: fname,
                                         sender: "Ảnh đính kèm (chưa gửi)".to_string(),
-                                        time: dims_label,
+                                        time: String::new(),
                                         zoom: 1.0,
                                         pan: Vec2::ZERO,
                                         gallery,
