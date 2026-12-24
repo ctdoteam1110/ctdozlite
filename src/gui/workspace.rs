@@ -12150,6 +12150,33 @@ impl ZaloGuiApp {
                                         && !self.composer_mentions.is_empty()
                                     {
                                         self.composer_mentions.clear();
+                                    } else if response.changed()
+                                        && !self.composer_mentions.is_empty()
+                                    {
+                                        let mut kept_counts: HashMap<String, usize> =
+                                            HashMap::new();
+                                        let current_text = self.input_message.as_str();
+                                        self.composer_mentions.retain(|entry| {
+                                            let name = entry
+                                                .display_name
+                                                .trim()
+                                                .trim_start_matches('@')
+                                                .trim();
+                                            if name.is_empty() {
+                                                return false;
+                                            }
+                                            let max_occ =
+                                                count_mention_tag_occurrences(current_text, name);
+                                            let seen = kept_counts
+                                                .entry(name.to_string())
+                                                .or_insert(0);
+                                            if *seen < max_occ {
+                                                *seen += 1;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        });
                                     }
                                     composer_cursor_char =
                                         egui::TextEdit::load_state(ui.ctx(), composer_id)
@@ -12408,6 +12435,17 @@ impl ZaloGuiApp {
                                                         display_name: m_name.clone(),
                                                     },
                                                 );
+                                                self.dismissed_mention_suggest_for = None;
+                                            } else {
+                                                let head_after = self
+                                                    .input_message
+                                                    .char_indices()
+                                                    .nth(new_cursor_char)
+                                                    .map(|(b, _)| &self.input_message[..b])
+                                                    .unwrap_or(self.input_message.as_str());
+                                                self.dismissed_mention_suggest_for =
+                                                    extract_active_mention_query(head_after)
+                                                        .map(|(_, q)| q.to_string());
                                             }
                                             if let Some(mut st) =
                                                 egui::TextEdit::load_state(ui.ctx(), composer_id)
@@ -12420,7 +12458,6 @@ impl ZaloGuiApp {
                                             }
                                             mention_candidates.clear();
                                             self.composer_mention_selected = 0;
-                                            self.dismissed_mention_suggest_for = None;
                                             response.request_focus();
                                         }
                                     } else if let Some(ref glyph) = chosen_emoji {
@@ -12513,10 +12550,15 @@ impl ZaloGuiApp {
                                         let text = self.input_message.trim().to_string();
                                         let pending_mentions =
                                             std::mem::take(&mut self.composer_mentions);
+                                        let active_effect = (self.editing_message.is_none()
+                                            && self.replying_to.is_none()
+                                            && self.composer_text_effect.has_visual_style())
+                                        .then_some(&self.composer_text_effect);
                                         let resolved_mentions = if is_group {
                                             let members = self.collect_mention_members(&thread_id);
-                                            crate::chat::resolve_outgoing_mentions_for_raw_text(
+                                            crate::chat::resolve_outgoing_mentions_for_raw_text_with_effect(
                                                 &text,
+                                                active_effect,
                                                 &pending_mentions,
                                                 &members,
                                             )
@@ -12683,6 +12725,17 @@ impl ZaloGuiApp {
                                     uid: mention_uid,
                                     display_name: mention_name,
                                 });
+                                self.dismissed_mention_suggest_for = None;
+                            } else {
+                                let head_after = self
+                                    .input_message
+                                    .char_indices()
+                                    .nth(new_cursor_char)
+                                    .map(|(b, _)| &self.input_message[..b])
+                                    .unwrap_or(self.input_message.as_str());
+                                self.dismissed_mention_suggest_for =
+                                    extract_active_mention_query(head_after)
+                                        .map(|(_, q)| q.to_string());
                             }
                             if let Some(mut st) =
                                 egui::TextEdit::load_state(ui.ctx(), composer_id)
@@ -12694,7 +12747,6 @@ impl ZaloGuiApp {
                                 st.store(ui.ctx(), composer_id);
                             }
                             self.composer_mention_selected = 0;
-                            self.dismissed_mention_suggest_for = None;
                             self.composer_focus_pending = true;
                         }
                     } else if let Some(glyph) = click_chosen_emoji {

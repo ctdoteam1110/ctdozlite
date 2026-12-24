@@ -942,3 +942,21 @@ pub fn should_alert_for_incoming_batch(
 ) -> bool {
     !is_thread_muted || incoming_batch_mentions_account(messages, account)
 }
+
+/// Filter an incoming message batch down to alert-eligible messages for desktop/tray ledgers:
+/// unmuted threads keep all messages, while muted threads keep only incoming mentions of `account`
+/// (or `@All`) so ordinary messages never trigger repeated alerts for older unread mentions.
+pub fn filter_alert_messages_for_thread(
+    is_thread_muted: bool,
+    messages: &[ChatMessage],
+    account: &str,
+) -> Vec<ChatMessage> {
+    if !is_thread_muted {
+        return messages.to_vec();
+    }
+    messages
+        .iter()
+        .filter(|m| !m.is_outgoing && detect_message_mention(m, account))
+        .cloned()
+        .collect()
+}

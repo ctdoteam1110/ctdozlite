@@ -3723,7 +3723,14 @@ pub fn resolve_outgoing_mentions(
     let mut occupied: Vec<(usize, usize)> = Vec::new();
     let mut raw: Vec<OutgoingMention> = Vec::new();
 
-    for entry in selected {
+    let mut ordered_selected: Vec<(usize, &ComposerMention)> = selected.iter().enumerate().collect();
+    ordered_selected.sort_by_key(|(idx, e)| {
+        (
+            std::cmp::Reverse(e.display_name.trim().trim_start_matches('@').trim().len()),
+            *idx,
+        )
+    });
+    for (_, entry) in ordered_selected {
         let uid = entry.uid.trim();
         let name = entry.display_name.trim().trim_start_matches('@').trim();
         if uid.is_empty() || name.is_empty() {
@@ -3784,14 +3791,135 @@ pub fn resolve_outgoing_mentions(
     filter_valid_outgoing_mentions(clean_text, &raw)
 }
 
+/// Return `true` when `text` already contains an exact boundary-delimited `@name` mention.
+pub fn has_exact_mention_tag(text: &str, name: &str) -> bool {
+    let clean = name.trim().trim_start_matches('@').trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let tag = format!("@{clean}");
+    find_unoccupied_mention_span(text, &tag, &[]).is_some()
+}
+
+fn mentions_slice_at_tokens(text: &str, mentions: &[OutgoingMention]) -> bool {
+    let valid = filter_valid_outgoing_mentions(text, mentions);
+    if valid.len() != mentions.len() || valid.is_empty() {
+        return false;
+    }
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    valid.iter().all(|m| {
+        utf16
+            .get(m.pos..m.pos + m.len)
+            .and_then(|slice| String::from_utf16(slice).ok())
+            .is_some_and(|tok| tok.starts_with('@') && tok.len() >= 2)
+    })
+}
+
+fn realign_outgoing_mentions(
+    src_text: &str,
+    dst_text: &str,
+    mentions: &[OutgoingMention],
+) -> Vec<OutgoingMention> {
+    if mentions.is_empty() || dst_text.is_empty() {
+        return Vec::new();
+    }
+    if src_text == dst_text {
+        return filter_valid_outgoing_mentions(dst_text, mentions);
+    }
+    let src_valid = filter_valid_outgoing_mentions(src_text, mentions);
+    if src_valid.is_empty() {
+        return if mentions_slice_at_tokens(dst_text, mentions) {
+            filter_valid_outgoing_mentions(dst_text, mentions)
+        } else {
+            Vec::new()
+        };
+    }
+    let src_utf16: Vec<u16> = src_text.encode_utf16().collect();
+    let mut occupied: Vec<(usize, usize)> = Vec::new();
+    let mut aligned: Vec<OutgoingMention> = Vec::with_capacity(src_valid.len());
+    for m in &src_valid {
+        let Some(slice) = src_utf16.get(m.pos..m.pos + m.len) else {
+            continue;
+        };
+        let Ok(tag_text) = String::from_utf16(slice) else {
+            continue;
+        };
+        if !tag_text.starts_with('@') {
+            continue;
+        }
+        if let Some((start, end)) = find_unoccupied_mention_span(dst_text, &tag_text, &occupied) {
+            occupied.push((start, end));
+            let pos = dst_text[..start].encode_utf16().count();
+            let len = dst_text[start..end].encode_utf16().count();
+            aligned.push(OutgoingMention {
+                pos,
+                uid: m.uid.clone(),
+                len,
+                mention_type: if m.uid == MENTION_ALL_UID { 1 } else { 0 },
+            });
+        }
+    }
+    filter_valid_outgoing_mentions(dst_text, &aligned)
+}
+
 /// Strip markdown RTF markers first so mention UTF-16 offsets align with the wire `message` body.
 pub fn resolve_outgoing_mentions_for_raw_text(
     raw_text: &str,
     selected: &[ComposerMention],
     members: &[SidebarMember],
 ) -> Vec<OutgoingMention> {
-    let (clean_text, _) = extract_zalo_rtf_text_properties(raw_text);
+    resolve_outgoing_mentions_for_raw_text_with_effect(raw_text, None, selected, members)
+}
+
+/// Strip markdown RTF markers using the same optional [`TextEffect`] as the wire sender so
+/// styled messages never drop valid mentions when formatting markers change text length.
+pub fn resolve_outgoing_mentions_for_raw_text_with_effect(
+    raw_text: &str,
+    text_effect: Option<&TextEffect>,
+    selected: &[ComposerMention],
+    members: &[SidebarMember],
+) -> Vec<OutgoingMention> {
+    let (clean_text, _) = extract_zalo_rtf_text_properties_with_effect(raw_text, text_effect);
     resolve_outgoing_mentions(&clean_text, selected, members)
+}
+
+/// Reconstruct [`ComposerMention`] identities from an outgoing mention list so failed sends
+/// can restore selected UIDs (including duplicate display names) for retry.
+pub fn composer_mentions_from_outgoing(
+    raw_text: &str,
+    text_effect: Option<&TextEffect>,
+    mentions: &[OutgoingMention],
+) -> Vec<ComposerMention> {
+    if mentions.is_empty() {
+        return Vec::new();
+    }
+    let (clean_text, _) = extract_zalo_rtf_text_properties_with_effect(raw_text, text_effect);
+    let source_text = if mentions_slice_at_tokens(&clean_text, mentions) {
+        clean_text.as_str()
+    } else if mentions_slice_at_tokens(raw_text, mentions) {
+        raw_text
+    } else {
+        clean_text.as_str()
+    };
+    let valid = filter_valid_outgoing_mentions(source_text, mentions);
+    let utf16: Vec<u16> = source_text.encode_utf16().collect();
+    let mut out = Vec::with_capacity(valid.len());
+    for m in valid {
+        let Some(slice) = utf16.get(m.pos..m.pos + m.len) else {
+            continue;
+        };
+        let Ok(raw_tag) = String::from_utf16(slice) else {
+            continue;
+        };
+        let name = raw_tag.trim().trim_start_matches('@').trim();
+        if !name.is_empty() {
+            out.push(ComposerMention {
+                uid: m.uid,
+                display_name: name.to_string(),
+            });
+        }
+    }
+    out
 }
 
 /// Serialize valid outgoing mentions to the JSON string expected by Zalo's `mentionInfo` field.
@@ -3806,22 +3934,45 @@ pub fn outgoing_mentions_to_wire_json(
     serde_json::to_string(&valid).ok()
 }
 
+/// Align outgoing mentions onto the unstripped group-link `msg` caption and serialize `mentionInfo`.
+pub fn build_group_link_mention_info(msg_str: &str, mentions: &[OutgoingMention]) -> String {
+    if mentions.is_empty() {
+        return "[]".to_string();
+    }
+    let (rtf_clean, _) = extract_zalo_rtf_text_properties(msg_str);
+    let aligned = if rtf_clean != msg_str && mentions_slice_at_tokens(&rtf_clean, mentions) {
+        realign_outgoing_mentions(&rtf_clean, msg_str, mentions)
+    } else {
+        filter_valid_outgoing_mentions(msg_str, mentions)
+    };
+    outgoing_mentions_to_wire_json(msg_str, &aligned).unwrap_or_else(|| "[]".to_string())
+}
+
 /// Attach outgoing mention metadata to an optimistic local `ChatMessage` for immediate highlight/profile lookup.
 pub fn apply_outgoing_mentions_to_message(
     msg: &mut ChatMessage,
     raw_text: &str,
     mentions: &[OutgoingMention],
 ) {
-    let (clean_text, _) = extract_zalo_rtf_text_properties(raw_text);
-    let valid = filter_valid_outgoing_mentions(&clean_text, mentions);
-    if valid.is_empty() {
+    if mentions.is_empty() {
         return;
     }
-    if let Ok(val) = serde_json::to_value(&valid) {
+    let (wire_clean, _) =
+        extract_zalo_rtf_text_properties_with_effect(raw_text, msg.text_effect.as_ref());
+    let display_mentions = if wire_clean != msg.text && mentions_slice_at_tokens(&wire_clean, mentions)
+    {
+        realign_outgoing_mentions(&wire_clean, &msg.text, mentions)
+    } else {
+        filter_valid_outgoing_mentions(&msg.text, mentions)
+    };
+    if display_mentions.is_empty() {
+        return;
+    }
+    if let Ok(val) = serde_json::to_value(&display_mentions) {
         msg.wire_ref.fields.insert("mentions".into(), val);
     }
-    let utf16: Vec<u16> = clean_text.encode_utf16().collect();
-    for m in &valid {
+    let utf16: Vec<u16> = msg.text.encode_utf16().collect();
+    for m in &display_mentions {
         if m.uid == MENTION_ALL_UID {
             continue;
         }
@@ -3860,7 +4011,20 @@ pub fn build_group_text_payload_with_effect(
     let clean_grid = canonical_group_id(grid);
     let (clean_text, text_props_opt) =
         extract_zalo_rtf_text_properties_with_effect(text, text_effect);
-    let mention_info = outgoing_mentions_to_wire_json(&clean_text, mentions);
+    let aligned_mentions = if text_effect.is_some()
+        && !mentions.is_empty()
+        && !mentions_slice_at_tokens(&clean_text, mentions)
+    {
+        let (plain_clean, _) = extract_zalo_rtf_text_properties(text);
+        if plain_clean != clean_text && mentions_slice_at_tokens(&plain_clean, mentions) {
+            realign_outgoing_mentions(&plain_clean, &clean_text, mentions)
+        } else {
+            mentions.to_vec()
+        }
+    } else {
+        mentions.to_vec()
+    };
+    let mention_info = outgoing_mentions_to_wire_json(&clean_text, &aligned_mentions);
     let mut body = obj(&[
         ("grid", json!(clean_grid)),
         ("message", json!(clean_text)),
@@ -6080,8 +6244,7 @@ pub(crate) async fn send_link_message_with_mentions_and_client_id(
     let res: Result<Value> = async {
         if is_group {
             let clean_grid = canonical_group_id(to_id);
-            let mention_info = outgoing_mentions_to_wire_json(msg_str, mentions)
-                .unwrap_or_else(|| "[]".to_string());
+            let mention_info = build_group_link_mention_info(msg_str, mentions);
             let body = obj(&[
                 ("grid", json!(clean_grid)),
                 ("msg", json!(msg_str)),

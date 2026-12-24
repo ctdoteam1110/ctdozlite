@@ -1629,6 +1629,7 @@ pub enum GuiEvent {
         thread_id: String,
         text: String,
         error: String,
+        mentions: Vec<crate::chat::ComposerMention>,
     },
     SessionExpired(String),
     /// The server could not be reached: the session is intact, show it and retry (#21).
@@ -7734,15 +7735,14 @@ impl ZaloGuiApp {
                                 let seen = existing.unread.last_seen_id.as_deref().unwrap_or("");
                                 #[cfg(windows)]
                                 {
-                                    let parked_mention_for_me = nt.messages.iter().any(|m| {
-                                        tray_unread_message(m, seen)
-                                            && crate::unread::detect_message_mention(
-                                                m,
-                                                &self.user_uin,
-                                            )
-                                    });
+                                    let alert_candidates =
+                                        crate::unread::filter_alert_messages_for_thread(
+                                            is_thread_muted,
+                                            &nt.messages,
+                                            &self.user_uin,
+                                        );
                                     if parked_live
-                                        && (!is_thread_muted || parked_mention_for_me)
+                                        && !alert_candidates.is_empty()
                                         && self.settings.enable_notifications
                                     {
                                         let existing_hidden_locked =
@@ -7757,24 +7757,14 @@ impl ZaloGuiApp {
                                             if tray.record_message_alerts(
                                                 &self.user_uin,
                                                 &nt.id,
-                                                &nt.messages,
+                                                &alert_candidates,
                                                 seen,
                                             ) {
                                                 new_incoming_alert = true;
-                                                let chosen_msg = if is_thread_muted {
-                                                    nt.messages.iter().rev().find(|m| {
-                                                        tray_unread_message(m, seen)
-                                                            && crate::unread::detect_message_mention(
-                                                                m,
-                                                                &self.user_uin,
-                                                            )
-                                                    })
-                                                } else {
-                                                    nt.messages
-                                                        .iter()
-                                                        .rev()
-                                                        .find(|m| tray_unread_message(m, seen))
-                                                };
+                                                let chosen_msg = alert_candidates
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|m| tray_unread_message(m, seen));
                                                 if let Some(m) = chosen_msg {
                                                     let raw_alert_text = if crate::unread::detect_message_mention(
                                                         m,
@@ -8107,15 +8097,14 @@ impl ZaloGuiApp {
                                 let seen = seen_owned.as_str();
                                 #[cfg(windows)]
                                 {
-                                    let parked_mention_for_me = nt.messages.iter().any(|m| {
-                                        tray_unread_message(m, seen)
-                                            && crate::unread::detect_message_mention(
-                                                m,
-                                                &self.user_uin,
-                                            )
-                                    });
+                                    let alert_candidates =
+                                        crate::unread::filter_alert_messages_for_thread(
+                                            is_thread_muted,
+                                            &nt.messages,
+                                            &self.user_uin,
+                                        );
                                     if parked_live
-                                        && (!is_thread_muted || parked_mention_for_me)
+                                        && !alert_candidates.is_empty()
                                         && self.settings.enable_notifications
                                     {
                                         let nt_hidden_locked = self.is_thread_hidden_locked(
@@ -8126,24 +8115,14 @@ impl ZaloGuiApp {
                                             if tray.record_message_alerts(
                                                 &self.user_uin,
                                                 &nt.id,
-                                                &nt.messages,
+                                                &alert_candidates,
                                                 seen,
                                             ) {
                                                 new_incoming_alert = true;
-                                                let chosen_msg = if is_thread_muted {
-                                                    nt.messages.iter().rev().find(|m| {
-                                                        tray_unread_message(m, seen)
-                                                            && crate::unread::detect_message_mention(
-                                                                m,
-                                                                &self.user_uin,
-                                                            )
-                                                    })
-                                                } else {
-                                                    nt.messages
-                                                        .iter()
-                                                        .rev()
-                                                        .find(|m| tray_unread_message(m, seen))
-                                                };
+                                                let chosen_msg = alert_candidates
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|m| tray_unread_message(m, seen));
                                                 if let Some(m) = chosen_msg {
                                                     let raw_alert_text = if crate::unread::detect_message_mention(
                                                         m,
@@ -10026,12 +10005,26 @@ impl ZaloGuiApp {
                     self.phone_lookup_error = Some(err);
                 }
                 GuiEvent::SendFailed {
-                    thread_id: _,
+                    thread_id,
                     text,
                     error,
+                    mentions,
                 } => {
-                    if self.input_message.is_empty() && !text.is_empty() {
+                    let active_tid = self
+                        .threads
+                        .get(self.selected_thread_index)
+                        .map(|t| t.id.as_str());
+                    if self.input_message.is_empty()
+                        && !text.is_empty()
+                        && (thread_id.is_empty() || active_tid == Some(thread_id.as_str()))
+                    {
                         self.input_message = text;
+                        if !mentions.is_empty() {
+                            self.composer_mentions = mentions;
+                        }
+                    } else if !thread_id.is_empty() && !text.is_empty() && !mentions.is_empty() {
+                        self.draft_map.entry(thread_id.clone()).or_insert(text);
+                        self.draft_mentions_map.entry(thread_id).or_insert(mentions);
                     }
                     self.status_msg = format!("Không gửi được: {error}");
                 }

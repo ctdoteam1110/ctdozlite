@@ -6750,10 +6750,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     Err(e) => {
                                         let err_s = e.to_string();
                                         crate::logger::log_error("gui::send_styled_message", &err_s);
+                                        let restore_mentions =
+                                            crate::chat::composer_mentions_from_outgoing(
+                                                &text,
+                                                Some(&text_effect),
+                                                &mentions,
+                                            );
                                         let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                             thread_id: to_id,
                                             text,
                                             error: err_s,
+                                            mentions: restore_mentions,
                                         });
                                         ctx_clone.request_repaint();
                                     }
@@ -6843,10 +6850,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         Err(e) => {
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_link", &err_s);
+                                            let restore_mentions =
+                                                crate::chat::composer_mentions_from_outgoing(
+                                                    &text,
+                                                    None,
+                                                    &mentions,
+                                                );
                                             let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                                 thread_id: to_id,
                                                 text,
                                                 error: err_s,
+                                                mentions: restore_mentions,
                                             });
                                             ctx_clone.request_repaint();
                                             return;
@@ -6877,10 +6891,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     Err(e) => {
                                         let err_s = e.to_string();
                                         crate::logger::log_error("gui::send_message", &err_s);
+                                        let restore_mentions =
+                                            crate::chat::composer_mentions_from_outgoing(
+                                                &text,
+                                                None,
+                                                &mentions,
+                                            );
                                         let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                             thread_id: to_id,
                                             text,
                                             error: err_s.clone(),
+                                            mentions: restore_mentions,
                                         });
                                         if crate::session::SessionStatus::from_error(&e)
                                             == crate::session::SessionStatus::Expired
@@ -6946,10 +6967,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     Err(e) => {
                                         let err_s = e.to_string();
                                         crate::logger::log_error("gui::send_quote", &err_s);
+                                        let restore_mentions =
+                                            crate::chat::composer_mentions_from_outgoing(
+                                                &text,
+                                                None,
+                                                &mentions,
+                                            );
                                         let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                             thread_id: to_id,
                                             text,
                                             error: err_s,
+                                            mentions: restore_mentions,
                                         });
                                     }
                                 }
@@ -7466,6 +7494,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             thread_id: to_id,
                                             text: String::new(),
                                             error: err_s.clone(),
+                                            mentions: Vec::new(),
                                         });
                                         if crate::session::SessionStatus::from_error(&e)
                                             == crate::session::SessionStatus::Expired
@@ -8214,6 +8243,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: to_id.clone(),
                                                 text: item_caption.to_string(),
                                                 error: format!("Lỗi gửi '{fname}': {err_s}"),
+                                                mentions: Vec::new(),
                                             });
                                         }
                                     }
@@ -8250,6 +8280,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: to_id,
                                                 text: caption,
                                                 error: err_s,
+                                                mentions: Vec::new(),
                                             });
                                         }
                                     }
@@ -8313,6 +8344,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             thread_id: to_id,
                                             text: String::new(),
                                             error: format!("Lỗi gửi thoại: {err_s}"),
+                                            mentions: Vec::new(),
                                         });
                                     }
                                 }
@@ -8346,6 +8378,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             thread_id: to_id,
                                             text: String::new(),
                                             error: format!("Lỗi mã hóa thoại: {err_s}"),
+                                            mentions: Vec::new(),
                                         });
                                         ctx_clone.request_repaint();
                                         return;
@@ -8356,6 +8389,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             thread_id: to_id,
                                             text: String::new(),
                                             error: "Lỗi tác vụ mã hóa thoại".into(),
+                                            mentions: Vec::new(),
                                         });
                                         ctx_clone.request_repaint();
                                         return;
@@ -8388,6 +8422,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             thread_id: to_id,
                                             text: String::new(),
                                             error: format!("Lỗi gửi thoại: {err_s}"),
+                                            mentions: Vec::new(),
                                         });
                                     }
                                 }

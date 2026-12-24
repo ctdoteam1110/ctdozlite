@@ -1,16 +1,18 @@
 use serde_json::json;
 use zalo_rust::chat::{
-    apply_outgoing_mentions_to_message, build_group_text_payload, outgoing_mentions_to_wire_json,
-    resolve_outgoing_mentions, resolve_outgoing_mentions_for_raw_text, ChatMessage,
-    ComposerMention, OutgoingMention, SidebarMember, MENTION_ALL_UID,
+    apply_outgoing_mentions_to_message, build_group_link_mention_info, build_group_text_payload,
+    build_group_text_payload_with_effect, composer_mentions_from_outgoing, has_exact_mention_tag,
+    outgoing_mentions_to_wire_json, resolve_outgoing_mentions,
+    resolve_outgoing_mentions_for_raw_text, resolve_outgoing_mentions_for_raw_text_with_effect,
+    ChatMessage, ComposerMention, OutgoingMention, SidebarMember, TextEffect, MENTION_ALL_UID,
 };
 use zalo_rust::gui::{
     extract_active_mention_query, is_active_mention_already_committed,
     parse_inline_md_runs_for_message, replace_active_mention_in_text, InlineMdRun,
 };
 use zalo_rust::unread::{
-    detect_message_mention, incoming_batch_mentions_account, should_alert_for_incoming_batch,
-    MENTION_ALL_ID,
+    detect_message_mention, filter_alert_messages_for_thread, incoming_batch_mentions_account,
+    should_alert_for_incoming_batch, MENTION_ALL_ID,
 };
 
 fn member(id: &str, name: &str) -> SidebarMember {
@@ -326,4 +328,189 @@ fn replace_active_mention_inserts_name_and_space_cleanly() {
         replace_active_mention_in_text("Nhờ @qu kiểm tra", Some(7), "Minh Quân").unwrap();
     assert_eq!(mid_text, "Nhờ @Minh Quân kiểm tra");
     assert_eq!(mid_cursor, "Nhờ @Minh Quân ".chars().count());
+}
+
+#[test]
+fn apply_outgoing_mentions_aligns_offsets_with_raw_markdown_display_text() {
+    let raw = "**Gấp** @Lan Anh ơi";
+    let mentions = resolve_outgoing_mentions_for_raw_text(
+        raw,
+        &[ComposerMention {
+            uid: "1000000001".into(),
+            display_name: "Lan Anh".into(),
+        }],
+        &[],
+    );
+    let mut msg = ChatMessage {
+        id: "out_md".into(),
+        sender: "Tôi".into(),
+        text: raw.into(),
+        is_outgoing: true,
+        ..Default::default()
+    };
+    apply_outgoing_mentions_to_message(&mut msg, raw, &mentions);
+
+    assert_eq!(
+        msg.resolved_mention_uids.get("Lan Anh").map(String::as_str),
+        Some("1000000001")
+    );
+    let runs = parse_inline_md_runs_for_message(&msg, raw, false);
+    assert_eq!(
+        runs,
+        vec![
+            InlineMdRun::Bold("Gấp".into()),
+            InlineMdRun::Plain(" ".into()),
+            InlineMdRun::Mention("@Lan Anh".into()),
+            InlineMdRun::Plain(" ơi".into()),
+        ]
+    );
+}
+
+#[test]
+fn styled_send_with_text_effect_preserves_mentions_when_backticks_change_length() {
+    let raw = "`hi` @Lan Anh";
+    let effect = TextEffect {
+        bold: true,
+        ..Default::default()
+    };
+    let selected = vec![ComposerMention {
+        uid: "1000000001".into(),
+        display_name: "Lan Anh".into(),
+    }];
+
+    let styled_mentions = resolve_outgoing_mentions_for_raw_text_with_effect(
+        raw,
+        Some(&effect),
+        &selected,
+        &[],
+    );
+    let (ep, body) = build_group_text_payload_with_effect(
+        "group_8880001234",
+        raw,
+        1_798_000_000_002,
+        "imei-test",
+        &styled_mentions,
+        Some(&effect),
+    );
+    assert_eq!(ep, "/api/group/mention");
+    assert_eq!(body["message"], json!("hi @Lan Anh"));
+    let parsed: Vec<OutgoingMention> =
+        serde_json::from_str(body["mentionInfo"].as_str().expect("mentionInfo")).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].pos, "hi ".encode_utf16().count());
+    assert_eq!(parsed[0].len, "@Lan Anh".encode_utf16().count());
+
+    let plain_mentions = resolve_outgoing_mentions_for_raw_text(raw, &selected, &[]);
+    let (ep_realigned, body_realigned) = build_group_text_payload_with_effect(
+        "group_8880001234",
+        raw,
+        1_798_000_000_003,
+        "imei-test",
+        &plain_mentions,
+        Some(&effect),
+    );
+    assert_eq!(ep_realigned, "/api/group/mention");
+    let parsed_realigned: Vec<OutgoingMention> =
+        serde_json::from_str(body_realigned["mentionInfo"].as_str().expect("mentionInfo"))
+            .unwrap();
+    assert_eq!(parsed_realigned, parsed);
+}
+
+#[test]
+fn build_group_link_mention_info_aligns_with_unstripped_link_caption() {
+    let raw = "**Hi** @Lan Anh https://example.com";
+    let mentions = resolve_outgoing_mentions_for_raw_text(
+        raw,
+        &[ComposerMention {
+            uid: "1000000001".into(),
+            display_name: "Lan Anh".into(),
+        }],
+        &[],
+    );
+    let info_json = build_group_link_mention_info(raw, &mentions);
+    let parsed: Vec<OutgoingMention> = serde_json::from_str(&info_json).expect("valid json");
+    assert_eq!(
+        parsed,
+        vec![OutgoingMention {
+            pos: "**Hi** ".encode_utf16().count(),
+            uid: "1000000001".into(),
+            len: "@Lan Anh".encode_utf16().count(),
+            mention_type: 0,
+        }]
+    );
+}
+
+#[test]
+fn has_exact_mention_tag_and_prefix_names_resolve_without_stealing_spans() {
+    assert!(!has_exact_mention_tag("Nhờ @Anh kiểm tra", "An"));
+    assert!(has_exact_mention_tag("Nhờ @An Bình kiểm tra", "An Bình"));
+    assert!(has_exact_mention_tag("Nhờ @An, @An Bình kiểm tra", "An"));
+    assert!(!has_exact_mention_tag("email@An.com", "An"));
+
+    let selected = vec![
+        ComposerMention {
+            uid: "uid-short".into(),
+            display_name: "An".into(),
+        },
+        ComposerMention {
+            uid: "uid-long".into(),
+            display_name: "An Bình".into(),
+        },
+    ];
+    let text = "Nhờ @An Bình và @An kiểm tra";
+    let resolved = resolve_outgoing_mentions(text, &selected, &[]);
+    assert_eq!(resolved.len(), 2);
+    assert_eq!(resolved[0].uid, "uid-long");
+    assert_eq!(resolved[0].len, "@An Bình".encode_utf16().count());
+    assert_eq!(resolved[1].uid, "uid-short");
+    assert_eq!(resolved[1].len, "@An".encode_utf16().count());
+}
+
+#[test]
+fn composer_mentions_from_outgoing_restores_duplicate_names_after_send_failure() {
+    let raw = "Chào @Chi và @Chi nhé";
+    let selected = vec![
+        ComposerMention {
+            uid: "uid-first".into(),
+            display_name: "Chi".into(),
+        },
+        ComposerMention {
+            uid: "uid-second".into(),
+            display_name: "Chi".into(),
+        },
+    ];
+    let outgoing = resolve_outgoing_mentions_for_raw_text(raw, &selected, &[]);
+    let restored = composer_mentions_from_outgoing(raw, None, &outgoing);
+    assert_eq!(restored, selected);
+}
+
+#[test]
+fn filter_alert_messages_for_thread_excludes_ordinary_messages_when_muted() {
+    let my_uid = "9000000001";
+    let ordinary = ChatMessage {
+        id: "200".into(),
+        sender: "Lan Anh".into(),
+        text: "Tin thường".into(),
+        is_outgoing: false,
+        ..Default::default()
+    };
+    let mut mention = ChatMessage {
+        id: "201".into(),
+        sender: "Lan Anh".into(),
+        text: "@Minh Quân ơi".into(),
+        is_outgoing: false,
+        ..Default::default()
+    };
+    mention.wire_ref.fields.insert(
+        "mentions".into(),
+        json!([{"pos": 0, "len": 10, "uid": my_uid, "type": 0}]),
+    );
+    let batch = vec![ordinary.clone(), mention.clone()];
+
+    let muted_filtered = filter_alert_messages_for_thread(true, &batch, my_uid);
+    assert_eq!(muted_filtered.len(), 1);
+    assert_eq!(muted_filtered[0].id, "201");
+
+    let unmuted_filtered = filter_alert_messages_for_thread(false, &batch, my_uid);
+    assert_eq!(unmuted_filtered.len(), 2);
 }
