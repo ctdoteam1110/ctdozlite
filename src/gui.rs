@@ -40,6 +40,7 @@ mod windows_tray;
 pub(crate) mod worker;
 pub(crate) mod workspace;
 
+pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
 pub use workspace::{
     render_chat_stream_frame, render_clamped_centered_banner, sanitize_sidebar_preview_text,
     ChatStreamFrameOpts,
