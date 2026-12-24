@@ -1684,7 +1684,9 @@ impl Session {
         timeout: std::time::Duration,
     ) -> Result<reqwest::RequestBuilder> {
         if !crate::endpoints::is_trusted_zalo_download_url(url) {
-            bail!("untrusted download URL rejected by Zalo host allowlist");
+            let diagnostic =
+                crate::endpoints::trusted_download_rejection_diagnostic(url).unwrap_or_default();
+            bail!("untrusted download URL rejected by Zalo host allowlist ({diagnostic})");
         }
         Ok(self.download_http.get(url).timeout(timeout))
     }

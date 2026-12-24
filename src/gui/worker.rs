@@ -9713,9 +9713,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 };
                                 let res = match req {
                                     Ok(rb) => download_preview_bytes(rb).await,
-                                    Err(_) => Err(
-                                        "Từ chối xem trước URL ngoài hệ thống Zalo.".to_string(),
-                                    ),
+                                    Err(e) => Err(format!(
+                                        "Từ chối xem trước URL ngoài hệ thống Zalo ({e})."
+                                    )),
                                 };
                                 match res {
                                     Ok(bytes) => {
@@ -10527,7 +10527,11 @@ async fn download_attachment_with_original_name(
     reporter: DownloadReporter,
 ) -> Result<(String, String), String> {
     if !crate::endpoints::is_trusted_zalo_download_url(url) {
-        return Err("Từ chối tải tập tin từ URL ngoài hệ thống Zalo.".to_string());
+        let diagnostic =
+            crate::endpoints::trusted_download_rejection_diagnostic(url).unwrap_or_default();
+        return Err(format!(
+            "Từ chối tải tập tin từ URL ngoài hệ thống Zalo ({diagnostic})."
+        ));
     }
     let dl_dir = download_dir.to_owned();
     let target_dir = tokio::task::spawn_blocking(move || {
@@ -10624,7 +10628,11 @@ async fn save_media_to_dir(
     target_dir: std::path::PathBuf,
 ) -> Result<(String, String), String> {
     if !crate::endpoints::is_trusted_zalo_download_url(url) {
-        return Err("Từ chối tải media từ URL ngoài hệ thống Zalo.".to_string());
+        let diagnostic =
+            crate::endpoints::trusted_download_rejection_diagnostic(url).unwrap_or_default();
+        return Err(format!(
+            "Từ chối tải media từ URL ngoài hệ thống Zalo ({diagnostic})."
+        ));
     }
     let mut resp = client
         .get(url)

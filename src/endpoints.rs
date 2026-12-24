@@ -145,6 +145,39 @@ pub fn is_trusted_zalo_download_url(url: &str) -> bool {
     is_trusted_zalo_parsed_url(&parsed)
 }
 
+/// Describe why `url` fails the trusted-download allowlist as
+/// `host=<redacted-host> category=<scheme|userinfo|port|host|invalid>`, returning
+/// `None` when the URL is trusted. Only the parsed domain is included — never the
+/// path, query, userinfo values or any token — so the diagnostic is safe to surface
+/// in user-facing errors and logs (#363).
+pub fn trusted_download_rejection_diagnostic(url: &str) -> Option<String> {
+    if is_trusted_zalo_download_url(url) {
+        return None;
+    }
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Some("host=<invalid> category=invalid".to_string());
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return Some("host=<invalid> category=invalid".to_string());
+    };
+    let host = match parsed.domain() {
+        Some(domain) => domain.to_ascii_lowercase(),
+        None if parsed.host_str().is_some() => "<ip-literal>".to_string(),
+        None => "<no-host>".to_string(),
+    };
+    let category = if parsed.scheme() != "https" {
+        "scheme"
+    } else if !parsed.username().is_empty() || parsed.password().is_some() {
+        "userinfo"
+    } else if !matches!(parsed.port(), None | Some(443)) {
+        "port"
+    } else {
+        "host"
+    };
+    Some(format!("host={host} category={category}"))
+}
+
 /// Return whether `url` points to a trusted HTTPS Zalo host eligible to receive session cookies
 /// (`zpw_sek` / `zpw_uin`).
 pub fn is_trusted_zalo_cookie_host(url: &str) -> bool {
