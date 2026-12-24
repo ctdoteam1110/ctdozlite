@@ -8279,6 +8279,8 @@ impl ZaloGuiApp {
                     self.phone_sync_last_report = None;
                     let was_logged_in = self.is_logged_in;
                     self.is_logged_in = false;
+                    self.invalidate_screenshot_capture();
+                    self.pending_attachments.clear();
                     self.map_viewer = None;
                     if was_logged_in || self.qr_texture.is_none() {
                         self.reset_qr_loading(format!(
@@ -13903,6 +13905,8 @@ impl ZaloGuiApp {
         self.image_viewer = None;
         self.image_print_modal = None;
         self.is_logged_in = false;
+        self.invalidate_screenshot_capture();
+        self.pending_attachments.clear();
         self.account_switch_in_flight = false;
         self.clear_map_cache_and_viewer();
         self.user_name.clear();

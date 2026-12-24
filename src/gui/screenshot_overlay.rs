@@ -130,7 +130,7 @@ pub(super) struct ScreenshotOverlay {
     text_anchor: Option<(f32, f32)>,
     text_input: String,
     text_focus: bool,
-    text_edit_from_existing: bool,
+    text_edit_before: Option<Vec<Annotation>>,
     text_editor_rect: Option<Rect>,
     hover_text: Option<usize>,
     drag_text: Option<usize>,
@@ -172,7 +172,7 @@ impl ScreenshotOverlay {
             text_anchor: None,
             text_input: String::new(),
             text_focus: false,
-            text_edit_from_existing: false,
+            text_edit_before: None,
             text_editor_rect: None,
             hover_text: None,
             drag_text: None,
@@ -436,7 +436,7 @@ impl ScreenshotOverlay {
                                         self.text_anchor = Some((px, py));
                                         self.text_input.clear();
                                         self.text_focus = true;
-                                        self.text_edit_from_existing = false;
+                                        self.text_edit_before = None;
                                     }
                                 }
                             }
@@ -731,7 +731,7 @@ impl ScreenshotOverlay {
                 self.text_anchor = None;
                 self.text_input.clear();
                 self.text_focus = false;
-                self.text_edit_from_existing = false;
+                self.text_edit_before = None;
                 self.drag_text = None;
                 self.drag_offset = (0.0, 0.0);
                 self.drag_start_pointer = None;
@@ -760,11 +760,14 @@ impl ScreenshotOverlay {
     }
 
     fn commit_text_annotation(&mut self) {
-        let from_existing = self.text_edit_from_existing;
+        // Editing an existing text becomes undoable only when the commit
+        // actually changes the annotations, so an unchanged edit must not
+        // consume an Undo step. The pre-edit state is kept aside until then.
+        let edit_before = self.text_edit_before.take();
         if let Some((x, y)) = self.text_anchor.take() {
             let text = self.text_input.trim().to_string();
             if !text.is_empty() {
-                if !from_existing {
+                if edit_before.is_none() {
                     self.record_undo_snapshot();
                 }
                 self.annotations.push(Annotation::Text {
@@ -775,7 +778,11 @@ impl ScreenshotOverlay {
                 });
             }
         }
-        self.text_edit_from_existing = false;
+        if let Some(before) = edit_before {
+            if self.annotations != before {
+                self.push_undo_snapshot(before);
+            }
+        }
         self.text_input.clear();
         self.text_focus = false;
     }
@@ -812,10 +819,10 @@ impl ScreenshotOverlay {
         if !is_text {
             return None;
         }
-        self.record_undo_snapshot();
+        let before = self.annotations.clone();
         match self.annotations.remove(index) {
             Annotation::Text { x, y, text, .. } => {
-                self.text_edit_from_existing = true;
+                self.text_edit_before = Some(before);
                 Some((text, x, y))
             }
             _ => None,
