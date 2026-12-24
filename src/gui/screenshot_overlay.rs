@@ -17,7 +17,33 @@ const MAX_UNDO_STATES: usize = 64;
 
 static HOTKEY_PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Install the process-wide `Ctrl+Alt+S` listener once on Windows.
+#[cfg(target_os = "windows")]
+static HOTKEY_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Desired registration state as last requested by the UI (setting + login/lock gating).
+#[cfg(target_os = "windows")]
+static HOTKEY_DESIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Registration state the hotkey thread has acknowledged handling, so a lost
+/// post is retried on the next UI sync instead of being dropped forever.
+#[cfg(target_os = "windows")]
+static HOTKEY_ACKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+const WM_HOTKEY_REGISTER: u32 = 0x8001;
+#[cfg(target_os = "windows")]
+const WM_HOTKEY_UNREGISTER: u32 = 0x8002;
+#[cfg(target_os = "windows")]
+const WM_QUIT: u32 = 0x0012;
+
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+extern "system" {
+    fn PostThreadMessageW(thread_id: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
+}
+
+/// Install the hotkey listener thread once on Windows. The thread starts with
+/// the hotkey unregistered; `set_global_hotkey_enabled` registers it only
+/// while the user is logged in, unlocked, and the setting is on, so
+/// `Ctrl+Alt+S` is never swallowed in other apps while logged out or locked.
 pub(super) fn install_global_hotkey(ctx: egui::Context) {
     #[cfg(target_os = "windows")]
     {
@@ -37,6 +63,51 @@ pub(super) fn install_global_hotkey(ctx: egui::Context) {
     }
 }
 
+/// Ask the hotkey thread to register/unregister `Ctrl+Alt+S`. Safe to call
+/// every frame: it only posts when desired and acknowledged states differ.
+pub(super) fn set_global_hotkey_enabled(enabled: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        HOTKEY_DESIRED.store(enabled, SeqCst);
+        if HOTKEY_DESIRED.load(SeqCst) == HOTKEY_ACKED.load(SeqCst) {
+            return;
+        }
+        let thread_id = HOTKEY_THREAD_ID.load(SeqCst);
+        if thread_id == 0 {
+            return;
+        }
+        let msg = if enabled {
+            WM_HOTKEY_REGISTER
+        } else {
+            WM_HOTKEY_UNREGISTER
+        };
+        unsafe {
+            let _ = PostThreadMessageW(thread_id, msg, 0, 0);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enabled;
+    }
+}
+
+/// Ask the hotkey thread to unregister and exit (called from `on_exit`).
+pub(super) fn shutdown_global_hotkey() {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let thread_id = HOTKEY_THREAD_ID.load(SeqCst);
+        if thread_id != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+            }
+        }
+    }
+}
+
 /// Consume a pending global-hotkey press.
 pub(super) fn take_hotkey_pressed() -> bool {
     HOTKEY_PRESSED.swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -44,6 +115,7 @@ pub(super) fn take_hotkey_pressed() -> bool {
 
 #[cfg(target_os = "windows")]
 fn win_hotkey_loop(ctx: egui::Context) {
+    use std::sync::atomic::Ordering::SeqCst;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
 
     const MOD_ALT: u32 = 0x0001;
@@ -51,39 +123,67 @@ fn win_hotkey_loop(ctx: egui::Context) {
     const MOD_NOREPEAT: u32 = 0x4000;
     const VK_S: u32 = 0x53;
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn RegisterHotKey(hwnd: *mut std::ffi::c_void, id: i32, modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: *mut std::ffi::c_void, id: i32) -> i32;
     }
 
-    // SAFETY: `RegisterHotKey` binds to this thread's message queue; the loop exits only on
-    // a message error or WM_QUIT, and the registration lives as long as the process.
+    // SAFETY: registration is owned by this thread's queue and removed on unregister/quit.
     unsafe {
-        if RegisterHotKey(
-            std::ptr::null_mut(),
-            OVERLAY_HOTKEY_ID,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            VK_S,
-        ) == 0
-        {
-            let err = std::io::Error::last_os_error();
-            crate::logger::log_error(
-                "gui::screenshot_hotkey",
-                &format!("RegisterHotKey Ctrl+Alt+S failed: {err}"),
-            );
-            return;
-        }
+        HOTKEY_THREAD_ID.store(GetCurrentThreadId(), SeqCst);
+        let mut registered = false;
         let mut msg: MSG = std::mem::zeroed();
         loop {
             let result = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
             if result <= 0 {
                 break;
             }
-            if msg.message == WM_HOTKEY && msg.wParam == OVERLAY_HOTKEY_ID as usize {
-                HOTKEY_PRESSED.store(true, std::sync::atomic::Ordering::SeqCst);
-                ctx.request_repaint();
+            match msg.message {
+                WM_HOTKEY_REGISTER => {
+                    if !registered {
+                        if RegisterHotKey(
+                            std::ptr::null_mut(),
+                            OVERLAY_HOTKEY_ID,
+                            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                            VK_S,
+                        ) != 0
+                        {
+                            registered = true;
+                        } else {
+                            let err = std::io::Error::last_os_error();
+                            crate::logger::log_error(
+                                "gui::screenshot_hotkey",
+                                &format!("RegisterHotKey Ctrl+Alt+S failed: {err}"),
+                            );
+                        }
+                    }
+                    HOTKEY_ACKED.store(true, SeqCst);
+                }
+                WM_HOTKEY_UNREGISTER => {
+                    if registered {
+                        let _ = UnregisterHotKey(std::ptr::null_mut(), OVERLAY_HOTKEY_ID);
+                        registered = false;
+                    }
+                    HOTKEY_ACKED.store(false, SeqCst);
+                }
+                WM_HOTKEY if registered && msg.wParam == OVERLAY_HOTKEY_ID as usize => {
+                    HOTKEY_PRESSED.store(true, SeqCst);
+                    ctx.request_repaint();
+                }
+                _ => {}
             }
         }
+        if registered {
+            let _ = UnregisterHotKey(std::ptr::null_mut(), OVERLAY_HOTKEY_ID);
+        }
+        HOTKEY_THREAD_ID.store(0, SeqCst);
+        HOTKEY_ACKED.store(false, SeqCst);
     }
 }
 
@@ -185,13 +285,17 @@ impl ScreenshotOverlay {
     }
 
     /// Render the overlay viewport; returns an outcome once the user finishes or cancels.
+    /// Geometry anchors on the monitor at the capture origin (mixed-DPI safe).
     pub(super) fn show(&mut self, ctx: &egui::Context) -> Option<OverlayOutcome> {
         let mut outcome: Option<OverlayOutcome> = None;
         let viewport_id = ViewportId::from_hash_of(OVERLAY_VIEWPORT);
-        let native_scale = ctx
-            .native_pixels_per_point()
+        let native_scale = screen_capture::monitor_scale_at(self.capture.left, self.capture.top)
             .filter(|value| value.is_finite() && *value > 0.0)
-            .unwrap_or(1.0);
+            .unwrap_or_else(|| {
+                ctx.native_pixels_per_point()
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                    .unwrap_or(1.0)
+            });
         let zoom = ctx.zoom_factor();
         let scale = if zoom.is_finite() && zoom > 0.0 {
             native_scale * zoom

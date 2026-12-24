@@ -56,6 +56,13 @@ fn result_headers_carry_bounded_png_lengths() {
 }
 
 #[test]
+fn helper_image_limit_stays_bounded() {
+    // Regression for PR #362 review: the helper IPC cap must not allow a
+    // hundreds-of-MiB allocation from a length header alone.
+    assert!(MAX_HELPER_IMAGE_BYTES <= 64 * 1024 * 1024);
+}
+
+#[test]
 fn result_headers_reject_invalid_lengths() {
     assert_eq!(encode_result(HelperResultKind::Copy, 0), None);
     assert_eq!(

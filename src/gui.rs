@@ -2612,6 +2612,8 @@ pub(crate) struct AppSettings {
     double_click_to_reply: bool,
     show_typing_indicator: bool,
     send_message_key: String, // "enter" | "cmd_enter"
+    #[serde(default = "settings_default_true")]
+    pub(crate) screenshot_hotkey_enabled: bool,
     suggest_stickers_while_typing: bool,
     suggest_mentions: bool,
     enable_gif_search: bool,
@@ -2727,6 +2729,7 @@ impl Default for AppSettings {
             double_click_to_reply: true,
             show_typing_indicator: true,
             send_message_key: "enter".into(),
+            screenshot_hotkey_enabled: true,
             suggest_stickers_while_typing: true,
             suggest_mentions: true,
             enable_gif_search: true,
@@ -3566,7 +3569,6 @@ pub struct ZaloGuiApp {
     screenshot_overlay: Option<screenshot_overlay::ScreenshotOverlay>,
     screenshot_helper: Option<screenshot_helper::ScreenshotHelper>,
     screenshot_helper_busy: bool,
-    screenshot_helper_spawn_failed: bool,
     status_msg: String,
     pub(crate) voice_recorder: Option<crate::audio::VoiceRecorder>,
     pub(crate) voice_player: Option<crate::audio::VoicePlaybackHandle>,
@@ -4236,7 +4238,6 @@ impl ZaloGuiApp {
             screenshot_overlay: None,
             screenshot_helper: None,
             screenshot_helper_busy: false,
-            screenshot_helper_spawn_failed: false,
             voice_recorder: None,
             voice_player: None,
             voice_loading_msg_id: None,
@@ -4539,7 +4540,6 @@ impl ZaloGuiApp {
         worker::set_receive_beta_updates(app.settings.receive_beta_updates);
         spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
         ensure_cjk_font(&cc.egui_ctx, thread_texts(&app.threads));
-        app.ensure_screenshot_helper(&cc.egui_ctx);
         screenshot_overlay::install_global_hotkey(cc.egui_ctx.clone());
 
         if let Some(wtx) = WORKER_TX.get() {
@@ -6742,7 +6742,6 @@ impl ZaloGuiApp {
         let prev_uin = self.user_uin.clone();
         self.invalidate_screenshot_capture();
         self.pending_attachments.clear();
-        self.screenshot_helper_spawn_failed = false;
         self.reset_backup_ui();
         self.phone_sync_progress = 0.0;
         self.phone_sync_status.clear();
@@ -7471,7 +7470,6 @@ impl ZaloGuiApp {
                     if !is_refresh {
                         self.invalidate_screenshot_capture();
                         self.pending_attachments.clear();
-                        self.screenshot_helper_spawn_failed = false;
                     }
                     if self.user_uin != uin {
                         self.reset_backup_ui();
@@ -8377,7 +8375,6 @@ impl ZaloGuiApp {
                     }
                     self.invalidate_screenshot_capture();
                     self.pending_attachments.clear();
-                    self.screenshot_helper_spawn_failed = false;
                     let prev_uin = self.user_uin.clone();
                     self.flush_group_note_pending();
                     self.clear_map_cache_and_viewer();
@@ -11369,7 +11366,7 @@ impl eframe::App for ZaloGuiApp {
         #[cfg(windows)]
         self.update_windows_close(ctx);
         self.poll_screenshot_helper(ctx);
-        self.ensure_screenshot_helper(ctx);
+        self.sync_screenshot_hotkey();
         self.poll_screenshot_hotkey(ctx);
         self.request_hidden_ui_pass(ctx);
     }
@@ -11378,6 +11375,7 @@ impl eframe::App for ZaloGuiApp {
         if let Some(mut helper) = self.screenshot_helper.take() {
             helper.shutdown();
         }
+        screenshot_overlay::shutdown_global_hotkey();
         #[cfg(target_os = "linux")]
         crate::window_activate::clear_wayland_handles();
         crate::os_theme::shutdown();
@@ -13875,6 +13873,7 @@ impl ZaloGuiApp {
             return;
         }
         self.account_switch_in_flight = true;
+        self.invalidate_screenshot_capture();
         self.flush_group_note_pending();
         self.status_msg = "Đang chuyển tài khoản…".into();
         if let Some(tx) = WORKER_TX.get() {
@@ -13945,6 +13944,7 @@ impl ZaloGuiApp {
         };
         self.login_in_progress = false;
         self.account_switch_in_flight = true;
+        self.invalidate_screenshot_capture();
         self.login_status_msg.clear();
         self.password_input.clear();
         self.status_msg = "Đã thoát thêm tài khoản".into();
@@ -14105,26 +14105,47 @@ impl ZaloGuiApp {
         )
     }
 
+    /// Spawn the one-shot helper lazily, only when a capture is requested.
+    /// A failed spawn is not latched: the next capture retries, and the
+    /// in-process overlay covers this capture.
     fn ensure_screenshot_helper(&mut self, ctx: &egui::Context) {
         if self.screenshot_helper.is_some()
-            || self.screenshot_helper_spawn_failed
             || !self.is_logged_in
             || self.app_locked
+            || self.account_switch_in_flight
         {
             return;
         }
-        match screenshot_helper::ScreenshotHelper::spawn(ctx.clone()) {
-            Some(helper) => self.screenshot_helper = Some(helper),
-            None => self.screenshot_helper_spawn_failed = true,
+        if let Some(helper) = screenshot_helper::ScreenshotHelper::spawn(ctx.clone()) {
+            self.screenshot_helper = Some(helper);
         }
     }
 
-    fn invalidate_screenshot_capture(&mut self) {
-        self.screenshot_overlay = None;
-        self.screenshot_helper_busy = false;
+    /// Drop the helper process (after its single result, on invalidation, or
+    /// on failure) so no second GUI process stays resident while idle.
+    fn stop_screenshot_helper(&mut self) {
         if let Some(mut helper) = self.screenshot_helper.take() {
             helper.shutdown();
         }
+    }
+
+    /// Drop any in-flight capture and drain queued hotkey presses so a press
+    /// captured before lock/logout/account-switch cannot fire afterwards.
+    fn invalidate_screenshot_capture(&mut self) {
+        self.screenshot_overlay = None;
+        self.screenshot_helper_busy = false;
+        let _ = screenshot_overlay::take_hotkey_pressed();
+        self.stop_screenshot_helper();
+    }
+
+    /// Keep the global hotkey registered only while it may legitimately fire:
+    /// setting on, logged in, unlocked, and not switching accounts.
+    fn sync_screenshot_hotkey(&self) {
+        let eligible = self.settings.screenshot_hotkey_enabled
+            && self.is_logged_in
+            && !self.app_locked
+            && !self.account_switch_in_flight;
+        screenshot_overlay::set_global_hotkey_enabled(eligible);
     }
 
     fn poll_screenshot_hotkey(&mut self, ctx: &egui::Context) {
@@ -14134,12 +14155,15 @@ impl ZaloGuiApp {
             || !pressed
             || !self.is_logged_in
             || self.app_locked
+            || self.account_switch_in_flight
         {
             return;
         }
         self.begin_screenshot_capture(ctx);
     }
 
+    /// Drain one-shot helper results; a disconnect while busy falls back
+    /// in-process for that capture only (never latched, never a respawn loop).
     fn poll_screenshot_helper(&mut self, ctx: &egui::Context) {
         let mut results = Vec::new();
         if let Some(helper) = self.screenshot_helper.as_ref() {
@@ -14149,15 +14173,10 @@ impl ZaloGuiApp {
         }
         for result in results {
             match result {
-                screenshot_helper::HelperResult::Image { kind, png } => {
+                screenshot_helper::HelperResult::Image { kind, png, rgba } => {
                     self.screenshot_helper_busy = false;
-                    let Some(rgba) = image::load_from_memory_with_format(
-                        &png,
-                        image::ImageFormat::Png,
-                    )
-                    .ok()
-                    .map(|image| image.to_rgba8())
-                    else {
+                    self.stop_screenshot_helper();
+                    let Some(rgba) = rgba else {
                         self.show_toast("Không thể xử lý ảnh chụp màn hình");
                         continue;
                     };
@@ -14179,6 +14198,7 @@ impl ZaloGuiApp {
                 }
                 screenshot_helper::HelperResult::Empty { kind } => {
                     self.screenshot_helper_busy = false;
+                    self.stop_screenshot_helper();
                     match kind {
                         crate::screenshot_ipc::HelperResultKind::Cancel => {
                             self.finish_screenshot_overlay(
@@ -14196,9 +14216,8 @@ impl ZaloGuiApp {
                     let was_busy = self.screenshot_helper_busy;
                     self.screenshot_helper_busy = false;
                     self.screenshot_helper = None;
-                    self.screenshot_helper_spawn_failed = true;
                     if was_busy {
-                        self.begin_screenshot_capture(ctx);
+                        self.begin_screenshot_capture_inner(ctx, false);
                         if self.screenshot_overlay.is_some() {
                             self.show_toast(
                                 "Công cụ chụp màn hình đã dừng — đã chuyển sang chế độ dự phòng",
@@ -14214,26 +14233,32 @@ impl ZaloGuiApp {
 
     /// Capture the whole desktop now and open the selection/annotation overlay.
     pub(crate) fn begin_screenshot_capture(&mut self, ctx: &egui::Context) {
+        self.begin_screenshot_capture_inner(ctx, true);
+    }
+
+    fn begin_screenshot_capture_inner(&mut self, ctx: &egui::Context, allow_helper: bool) {
         if self.screenshot_overlay.is_some()
             || self.screenshot_helper_busy
             || !self.is_logged_in
             || self.app_locked
+            || self.account_switch_in_flight
         {
             return;
         }
-        self.ensure_screenshot_helper(ctx);
-        let mut helper_failed = false;
-        if let Some(helper) = self.screenshot_helper.as_mut() {
-            if helper.show(ctx.zoom_factor()) {
-                self.screenshot_helper_busy = true;
-                self.status_msg = "Đang mở công cụ chụp màn hình…".into();
-                return;
+        if allow_helper {
+            self.ensure_screenshot_helper(ctx);
+            let mut helper_failed = false;
+            if let Some(helper) = self.screenshot_helper.as_mut() {
+                if helper.show(ctx.zoom_factor()) {
+                    self.screenshot_helper_busy = true;
+                    self.status_msg = "Đang mở công cụ chụp màn hình…".into();
+                    return;
+                }
+                helper_failed = true;
             }
-            helper_failed = true;
-        }
-        if helper_failed {
-            self.screenshot_helper = None;
-            self.screenshot_helper_spawn_failed = true;
+            if helper_failed {
+                self.stop_screenshot_helper();
+            }
         }
         let Some(capture) = crate::screen_capture::capture_virtual_screen() else {
             self.show_toast("Không thể chụp màn hình lúc này");
@@ -14269,6 +14294,15 @@ impl ZaloGuiApp {
     ) {
         match outcome {
             screenshot_overlay::OverlayOutcome::Copy { png, rgba } => {
+                if !self.is_logged_in || self.app_locked || self.account_switch_in_flight {
+                    self.show_toast(
+                        "Vui lòng đăng nhập và mở khoá trước khi sao chép ảnh chụp màn hình",
+                    );
+                    self.status_msg =
+                        "Vui lòng đăng nhập và mở khoá trước khi sao chép ảnh chụp màn hình"
+                            .into();
+                    return;
+                }
                 #[cfg(target_os = "windows")]
                 let owner_hwnd = self.resolve_windows_hwnd();
                 #[cfg(not(target_os = "windows"))]
@@ -14321,7 +14355,7 @@ impl ZaloGuiApp {
     fn focus_main_window_for_screenshot(&mut self, _ctx: &egui::Context) {}
 }
 
-/// Run the private resident screenshot helper when requested by the executable arguments.
+/// Run the private on-demand screenshot helper when requested by the executable arguments.
 pub fn run_screenshot_helper_if_requested(args: &[String]) -> anyhow::Result<bool> {
     screenshot_helper::run_if_requested(args)
 }
@@ -14869,6 +14903,7 @@ mod tray_bubble_tests {
     fn app_settings_tray_defaults_and_roundtrip() {
         let legacy: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(legacy.close_to_tray);
+        assert!(legacy.screenshot_hotkey_enabled);
         assert_eq!(legacy.tray_bubble_mode, TrayBubbleMode::Full);
 
         let custom = AppSettings {

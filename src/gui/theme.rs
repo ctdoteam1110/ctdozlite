@@ -2114,6 +2114,7 @@ pub(super) fn setup_custom_fonts_with_choice(ctx: &egui::Context, font_choice: &
     build_fonts(ctx, font_choice, with_cjk);
 }
 
+/// Build egui fonts; the bundled sans bytes are shared with `screen_capture`.
 pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool) {
     let mut fonts = egui::FontDefinitions::default();
 
@@ -2131,7 +2132,7 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
 
     // 2. Bundled Vietnamese sans-serif (Regular + SemiBold) so diacritics & bold headings
     /// render identically on every OS. System fonts below are only an optional override.
-    const BUNDLED_SANS: &[u8] = include_bytes!("../assets/fonts/BeVietnamPro-Regular.ttf");
+    const BUNDLED_SANS: &[u8] = crate::screen_capture::BEVIETNAM_PRO_REGULAR_TTF;
     const BUNDLED_SANS_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/BeVietnamPro-SemiBold.ttf");
     fonts.font_data.insert(
         "bundled_sans".to_owned(),

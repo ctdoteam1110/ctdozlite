@@ -129,7 +129,8 @@ pub fn arrow_head_points(x1: f32, y1: f32, x2: f32, y2: f32) -> [(f32, f32); 2] 
     [left, right]
 }
 
-/// Crop `capture` to `crop` and rasterize `annotations` into the result.
+/// Crop `capture` to `crop` and rasterize `annotations` into the result,
+/// copying only the crop rows out of the borrowed capture (no full-buffer clone).
 pub fn compose_selection(
     capture: &ScreenImage,
     crop: RectPx,
@@ -154,14 +155,18 @@ pub fn compose_selection(
     if out_w == 0 || out_h == 0 {
         return None;
     }
-    let source = image::RgbaImage::from_raw(capture.width, capture.height, capture.rgba.clone())?;
-    let mut out = RgbaImage::new(out_w, out_h);
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let pixel = *source.get_pixel(x0 + x, y0 + y);
-            out.put_pixel(x, y, pixel);
-        }
+    let src_stride = (capture.width as usize).checked_mul(4)?;
+    let row_bytes = (out_w as usize).checked_mul(4)?;
+    let mut cropped = Vec::with_capacity(row_bytes.checked_mul(out_h as usize)?);
+    for row in 0..out_h {
+        let start = (y0 as usize)
+            .checked_add(row as usize)
+            .and_then(|y| y.checked_mul(src_stride))
+            .and_then(|offset| offset.checked_add(x0 as usize * 4))?;
+        let row_data = capture.rgba.get(start..start + row_bytes)?;
+        cropped.extend_from_slice(row_data);
     }
+    let mut out = RgbaImage::from_raw(out_w, out_h, cropped)?;
 
     for annotation in annotations {
         match annotation {
@@ -268,12 +273,15 @@ fn draw_line(
     }
 }
 
+/// Bundled Be Vietnam Pro Regular bytes, embedded once and shared with the
+/// GUI theme fonts so the binary does not carry two copies of the same file.
+pub const BEVIETNAM_PRO_REGULAR_TTF: &[u8] =
+    include_bytes!("assets/fonts/BeVietnamPro-Regular.ttf");
+
 fn font() -> Option<&'static FontArc> {
     static FONT: std::sync::OnceLock<Option<FontArc>> = std::sync::OnceLock::new();
-    FONT.get_or_init(|| {
-        FontArc::try_from_slice(include_bytes!("assets/fonts/BeVietnamPro-Regular.ttf")).ok()
-    })
-    .as_ref()
+    FONT.get_or_init(|| FontArc::try_from_slice(BEVIETNAM_PRO_REGULAR_TTF).ok())
+        .as_ref()
 }
 
 fn draw_text(image: &mut RgbaImage, x: f32, y: f32, size: f32, text: &str) {
@@ -369,14 +377,36 @@ fn draw_outlined(
     });
 }
 
-/// Encode an RGBA image to PNG bytes.
+/// Encode an RGBA image to PNG bytes without cloning the pixel buffer.
 pub fn encode_png(image: &RgbaImage) -> Option<Vec<u8>> {
+    use image::ImageEncoder;
+
+    let (width, height) = image.dimensions();
     let mut bytes = Vec::new();
-    let mut cursor = std::io::Cursor::new(&mut bytes);
-    image::DynamicImage::ImageRgba8(image.clone())
-        .write_to(&mut cursor, image::ImageFormat::Png)
+    let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+    encoder
+        .write_image(
+            image.as_raw(),
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )
         .ok()?;
     Some(bytes)
+}
+
+/// Effective DPI scale (96 DPI == 1.0) of the monitor containing the physical
+/// point `(x, y)`, for anchoring overlay geometry on mixed-DPI setups.
+pub fn monitor_scale_at(x: i32, y: i32) -> Option<f32> {
+    #[cfg(target_os = "windows")]
+    {
+        win::monitor_scale_at(x, y)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (x, y);
+        None
+    }
 }
 
 /// Capture the virtual desktop on Windows; returns `None` on other platforms or on failure.
@@ -443,8 +473,25 @@ mod win {
         bmi_colors: [u32; 1],
     }
 
+    #[repr(C)]
+    struct RawPoint {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "shcore")]
+    extern "system" {
+        fn GetDpiForMonitor(
+            monitor: *mut c_void,
+            dpi_type: i32,
+            dpi_x: *mut u32,
+            dpi_y: *mut u32,
+        ) -> i32;
+    }
+
     #[link(name = "user32")]
     extern "system" {
+        fn MonitorFromPoint(point: RawPoint, flags: u32) -> *mut c_void;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
@@ -490,6 +537,29 @@ mod win {
         fn GlobalLock(mem: *mut c_void) -> *const u8;
         fn GlobalUnlock(mem: *mut c_void) -> i32;
         fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    pub(super) fn monitor_scale_at(x: i32, y: i32) -> Option<f32> {
+        const MONITOR_DEFAULTTONEAREST: u32 = 0x0002;
+        const MDT_EFFECTIVE_DPI: i32 = 0;
+        // SAFETY: by-value POINT in, two local u32 out-params; failures return None.
+        unsafe {
+            let monitor = MonitorFromPoint(
+                RawPoint { x, y },
+                MONITOR_DEFAULTTONEAREST,
+            );
+            if monitor.is_null() {
+                return None;
+            }
+            let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) != 0
+                || dpi_x == 0
+            {
+                return None;
+            }
+            let scale = dpi_x as f32 / 96.0;
+            (scale.is_finite() && scale > 0.0).then_some(scale)
+        }
     }
 
     pub(super) fn capture_virtual_screen() -> Option<ScreenImage> {

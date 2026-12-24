@@ -55,6 +55,31 @@ fn compose_selection_crops_and_draws_annotations() {
 }
 
 #[test]
+fn compose_selection_copies_only_the_crop_rows() {
+    // Regression for PR #362 review: cropping must slice the requested rows
+    // out of the borrowed capture (correct at a non-zero offset) rather than
+    // clone the full-screen buffer first.
+    let mut rgba = vec![0u8; 200 * 200 * 4];
+    for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+        let x = (index % 200) as u8;
+        let y = (index / 200) as u8;
+        pixel.copy_from_slice(&[x, y, 7, 255]);
+    }
+    let capture = ScreenImage {
+        width: 200,
+        height: 200,
+        left: 0,
+        top: 0,
+        rgba,
+    };
+    let crop = RectPx::from_drag((150.0, 160.0), (170.0, 180.0)).expect("crop");
+    let out = compose_selection(&capture, crop, &[]).expect("composed image");
+    assert_eq!(out.dimensions(), (20, 20));
+    assert_eq!(out.get_pixel(0, 0), &Rgba([150, 160, 7, 255]));
+    assert_eq!(out.get_pixel(19, 19), &Rgba([169, 179, 7, 255]));
+}
+
+#[test]
 fn text_annotation_draws_visible_glyphs() {
     let capture = ScreenImage {
         width: 160,

@@ -83,7 +83,7 @@ pub mod updater;
 pub mod scheduler;
 /// Global screenshot capture, annotation rasterization and clipboard export.
 pub mod screen_capture;
-/// Newline command and result framing for the resident screenshot helper process.
+/// Newline command and result framing for the on-demand screenshot helper process.
 pub mod screenshot_ipc;
 /// Local HTTP REST API, MCP JSON-RPC 2.0 server, and auto-reply rules (#35).
 pub mod agent;

@@ -1,7 +1,11 @@
-//! Newline command and result framing for the resident screenshot helper process.
+//! Newline command and result framing for the on-demand screenshot helper process.
 
 pub const HELPER_FLAG: &str = "--screenshot-helper";
-pub const MAX_HELPER_IMAGE_BYTES: usize = 300 * 1024 * 1024;
+/// Maximum PNG payload accepted from the helper. A cropped selection is far
+/// below this in practice; anything larger makes the helper fail its write and
+/// the caller falls back to the in-process overlay instead of allocating an
+/// unbounded buffer over IPC.
+pub const MAX_HELPER_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MIN_HELPER_ZOOM: f32 = 0.25;
 const MAX_HELPER_ZOOM: f32 = 4.0;
 

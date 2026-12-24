@@ -6684,6 +6684,22 @@ impl ZaloGuiApp {
                                                         }
                                                         self.settings.save();
                                                     }
+                                                    settings_row_divider(ui, card_w, pal);
+                                                    let prev_hotkey =
+                                                        self.settings.screenshot_hotkey_enabled;
+                                                    settings_toggle_row(
+                                                        ui,
+                                                        card_w,
+                                                        "Phím tắt chụp màn hình toàn cục (Ctrl+Alt+S)",
+                                                        Some("Chỉ hoạt động khi đã đăng nhập và mở khoá; tắt để nhường phím cho ứng dụng khác"),
+                                                        &mut self.settings.screenshot_hotkey_enabled,
+                                                        pal,
+                                                    );
+                                                    if self.settings.screenshot_hotkey_enabled
+                                                        != prev_hotkey
+                                                    {
+                                                        self.settings.save();
+                                                    }
                                                 }
                                             });
                                             ui.add_space(16.0);

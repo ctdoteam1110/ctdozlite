@@ -1,4 +1,8 @@
-//! Resident screenshot helper process and its client inside the GUI process.
+//! On-demand screenshot helper process and its client inside the GUI process.
+//!
+//! The helper is spawned per capture (never at login or while idle), shows the
+//! overlay once, writes exactly one result, and exits. Idle private working
+//! set therefore stays at the main process baseline.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -119,6 +123,7 @@ impl OverlayHelperApp {
         self.active_geometry = None;
         self.geometry_scale = None;
         self.phase = HelperPhase::Finishing;
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1.0, 1.0)));
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
             OFFSCREEN_POS,
@@ -167,20 +172,26 @@ impl OverlayHelperApp {
         }
     }
 
-    fn pixel_scale(ctx: &egui::Context, zoom: f32) -> f32 {
-        let native = ctx
-            .native_pixels_per_point()
+    /// Physical-to-logical scale anchored on the monitor holding the capture
+    /// origin, so mixed-DPI setups align better than the scale of the
+    /// offscreen parking position would. Falls back to the window scale.
+    fn effective_scale(ctx: &egui::Context, geometry: CaptureGeometry) -> f32 {
+        let native = screen_capture::monitor_scale_at(geometry.left, geometry.top)
             .filter(|value| value.is_finite() && *value > 0.0)
-            .unwrap_or(1.0);
-        if zoom.is_finite() && zoom > 0.0 {
-            native * zoom
+            .unwrap_or_else(|| {
+                ctx.native_pixels_per_point()
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                    .unwrap_or(1.0)
+            });
+        if geometry.zoom.is_finite() && geometry.zoom > 0.0 {
+            native * geometry.zoom
         } else {
             native
         }
     }
 
     fn prepare_geometry(&self, ctx: &egui::Context, geometry: CaptureGeometry) -> f32 {
-        let scale = Self::pixel_scale(ctx, geometry.zoom);
+        let scale = Self::effective_scale(ctx, geometry);
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
             geometry.width as f32 / scale,
             geometry.height as f32 / scale,
@@ -197,11 +208,9 @@ impl eframe::App for OverlayHelperApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.phase == HelperPhase::Finishing && self.overlay.is_none() {
             if let Some((kind, png)) = self.pending_result.take() {
-                if !write_helper_result(kind, &png) {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                    return;
-                }
-                self.phase = HelperPhase::Idle;
+                let _ = write_helper_result(kind, &png);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
             }
         }
         if self.phase == HelperPhase::Zooming {
@@ -216,7 +225,7 @@ impl eframe::App for OverlayHelperApp {
             if let (Some(geometry), Some(applied_scale)) =
                 (self.active_geometry, self.geometry_scale)
             {
-                let current_scale = Self::pixel_scale(ctx, geometry.zoom);
+                let current_scale = Self::effective_scale(ctx, geometry);
                 if (current_scale - applied_scale).abs() > 0.0001 {
                     self.geometry_scale = Some(self.prepare_geometry(ctx, geometry));
                     ctx.request_repaint();
@@ -239,6 +248,7 @@ impl eframe::App for OverlayHelperApp {
         let ctx = ui.ctx().clone();
         match self.phase {
             HelperPhase::Idle => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1.0, 1.0)));
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
                     OFFSCREEN_POS,
@@ -347,11 +357,13 @@ fn write_helper_result(kind: HelperResultKind, png: &[u8]) -> bool {
     stdout.flush().is_ok()
 }
 
-/// A helper result read from the helper process.
+/// A helper result read from the helper process. PNG decoding already
+/// happened on the reader thread, so the UI thread never decodes here.
 pub(super) enum HelperResult {
     Image {
         kind: HelperResultKind,
         png: Vec<u8>,
+        rgba: Option<image::RgbaImage>,
     },
     Empty {
         kind: HelperResultKind,
@@ -359,7 +371,7 @@ pub(super) enum HelperResult {
     Disconnected,
 }
 
-/// Owns the resident helper process and its result reader.
+/// Owns the one-shot helper process and its result reader.
 pub(super) struct ScreenshotHelper {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -450,6 +462,28 @@ impl Drop for ScreenshotHelper {
     }
 }
 
+/// Read exactly `len` bytes without pre-allocating the declared length: the
+/// buffer grows only as bytes actually arrive, and `len` is already bounded
+/// by `MAX_HELPER_IMAGE_BYTES` in `parse_result`.
+fn read_bounded(reader: &mut BufReader<ChildStdout>, len: usize) -> Option<Vec<u8>> {
+    let mut png = Vec::with_capacity(len.min(1024 * 1024));
+    let mut chunk = [0u8; 64 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) | Err(_) => return None,
+            Ok(read) => {
+                png.extend_from_slice(&chunk[..read]);
+                remaining -= read;
+            }
+        }
+    }
+    Some(png)
+}
+
+/// Read helper results until EOF; PNG decoding happens here on the reader
+/// thread so the UI thread never pays decode cost.
 fn read_helper_results(stdout: ChildStdout, tx: mpsc::Sender<HelperResult>, ctx: egui::Context) {
     let mut reader = BufReader::new(stdout);
     loop {
@@ -462,11 +496,13 @@ fn read_helper_results(stdout: ChildStdout, tx: mpsc::Sender<HelperResult>, ctx:
             break;
         };
         let result = if kind.carries_png() {
-            let mut png = vec![0u8; len];
-            if reader.read_exact(&mut png).is_err() {
+            let Some(png) = read_bounded(&mut reader, len) else {
                 break;
-            }
-            HelperResult::Image { kind, png }
+            };
+            let rgba = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+                .ok()
+                .map(|decoded| decoded.to_rgba8());
+            HelperResult::Image { kind, png, rgba }
         } else {
             HelperResult::Empty { kind }
         };
