@@ -68,6 +68,14 @@ pub struct GroupMemberEvent {
     pub action_id: String,
 }
 
+/// Prefix of the row ids built by [`GroupMemberEvent::message_id`].
+const NOTICE_ID_PREFIX: &str = "sys_grp_";
+
+/// True when `id` names a membership notice row built by this module.
+pub fn is_notice_id(id: &str) -> bool {
+    id.starts_with(NOTICE_ID_PREFIX)
+}
+
 fn object_or_json(v: &Value) -> Option<Cow<'_, Value>> {
     match v {
         Value::Object(_) => Some(Cow::Borrowed(v)),
@@ -186,7 +194,7 @@ impl GroupMemberEvent {
             .find(|id| !id.is_empty())
             .unwrap_or("0");
         Some(format!(
-            "sys_grp_{}_{}_{stamp}_{first}_{}",
+            "{NOTICE_ID_PREFIX}{}_{}_{stamp}_{first}_{}",
             self.act.id_tag(),
             self.group_id,
             self.members.len()

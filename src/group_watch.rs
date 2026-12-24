@@ -14,6 +14,23 @@ pub struct WatchHit {
     pub preview: String,
 }
 
+/// Messages of a live merge that may trigger keyword alerts and per-thread scripts: incoming,
+/// not present before the merge (`old_ids`), and written by a person. System notices such as
+/// "X joined the group" are excluded.
+pub fn fresh_trigger_messages<'a>(
+    messages: &'a [ChatMessage],
+    old_ids: &std::collections::HashSet<String>,
+) -> Vec<&'a ChatMessage> {
+    messages
+        .iter()
+        .filter(|m| {
+            !m.is_outgoing
+                && m.kind != crate::message_model::MessageKind::System
+                && (m.id.is_empty() || !old_ids.contains(&m.id))
+        })
+        .collect()
+}
+
 fn truncate_preview(text: &str) -> String {
     let t = text.trim();
     if t.chars().count() > 96 {

@@ -5,9 +5,11 @@
 
 use serde_json::{json, Value};
 use zalo_rust::call::decode_polled_control_events;
-use zalo_rust::chat::{merge_thread_into, Thread};
+use zalo_rust::chat::{merge_thread_into, ChatMessage, Thread};
 use zalo_rust::group_events::{extract_group_member_controls, notice_threads, GroupMemberAct};
-use zalo_rust::message_model::MessageKind;
+use zalo_rust::group_watch::fresh_trigger_messages;
+use zalo_rust::message_model::{DeliveryState, MessageKind};
+use zalo_rust::store::{persist_threads, MessageStore};
 
 const SELF_UIN: &str = "1000";
 
@@ -170,4 +172,106 @@ fn long_poll_decoding_skips_replayed_history_on_the_initial_cursor() {
     let payload = json!({ "controls": [control("join", member_data("2001", &[("2001", "An")]), true)] });
     assert!(decode_polled_control_events(&payload, true, 1_766_400_000).group_members.is_empty());
     assert_eq!(decode_polled_control_events(&payload, false, 1_766_400_000).group_members.len(), 1);
+}
+
+fn group_thread(messages: Vec<ChatMessage>) -> Thread {
+    Thread {
+        id: "5550001".into(),
+        name: "Nhóm thử".into(),
+        is_group: true,
+        messages,
+        ..Default::default()
+    }
+}
+
+fn row(id: &str, text: &str, ts: i64, is_outgoing: bool) -> ChatMessage {
+    ChatMessage {
+        id: id.into(),
+        text: text.into(),
+        ts,
+        is_outgoing,
+        kind: MessageKind::Text,
+        delivery: if is_outgoing { DeliveryState::ServerAccepted } else { DeliveryState::Unknown },
+        ..Default::default()
+    }
+}
+
+/// Notices for one "An left" event that carries an action id but no time.
+fn untimed_notices(now_ms: i64) -> Vec<Thread> {
+    let mut data = member_data("2001", &[("2001", "An")]);
+    data.as_object_mut().expect("object").remove("time");
+    let payload = json!({ "controls": [control("leave", data, true)] });
+    notice_threads(&extract_group_member_controls(&payload), SELF_UIN, now_ms, no_names)
+}
+
+#[test]
+fn a_notice_does_not_mark_earlier_outgoing_messages_as_read() {
+    let mut target = group_thread(vec![row("9001", "Chào cả nhà", 1_000, true)]);
+    for t in untimed_notices(5_000) {
+        merge_thread_into(&mut target, t, true);
+    }
+    assert_eq!(target.messages.len(), 2);
+    assert_eq!(target.messages[0].delivery, DeliveryState::ServerAccepted);
+
+    // A reply written by a person still implies the earlier message was read.
+    merge_thread_into(&mut target, group_thread(vec![row("9002", "Chào", 6_000, false)]), true);
+    assert_eq!(target.messages[0].delivery, DeliveryState::Read);
+}
+
+#[test]
+fn a_notice_reloaded_from_the_store_stays_a_system_row() {
+    let mut store = MessageStore::open(":memory:").expect("in-memory store");
+    let mut saved = group_thread(vec![row("9001", "Chào cả nhà", 1_000, true)]);
+    for t in untimed_notices(5_000) {
+        merge_thread_into(&mut saved, t, true);
+    }
+    persist_threads(&mut store, &[saved]).expect("persist");
+
+    let mut loaded = Vec::new();
+    store.hydrate_threads(&mut loaded, 20).expect("hydrate");
+    let loaded = loaded.pop().expect("thread");
+    let notice = loaded.messages.iter().find(|m| m.id.starts_with("sys_grp_")).expect("notice");
+    assert_eq!(notice.kind, MessageKind::System);
+
+    let mut target = group_thread(Vec::new());
+    merge_thread_into(&mut target, loaded, true);
+    let sent = target.messages.iter().find(|m| m.is_outgoing).expect("outgoing");
+    assert_ne!(sent.delivery, DeliveryState::Read);
+}
+
+#[test]
+fn notices_do_not_trigger_keyword_alerts_or_scripts() {
+    let mut messages = vec![
+        row("9001", "tin cũ", 1_000, false),
+        row("9002", "tin của mình", 2_000, true),
+        row("9003", "tin mới", 3_000, false),
+    ];
+    messages.extend(untimed_notices(5_000).remove(0).messages);
+    let old_ids = std::collections::HashSet::from(["9001".to_string()]);
+    let fresh: Vec<&str> =
+        fresh_trigger_messages(&messages, &old_ids).iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(fresh, ["9003"]);
+}
+
+#[test]
+fn a_replayed_notice_without_time_keeps_its_first_timestamp() {
+    let mut target = group_thread(Vec::new());
+    for t in untimed_notices(5_000) {
+        merge_thread_into(&mut target, t, true);
+    }
+    let first_time = target.messages[0].time.clone();
+    merge_thread_into(&mut target, group_thread(vec![row("9002", "Chào", 6_000, false)]), true);
+    for t in untimed_notices(90_000_000) {
+        merge_thread_into(&mut target, t, true);
+    }
+    assert_eq!(target.messages.len(), 2);
+    assert!(target.messages[0].id.starts_with("sys_grp_"), "the notice stays above the later message");
+    assert_eq!(target.messages[0].ts, 5_000);
+    assert_eq!(target.messages[0].time, first_time);
+
+    // An earlier copy, such as one hydrated from the store, still wins.
+    for t in untimed_notices(4_000) {
+        merge_thread_into(&mut target, t, true);
+    }
+    assert_eq!(target.messages[0].ts, 4_000);
 }

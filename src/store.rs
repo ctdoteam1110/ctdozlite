@@ -4943,6 +4943,7 @@ impl From<&ChatMessage> for StoredMessage {
                 crate::message_model::MessageKind::Action => "chat.list.action".to_string(),
                 crate::message_model::MessageKind::WebContent => "chat.webcontent".to_string(),
                 crate::message_model::MessageKind::Voice => "chat.voice".to_string(),
+                crate::message_model::MessageKind::System => "chat.system".to_string(),
                 kind if m.is_restored() => {
                     use crate::message_model::MessageKind;
                     match kind {
@@ -4956,7 +4957,6 @@ impl From<&ChatMessage> for StoredMessage {
                         MessageKind::Contact => "chat.contact",
                         MessageKind::Gif => "chat.gif",
                         MessageKind::Recall => "chat.undo",
-                        MessageKind::System => "chat.system",
                         MessageKind::Delete => "chat.delete",
                         _ => "chat.text",
                     }.to_string()

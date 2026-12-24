@@ -7327,14 +7327,11 @@ impl ZaloGuiApp {
                                     // Tôn trọng mute thread + toggle notifications; không cộng
                                     // unread riêng cho watch (tin đã có unread thread).
                                     if !is_history_delivery && existing.is_group {
-                                        let fresh: Vec<&ChatMessage> = existing
-                                            .messages
-                                            .iter()
-                                            .filter(|m| {
-                                                !m.is_outgoing
-                                                    && (m.id.is_empty() || !old_ids.contains(&m.id))
-                                            })
-                                            .collect();
+                                        let fresh =
+                                            crate::group_watch::fresh_trigger_messages(
+                                                &existing.messages,
+                                                &old_ids,
+                                            );
                                         if !fresh.is_empty() {
                                             let hits =
                                                 crate::group_watch::match_new_messages(
@@ -7359,13 +7356,12 @@ impl ZaloGuiApp {
                                     // (tránh borrow self.threads trong iter_mut), chạy sau merge.
                                     // Exclude hydrated history so opening an older chat never fires live scripts.
                                     if !is_history_delivery {
-                                        let fresh_msgs: Vec<ChatMessage> = existing
-                                            .messages
-                                            .iter()
-                                            .filter(|m| {
-                                                !m.is_outgoing
-                                                    && (m.id.is_empty() || !old_ids.contains(&m.id))
-                                            })
+                                        let fresh_msgs: Vec<ChatMessage> =
+                                            crate::group_watch::fresh_trigger_messages(
+                                                &existing.messages,
+                                                &old_ids,
+                                            )
+                                            .into_iter()
                                             .cloned()
                                             .collect();
                                         if !fresh_msgs.is_empty() {
