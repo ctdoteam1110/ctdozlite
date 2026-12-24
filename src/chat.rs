@@ -3593,9 +3593,323 @@ pub(crate) async fn send_message_with_client_id_and_effect(
     Ok(resp)
 }
 
+/// Special Zalo wire UID used for `@All` group mentions.
+pub const MENTION_ALL_UID: &str = "-1";
+
+/// One outgoing group `@mention` token in Zalo wire format (`mentionInfo` entry).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutgoingMention {
+    pub pos: usize,
+    pub uid: String,
+    pub len: usize,
+    #[serde(rename = "type")]
+    pub mention_type: u8,
+}
+
+/// Pending mention recorded in the composer before final UTF-16 offset resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerMention {
+    pub uid: String,
+    pub display_name: String,
+}
+
+fn is_mention_start_boundary(text: &str, at_byte: usize) -> bool {
+    if at_byte == 0 {
+        return true;
+    }
+    text[..at_byte].chars().next_back().is_some_and(|ch| {
+        ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '"' | '\'' | '<' | '`')
+    })
+}
+
+fn is_mention_end_boundary(text: &str, end_byte: usize) -> bool {
+    if end_byte >= text.len() {
+        return true;
+    }
+    text[end_byte..]
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_alphanumeric() && ch != '_')
+}
+
+fn find_unoccupied_mention_span(
+    text: &str,
+    tag_text: &str,
+    occupied: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    if tag_text.len() < 2 {
+        return None;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find(tag_text) {
+        let start = search_from + rel;
+        let end = start + tag_text.len();
+        let overlaps = occupied.iter().any(|&(s, e)| start < e && end > s);
+        if !overlaps && is_mention_start_boundary(text, start) && is_mention_end_boundary(text, end)
+        {
+            return Some((start, end));
+        }
+        search_from = start + 1;
+    }
+    None
+}
+
+fn find_all_unoccupied_at_all_spans(text: &str, occupied: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i] == b'@' && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"all") {
+            let start = i;
+            let end = i + 4;
+            let overlaps = occupied.iter().any(|&(s, e)| start < e && end > s)
+                || out.iter().any(|&(s, e)| start < e && end > s);
+            if !overlaps
+                && is_mention_start_boundary(text, start)
+                && is_mention_end_boundary(text, end)
+            {
+                out.push((start, end));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn filter_valid_outgoing_mentions(
+    clean_text: &str,
+    mentions: &[OutgoingMention],
+) -> Vec<OutgoingMention> {
+    let total_utf16 = clean_text.encode_utf16().count();
+    let mut sorted: Vec<OutgoingMention> = mentions
+        .iter()
+        .filter(|m| {
+            !m.uid.trim().is_empty()
+                && m.len > 0
+                && m.pos.checked_add(m.len).is_some_and(|end| end <= total_utf16)
+        })
+        .cloned()
+        .collect();
+    sorted.sort_by_key(|m| (m.pos, std::cmp::Reverse(m.len)));
+    let mut valid = Vec::with_capacity(sorted.len());
+    let mut last_end = 0usize;
+    let mut total_len = 0usize;
+    for mut m in sorted {
+        if m.pos < last_end {
+            continue;
+        }
+        if total_len.saturating_add(m.len) > total_utf16 {
+            break;
+        }
+        m.mention_type = if m.uid == MENTION_ALL_UID { 1 } else { 0 };
+        last_end = m.pos + m.len;
+        total_len += m.len;
+        valid.push(m);
+    }
+    valid
+}
+
+/// Resolve composer-selected and manually typed `@All` / `@MemberName` tokens into Zalo UTF-16 mentions.
+pub fn resolve_outgoing_mentions(
+    clean_text: &str,
+    selected: &[ComposerMention],
+    members: &[SidebarMember],
+) -> Vec<OutgoingMention> {
+    if clean_text.is_empty() || !clean_text.contains('@') {
+        return Vec::new();
+    }
+    let mut occupied: Vec<(usize, usize)> = Vec::new();
+    let mut raw: Vec<OutgoingMention> = Vec::new();
+
+    for entry in selected {
+        let uid = entry.uid.trim();
+        let name = entry.display_name.trim().trim_start_matches('@').trim();
+        if uid.is_empty() || name.is_empty() {
+            continue;
+        }
+        let tag = format!("@{name}");
+        if let Some((start, end)) = find_unoccupied_mention_span(clean_text, &tag, &occupied) {
+            occupied.push((start, end));
+            let pos = clean_text[..start].encode_utf16().count();
+            let len = clean_text[start..end].encode_utf16().count();
+            raw.push(OutgoingMention {
+                pos,
+                uid: uid.to_string(),
+                len,
+                mention_type: if uid == MENTION_ALL_UID { 1 } else { 0 },
+            });
+        }
+    }
+
+    for (start, end) in find_all_unoccupied_at_all_spans(clean_text, &occupied) {
+        occupied.push((start, end));
+        let pos = clean_text[..start].encode_utf16().count();
+        let len = clean_text[start..end].encode_utf16().count();
+        raw.push(OutgoingMention {
+            pos,
+            uid: MENTION_ALL_UID.to_string(),
+            len,
+            mention_type: 1,
+        });
+    }
+
+    let mut sorted_members: Vec<&SidebarMember> = members
+        .iter()
+        .filter(|m| !m.id.trim().is_empty() && !m.name.trim().is_empty())
+        .collect();
+    sorted_members.sort_by_key(|m| std::cmp::Reverse(m.name.trim().len()));
+    for member in sorted_members {
+        let name = member.name.trim().trim_start_matches('@').trim();
+        if name.is_empty() {
+            continue;
+        }
+        let tag = format!("@{name}");
+        while let Some((start, end)) = find_unoccupied_mention_span(clean_text, &tag, &occupied) {
+            occupied.push((start, end));
+            let pos = clean_text[..start].encode_utf16().count();
+            let len = clean_text[start..end].encode_utf16().count();
+            let uid = member.id.trim().to_string();
+            let mention_type = if uid == MENTION_ALL_UID { 1 } else { 0 };
+            raw.push(OutgoingMention {
+                pos,
+                uid,
+                len,
+                mention_type,
+            });
+        }
+    }
+
+    filter_valid_outgoing_mentions(clean_text, &raw)
+}
+
+/// Strip markdown RTF markers first so mention UTF-16 offsets align with the wire `message` body.
+pub fn resolve_outgoing_mentions_for_raw_text(
+    raw_text: &str,
+    selected: &[ComposerMention],
+    members: &[SidebarMember],
+) -> Vec<OutgoingMention> {
+    let (clean_text, _) = extract_zalo_rtf_text_properties(raw_text);
+    resolve_outgoing_mentions(&clean_text, selected, members)
+}
+
+/// Serialize valid outgoing mentions to the JSON string expected by Zalo's `mentionInfo` field.
+pub fn outgoing_mentions_to_wire_json(
+    clean_text: &str,
+    mentions: &[OutgoingMention],
+) -> Option<String> {
+    let valid = filter_valid_outgoing_mentions(clean_text, mentions);
+    if valid.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&valid).ok()
+}
+
+/// Attach outgoing mention metadata to an optimistic local `ChatMessage` for immediate highlight/profile lookup.
+pub fn apply_outgoing_mentions_to_message(
+    msg: &mut ChatMessage,
+    raw_text: &str,
+    mentions: &[OutgoingMention],
+) {
+    let (clean_text, _) = extract_zalo_rtf_text_properties(raw_text);
+    let valid = filter_valid_outgoing_mentions(&clean_text, mentions);
+    if valid.is_empty() {
+        return;
+    }
+    if let Ok(val) = serde_json::to_value(&valid) {
+        msg.wire_ref.fields.insert("mentions".into(), val);
+    }
+    let utf16: Vec<u16> = clean_text.encode_utf16().collect();
+    for m in &valid {
+        if m.uid == MENTION_ALL_UID {
+            continue;
+        }
+        if let Some(slice) = utf16.get(m.pos..m.pos + m.len) {
+            if let Ok(raw_tag) = String::from_utf16(slice) {
+                let name = raw_tag.trim().trim_start_matches('@').trim();
+                if !name.is_empty() {
+                    msg.resolved_mention_uids
+                        .insert(name.to_string(), m.uid.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Build the group endpoint path (`/api/group/mention` vs `/api/group/sendmsg`) and plaintext params body.
+pub fn build_group_text_payload(
+    grid: &str,
+    text: &str,
+    now: u64,
+    imei: &str,
+    mentions: &[OutgoingMention],
+) -> (&'static str, Value) {
+    build_group_text_payload_with_effect(grid, text, now, imei, mentions, None)
+}
+
+/// Build the group endpoint path and body with optional [`TextEffect`] and `@mention` metadata.
+pub fn build_group_text_payload_with_effect(
+    grid: &str,
+    text: &str,
+    now: u64,
+    imei: &str,
+    mentions: &[OutgoingMention],
+    text_effect: Option<&TextEffect>,
+) -> (&'static str, Value) {
+    let clean_grid = canonical_group_id(grid);
+    let (clean_text, text_props_opt) =
+        extract_zalo_rtf_text_properties_with_effect(text, text_effect);
+    let mention_info = outgoing_mentions_to_wire_json(&clean_text, mentions);
+    let mut body = obj(&[
+        ("grid", json!(clean_grid)),
+        ("message", json!(clean_text)),
+        ("clientId", json!(now)),
+        ("imei", json!(imei)),
+        ("visibility", json!(0)),
+    ]);
+    let endpoint = if let Some(mi) = mention_info {
+        if let Some(map) = body.as_object_mut() {
+            map.insert("mentionInfo".into(), json!(mi));
+            map.insert("ttl".into(), json!(0));
+        }
+        "/api/group/mention"
+    } else {
+        "/api/group/sendmsg"
+    };
+    if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
+        map.insert("textProperties".into(), json!(tp));
+    }
+    (endpoint, body)
+}
+
 /// Send a group text message: `POST {domains.group}/api/group/sendmsg?{common}`
 pub async fn send_group_message(s: &Session, grid: &str, text: &str) -> Result<Value> {
-    send_group_message_with_client_id(s, grid, text, next_client_message_id()).await
+    send_group_message_with_mentions_and_client_id(
+        s,
+        grid,
+        text,
+        &[],
+        next_client_message_id(),
+    )
+    .await
+}
+
+/// Send a group text message with structured `@mention` metadata (`POST /api/group/mention`).
+pub async fn send_group_message_with_mentions(
+    s: &Session,
+    grid: &str,
+    text: &str,
+    mentions: &[OutgoingMention],
+) -> Result<Value> {
+    send_group_message_with_mentions_and_client_id(
+        s,
+        grid,
+        text,
+        mentions,
+        next_client_message_id(),
+    )
+    .await
 }
 
 /// Preserve the request client ID for reconciliation with a later server echo.
@@ -3605,41 +3919,36 @@ pub(crate) async fn send_group_message_with_client_id(
     text: &str,
     now: u64,
 ) -> Result<Value> {
-    send_group_message_with_client_id_and_effect(s, grid, text, now, None).await
+    send_group_message_with_mentions_client_id_and_effect(s, grid, text, &[], now, None).await
 }
 
-/// Send a group text message with an explicit client ID and optional [`TextEffect`].
-pub(crate) async fn send_group_message_with_client_id_and_effect(
+/// Send a group text message with optional `@mention` metadata while preserving `clientId`.
+pub(crate) async fn send_group_message_with_mentions_and_client_id(
     s: &Session,
     grid: &str,
     text: &str,
+    mentions: &[OutgoingMention],
+    now: u64,
+) -> Result<Value> {
+    send_group_message_with_mentions_client_id_and_effect(s, grid, text, mentions, now, None).await
+}
+
+/// Send a group text message with optional `@mention` metadata and [`TextEffect`] while preserving `clientId`.
+pub(crate) async fn send_group_message_with_mentions_client_id_and_effect(
+    s: &Session,
+    grid: &str,
+    text: &str,
+    mentions: &[OutgoingMention],
     now: u64,
     text_effect: Option<&TextEffect>,
 ) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let clean_grid = grid
-        .trim_start_matches("group_")
-        .trim_start_matches('g')
-        .trim_start_matches('G');
-    let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties_with_effect(text, text_effect);
-    let mut body = obj(&[
-        ("grid", json!(clean_grid)),
-        ("message", json!(clean_text)),
-        ("clientId", json!(now)),
-        ("imei", json!(s.imei)),
-        ("visibility", json!(0)),
-    ]);
-    if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
-        map.insert("textProperties".into(), json!(tp));
-    }
+    let (endpoint, body) =
+        build_group_text_payload_with_effect(grid, text, now, &s.imei, mentions, text_effect);
     let params = s.encoded_params(&body)?;
-    let url = format!(
-        "{}/api/group/sendmsg?{}",
-        s.domains.group,
-        s.common_params()
-    );
+    let url = format!("{}{}?{}", s.domains.group, endpoint, s.common_params());
     let form = format!("params={params}");
     let resp = s.post_form(&url, form).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -5732,6 +6041,19 @@ pub async fn send_link_message_with_client_id(
     is_group: bool,
     now: u64,
 ) -> Result<Value> {
+    send_link_message_with_mentions_and_client_id(s, to_id, text, meta, is_group, &[], now).await
+}
+
+/// Send a rich link message with optional group `@mention` metadata while preserving `clientId`.
+pub(crate) async fn send_link_message_with_mentions_and_client_id(
+    s: &Session,
+    to_id: &str,
+    text: &str,
+    meta: &LinkMetadata,
+    is_group: bool,
+    mentions: &[OutgoingMention],
+    now: u64,
+) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -5757,10 +6079,9 @@ pub async fn send_link_message_with_client_id(
 
     let res: Result<Value> = async {
         if is_group {
-            let clean_grid = to_id
-                .trim_start_matches("group_")
-                .trim_start_matches('g')
-                .trim_start_matches('G');
+            let clean_grid = canonical_group_id(to_id);
+            let mention_info = outgoing_mentions_to_wire_json(msg_str, mentions)
+                .unwrap_or_else(|| "[]".to_string());
             let body = obj(&[
                 ("grid", json!(clean_grid)),
                 ("msg", json!(msg_str)),
@@ -5772,7 +6093,7 @@ pub async fn send_link_message_with_client_id(
                 ("type", json!(0)),
                 ("media", json!(media_json)),
                 ("clientId", json!(now)),
-                ("mentionInfo", json!("[]")),
+                ("mentionInfo", json!(mention_info)),
                 ("language", json!("vi")),
                 ("ttl", json!(0)),
                 ("imei", json!(s.imei)),
@@ -5845,7 +6166,14 @@ pub async fn send_link_message_with_client_id(
                 format!("{msg_str}\n{}", meta.url)
             };
             if is_group {
-                send_group_message_with_client_id(s, to_id, &fallback_text, now).await
+                send_group_message_with_mentions_and_client_id(
+                    s,
+                    to_id,
+                    &fallback_text,
+                    mentions,
+                    now,
+                )
+                .await
             } else {
                 send_message_with_client_id(s, to_id, &fallback_text, now).await
             }
@@ -7398,6 +7726,20 @@ pub(crate) async fn send_quote_message_with_client_id(
     is_group: bool,
     now: u64,
 ) -> Result<Value> {
+    send_quote_message_with_mentions_and_client_id(s, to_id, text, quoted, is_group, &[], now)
+        .await
+}
+
+/// Send a quote reply with optional group `@mention` metadata while preserving `clientId`.
+pub(crate) async fn send_quote_message_with_mentions_and_client_id(
+    s: &Session,
+    to_id: &str,
+    text: &str,
+    quoted: &ChatMessage,
+    is_group: bool,
+    mentions: &[OutgoingMention],
+    now: u64,
+) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -7454,6 +7796,12 @@ pub(crate) async fn send_quote_message_with_client_id(
                 ("imei", json!(s.imei)),
                 ("zsource", json!(101)),
             ]);
+            if let (Some(mi), Some(map)) = (
+                outgoing_mentions_to_wire_json(&clean_text, mentions),
+                body.as_object_mut(),
+            ) {
+                map.insert("mentionInfo".into(), json!(mi));
+            }
             if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
                 map.insert("textProperties".into(), json!(tp));
             }
@@ -7527,7 +7875,7 @@ pub(crate) async fn send_quote_message_with_client_id(
                 &format!("quote failed, sending without reply link: {err}"),
             );
             if is_group {
-                send_group_message_with_client_id(s, to_id, text, now).await
+                send_group_message_with_mentions_and_client_id(s, to_id, text, mentions, now).await
             } else {
                 send_message_with_client_id(s, to_id, text, now).await
             }

@@ -41,7 +41,8 @@ pub(crate) mod worker;
 pub(crate) mod workspace;
 
 pub use workspace::{
-    render_chat_stream_frame, render_clamped_centered_banner, sanitize_sidebar_preview_text,
+    extract_active_mention_query, is_active_mention_already_committed, render_chat_stream_frame,
+    render_clamped_centered_banner, replace_active_mention_in_text, sanitize_sidebar_preview_text,
     ChatStreamFrameOpts,
 };
 pub use messages::{
@@ -1454,6 +1455,7 @@ pub enum GuiEvent {
         thread_id: String,
         text: String,
         msg_id: String,
+        mentions: Vec<crate::chat::OutgoingMention>,
     },
     StyledMessageSent {
         client_message_id: String,
@@ -1461,6 +1463,7 @@ pub enum GuiEvent {
         text: String,
         msg_id: String,
         text_effect: crate::chat::TextEffect,
+        mentions: Vec<crate::chat::OutgoingMention>,
     },
     StickerSent {
         client_message_id: String,
@@ -1560,6 +1563,7 @@ pub enum GuiEvent {
         text: String,
         msg_id: String,
         quoted: ChatMessage,
+        mentions: Vec<crate::chat::OutgoingMention>,
     },
     Reacted {
         thread_id: String,
@@ -3664,7 +3668,9 @@ pub struct ZaloGuiApp {
     last_composer_edit_at: std::time::Instant,
     composer_sticker_selected: Option<usize>,
     composer_mention_selected: usize,
-    dismissed_mention_suggest_for: String,
+    composer_mention_follow_selection: bool,
+    composer_mention_last_query: String,
+    dismissed_mention_suggest_for: Option<String>,
     composer_emoji_selected: usize,
     composer_emoji_follow_selection: bool,
     composer_emoji_last_query: String,
@@ -3840,6 +3846,10 @@ pub struct ZaloGuiApp {
     draft_reply_map: HashMap<String, String>,
     /// Quoted message kept with the draft so compaction cannot drop the reply banner.
     draft_reply_msgs: HashMap<String, ChatMessage>,
+    /// Selected `@mention` entries attached to the active composer text before send.
+    pub(super) composer_mentions: Vec<crate::chat::ComposerMention>,
+    /// Pending `@mention` entries saved per thread draft when switching conversations.
+    draft_mentions_map: HashMap<String, Vec<crate::chat::ComposerMention>>,
     /// Thread đang có nháp (cache từ `list_draft_threads`, để vẽ badge "nháp") (WaveA1).
     draft_threads: HashSet<String>,
     /// Modal quản lý reminder + cache list (WaveA1).
@@ -4320,7 +4330,9 @@ impl ZaloGuiApp {
             last_composer_edit_at: std::time::Instant::now(),
             composer_sticker_selected: None,
             composer_mention_selected: 0,
-            dismissed_mention_suggest_for: String::new(),
+            composer_mention_follow_selection: false,
+            composer_mention_last_query: String::new(),
+            dismissed_mention_suggest_for: None,
             composer_emoji_selected: 0,
             composer_emoji_follow_selection: false,
             composer_emoji_last_query: String::new(),
@@ -4453,6 +4465,8 @@ impl ZaloGuiApp {
             draft_map: HashMap::new(),
             draft_reply_map: HashMap::new(),
             draft_reply_msgs: HashMap::new(),
+            composer_mentions: Vec::new(),
+            draft_mentions_map: HashMap::new(),
             draft_threads: HashSet::new(),
             reminder_modal_open: false,
             reminder_items: Vec::new(),
@@ -5916,12 +5930,20 @@ impl ZaloGuiApp {
             self.draft_map.remove(&old_tid);
             self.draft_reply_map.remove(&old_tid);
             self.draft_reply_msgs.remove(&old_tid);
+            self.draft_mentions_map.remove(&old_tid);
             self.draft_threads.remove(&old_tid);
         } else {
             if !text.trim().is_empty() {
                 self.draft_map.insert(old_tid.clone(), text.clone());
+                if !self.composer_mentions.is_empty() {
+                    self.draft_mentions_map
+                        .insert(old_tid.clone(), self.composer_mentions.clone());
+                } else {
+                    self.draft_mentions_map.remove(&old_tid);
+                }
             } else {
                 self.draft_map.remove(&old_tid);
+                self.draft_mentions_map.remove(&old_tid);
             }
             if !reply_ref.trim().is_empty() {
                 self.draft_reply_map.insert(old_tid.clone(), reply_ref.clone());
@@ -5947,8 +5969,14 @@ impl ZaloGuiApp {
     pub(super) fn load_draft_for(&mut self, thread_id: &str) {
         if let Some(text) = self.draft_map.get(thread_id).cloned() {
             self.input_message = text;
+            self.composer_mentions = self
+                .draft_mentions_map
+                .get(thread_id)
+                .cloned()
+                .unwrap_or_default();
         } else {
             self.input_message.clear();
+            self.composer_mentions.clear();
         }
         if let Some(ref_id) = self.draft_reply_map.get(thread_id).cloned() {
             let found = {
@@ -5974,6 +6002,10 @@ impl ZaloGuiApp {
         }
         self.dismissed_sticker_suggest_for.clear();
         self.composer_sticker_selected = None;
+        self.dismissed_mention_suggest_for = None;
+        self.composer_mention_selected = 0;
+        self.composer_mention_follow_selection = false;
+        self.composer_mention_last_query.clear();
         self.dismissed_emoji_suggest_for.clear();
         self.composer_emoji_selected = 0;
         self.composer_emoji_follow_selection = false;
@@ -6345,6 +6377,7 @@ impl ZaloGuiApp {
                                     to_id: o.thread_id.clone(),
                                     text: o.text.clone(),
                                     is_group,
+                                    mentions: Vec::new(),
                                 });
                             }
                         }
@@ -6926,6 +6959,7 @@ impl ZaloGuiApp {
                             to_id: thread_id.clone(),
                             text,
                             is_group,
+                            mentions: Vec::new(),
                         });
                     }
                     if let Some(idx) = self.threads.iter().position(|t| t.id == thread_id) {
@@ -7532,6 +7566,8 @@ impl ZaloGuiApp {
                         self.draft_map.clear();
                         self.draft_reply_map.clear();
                         self.draft_reply_msgs.clear();
+                        self.composer_mentions.clear();
+                        self.draft_mentions_map.clear();
                         self.draft_threads.clear();
                         self.reminder_items.clear();
                         self.reminder_due_pending.clear();
@@ -7697,51 +7733,78 @@ impl ZaloGuiApp {
                                     .collect();
                                 let seen = existing.unread.last_seen_id.as_deref().unwrap_or("");
                                 #[cfg(windows)]
-                                if parked_live
-                                    && !is_thread_muted
-                                    && self.settings.enable_notifications
                                 {
-                                    let existing_hidden_locked =
-                                        crate::app_lock::hidden_chat_requires_pin(
-                                            self.settings.hidden_chat_pin_enabled,
-                                            &self.settings.hidden_chat_pin_salt,
-                                            &self.settings.hidden_chat_pin_hash,
-                                        ) && (self.settings.hidden_threads.contains(&existing.id)
-                                            || existing.presentation.hidden)
-                                            && !self.unlocked_hidden_threads.contains(&existing.id);
-                                    if let Some(tray) = &mut self.windows_tray {
-                                        if tray.record_message_alerts(
-                                            &self.user_uin,
-                                            &nt.id,
-                                            &nt.messages,
-                                            seen,
-                                        ) {
-                                            new_incoming_alert = true;
-                                            if let Some(m) = nt
-                                                .messages
-                                                .iter()
-                                                .rev()
-                                                .find(|m| tray_unread_message(m, seen))
-                                            {
-                                                let (sender_label, preview_short) =
-                                                    format_incoming_notification_text(
-                                                        &existing.name,
-                                                        existing.is_group,
-                                                        &m.sender,
-                                                        &m.text,
+                                    let parked_mention_for_me = nt.messages.iter().any(|m| {
+                                        tray_unread_message(m, seen)
+                                            && crate::unread::detect_message_mention(
+                                                m,
+                                                &self.user_uin,
+                                            )
+                                    });
+                                    if parked_live
+                                        && (!is_thread_muted || parked_mention_for_me)
+                                        && self.settings.enable_notifications
+                                    {
+                                        let existing_hidden_locked =
+                                            crate::app_lock::hidden_chat_requires_pin(
+                                                self.settings.hidden_chat_pin_enabled,
+                                                &self.settings.hidden_chat_pin_salt,
+                                                &self.settings.hidden_chat_pin_hash,
+                                            ) && (self.settings.hidden_threads.contains(&existing.id)
+                                                || existing.presentation.hidden)
+                                                && !self.unlocked_hidden_threads.contains(&existing.id);
+                                        if let Some(tray) = &mut self.windows_tray {
+                                            if tray.record_message_alerts(
+                                                &self.user_uin,
+                                                &nt.id,
+                                                &nt.messages,
+                                                seen,
+                                            ) {
+                                                new_incoming_alert = true;
+                                                let chosen_msg = if is_thread_muted {
+                                                    nt.messages.iter().rev().find(|m| {
+                                                        tray_unread_message(m, seen)
+                                                            && crate::unread::detect_message_mention(
+                                                                m,
+                                                                &self.user_uin,
+                                                            )
+                                                    })
+                                                } else {
+                                                    nt.messages
+                                                        .iter()
+                                                        .rev()
+                                                        .find(|m| tray_unread_message(m, seen))
+                                                };
+                                                if let Some(m) = chosen_msg {
+                                                    let raw_alert_text = if crate::unread::detect_message_mention(
+                                                        m,
+                                                        &self.user_uin,
+                                                    ) && !m.text.starts_with("[Nhắc đến bạn]")
+                                                    {
+                                                        format!("[Nhắc đến bạn] {}", m.text)
+                                                    } else {
+                                                        m.text.clone()
+                                                    };
+                                                    let (sender_label, preview_short) =
+                                                        format_incoming_notification_text(
+                                                            &existing.name,
+                                                            existing.is_group,
+                                                            &m.sender,
+                                                            &raw_alert_text,
+                                                        );
+                                                    let (title, body, _) = mask_chat_notification_payload(
+                                                        mask_notifications || existing_hidden_locked,
+                                                        &sender_label,
+                                                        &preview_short,
+                                                        None,
+                                                        1,
                                                     );
-                                                let (title, body, _) = mask_chat_notification_payload(
-                                                    mask_notifications || existing_hidden_locked,
-                                                    &sender_label,
-                                                    &preview_short,
-                                                    None,
-                                                    1,
-                                                );
-                                                let icon = cached_avatar_notify_icon(
-                                                    existing.avatar.as_deref(),
-                                                );
-                                                last_notify_thread_id = Some(existing.id.clone());
-                                                chat_banners.push((title, body, icon));
+                                                    let icon = cached_avatar_notify_icon(
+                                                        existing.avatar.as_deref(),
+                                                    );
+                                                    last_notify_thread_id = Some(existing.id.clone());
+                                                    chat_banners.push((title, body, icon));
+                                                }
                                             }
                                         }
                                     }
@@ -7753,7 +7816,17 @@ impl ZaloGuiApp {
                                             tray_unread_message(m, seen)
                                                 && (seen.is_empty() || !old_ids.contains(&m.id))
                                         })
-                                        .map(|m| (m.id.clone(), m.sender.clone(), m.text.clone()))
+                                        .map(|m| {
+                                            (
+                                                m.id.clone(),
+                                                m.sender.clone(),
+                                                m.text.clone(),
+                                                crate::unread::detect_message_mention(
+                                                    m,
+                                                    &self.user_uin,
+                                                ),
+                                            )
+                                        })
                                         .collect::<Vec<_>>()
                                 });
                                 let mut nt = nt;
@@ -7763,6 +7836,11 @@ impl ZaloGuiApp {
                                     nt.vanish = None;
                                 }
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                if !is_history_delivery {
+                                    existing
+                                        .unread
+                                        .observe_for_account(&existing.messages, &self.user_uin);
+                                }
                                 if let Some(edge) = history_window_edge {
                                     crate::history_sync::trim_below_window(
                                         &mut existing.messages,
@@ -7797,7 +7875,17 @@ impl ZaloGuiApp {
                                             old_max_ts,
                                         )
                                         .into_iter()
-                                        .map(|m| (m.id.clone(), m.sender.clone(), m.text.clone()))
+                                        .map(|m| {
+                                            (
+                                                m.id.clone(),
+                                                m.sender.clone(),
+                                                m.text.clone(),
+                                                crate::unread::detect_message_mention(
+                                                    m,
+                                                    &self.user_uin,
+                                                ),
+                                            )
+                                        })
                                         .collect()
                                     });
                                     if !fresh_unread_ids.is_empty() {
@@ -7808,7 +7896,7 @@ impl ZaloGuiApp {
                                             && is_focused
                                             && self.user_engaged_active_thread
                                         {
-                                            for (mid, _, _) in &fresh_unread_ids {
+                                            for (mid, _, _, _) in &fresh_unread_ids {
                                                 self.notified_msg_ids.insert(mid.clone());
                                             }
                                             self.unread_counts.remove(&existing.id);
@@ -7836,28 +7924,46 @@ impl ZaloGuiApp {
                                                 }
                                             }
                                         } else {
-                                            let notify_items: Vec<(String, String, String)> =
+                                            let notify_items: Vec<(String, String, String, bool)> =
                                                 fresh_unread_ids
                                                     .into_iter()
-                                                    .filter(|(mid, _, _)| {
+                                                    .filter(|(mid, _, _, _)| {
                                                         self.notified_msg_ids.insert(mid.clone())
                                                     })
                                                     .collect();
                                             let inc_cnt = notify_items.len();
+                                            let has_mention_alert = notify_items
+                                                .iter()
+                                                .any(|(_, _, _, mentions_me)| *mentions_me);
                                             if inc_cnt > 0 {
                                                 unread_changed = true;
                                                 *self
                                                     .unread_counts
                                                     .entry(existing.id.clone())
                                                     .or_insert(0) += inc_cnt;
-                                                if !is_thread_muted
+                                                if (!is_thread_muted || has_mention_alert)
                                                     && !parked
                                                     && !is_history_delivery
                                                 {
                                                     new_incoming_alert = true;
-                                                    if let Some((_, sender_raw, text_raw)) =
+                                                    let chosen_item = if is_thread_muted {
+                                                        notify_items
+                                                            .iter()
+                                                            .rev()
+                                                            .find(|(_, _, _, mentions_me)| *mentions_me)
+                                                    } else {
                                                         notify_items.last()
+                                                    };
+                                                    if let Some((_, sender_raw, text_raw, mentions_me)) =
+                                                        chosen_item
                                                     {
+                                                        let alert_text = if *mentions_me
+                                                            && !text_raw.starts_with("[Nhắc đến bạn]")
+                                                        {
+                                                            format!("[Nhắc đến bạn] {text_raw}")
+                                                        } else {
+                                                            text_raw.clone()
+                                                        };
                                                         let unread_for_thread = self
                                                             .unread_counts
                                                             .get(&existing.id)
@@ -7876,7 +7982,7 @@ impl ZaloGuiApp {
                                                         push_thread_chat_notification(
                                                             existing,
                                                             sender_raw,
-                                                            text_raw,
+                                                            &alert_text,
                                                             unread_for_thread,
                                                             mask_notifications
                                                                 || existing_hidden_locked,
@@ -7996,49 +8102,78 @@ impl ZaloGuiApp {
                                     &nt,
                                     now_ts,
                                 );
-                                let seen = nt.unread.last_seen_id.as_deref().unwrap_or("");
+                                let seen_owned =
+                                    nt.unread.last_seen_id.clone().unwrap_or_default();
+                                let seen = seen_owned.as_str();
                                 #[cfg(windows)]
-                                if parked_live
-                                    && !is_thread_muted
-                                    && self.settings.enable_notifications
                                 {
-                                    let nt_hidden_locked = self.is_thread_hidden_locked(
-                                        &nt.id,
-                                        nt.presentation.hidden,
-                                    );
-                                    if let Some(tray) = &mut self.windows_tray {
-                                        if tray.record_message_alerts(
-                                            &self.user_uin,
+                                    let parked_mention_for_me = nt.messages.iter().any(|m| {
+                                        tray_unread_message(m, seen)
+                                            && crate::unread::detect_message_mention(
+                                                m,
+                                                &self.user_uin,
+                                            )
+                                    });
+                                    if parked_live
+                                        && (!is_thread_muted || parked_mention_for_me)
+                                        && self.settings.enable_notifications
+                                    {
+                                        let nt_hidden_locked = self.is_thread_hidden_locked(
                                             &nt.id,
-                                            &nt.messages,
-                                            seen,
-                                        ) {
-                                            new_incoming_alert = true;
-                                            if let Some(m) = nt
-                                                .messages
-                                                .iter()
-                                                .rev()
-                                                .find(|m| tray_unread_message(m, seen))
-                                            {
-                                                let (sender_label, preview_short) =
-                                                    format_incoming_notification_text(
-                                                        &nt.name,
-                                                        nt.is_group,
-                                                        &m.sender,
-                                                        &m.text,
+                                            nt.presentation.hidden,
+                                        );
+                                        if let Some(tray) = &mut self.windows_tray {
+                                            if tray.record_message_alerts(
+                                                &self.user_uin,
+                                                &nt.id,
+                                                &nt.messages,
+                                                seen,
+                                            ) {
+                                                new_incoming_alert = true;
+                                                let chosen_msg = if is_thread_muted {
+                                                    nt.messages.iter().rev().find(|m| {
+                                                        tray_unread_message(m, seen)
+                                                            && crate::unread::detect_message_mention(
+                                                                m,
+                                                                &self.user_uin,
+                                                            )
+                                                    })
+                                                } else {
+                                                    nt.messages
+                                                        .iter()
+                                                        .rev()
+                                                        .find(|m| tray_unread_message(m, seen))
+                                                };
+                                                if let Some(m) = chosen_msg {
+                                                    let raw_alert_text = if crate::unread::detect_message_mention(
+                                                        m,
+                                                        &self.user_uin,
+                                                    ) && !m.text.starts_with("[Nhắc đến bạn]")
+                                                    {
+                                                        format!("[Nhắc đến bạn] {}", m.text)
+                                                    } else {
+                                                        m.text.clone()
+                                                    };
+                                                    let (sender_label, preview_short) =
+                                                        format_incoming_notification_text(
+                                                            &nt.name,
+                                                            nt.is_group,
+                                                            &m.sender,
+                                                            &raw_alert_text,
+                                                        );
+                                                    let (title, body, _) = mask_chat_notification_payload(
+                                                        mask_notifications || nt_hidden_locked,
+                                                        &sender_label,
+                                                        &preview_short,
+                                                        None,
+                                                        1,
                                                     );
-                                                let (title, body, _) = mask_chat_notification_payload(
-                                                    mask_notifications || nt_hidden_locked,
-                                                    &sender_label,
-                                                    &preview_short,
-                                                    None,
-                                                    1,
-                                                );
-                                                let icon = cached_avatar_notify_icon(
-                                                    nt.avatar.as_deref(),
-                                                );
-                                                last_notify_thread_id = Some(nt.id.clone());
-                                                chat_banners.push((title, body, icon));
+                                                    let icon = cached_avatar_notify_icon(
+                                                        nt.avatar.as_deref(),
+                                                    );
+                                                    last_notify_thread_id = Some(nt.id.clone());
+                                                    chat_banners.push((title, body, icon));
+                                                }
                                             }
                                         }
                                     }
@@ -8050,7 +8185,7 @@ impl ZaloGuiApp {
                                     self.threads.push(nt);
                                     continue;
                                 }
-                                let unseen_items: Vec<(String, String, String)> = nt
+                                let unseen_items: Vec<(String, String, String, bool)> = nt
                                     .messages
                                     .iter()
                                     .filter(|m| {
@@ -8064,23 +8199,54 @@ impl ZaloGuiApp {
                                             && (m.id.is_empty()
                                                 || self.notified_msg_ids.insert(m.id.clone()))
                                     })
-                                    .map(|m| (m.id.clone(), m.sender.clone(), m.text.clone()))
+                                    .map(|m| {
+                                        (
+                                            m.id.clone(),
+                                            m.sender.clone(),
+                                            m.text.clone(),
+                                            crate::unread::detect_message_mention(
+                                                m,
+                                                &self.user_uin,
+                                            ),
+                                        )
+                                    })
                                     .collect();
+                                if !is_history_delivery {
+                                    nt.unread.observe_for_account(&nt.messages, &self.user_uin);
+                                }
                                 let inc_cnt = unseen_items.len();
+                                let has_mention_alert = unseen_items
+                                    .iter()
+                                    .any(|(_, _, _, mentions_me)| *mentions_me);
                                 if inc_cnt > 0 && (nt.id != active_tid || !is_focused) {
                                     unread_changed = true;
                                     *self.unread_counts.entry(nt.id.clone()).or_insert(0) +=
                                         inc_cnt;
                                 }
                                 if !parked
-                                    && !is_thread_muted
+                                    && (!is_thread_muted || has_mention_alert)
                                     && inc_cnt > 0
                                     && (nt.id != active_tid || !is_focused)
                                 {
                                     new_incoming_alert = true;
-                                    if let Some((_, sender_raw, text_raw)) =
+                                    let chosen_item = if is_thread_muted {
+                                        unseen_items
+                                            .iter()
+                                            .rev()
+                                            .find(|(_, _, _, mentions_me)| *mentions_me)
+                                    } else {
                                         unseen_items.last()
+                                    };
+                                    if let Some((_, sender_raw, text_raw, mentions_me)) =
+                                        chosen_item
                                     {
+                                        let alert_text = if *mentions_me
+                                            && !text_raw.starts_with("[Nhắc đến bạn]")
+                                        {
+                                            format!("[Nhắc đến bạn] {text_raw}")
+                                        } else {
+                                            text_raw.clone()
+                                        };
                                         let nt_hidden_locked = self.is_thread_hidden_locked(
                                             &nt.id,
                                             nt.presentation.hidden,
@@ -8089,7 +8255,7 @@ impl ZaloGuiApp {
                                         push_thread_chat_notification(
                                             &nt,
                                             sender_raw,
-                                            text_raw,
+                                            &alert_text,
                                             inc_cnt,
                                             mask_notifications || nt_hidden_locked,
                                             self.settings.tray_bubble_mode,
@@ -8324,6 +8490,8 @@ impl ZaloGuiApp {
                     self.group_jump_pending = None;
                     self.draft_reply_map.clear();
                     self.draft_reply_msgs.clear();
+                    self.composer_mentions.clear();
+                    self.draft_mentions_map.clear();
                     self.replying_to = None;
                 }
                 GuiEvent::BackgroundAccountActivity(activity) => {
@@ -8434,6 +8602,8 @@ impl ZaloGuiApp {
                     self.draft_map.clear();
                     self.draft_reply_map.clear();
                     self.draft_reply_msgs.clear();
+                    self.composer_mentions.clear();
+                    self.draft_mentions_map.clear();
                     self.draft_threads.clear();
                     self.reminder_items.clear();
                     self.reminder_due_pending.clear();
@@ -8462,6 +8632,7 @@ impl ZaloGuiApp {
                     text,
                     msg_id,
                     text_effect,
+                    mentions,
                 } => {
                     let sent_matches_draft = self.draft_matches_sent(&thread_id, &text, None);
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -8473,30 +8644,36 @@ impl ZaloGuiApp {
                         } else {
                             msg_id
                         };
-                        merge_sent_message(
-                            t,
-                            ChatMessage {
-                                id: final_id,
-                                client_message_id,
-                                sender: "Tôi".into(),
-                                text,
-                                time: now,
-                                is_outgoing: true,
-                                ts: (crate::login::unix_now() * 1000) as i64,
-                                text_effect: if text_effect.is_empty() {
-                                    None
-                                } else {
-                                    Some(text_effect)
-                                },
-                                ..Default::default()
+                        let mut sent_msg = ChatMessage {
+                            id: final_id,
+                            client_message_id,
+                            sender: "Tôi".into(),
+                            text: text.clone(),
+                            time: now,
+                            is_outgoing: true,
+                            ts: (crate::login::unix_now() * 1000) as i64,
+                            text_effect: if text_effect.is_empty() {
+                                None
+                            } else {
+                                Some(text_effect)
                             },
-                        );
+                            ..Default::default()
+                        };
+                        if !mentions.is_empty() {
+                            crate::chat::apply_outgoing_mentions_to_message(
+                                &mut sent_msg,
+                                &text,
+                                &mentions,
+                            );
+                        }
+                        merge_sent_message(t, sent_msg);
                         self.persist_threads_async();
                     }
                     if sent_matches_draft {
                         self.draft_map.remove(&thread_id);
                         self.draft_reply_map.remove(&thread_id);
                         self.draft_reply_msgs.remove(&thread_id);
+                        self.draft_mentions_map.remove(&thread_id);
                         self.draft_threads.remove(&thread_id);
                         let db = crate::store::db_path_for_account(&self.user_uin);
                         if let Ok(mut st) = crate::store::MessageStore::open(&db) {
@@ -8510,6 +8687,7 @@ impl ZaloGuiApp {
                     thread_id,
                     text,
                     msg_id,
+                    mentions,
                 } => {
                     let sent_matches_draft = self.draft_matches_sent(&thread_id, &text, None);
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -8521,16 +8699,23 @@ impl ZaloGuiApp {
                         } else {
                             msg_id
                         };
-                        let sent_msg = ChatMessage {
+                        let mut sent_msg = ChatMessage {
                             id: final_id,
                             client_message_id,
                             sender: "Tôi".into(),
-                            text,
+                            text: text.clone(),
                             time: now,
                             is_outgoing: true,
                             ts: (crate::login::unix_now() * 1000) as i64,
                             ..Default::default()
                         };
+                        if !mentions.is_empty() {
+                            crate::chat::apply_outgoing_mentions_to_message(
+                                &mut sent_msg,
+                                &text,
+                                &mentions,
+                            );
+                        }
                         let merged = merge_sent_message(t, sent_msg);
                         let delta = t.delta_clone(vec![merged]);
                         self.persist_message_delta_async(vec![delta]);
@@ -8541,6 +8726,7 @@ impl ZaloGuiApp {
                         self.draft_map.remove(&thread_id);
                         self.draft_reply_map.remove(&thread_id);
                         self.draft_reply_msgs.remove(&thread_id);
+                        self.draft_mentions_map.remove(&thread_id);
                         self.draft_threads.remove(&thread_id);
                         self.persist_gui_db_write_async(worker::GuiDbWrite::DeleteDraft {
                             thread_id: thread_id.clone(),
@@ -8609,6 +8795,7 @@ impl ZaloGuiApp {
                     text,
                     msg_id,
                     quoted,
+                    mentions,
                 } => {
                     let sent_matches_draft =
                         self.draft_matches_sent(&thread_id, &text, Some(quoted.id.as_str()));
@@ -8639,11 +8826,11 @@ impl ZaloGuiApp {
                                 Some(preview)
                             }
                         };
-                        let sent_msg = ChatMessage {
+                        let mut sent_msg = ChatMessage {
                             id: final_id,
                             client_message_id,
                             sender: "Tôi".into(),
-                            text,
+                            text: text.clone(),
                             time: now,
                             is_outgoing: true,
                             ts: (crate::login::unix_now() * 1000) as i64,
@@ -8653,6 +8840,13 @@ impl ZaloGuiApp {
                             reply_to_thumb,
                             ..Default::default()
                         };
+                        if !mentions.is_empty() {
+                            crate::chat::apply_outgoing_mentions_to_message(
+                                &mut sent_msg,
+                                &text,
+                                &mentions,
+                            );
+                        }
                         let merged = merge_sent_message(t, sent_msg);
                         let delta = t.delta_clone(vec![merged]);
                         self.persist_message_delta_async(vec![delta]);
@@ -8662,6 +8856,7 @@ impl ZaloGuiApp {
                         self.draft_map.remove(&thread_id);
                         self.draft_reply_map.remove(&thread_id);
                         self.draft_reply_msgs.remove(&thread_id);
+                        self.draft_mentions_map.remove(&thread_id);
                         self.draft_threads.remove(&thread_id);
                         self.persist_gui_db_write_async(worker::GuiDbWrite::DeleteDraft {
                             thread_id: thread_id.clone(),
@@ -9782,8 +9977,10 @@ impl ZaloGuiApp {
                                 }
                             }
                         }
-                        t.presentation.members = members.clone();
-                        t.presentation.member_count = Some(members.len() as u64);
+                        if !members.is_empty() {
+                            t.presentation.members = members.clone();
+                            t.presentation.member_count = Some(members.len() as u64);
+                        }
                     }
                     self.group_members_map.insert(group_id, members);
                 }
@@ -10988,6 +11185,7 @@ impl ZaloGuiApp {
                                 to_id: o.thread_id.clone(),
                                 text: o.text.clone(),
                                 is_group,
+                                mentions: Vec::new(),
                             });
                         }
                     }

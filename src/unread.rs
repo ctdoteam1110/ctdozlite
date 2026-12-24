@@ -926,3 +926,19 @@ pub fn classify_message_mention(message: &ChatMessage, account: &str) -> Mention
         MentionDetection::NoMention
     }
 }
+
+/// Return `true` when any live incoming message in `messages` mentions `account` (or `@All`).
+pub fn incoming_batch_mentions_account(messages: &[ChatMessage], account: &str) -> bool {
+    messages
+        .iter()
+        .any(|m| !m.is_outgoing && detect_message_mention(m, account))
+}
+
+/// Muted threads still alert when a live incoming message mentions the logged-in account.
+pub fn should_alert_for_incoming_batch(
+    is_thread_muted: bool,
+    messages: &[ChatMessage],
+    account: &str,
+) -> bool {
+    !is_thread_muted || incoming_batch_mentions_account(messages, account)
+}

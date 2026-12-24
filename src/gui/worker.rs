@@ -794,6 +794,7 @@ pub enum WorkerCmd {
         to_id: String,
         text: String,
         is_group: bool,
+        mentions: Vec<crate::chat::OutgoingMention>,
     },
     /// Send a text message with rich [`crate::chat::TextEffect`] (`Aa` font/color/size).
     SendStyledMessage {
@@ -801,12 +802,14 @@ pub enum WorkerCmd {
         text: String,
         is_group: bool,
         text_effect: crate::chat::TextEffect,
+        mentions: Vec<crate::chat::OutgoingMention>,
     },
     SendQuote {
         to_id: String,
         text: String,
         quoted: ChatMessage,
         is_group: bool,
+        mentions: Vec<crate::chat::OutgoingMention>,
     },
     Forward {
         target_id: String,
@@ -2809,6 +2812,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: item.thread_id.clone(),
                                                 text: item.text.clone(),
                                                 msg_id,
+                                                mentions: Vec::new(),
                                             });
                                         }
                                     }
@@ -3074,6 +3078,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         to_id: o.thread_id.clone(),
                                                         text: o.text.clone(),
                                                         is_group,
+                                                        mentions: Vec::new(),
                                                     });
                                                 }
                                             }
@@ -5657,6 +5662,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                                 thread_id: t.id.clone(),
                                                                                 text: reply_text,
                                                                                 msg_id,
+                                                                                mentions: Vec::new(),
                                                                             });
                                                                         }
                                                                     }
@@ -6700,6 +6706,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             text,
                             is_group,
                             text_effect,
+                            mentions,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -6708,10 +6715,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let s = session_clone.lock().await.clone();
                                 let client_id = crate::chat::next_client_message_id();
                                 let res = if is_group {
-                                    crate::chat::send_group_message_with_client_id_and_effect(
+                                    crate::chat::send_group_message_with_mentions_client_id_and_effect(
                                         &s,
                                         &to_id,
                                         &text,
+                                        &mentions,
                                         client_id,
                                         Some(&text_effect),
                                     )
@@ -6735,6 +6743,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             text,
                                             msg_id,
                                             text_effect,
+                                            mentions,
                                         });
                                         ctx_clone.request_repaint();
                                     }
@@ -6755,6 +6764,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             to_id,
                             text,
                             is_group,
+                            mentions,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -6774,8 +6784,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         });
                                     let _ =
                                         gui_tx_clone.send(GuiEvent::LinkPreviewReady(meta.clone()));
-                                    match crate::chat::send_link_message_with_client_id(
-                                        &s, &to_id, &text, &meta, is_group, client_id)
+                                    match crate::chat::send_link_message_with_mentions_and_client_id(
+                                        &s, &to_id, &text, &meta, is_group, &mentions, client_id)
                                     .await
                                     {
                                         Ok(resp) => {
@@ -6786,11 +6796,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             } else {
                                                 msg_id
                                             };
-                                            let msg = ChatMessage {
+                                            let mut msg = ChatMessage {
                                                 id: final_id,
                                                 client_message_id: client_id.to_string(),
                                                 sender: "Tôi".into(),
-                                                text,
+                                                text: text.clone(),
                                                 time: now,
                                                 is_outgoing: true,
                                                 ts: (crate::login::unix_now() * 1000) as i64,
@@ -6818,6 +6828,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 },
                                                 ..Default::default()
                                             };
+                                            if is_group && !mentions.is_empty() {
+                                                crate::chat::apply_outgoing_mentions_to_message(
+                                                    &mut msg, &text, &mentions,
+                                                );
+                                            }
                                             let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
                                                 thread_id: to_id,
                                                 msg,
@@ -6840,7 +6855,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
 
                                 let res = if is_group {
-                                    crate::chat::send_group_message_with_client_id(&s, &to_id, &text, client_id).await
+                                    crate::chat::send_group_message_with_mentions_and_client_id(
+                                        &s, &to_id, &text, &mentions, client_id,
+                                    )
+                                    .await
                                 } else {
                                     crate::chat::send_message_with_client_id(&s, &to_id, &text, client_id).await
                                 };
@@ -6852,6 +6870,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             thread_id: to_id,
                                             text,
                                             msg_id,
+                                            mentions,
                                         });
                                         ctx_clone.request_repaint();
                                     }
@@ -6902,6 +6921,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             text,
                             quoted,
                             is_group,
+                            mentions,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -6909,8 +6929,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
                                 let client_id = crate::chat::next_client_message_id();
-                                match crate::chat::send_quote_message_with_client_id(
-                                    &s, &to_id, &text, &quoted, is_group, client_id)
+                                match crate::chat::send_quote_message_with_mentions_and_client_id(
+                                    &s, &to_id, &text, &quoted, is_group, &mentions, client_id)
                                 .await
                                 {
                                     Ok(resp) => {
@@ -6920,6 +6940,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             text,
                                             msg_id: extract_msg_id(&resp),
                                             quoted,
+                                            mentions,
                                         });
                                     }
                                     Err(e) => {
@@ -7000,6 +7021,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: target_id.clone(),
                                                 text: clean_text.to_string(),
                                                 msg_id,
+                                                mentions: Vec::new(),
                                             });
                                         }
                                         let _ = gui_tx_clone.send(GuiEvent::ForwardFinished {
@@ -8218,6 +8240,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 thread_id: to_id,
                                                 text: caption,
                                                 msg_id: extract_msg_id(&resp),
+                                                mentions: Vec::new(),
                                             });
                                         }
                                         Err(e) => {
@@ -8988,7 +9011,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
                                 if let Ok((info_map, _)) = crate::chat::fetch_group_profiles(&s, &[group_id.clone()]).await {
-                                    if let Some(info) = info_map.get(&group_id) {
+                                    let clean_gid = crate::chat::canonical_group_id(&group_id);
+                                    if let Some(info) = info_map
+                                        .get(&group_id)
+                                        .or_else(|| info_map.get(&clean_gid))
+                                    {
                                         let mut member_uids: Vec<String> = Vec::new();
                                         if let Some(arr) = info.get("memVerList").and_then(serde_json::Value::as_array) {
                                             for item in arr {
@@ -9000,6 +9027,32 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 }
                                             }
                                         }
+                                        if member_uids.is_empty() {
+                                            for key in ["memberIds", "currentMems"] {
+                                                if let Some(arr) = info.get(key).and_then(serde_json::Value::as_array) {
+                                                    for item in arr {
+                                                        let uid_opt = item
+                                                            .as_str()
+                                                            .map(|s| s.split('_').next().unwrap_or("").trim().to_string())
+                                                            .or_else(|| item.as_i64().map(|n| n.to_string()))
+                                                            .or_else(|| item.as_u64().map(|n| n.to_string()))
+                                                            .or_else(|| {
+                                                                item.as_object().and_then(|o| {
+                                                                    crate::chat::pick_str(
+                                                                        &serde_json::Value::Object(o.clone()),
+                                                                        &["id", "uid", "userId"],
+                                                                    )
+                                                                })
+                                                            });
+                                                        if let Some(uid) = uid_opt {
+                                                            if !uid.is_empty() && !member_uids.contains(&uid) {
+                                                                member_uids.push(uid);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         let creator_id = crate::chat::pick_str(info, &["creatorId"]).unwrap_or_default();
                                         if !creator_id.is_empty() && !member_uids.contains(&creator_id) {
                                             member_uids.insert(0, creator_id.clone());
@@ -9007,13 +9060,19 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let mut admin_ids: Vec<String> = Vec::new();
                                         if let Some(admins) = info.get("adminIds").and_then(serde_json::Value::as_array) {
                                             for a in admins {
-                                                if let Some(aid) = a.as_str() {
-                                                    let aid_s = aid.to_string();
-                                                    if !member_uids.contains(&aid_s) {
-                                                        member_uids.push(aid_s.clone());
-                                                    }
-                                                    if !admin_ids.contains(&aid_s) {
-                                                        admin_ids.push(aid_s);
+                                                let aid_opt = a
+                                                    .as_str()
+                                                    .map(str::to_string)
+                                                    .or_else(|| a.as_i64().map(|n| n.to_string()))
+                                                    .or_else(|| a.as_u64().map(|n| n.to_string()));
+                                                if let Some(aid_s) = aid_opt {
+                                                    if !aid_s.is_empty() {
+                                                        if !member_uids.contains(&aid_s) {
+                                                            member_uids.push(aid_s.clone());
+                                                        }
+                                                        if !admin_ids.contains(&aid_s) {
+                                                            admin_ids.push(aid_s);
+                                                        }
                                                     }
                                                 }
                                             }
