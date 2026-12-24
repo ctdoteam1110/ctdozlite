@@ -2,10 +2,11 @@
 #![cfg(target_os = "linux")]
 
 use serde_json::{json, Value};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use zalo_rust::linux_package::{
-    dpkg_says_ours, install_failure, keep_package_assets, needs_legacy_build, without_deleted_mark,
-    PackageFormat,
+    dpkg_says_ours, install_failure, install_with, keep_package_assets, needs_legacy_build,
+    without_deleted_mark, PackageFormat,
 };
 use zalo_rust::updater::parse_github_release_value;
 
@@ -130,4 +131,46 @@ fn failures_say_what_happened() {
     );
     assert!(message.contains("E: Unable to locate file"), "{message}");
     assert!(!install_failure(None, "").is_empty());
+}
+
+/// Runs the privileged step without root: `env` stands in for `pkexec`, the script for apt.
+async fn install_through(script: &str, package: &[u8]) -> (Result<(), String>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let (program, log) = (dir.path().join("apt"), dir.path().join("log"));
+    std::fs::write(
+        &program,
+        format!("#!/bin/sh\nlog={}\n{script}\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let command = [program.to_str().unwrap(), "install"];
+    let result = install_with("env", PackageFormat::Deb, package, &command).await;
+    (result, std::fs::read_to_string(log).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn the_package_manager_reads_the_verified_bytes_from_a_private_copy() {
+    let package: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    let script = r#"{ echo "$1"; echo "$2"; stat -c %a "$2" "$(dirname "$2")"; sha256sum < "$2"; } > "$log""#;
+    let (result, log) = install_through(script, &package).await;
+    assert_eq!(result, Ok(()));
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines[0], "install");
+    assert!(lines[1].ends_with("/ctdozlite.deb"), "{log}");
+    assert_eq!(
+        lines[2..4],
+        ["644", "755"],
+        "only its owner may write the copy"
+    );
+    let expected = <sha2::Sha256 as sha2::Digest>::digest(&package);
+    assert_eq!(lines[4], format!("{expected:x}  -"));
+    assert!(!Path::new(lines[1]).exists(), "the copy must be removed");
+}
+
+#[tokio::test]
+async fn a_failing_package_manager_is_reported_and_leaves_no_copy() {
+    let script = r#"echo "$2" > "$log"; echo "E: Unmet dependencies" >&2; exit 100"#;
+    let (result, log) = install_through(script, b"!<arch>\n").await;
+    assert!(result.unwrap_err().contains("E: Unmet dependencies"));
+    assert!(!Path::new(log.trim()).exists());
 }

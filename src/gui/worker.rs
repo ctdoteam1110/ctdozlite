@@ -10132,8 +10132,10 @@ pub(crate) async fn fetch_github_latest_release(
 /// Start the updated executable with the arguments of this process. The new process waits until
 /// this one has closed and released the instance lock.
 fn launch_updated(exe: &std::path::Path) -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let data_dir = std::env::current_dir().map_err(|e| e.to_string())?;
     std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
+        .args(crate::data_dir::relaunch_args(&args, &data_dir))
         .env(crate::single_instance::AFTER_UPDATE_ENV, "1")
         .spawn()
         .map(|_| ())
@@ -10154,24 +10156,13 @@ async fn update_linux_package(
     if !format.matches(asset_name) {
         return Err(format!("{asset_name} không dùng được cho bản đang cài"));
     }
-    // The data folder is private to this user; the package manager needs an absolute path.
-    let package = std::env::current_dir()
-        .map_err(|e| format!("Không xác định được thư mục dữ liệu: {e}"))?
-        .join(asset_name);
-    crate::updater::install_release(
-        &bytes,
-        &crate::updater::InstallTarget::Installer(package.clone()),
-        |_| Ok(()),
-    )?;
-    drop(bytes);
     let _ = gui_tx.send(GuiEvent::UpdateDownloadStatus {
         downloading: true,
         message: "Đã tải xong. Nhập mật khẩu máy tính trong hộp thoại vừa hiện để cài đặt…".into(),
     });
     ctx.request_repaint();
-    let installed = crate::linux_package::install(format, &package).await;
-    let _ = std::fs::remove_file(&package);
-    installed?;
+    crate::linux_package::install(format, &bytes).await?;
+    drop(bytes);
     launch_updated(exe)
         .map_err(|e| format!("đã cài bản mới nhưng không tự mở lại được, hãy thoát và mở lại ({e})"))?;
     Ok(true)
