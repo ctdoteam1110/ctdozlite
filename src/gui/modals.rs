@@ -7808,11 +7808,7 @@ impl ZaloGuiApp {
         }
         if let Some(target) = switch_to_uin {
             self.settings_modal_open = false;
-            // Lưu note pending của acc A vào đúng DB A trước khi worker snapshot/switch.
-            self.flush_group_note_pending();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SwitchAccount { target_uin: target });
-            }
+            self.switch_to_saved_account(target);
         }
         if add_new_account {
             self.settings_modal_open = false;

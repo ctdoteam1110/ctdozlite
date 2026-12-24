@@ -26,6 +26,14 @@ static HOTKEY_DESIRED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// post is retried on the next UI sync instead of being dropped forever.
 #[cfg(target_os = "windows")]
 static HOTKEY_ACKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set by the hotkey thread when `RegisterHotKey` fails; consumed by the UI
+/// to toast once per failure episode.
+#[cfg(target_os = "windows")]
+static HOTKEY_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static HOTKEY_LAST_TRY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+const HOTKEY_RETRY_INTERVAL_MS: u64 = 2000;
 
 #[cfg(target_os = "windows")]
 const WM_HOTKEY_REGISTER: u32 = 0x8001;
@@ -63,8 +71,17 @@ pub(super) fn install_global_hotkey(ctx: egui::Context) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn hotkey_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Ask the hotkey thread to register/unregister `Ctrl+Alt+S`. Safe to call
-/// every frame: it only posts when desired and acknowledged states differ.
+/// every frame: it only posts when desired and acknowledged states differ,
+/// and register retries are throttled to `HOTKEY_RETRY_INTERVAL_MS`.
 pub(super) fn set_global_hotkey_enabled(enabled: bool) {
     #[cfg(target_os = "windows")]
     {
@@ -77,6 +94,14 @@ pub(super) fn set_global_hotkey_enabled(enabled: bool) {
         let thread_id = HOTKEY_THREAD_ID.load(SeqCst);
         if thread_id == 0 {
             return;
+        }
+        if enabled {
+            let now = hotkey_now_ms();
+            let last = HOTKEY_LAST_TRY_MS.load(SeqCst);
+            if last != 0 && now.saturating_sub(last) < HOTKEY_RETRY_INTERVAL_MS {
+                return;
+            }
+            HOTKEY_LAST_TRY_MS.store(now, SeqCst);
         }
         let msg = if enabled {
             WM_HOTKEY_REGISTER
@@ -111,6 +136,32 @@ pub(super) fn shutdown_global_hotkey() {
 /// Consume a pending global-hotkey press.
 pub(super) fn take_hotkey_pressed() -> bool {
     HOTKEY_PRESSED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Consume a pending `RegisterHotKey` failure report.
+pub(super) fn take_hotkey_failed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        HOTKEY_FAILED.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Whether the hotkey thread currently holds a live registration.
+pub(super) fn hotkey_registered() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        HOTKEY_DESIRED.load(SeqCst) && HOTKEY_ACKED.load(SeqCst)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -155,15 +206,20 @@ fn win_hotkey_loop(ctx: egui::Context) {
                         ) != 0
                         {
                             registered = true;
+                            HOTKEY_ACKED.store(true, SeqCst);
                         } else {
                             let err = std::io::Error::last_os_error();
                             crate::logger::log_error(
                                 "gui::screenshot_hotkey",
                                 &format!("RegisterHotKey Ctrl+Alt+S failed: {err}"),
                             );
+                            HOTKEY_FAILED.store(true, SeqCst);
+                            HOTKEY_ACKED.store(false, SeqCst);
+                            ctx.request_repaint();
                         }
+                    } else {
+                        HOTKEY_ACKED.store(true, SeqCst);
                     }
-                    HOTKEY_ACKED.store(true, SeqCst);
                 }
                 WM_HOTKEY_UNREGISTER => {
                     if registered {
@@ -239,6 +295,7 @@ pub(super) struct ScreenshotOverlay {
     drag_moved: bool,
     drag_text_before: Option<Vec<Annotation>>,
     toolbar_rect: Option<Rect>,
+    applied_native_scale: Option<f32>,
 }
 
 impl ScreenshotOverlay {
@@ -281,20 +338,28 @@ impl ScreenshotOverlay {
             drag_moved: false,
             drag_text_before: None,
             toolbar_rect: None,
+            applied_native_scale: None,
         })
     }
 
     /// Render the overlay viewport; returns an outcome once the user finishes or cancels.
-    /// Geometry anchors on the monitor at the capture origin (mixed-DPI safe).
+    /// The first frame anchors on the monitor at the capture origin; later
+    /// frames use the viewport window's own reported scale, which is what
+    /// egui-winit uses to convert logical points to physical pixels.
     pub(super) fn show(&mut self, ctx: &egui::Context) -> Option<OverlayOutcome> {
         let mut outcome: Option<OverlayOutcome> = None;
         let viewport_id = ViewportId::from_hash_of(OVERLAY_VIEWPORT);
-        let native_scale = screen_capture::monitor_scale_at(self.capture.left, self.capture.top)
+        let native_scale = self
+            .applied_native_scale
             .filter(|value| value.is_finite() && *value > 0.0)
             .unwrap_or_else(|| {
-                ctx.native_pixels_per_point()
+                screen_capture::monitor_scale_at(self.capture.left, self.capture.top)
                     .filter(|value| value.is_finite() && *value > 0.0)
-                    .unwrap_or(1.0)
+                    .unwrap_or_else(|| {
+                        ctx.native_pixels_per_point()
+                            .filter(|value| value.is_finite() && *value > 0.0)
+                            .unwrap_or(1.0)
+                    })
             });
         let zoom = ctx.zoom_factor();
         let scale = if zoom.is_finite() && zoom > 0.0 {
@@ -321,6 +386,13 @@ impl ScreenshotOverlay {
         ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, _class| {
             let panel = egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK));
             panel.show(vp_ctx, |ui| {
+                if let Some(native) = ui
+                    .ctx()
+                    .native_pixels_per_point()
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                {
+                    self.applied_native_scale = Some(native);
+                }
                 outcome = self.render_contents(ui);
             });
         });

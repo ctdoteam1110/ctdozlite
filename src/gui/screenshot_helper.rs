@@ -162,7 +162,8 @@ impl OverlayHelperApp {
                     self.geometry_scale = None;
                     self.phase = HelperPhase::Zooming;
                 } else {
-                    self.geometry_scale = Some(self.prepare_geometry(ctx, geometry));
+                    let scale = Self::anchor_scale(ctx, geometry);
+                    self.geometry_scale = Some(self.prepare_geometry(ctx, geometry, scale));
                     self.phase = HelperPhase::Preparing;
                 }
                 self.pending_capture = Some((capture, zoom));
@@ -172,10 +173,24 @@ impl OverlayHelperApp {
         }
     }
 
-    /// Physical-to-logical scale anchored on the monitor holding the capture
-    /// origin, so mixed-DPI setups align better than the scale of the
-    /// offscreen parking position would. Falls back to the window scale.
-    fn effective_scale(ctx: &egui::Context, geometry: CaptureGeometry) -> f32 {
+    /// Scale of this window as reported by winit, times the egui zoom. Once
+    /// the window has landed on its target monitor this is the scale egui
+    /// itself uses to convert logical points to physical pixels.
+    fn window_scale(ctx: &egui::Context, zoom: f32) -> f32 {
+        let native = ctx
+            .native_pixels_per_point()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(1.0);
+        if zoom.is_finite() && zoom > 0.0 {
+            native * zoom
+        } else {
+            native
+        }
+    }
+
+    /// Initial placement scale anchored on the monitor holding the capture
+    /// origin, used until the window reports its own scale after landing.
+    fn anchor_scale(ctx: &egui::Context, geometry: CaptureGeometry) -> f32 {
         let native = screen_capture::monitor_scale_at(geometry.left, geometry.top)
             .filter(|value| value.is_finite() && *value > 0.0)
             .unwrap_or_else(|| {
@@ -190,8 +205,12 @@ impl OverlayHelperApp {
         }
     }
 
-    fn prepare_geometry(&self, ctx: &egui::Context, geometry: CaptureGeometry) -> f32 {
-        let scale = Self::effective_scale(ctx, geometry);
+    fn prepare_geometry(
+        &self,
+        ctx: &egui::Context,
+        geometry: CaptureGeometry,
+        scale: f32,
+    ) -> f32 {
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
             geometry.width as f32 / scale,
             geometry.height as f32 / scale,
@@ -215,7 +234,8 @@ impl eframe::App for OverlayHelperApp {
         }
         if self.phase == HelperPhase::Zooming {
             if let Some(geometry) = self.active_geometry {
-                self.geometry_scale = Some(self.prepare_geometry(ctx, geometry));
+                let scale = Self::anchor_scale(ctx, geometry);
+                self.geometry_scale = Some(self.prepare_geometry(ctx, geometry, scale));
                 self.phase = HelperPhase::Sizing;
                 ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
                 ctx.request_repaint();
@@ -225,9 +245,10 @@ impl eframe::App for OverlayHelperApp {
             if let (Some(geometry), Some(applied_scale)) =
                 (self.active_geometry, self.geometry_scale)
             {
-                let current_scale = Self::effective_scale(ctx, geometry);
+                let current_scale = Self::window_scale(ctx, geometry.zoom);
                 if (current_scale - applied_scale).abs() > 0.0001 {
-                    self.geometry_scale = Some(self.prepare_geometry(ctx, geometry));
+                    self.geometry_scale =
+                        Some(self.prepare_geometry(ctx, geometry, current_scale));
                     ctx.request_repaint();
                 }
             }

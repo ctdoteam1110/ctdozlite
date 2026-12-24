@@ -3569,6 +3569,7 @@ pub struct ZaloGuiApp {
     screenshot_overlay: Option<screenshot_overlay::ScreenshotOverlay>,
     screenshot_helper: Option<screenshot_helper::ScreenshotHelper>,
     screenshot_helper_busy: bool,
+    screenshot_hotkey_error_shown: bool,
     status_msg: String,
     pub(crate) voice_recorder: Option<crate::audio::VoiceRecorder>,
     pub(crate) voice_player: Option<crate::audio::VoicePlaybackHandle>,
@@ -4238,6 +4239,7 @@ impl ZaloGuiApp {
             screenshot_overlay: None,
             screenshot_helper: None,
             screenshot_helper_busy: false,
+            screenshot_hotkey_error_shown: false,
             voice_recorder: None,
             voice_player: None,
             voice_loading_msg_id: None,
@@ -14139,13 +14141,24 @@ impl ZaloGuiApp {
     }
 
     /// Keep the global hotkey registered only while it may legitimately fire:
-    /// setting on, logged in, unlocked, and not switching accounts.
-    fn sync_screenshot_hotkey(&self) {
+    /// setting on, logged in, unlocked, and not switching accounts. A failed
+    /// registration is toasted once per episode and retried by the throttled
+    /// poster in `set_global_hotkey_enabled`.
+    fn sync_screenshot_hotkey(&mut self) {
         let eligible = self.settings.screenshot_hotkey_enabled
             && self.is_logged_in
             && !self.app_locked
             && !self.account_switch_in_flight;
         screenshot_overlay::set_global_hotkey_enabled(eligible);
+        if screenshot_overlay::hotkey_registered() {
+            self.screenshot_hotkey_error_shown = false;
+        }
+        if screenshot_overlay::take_hotkey_failed() && !self.screenshot_hotkey_error_shown {
+            self.screenshot_hotkey_error_shown = true;
+            self.show_toast(
+                "Không đăng ký được phím tắt Ctrl+Alt+S — phím có thể đang bị ứng dụng khác chiếm",
+            );
+        }
     }
 
     fn poll_screenshot_hotkey(&mut self, ctx: &egui::Context) {
@@ -14153,6 +14166,7 @@ impl ZaloGuiApp {
         if self.screenshot_overlay.is_some()
             || self.screenshot_helper_busy
             || !pressed
+            || !self.settings.screenshot_hotkey_enabled
             || !self.is_logged_in
             || self.app_locked
             || self.account_switch_in_flight
