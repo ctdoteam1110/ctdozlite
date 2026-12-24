@@ -41,6 +41,9 @@ pub mod session_vault;
 pub mod single_instance;
 /// Deferred raise/focus after tray or second-instance show (X11 YesWait + Wayland).
 pub mod window_activate;
+/// Updates for installations from a `.deb` or `.rpm`, through the system package manager.
+#[cfg(target_os = "linux")]
+pub mod linux_package;
 /// Exit with `_exit` when the X server connection is lost, instead of hanging in Xlib.
 #[cfg(target_os = "linux")]
 pub mod x11_io_error;

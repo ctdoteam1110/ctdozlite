@@ -10092,6 +10092,9 @@ pub(crate) async fn fetch_github_latest_release(
         return Err("Không truy cập được máy chủ GitHub Releases API".into());
     };
 
+    #[cfg(target_os = "linux")]
+    let rel = crate::linux_package::release_for_this_install(rel).await;
+
     let mut meta = crate::updater::parse_github_release_value(
         &rel,
         &current_ver,
@@ -10126,6 +10129,54 @@ pub(crate) async fn fetch_github_latest_release(
     })
 }
 
+/// Start the updated executable with the arguments of this process. The new process waits until
+/// this one has closed and released the instance lock.
+fn launch_updated(exe: &std::path::Path) -> Result<(), String> {
+    std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env(crate::single_instance::AFTER_UPDATE_ENV, "1")
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Install a downloaded `.deb` or `.rpm` over the package that owns `exe`, then start the new
+/// version.
+#[cfg(target_os = "linux")]
+async fn update_linux_package(
+    format: crate::linux_package::PackageFormat,
+    exe: &std::path::Path,
+    asset_name: &str,
+    bytes: Vec<u8>,
+    gui_tx: &GuiTx,
+    ctx: &egui::Context,
+) -> Result<bool, String> {
+    if !format.matches(asset_name) {
+        return Err(format!("{asset_name} không dùng được cho bản đang cài"));
+    }
+    // The data folder is private to this user; the package manager needs an absolute path.
+    let package = std::env::current_dir()
+        .map_err(|e| format!("Không xác định được thư mục dữ liệu: {e}"))?
+        .join(asset_name);
+    crate::updater::install_release(
+        &bytes,
+        &crate::updater::InstallTarget::Installer(package.clone()),
+        |_| Ok(()),
+    )?;
+    drop(bytes);
+    let _ = gui_tx.send(GuiEvent::UpdateDownloadStatus {
+        downloading: true,
+        message: "Đã tải xong. Nhập mật khẩu máy tính trong hộp thoại vừa hiện để cài đặt…".into(),
+    });
+    ctx.request_repaint();
+    let installed = crate::linux_package::install(format, &package).await;
+    let _ = std::fs::remove_file(&package);
+    installed?;
+    launch_updated(exe)
+        .map_err(|e| format!("đã cài bản mới nhưng không tự mở lại được, hãy thoát và mở lại ({e})"))?;
+    Ok(true)
+}
+
 /// Stream-download the release asset from GitHub Releases with real-time progress reporting,
 /// verify binary integrity (PE/ELF magic + SHA-256 checksum when provided) via [`crate::updater`],
 /// and atomically replace the running executable in-place with automatic rollback on failure.
@@ -10157,6 +10208,13 @@ async fn apply_github_release_update(
     })
     .await?;
 
+    #[cfg(target_os = "linux")]
+    if let Some(exe) = crate::linux_package::running_exe() {
+        if let Some(format) = crate::linux_package::installed_format(&exe).await {
+            return update_linux_package(format, &exe, asset_name, bytes, gui_tx, ctx).await;
+        }
+    }
+
     let name_low = asset_name.to_lowercase();
     let is_portable_bin =
         (cfg!(target_os = "windows") && name_low.ends_with(".exe") && !name_low.contains("setup"))
@@ -10185,12 +10243,7 @@ async fn apply_github_release_update(
                     let _ = std::fs::remove_file(&old_path);
                     if std::fs::rename(&exe_path, &old_path).is_ok() {
                         if std::fs::rename(&new_path, &exe_path).is_ok() {
-                            let args: Vec<String> = std::env::args().skip(1).collect();
-                            if std::process::Command::new(&exe_path)
-                                .args(&args)
-                                .spawn()
-                                .is_ok()
-                            {
+                            if launch_updated(&exe_path).is_ok() {
                                 return Ok(true);
                             }
                             let _ = std::fs::rename(&old_path, &exe_path);
@@ -10203,17 +10256,10 @@ async fn apply_github_release_update(
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let args: Vec<String> = std::env::args().skip(1).collect();
                 if crate::updater::install_release(
                     &bytes,
                     &crate::updater::InstallTarget::Portable(exe_path),
-                    |installed_path| {
-                        std::process::Command::new(installed_path)
-                            .args(&args)
-                            .spawn()
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    },
+                    launch_updated,
                 )
                 .is_ok()
                 {
@@ -10238,7 +10284,7 @@ async fn apply_github_release_update(
 
     crate::updater::install_release(
         &bytes,
-        &crate::updater::InstallTarget::Installer(dest_path),
+        &crate::updater::InstallTarget::Installer(dest_path.clone()),
         |installer_path| {
             #[cfg(target_os = "windows")]
             {
@@ -10257,14 +10303,19 @@ async fn apply_github_release_update(
             }
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
-                std::process::Command::new("xdg-open")
-                    .arg(installer_path)
-                    .spawn()
-                    .map(|_| ())
+                use std::os::unix::fs::PermissionsExt;
+                // No Linux desktop installs an AppImage; leave it ready to run instead.
+                std::fs::set_permissions(installer_path, std::fs::Permissions::from_mode(0o755))
                     .map_err(|e| e.to_string())
             }
         },
     )?;
+    if cfg!(target_os = "linux") {
+        return Err(format!(
+            "không tự thay được bản đang chạy. Bản mới đã lưu ở {}, thoát ứng dụng rồi mở file đó",
+            dest_path.display()
+        ));
+    }
     Ok(false)
 }
 

@@ -250,7 +250,11 @@ fn main() -> Result<()> {
     // session of a GUI that is running on the same data folder.
     if launches_gui || force_logout {
         let here = std::path::Path::new(".");
-        match single_instance::acquire(here) {
+        let wait = match std::env::var_os(single_instance::AFTER_UPDATE_ENV) {
+            Some(_) => std::time::Duration::from_secs(20),
+            None => std::time::Duration::ZERO,
+        };
+        match single_instance::acquire_within(here, wait) {
             // A probe-only launch drops the guard at once, releasing the lock.
             Ok(single_instance::Acquired::Primary(guard)) => {
                 if launches_gui {
