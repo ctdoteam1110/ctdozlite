@@ -14280,7 +14280,7 @@ impl ZaloGuiApp {
                 }
             }
             screenshot_overlay::OverlayOutcome::Attach { rgba } => {
-                if !self.is_logged_in || self.app_locked {
+                if !self.is_logged_in || self.app_locked || self.account_switch_in_flight {
                     self.show_toast(
                         "Vui lòng đăng nhập và mở khoá trước khi đưa ảnh vào chat",
                     );
