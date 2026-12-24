@@ -137,11 +137,8 @@ fn failures_say_what_happened() {
 async fn install_through(script: &str, package: &[u8]) -> (Result<(), String>, String) {
     let dir = tempfile::tempdir().unwrap();
     let (program, log) = (dir.path().join("apt"), dir.path().join("log"));
-    std::fs::write(
-        &program,
-        format!("#!/bin/sh\nlog={}\n{script}\n", log.display()),
-    )
-    .unwrap();
+    let text = format!("#!/bin/sh\nlog=$(dirname \"$0\")/log\n{script}\n");
+    std::fs::write(&program, text).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     let command = [program.to_str().unwrap(), "install"];
     let result = install_with("env", PackageFormat::Deb, package, &command).await;
