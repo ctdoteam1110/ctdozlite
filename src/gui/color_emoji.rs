@@ -17,7 +17,7 @@ const PACK: &[u8] = include_bytes!("../assets/emoji/twemoji72.pack");
 const PACK_MAGIC: &[u8] = b"TWEMOJI1";
 const VS16: char = '\u{fe0f}';
 /// Image side relative to the font row height; about 1.15 em for the bundled fonts.
-const IMAGE_SCALE: f32 = 0.92;
+pub(super) const IMAGE_SCALE: f32 = 0.92;
 const MAX_EMOJI_TEXTURES: usize = 192;
 
 struct EmojiIndex {

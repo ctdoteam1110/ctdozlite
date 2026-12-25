@@ -1048,6 +1048,27 @@ pub enum WorkerCmd {
         poll_id: String,
         option_ids: Vec<i64>,
     },
+    /// Create a new group poll (`/api/poll/create`); answered by `GuiEvent::PollCreated`.
+    CreatePoll {
+        epoch: u64,
+        group_id: String,
+        input: crate::poll::CreatePollInput,
+    },
+    /// Add a new option to a group poll (`/api/poll/option/add`) and re-read detail.
+    AddPollOption {
+        poll_id: String,
+        content: String,
+        voted_option_ids: Vec<i64>,
+    },
+    /// Lock/close a group poll (`/api/poll/end`) and re-read detail.
+    LockPoll {
+        poll_id: String,
+    },
+    /// Fetch all polls from a group's board (`/api/board/list`).
+    FetchGroupPolls {
+        epoch: u64,
+        group_id: String,
+    },
     /// Pin/unpin a single chat message through the group/friend board API (#119 follow-up).
     PinMessage {
         epoch: u64,
@@ -3228,6 +3249,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 );
                                                 ctx_ws.request_repaint();
                                             }
+                                            let group_evs =
+                                                crate::chat::extract_group_control_events(data_node);
+                                            if !group_evs.is_empty()
+                                                && session_matches_activation(
+                                                    &s_snap, &ws_uin, ws_gen,
+                                                )
+                                            {
+                                                let _ = gui_tx_ws.send(
+                                                    GuiEvent::GroupEventsReceived {
+                                                        account: ws_uin.clone(),
+                                                        epoch: ws_gen,
+                                                        events: group_evs,
+                                                    },
+                                                );
+                                                ctx_ws.request_repaint();
+                                            }
                                             let (typing_evs, mut seen_evs) =
                                                 crate::chat::extract_typing_and_seen_controls(data_node);
                                             let status_seen_evs = crate::chat::extract_status_seen_events(
@@ -3515,6 +3552,16 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             account: cur_uin.clone(),
                                             epoch: poll_gen,
                                             events: batch.mute,
+                                        });
+                                        ctx_ctrl.request_repaint();
+                                    }
+                                    if !batch.group.is_empty()
+                                        && session_matches_activation(&s_snap, &cur_uin, poll_gen)
+                                    {
+                                        let _ = gui_tx_ctrl.send(GuiEvent::GroupEventsReceived {
+                                            account: cur_uin.clone(),
+                                            epoch: poll_gen,
+                                            events: batch.group,
                                         });
                                         ctx_ctrl.request_repaint();
                                     }
@@ -4422,6 +4469,127 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         .send(GuiEvent::PollDetailLoaded { poll_id, result });
                                     ctx.request_repaint();
                                 }
+                            });
+                        }
+                        WorkerCmd::CreatePoll {
+                            epoch,
+                            group_id,
+                            input,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let result = tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    crate::chat::create_poll(&s, &group_id, &input),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")))
+                                .map_err(|e| e.to_string());
+                                let _ = gui_tx_clone.send(GuiEvent::PollCreated {
+                                    epoch,
+                                    group_id,
+                                    result,
+                                });
+                                ctx.request_repaint();
+                            });
+                        }
+                        WorkerCmd::AddPollOption {
+                            poll_id,
+                            content,
+                            voted_option_ids,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let result = tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    crate::chat::add_poll_options(
+                                        &s,
+                                        &poll_id,
+                                        &content,
+                                        &voted_option_ids,
+                                    ),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")))
+                                .map_err(|e| e.to_string());
+                                let added = result.is_ok();
+                                let _ = gui_tx_clone.send(GuiEvent::PollOptionAdded {
+                                    poll_id: poll_id.clone(),
+                                    result,
+                                });
+                                ctx.request_repaint();
+                                if added {
+                                    let result = tokio::time::timeout(
+                                        Duration::from_secs(20),
+                                        crate::chat::get_poll_detail(&s, &poll_id),
+                                    )
+                                    .await
+                                    .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")))
+                                    .map_err(|e| e.to_string());
+                                    let _ = gui_tx_clone
+                                        .send(GuiEvent::PollDetailLoaded { poll_id, result });
+                                    ctx.request_repaint();
+                                }
+                            });
+                        }
+                        WorkerCmd::LockPoll { poll_id } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let result = tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    crate::chat::lock_poll(&s, &poll_id),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")))
+                                .map_err(|e| e.to_string());
+                                let locked = result.is_ok();
+                                let _ = gui_tx_clone.send(GuiEvent::PollLocked {
+                                    poll_id: poll_id.clone(),
+                                    result,
+                                });
+                                ctx.request_repaint();
+                                if locked {
+                                    let result = tokio::time::timeout(
+                                        Duration::from_secs(20),
+                                        crate::chat::get_poll_detail(&s, &poll_id),
+                                    )
+                                    .await
+                                    .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")))
+                                    .map_err(|e| e.to_string());
+                                    let _ = gui_tx_clone
+                                        .send(GuiEvent::PollDetailLoaded { poll_id, result });
+                                    ctx.request_repaint();
+                                }
+                            });
+                        }
+                        WorkerCmd::FetchGroupPolls { epoch, group_id } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let result = tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    crate::chat::list_group_board_polls(&s, &group_id),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")))
+                                .map_err(|e| e.to_string());
+                                let _ = gui_tx_clone.send(GuiEvent::GroupPollsLoaded {
+                                    epoch,
+                                    group_id,
+                                    result,
+                                });
+                                ctx.request_repaint();
                             });
                         }
                         WorkerCmd::PinMessage {
@@ -9810,9 +9978,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 };
                                 let res = match req {
                                     Ok(rb) => download_preview_bytes(rb).await,
-                                    Err(_) => Err(
-                                        "Từ chối xem trước URL ngoài hệ thống Zalo.".to_string(),
-                                    ),
+                                    Err(e) => Err(format!(
+                                        "Từ chối xem trước URL ngoài hệ thống Zalo ({e})."
+                                    )),
                                 };
                                 match res {
                                     Ok(bytes) => {
@@ -10189,6 +10357,9 @@ pub(crate) async fn fetch_github_latest_release(
         return Err("Không truy cập được máy chủ GitHub Releases API".into());
     };
 
+    #[cfg(target_os = "linux")]
+    let rel = crate::linux_package::release_for_this_install(rel).await;
+
     let mut meta = crate::updater::parse_github_release_value(
         &rel,
         &current_ver,
@@ -10223,6 +10394,45 @@ pub(crate) async fn fetch_github_latest_release(
     })
 }
 
+/// Start the updated executable with the arguments of this process. The new process waits until
+/// this one has closed and released the instance lock.
+fn launch_updated(exe: &std::path::Path) -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let data_dir = std::env::current_dir().map_err(|e| e.to_string())?;
+    std::process::Command::new(exe)
+        .args(crate::data_dir::relaunch_args(&args, &data_dir))
+        .env(crate::single_instance::AFTER_UPDATE_ENV, "1")
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Install a downloaded `.deb` or `.rpm` over the package that owns `exe`, then start the new
+/// version.
+#[cfg(target_os = "linux")]
+async fn update_linux_package(
+    format: crate::linux_package::PackageFormat,
+    exe: &std::path::Path,
+    asset_name: &str,
+    bytes: Vec<u8>,
+    gui_tx: &GuiTx,
+    ctx: &egui::Context,
+) -> Result<bool, String> {
+    if !format.matches(asset_name) {
+        return Err(format!("{asset_name} không dùng được cho bản đang cài"));
+    }
+    let _ = gui_tx.send(GuiEvent::UpdateDownloadStatus {
+        downloading: true,
+        message: "Đã tải xong. Nhập mật khẩu máy tính trong hộp thoại vừa hiện để cài đặt…".into(),
+    });
+    ctx.request_repaint();
+    crate::linux_package::install(format, &bytes).await?;
+    drop(bytes);
+    launch_updated(exe)
+        .map_err(|e| format!("đã cài bản mới nhưng không tự mở lại được, hãy thoát và mở lại ({e})"))?;
+    Ok(true)
+}
+
 /// Stream-download the release asset from GitHub Releases with real-time progress reporting,
 /// verify binary integrity (PE/ELF magic + SHA-256 checksum when provided) via [`crate::updater`],
 /// and atomically replace the running executable in-place with automatic rollback on failure.
@@ -10254,6 +10464,13 @@ async fn apply_github_release_update(
     })
     .await?;
 
+    #[cfg(target_os = "linux")]
+    if let Some(exe) = crate::linux_package::running_exe() {
+        if let Some(format) = crate::linux_package::installed_format(&exe).await {
+            return update_linux_package(format, &exe, asset_name, bytes, gui_tx, ctx).await;
+        }
+    }
+
     let name_low = asset_name.to_lowercase();
     let is_portable_bin =
         (cfg!(target_os = "windows") && name_low.ends_with(".exe") && !name_low.contains("setup"))
@@ -10282,12 +10499,7 @@ async fn apply_github_release_update(
                     let _ = std::fs::remove_file(&old_path);
                     if std::fs::rename(&exe_path, &old_path).is_ok() {
                         if std::fs::rename(&new_path, &exe_path).is_ok() {
-                            let args: Vec<String> = std::env::args().skip(1).collect();
-                            if std::process::Command::new(&exe_path)
-                                .args(&args)
-                                .spawn()
-                                .is_ok()
-                            {
+                            if launch_updated(&exe_path).is_ok() {
                                 return Ok(true);
                             }
                             let _ = std::fs::rename(&old_path, &exe_path);
@@ -10300,17 +10512,10 @@ async fn apply_github_release_update(
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let args: Vec<String> = std::env::args().skip(1).collect();
                 if crate::updater::install_release(
                     &bytes,
                     &crate::updater::InstallTarget::Portable(exe_path),
-                    |installed_path| {
-                        std::process::Command::new(installed_path)
-                            .args(&args)
-                            .spawn()
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    },
+                    launch_updated,
                 )
                 .is_ok()
                 {
@@ -10335,7 +10540,7 @@ async fn apply_github_release_update(
 
     crate::updater::install_release(
         &bytes,
-        &crate::updater::InstallTarget::Installer(dest_path),
+        &crate::updater::InstallTarget::Installer(dest_path.clone()),
         |installer_path| {
             #[cfg(target_os = "windows")]
             {
@@ -10354,14 +10559,19 @@ async fn apply_github_release_update(
             }
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
-                std::process::Command::new("xdg-open")
-                    .arg(installer_path)
-                    .spawn()
-                    .map(|_| ())
+                use std::os::unix::fs::PermissionsExt;
+                // No Linux desktop installs an AppImage; leave it ready to run instead.
+                std::fs::set_permissions(installer_path, std::fs::Permissions::from_mode(0o755))
                     .map_err(|e| e.to_string())
             }
         },
     )?;
+    if cfg!(target_os = "linux") {
+        return Err(format!(
+            "không tự thay được bản đang chạy. Bản mới đã lưu ở {}, thoát ứng dụng rồi mở file đó",
+            dest_path.display()
+        ));
+    }
     Ok(false)
 }
 
@@ -10624,7 +10834,11 @@ async fn download_attachment_with_original_name(
     reporter: DownloadReporter,
 ) -> Result<(String, String), String> {
     if !crate::endpoints::is_trusted_zalo_download_url(url) {
-        return Err("Từ chối tải tập tin từ URL ngoài hệ thống Zalo.".to_string());
+        let diagnostic =
+            crate::endpoints::trusted_download_rejection_diagnostic(url).unwrap_or_default();
+        return Err(format!(
+            "Từ chối tải tập tin từ URL ngoài hệ thống Zalo ({diagnostic})."
+        ));
     }
     let dl_dir = download_dir.to_owned();
     let target_dir = tokio::task::spawn_blocking(move || {
@@ -10721,7 +10935,11 @@ async fn save_media_to_dir(
     target_dir: std::path::PathBuf,
 ) -> Result<(String, String), String> {
     if !crate::endpoints::is_trusted_zalo_download_url(url) {
-        return Err("Từ chối tải media từ URL ngoài hệ thống Zalo.".to_string());
+        let diagnostic =
+            crate::endpoints::trusted_download_rejection_diagnostic(url).unwrap_or_default();
+        return Err(format!(
+            "Từ chối tải media từ URL ngoài hệ thống Zalo ({diagnostic})."
+        ));
     }
     let mut resp = client
         .get(url)

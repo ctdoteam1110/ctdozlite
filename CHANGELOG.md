@@ -3,6 +3,27 @@
 Mọi thay đổi đáng chú ý của `ctdozlite` được ghi nhận tại tệp này theo chuẩn [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/) và [Semantic Versioning](https://semver.org/).
 Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes](docs/adr/0003-changelog-policy.md).
 
+## [Unreleased]
+
+### Sửa lỗi
+
+- **Huy hiệu số tin chưa đọc trên icon khay hệ thống (Windows):** Khi ứng dụng thu xuống khay, icon hiện số tin chưa đọc màu đỏ và tooltip ghi số tin; đọc hết thì trở về icon thường (`#370`).
+
+## [0.2.1] - 2026-12-24
+
+> **Bản vá cho `v0.2.0`:** Sửa cửa sổ cuộc gọi bật nhầm khi gọi từ điện thoại, sửa cập nhật tự động cho bản cài `.deb`/`.rpm` trên Linux và lỗi tiến trình mới không mở lại sau khi cập nhật, cho phép xem trước/tải file từ các CDN Zalo mới.
+
+### Sửa lỗi
+
+- **Không còn bật cửa sổ "cuộc gọi đến" khi bạn gọi đi từ app Zalo trên điện thoại (`#366`, [PR #368](https://github.com/ctdoteam1110/ctdozlite/pull/368)):** Bỏ việc dựng cuộc gọi đến giả từ gói `answer` của thiết bị khác, bỏ qua gói `request` do chính tài khoản phát ra và nhớ các cuộc gọi đã được thiết bị khác xử lý.
+- **Cập nhật tự động trên Linux cho bản cài `.deb`/`.rpm` ([PR #369](https://github.com/ctdoteam1110/ctdozlite/pull/369)):** Ứng dụng tải đúng gói cùng định dạng (tự chọn bản Legacy theo glibc), hỏi mật khẩu qua `pkexec`, kiểm SHA-256 rồi cài bằng `apt-get`/`dnf`/`zypper` và tự mở lại. Bản AppImage được thay tại chỗ.
+- **Mở lại ứng dụng sau khi cập nhật trên mọi nền tảng ([PR #369](https://github.com/ctdoteam1110/ctdozlite/pull/369)):** Tiến trình mới chờ bản cũ đóng và nhả khoá single-instance (tối đa 20 giây), giữ nguyên thư mục dữ liệu `--data-dir`.
+- **Xem trước và tải file từ CDN Zalo `dlfl.vn` / `dlfl.me` / `dlmd.me` (`#363`, [PR #364](https://github.com/ctdoteam1110/ctdozlite/pull/364)):** Thêm vào danh sách host tin cậy; cookie phiên vẫn không được gửi tới các CDN này.
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@hotamago](https://github.com/hotamago) ([PR #369](https://github.com/ctdoteam1110/ctdozlite/pull/369)), [@khanh-clumsy](https://github.com/khanh-clumsy) ([PR #364](https://github.com/ctdoteam1110/ctdozlite/pull/364), `#363`) và [@kaiserdevondo](https://github.com/kaiserdevondo) (`#366`).
+
 ## [0.2.0] - 2026-12-23
 
 > **Phát hành chính thức `v0.2.0`:** Nâng cấp toàn diện lên `eframe`/`egui 0.38.1`, ra mắt hệ thống **Chủ đề (Theme Engine) & Nền tảng Plugin/Extension thuần Rust** (`plugin/theme` + `plugin/extension`), thanh định dạng văn bản RTF (`Ctrl+Shift+X`), thông báo gốc **Windows 11 WinRT Toast** + **huy hiệu Taskbar**, popup **Thông tin tài khoản**, thanh **Khôi phục (5s)** khi xóa/thu hồi tin nhắn, tìm kiếm không dấu **FTS5**, webcam native và hàng loạt bản vá ổn định & bảo mật.

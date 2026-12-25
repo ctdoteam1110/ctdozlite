@@ -126,7 +126,7 @@ impl MessageKind {
             "chat.contact" | "contact" => Self::Contact,
             "chat.gif" | "gif" => Self::Gif,
             "chat.undo" | "undo" => Self::Recall,
-            "chat.system" | "system" => Self::System,
+            "chat.system" | "system" | "group.poll" => Self::System,
             "chat.list.action" => Self::Action,
             "chat.webcontent" | "chat.webcontent.v2" => Self::WebContent,
             "chat.delete" | "chat.deleted" | "-27" => Self::Delete,

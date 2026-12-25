@@ -1,6 +1,6 @@
 [package]
 name = "ctdozlite"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 authors = ["TIPC1110 <tienichpc1110@gmail.com>", "Đỗ Thành (thanhdo1110) <https://github.com/thanhdo1110>"]
 description = "Lightweight, high-performance native Zalo PC client written in Rust (zero Node.js, zero Electron)"
@@ -37,6 +37,7 @@ qrcode = { version = "0.14.1", default-features = false }
 # `clipboard` / `links` carry copied text to other apps and open web links (tests/egui_038_regressions.rs).
 eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm"] }
+ab_glyph = "0.2"
 ratatui = "0.30"
 crossterm = "0.29"
 rusqlite = { version = "0.44", features = ["bundled", "blob"] }

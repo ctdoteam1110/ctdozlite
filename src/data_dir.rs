@@ -1,6 +1,7 @@
 //! Select writable storage before opening sessions, caches, logs, or databases.
 
 use anyhow::{bail, Context, Result};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -145,6 +146,24 @@ pub fn resolve(
         return Ok((base.join("profiles").join(prof), true));
     }
     Ok((base, is_private))
+}
+
+/// Arguments that make a new process open the same storage as this one. [`initialize`] changed
+/// the working directory to `data_dir`, so a relative `--data-dir` would no longer lead there.
+pub fn relaunch_args(args: &[String], data_dir: &Path) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--data-dir" {
+            args.next();
+        } else if !arg.starts_with("--data-dir=") {
+            out.push(arg.into());
+            continue;
+        }
+        out.push("--data-dir".into());
+        out.push(data_dir.into());
+    }
+    out
 }
 
 /// Validate storage before any persistent state is opened.

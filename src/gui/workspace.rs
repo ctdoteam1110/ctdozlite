@@ -620,7 +620,7 @@ impl ZaloGuiApp {
                             pal.text_secondary
                         },
                     );
-                    let nav_unread: usize = self.unread_counts.values().sum();
+                    let nav_unread = self.global_unread_count();
                     if nav_unread > 0 {
                         let badge_txt = if nav_unread > 99 {
                             "99+".to_string()
@@ -3185,13 +3185,7 @@ impl ZaloGuiApp {
                         self.user_engaged_active_thread = true;
                         self.reaction_unread_counts.remove(&tid);
                         if self.unread_counts.remove(&tid).is_some() {
-                            let total_unread: usize = self.unread_counts.values().sum();
-                            let title = if total_unread > 0 {
-                                format!("({total_unread}) ctdozlite")
-                            } else {
-                                "ctdozlite".to_string()
-                            };
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                            self.sync_window_title_unread(ctx);
                         }
                         // Lưu read-point để mở app lại không đếm lại (#119, #146).
                         if let Some(t) = self.threads.get_mut(resolved_idx) {
@@ -3327,13 +3321,7 @@ impl ZaloGuiApp {
                                 self.unread_counts.remove(&tid);
                                 self.reaction_unread_counts.remove(&tid);
                             }
-                            let total_unread: usize = self.unread_counts.values().sum();
-                            let title = if total_unread > 0 {
-                                format!("({total_unread}) ctdozlite")
-                            } else {
-                                "ctdozlite".to_string()
-                            };
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                            self.sync_window_title_unread(ctx);
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::MarkThreadUnread {
                                     thread_id: tid,
@@ -3387,6 +3375,7 @@ impl ZaloGuiApp {
                             }
                             self.settings.save();
                             self.persist_threads_async();
+                            self.sync_window_title_unread(ctx);
                             self.show_toast(toast_txt);
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::MuteThread {
@@ -4238,6 +4227,7 @@ impl ZaloGuiApp {
                                             }
                                             self.settings.save();
                                             self.persist_threads_async();
+                                            self.sync_window_title_unread(ctx);
                                             self.show_toast(if new_mute {
                                                 "🔕 Đã tắt thông báo hội thoại"
                                             } else {
@@ -4831,18 +4821,31 @@ impl ZaloGuiApp {
                                             ui.painter().rect_stroke(ir, CornerRadius::same(8), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
                                             draw_lucide_icon(ui.painter(), ir.center(), lucide::FILE_TEXT, 13.5, pal.text_secondary);
                                             ui.add_space(6.0);
+                                            let group_poll_ids = self
+                                                .group_polls_by_thread
+                                                .get(d_id)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            let board_summary_label = match (
+                                                pinned_msgs.len(),
+                                                group_poll_ids.len(),
+                                            ) {
+                                                (0, 0) => "Ghi chú, ghim, bình chọn".to_string(),
+                                                (p, 0) => {
+                                                    format!("Ghi chú, ghim ({p}), bình chọn")
+                                                }
+                                                (0, q) => {
+                                                    format!("Ghi chú, ghim, bình chọn ({q})")
+                                                }
+                                                (p, q) => {
+                                                    format!("Ghi chú, ghim ({p}), bình chọn ({q})")
+                                                }
+                                            };
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(if pinned_msgs.is_empty() {
-                                                        "Ghi chú, ghim, bình chọn".to_string()
-                                                    } else {
-                                                        format!(
-                                                            "Ghi chú, ghim ({}), bình chọn",
-                                                            pinned_msgs.len()
-                                                        )
-                                                    })
-                                                    .size(12.5)
-                                                    .color(pal.text_primary),
+                                                    RichText::new(board_summary_label)
+                                                        .size(12.5)
+                                                        .color(pal.text_primary),
                                                 )
                                                 .selectable(false),
                                             );
@@ -4851,10 +4854,108 @@ impl ZaloGuiApp {
                                             notes_expanded = !notes_expanded;
                                             ui.ctx()
                                                 .data_mut(|d| d.insert_temp(notes_expand_id, notes_expanded));
+                                            if notes_expanded && d_is_group {
+                                                self.maybe_refresh_group_polls(true);
+                                            }
                                         }
 
-                                        if notes_expanded || !pinned_msgs.is_empty() {
+                                        let group_poll_cards: Vec<(String, String, i64, bool)> =
+                                            if d_is_group {
+                                                self.group_polls_by_thread
+                                                    .get(d_id)
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .filter_map(|pid| {
+                                                        let d = self
+                                                            .polls
+                                                            .get(pid)
+                                                            .and_then(|s| s.detail.as_ref())?;
+                                                        Some((
+                                                            pid.clone(),
+                                                            d.question.clone(),
+                                                            d.voter_count(),
+                                                            d.closed,
+                                                        ))
+                                                    })
+                                                    .collect()
+                                            } else {
+                                                Vec::new()
+                                            };
+
+                                        if notes_expanded
+                                            || !pinned_msgs.is_empty()
+                                            || !group_poll_cards.is_empty()
+                                        {
                                             ui.add_space(6.0);
+                                            if d_is_group {
+                                                for (pid, pq, pvoters, pclosed) in
+                                                    group_poll_cards.iter().take(12)
+                                                {
+                                                    let status = if *pclosed {
+                                                        "Đã kết thúc"
+                                                    } else {
+                                                        "Đang mở"
+                                                    };
+                                                    let poll_btn = egui::Button::new(
+                                                        RichText::new(format!(
+                                                            "📊 {} · {} người bình chọn\n{}",
+                                                            status,
+                                                            pvoters,
+                                                            truncate_chars(pq, 48)
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(pal.text_primary),
+                                                    )
+                                                    .fill(pal.bg_elevated)
+                                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .min_size(Vec2::new(
+                                                        ui.available_width(),
+                                                        0.0,
+                                                    ))
+                                                    .wrap();
+                                                    if ui
+                                                        .add(poll_btn)
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .on_hover_text(
+                                                            "Mở chi tiết & tham gia bình chọn",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.poll_detail_modal =
+                                                            Some((d_id.clone(), pid.clone()));
+                                                    }
+                                                }
+                                                if notes_expanded {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(format!(
+                                                                    "{} Tạo bình chọn mới",
+                                                                    lucide::PLUS
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(pal.primary_hover),
+                                                            )
+                                                            .fill(pal.soft_tint(pal.primary))
+                                                            .corner_radius(CornerRadius::same(6))
+                                                            .min_size(Vec2::new(
+                                                                ui.available_width(),
+                                                                26.0,
+                                                            )),
+                                                        )
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .clicked()
+                                                    {
+                                                        self.create_poll_modal =
+                                                            Some(CreatePollModalState::new(
+                                                                d_id.clone(),
+                                                                d_name.clone(),
+                                                            ));
+                                                    }
+                                                    ui.add_space(4.0);
+                                                }
+                                            }
                                             for (pmid, psender, ptext, ptime) in pinned_msgs.iter().take(20) {
                                                 let pbtn = egui::Button::new(
                                                     RichText::new(format!(
@@ -6595,7 +6696,8 @@ impl ZaloGuiApp {
                     }
                 }
                 if let Some((ambient, decorations)) = self.active_theme_scene() {
-                    let focused = ui.ctx().input(|i| i.focused);
+                    let (focused, now) = ui.ctx().input(|i| (i.focused, i.time));
+                    let idle_secs = (now - self.app_lock_ui.last_activity_ui_time).max(0.0);
                     super::theme::paint_theme_scene(
                         ui,
                         central_rect,
@@ -6603,6 +6705,7 @@ impl ZaloGuiApp {
                         decorations,
                         self.settings.animations_enabled,
                         focused,
+                        idle_secs,
                     );
                 }
                 let header_narrow = central_rect.width() < 460.0;
@@ -8889,14 +8992,35 @@ impl ZaloGuiApp {
                                             // (Zalo Web `getLastMessagePoll`); index -> (poll id, question, ts).
                                             let mut poll_card_at: HashMap<usize, (String, String, i64)> =
                                                 HashMap::new();
+                                            let mut need_poll_member_fetch = false;
                                             if is_group {
+                                                let mut question_to_poll: HashMap<String, (String, String)> =
+                                                    HashMap::new();
+                                                if let Some(pids) =
+                                                    self.group_polls_by_thread.get(&thread_id)
+                                                {
+                                                    for pid in pids {
+                                                        if let Some(d) = self
+                                                            .polls
+                                                            .get(pid)
+                                                            .and_then(|s| s.detail.as_ref())
+                                                        {
+                                                            let norm =
+                                                                crate::poll::normalize_poll_question(
+                                                                    &d.question,
+                                                                );
+                                                            if !norm.is_empty() {
+                                                                question_to_poll.entry(norm).or_insert_with(
+                                                                    || (pid.clone(), d.question.clone()),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 let mut newest: HashMap<String, (usize, String, i64)> =
                                                     HashMap::new();
                                                 for &i in &visible_indices {
                                                     let m = &thread.messages[i];
-                                                    if m.kind != crate::message_model::MessageKind::System {
-                                                        continue;
-                                                    }
                                                     if let Some(r) = crate::poll::poll_ref(m) {
                                                         let ts = crate::clock::normalize_ts_ms(m.ts);
                                                         let question = match newest.get(&r.poll_id) {
@@ -8904,7 +9028,20 @@ impl ZaloGuiApp {
                                                             _ => r.question,
                                                         };
                                                         newest.insert(r.poll_id, (i, question, ts));
+                                                    } else if let Some(q_legacy) =
+                                                        crate::poll::extract_legacy_poll_question_from_text(&m.text)
+                                                    {
+                                                        let norm = crate::poll::normalize_poll_question(&q_legacy);
+                                                        if let Some((pid, real_q)) = question_to_poll.get(&norm) {
+                                                            let ts = crate::clock::normalize_ts_ms(m.ts);
+                                                            newest.insert(pid.clone(), (i, real_q.clone(), ts));
+                                                        }
                                                     }
+                                                }
+                                                if !newest.is_empty()
+                                                    && !self.group_members_map.contains_key(&thread_id)
+                                                {
+                                                    need_poll_member_fetch = true;
                                                 }
                                                 for (poll_id, (i, question, ts)) in newest {
                                                     let fetch = match self.polls.get(&poll_id) {
@@ -8915,6 +9052,15 @@ impl ZaloGuiApp {
                                                         poll_fetches.push((poll_id.clone(), ts));
                                                     }
                                                     poll_card_at.insert(i, (poll_id, question, ts));
+                                                }
+                                            }
+                                            if need_poll_member_fetch
+                                                && self.fetching_group_members.insert(thread_id.clone())
+                                            {
+                                                if let Some(tx) = WORKER_TX.get() {
+                                                    let _ = tx.send(WorkerCmd::FetchGroupMembers {
+                                                        group_id: thread_id.clone(),
+                                                    });
                                                 }
                                             }
 
@@ -8935,7 +9081,9 @@ impl ZaloGuiApp {
                                                 || self.map_viewer.is_some()
                                                 || self.video_player.is_some()
                                                 || self.doc_viewer.is_some()
-                                                || self.edit_history_open.is_some();
+                                                || self.edit_history_open.is_some()
+                                                || self.poll_detail_modal.is_some()
+                                                || self.create_poll_modal.is_some();
                                             ctx.data_mut(|d| {
                                                 d.insert_temp(
                                                     Id::new("pref_double_click_to_reply"),
@@ -8999,6 +9147,7 @@ impl ZaloGuiApp {
                                                         if let Some((poll_id, question, _)) = poll_card_at.get(&idx) {
                                                             if let Some(a) = render_poll_card(
                                                                 ui,
+                                                                &thread_id,
                                                                 question,
                                                                 self.polls.get(poll_id),
                                                                 &self.user_uin,
@@ -10261,11 +10410,15 @@ impl ZaloGuiApp {
                             i.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
                         });
                     }
-                    if !self.pending_attachments.is_empty() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if !self.pending_attachments.is_empty()
+                        && self.image_viewer.is_none()
+                        && ui.input(|i| i.key_pressed(Key::Escape))
+                    {
                         self.pending_attachments.clear();
                     }
                     if !self.pending_attachments.is_empty() {
                         let mut remove_idx: Option<usize> = None;
+                        let mut preview_idx: Option<usize> = None;
                         let mut clear_all = false;
                         egui::Frame::NONE
                             .fill(pal.bg_elevated)
@@ -10275,7 +10428,7 @@ impl ZaloGuiApp {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} {} / {} tệp đính kèm — nhập chú thích rồi nhấn Enter để gửi",
+                                            "{} {} / {} tệp đính kèm — bấm ảnh để phóng to, bấm × để bỏ, Enter để gửi",
                                             lucide::PAPERCLIP,
                                             self.pending_attachments.len(),
                                             super::attachments::MAX_PENDING_ATTACHMENTS
@@ -10311,6 +10464,7 @@ impl ZaloGuiApp {
                                                     .file_name()
                                                     .map(|n| n.to_string_lossy().into_owned())
                                                     .unwrap_or_default();
+                                                let is_previewable_img = att.thumb.is_some();
                                                 match &att.thumb {
                                                     Some(tex) => {
                                                         egui::Image::new(tex)
@@ -10364,24 +10518,52 @@ impl ZaloGuiApp {
                                                         );
                                                     }
                                                 }
-                                                if tile_resp.hovered() {
-                                                    let badge = tile.right_top() + Vec2::new(-8.0, 8.0);
-                                                    ui.painter().circle_filled(badge, 7.0, pal.bg_sidebar);
-                                                    draw_lucide_icon(ui.painter(), badge, lucide::X, 10.0, pal.text_primary);
-                                                }
-                                                let hover_text = match att.dims {
-                                                    Some((w, h)) => format!("{fname} · {w}×{h} px — bấm để bỏ"),
-                                                    None if super::attachments::is_video_path(&att.path) => {
-                                                        format!("{fname} (Gửi dạng Video) — bấm để bỏ")
-                                                    }
-                                                    None => format!("{fname} — bấm để bỏ"),
-                                                };
-                                                if tile_resp
+                                                let badge_center = tile.right_top() + Vec2::new(-8.0, 8.0);
+                                                let x_rect = Rect::from_center_size(badge_center, Vec2::splat(16.0));
+                                                let x_resp = ui
+                                                    .interact(
+                                                        x_rect,
+                                                        ui.scope_id().with(("pending_att_remove", idx)),
+                                                        Sense::click(),
+                                                    )
                                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                                    .on_hover_text(hover_text)
-                                                    .clicked()
-                                                {
+                                                    .on_hover_text(format!("Bỏ \"{fname}\""));
+                                                let badge_fill = if x_resp.hovered() {
+                                                    pal.danger
+                                                } else {
+                                                    Color32::from_black_alpha(190)
+                                                };
+                                                ui.painter().circle_filled(badge_center, 7.5, badge_fill);
+                                                draw_lucide_icon(
+                                                    ui.painter(),
+                                                    badge_center,
+                                                    lucide::X,
+                                                    9.5,
+                                                    Color32::WHITE,
+                                                );
+
+                                                let hover_text = match att.dims {
+                                                    Some((w, h)) => format!("{fname} · {w}×{h} px — bấm để xem phóng to"),
+                                                    None if super::attachments::is_video_path(&att.path) => {
+                                                        format!("{fname} (Gửi dạng Video) — bấm × để bỏ")
+                                                    }
+                                                    None => format!("{fname} — bấm × để bỏ"),
+                                                };
+                                                let tile_resp = if !x_resp.hovered() {
+                                                    if is_previewable_img {
+                                                        tile_resp
+                                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                                            .on_hover_text(hover_text)
+                                                    } else {
+                                                        tile_resp.on_hover_text(hover_text)
+                                                    }
+                                                } else {
+                                                    tile_resp
+                                                };
+                                                if x_resp.clicked() {
                                                     remove_idx = Some(idx);
+                                                } else if tile_resp.clicked() && is_previewable_img {
+                                                    preview_idx = Some(idx);
                                                 }
                                             }
                                         });
@@ -10391,6 +10573,86 @@ impl ZaloGuiApp {
                             self.pending_attachments.clear();
                         } else if let Some(idx) = remove_idx {
                             self.pending_attachments.remove(idx);
+                        } else if let Some(idx) = preview_idx {
+                            if let Some(att) = self.pending_attachments.get(idx) {
+                                let fname = att
+                                    .path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "Ảnh đính kèm".to_string());
+                                let dims_label = att
+                                    .dims
+                                    .map(|(w, h)| format!("{w}×{h} px"))
+                                    .unwrap_or_default();
+                                let key = format!(
+                                    "pending_preview:{}:{}",
+                                    dims_label,
+                                    att.path.display()
+                                );
+                                let tex_ready = self.sticker_textures.contains_key(&key) || {
+                                    let tex_entry =
+                                        super::attachments::decode_full_preview_image(&att.path)
+                                            .map(|img| {
+                                                let [w, h] = img.resolution();
+                                                let bytes = (w as u64)
+                                                    .saturating_mul(h as u64)
+                                                    .saturating_mul(4);
+                                                let tex = ctx.load_texture(
+                                                    key.clone(),
+                                                    img,
+                                                    egui::TextureOptions::LINEAR,
+                                                );
+                                                (tex, bytes)
+                                            })
+                                            .or_else(|| {
+                                                att.thumb.clone().map(|tex| {
+                                                    let [w, h] = tex.resolution();
+                                                    let bytes = (w as u64)
+                                                        .saturating_mul(h as u64)
+                                                        .saturating_mul(4);
+                                                    (tex, bytes)
+                                                })
+                                            });
+                                    if let Some((tex, bytes)) = tex_entry {
+                                        self.last_frame_textures.insert(key.clone());
+                                        crate::gui::insert_texture_with_lru(
+                                            &mut self.sticker_textures,
+                                            &mut self.texture_lru,
+                                            &mut self.last_frame_textures,
+                                            key.clone(),
+                                            tex,
+                                            bytes,
+                                            false,
+                                        );
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if tex_ready {
+                                    crate::gui::mark_texture_used(&key);
+                                    let gallery = vec![GalleryPhoto {
+                                        tex_key: key.clone(),
+                                        thumb_url: String::new(),
+                                        full_url: String::new(),
+                                        title: fname.clone(),
+                                        sender: "Ảnh đính kèm (chưa gửi)".to_string(),
+                                        time: String::new(),
+                                    }];
+                                    self.image_viewer = Some(ImageViewerModal {
+                                        tex_key: key.clone(),
+                                        hd_tex_key: Some(key),
+                                        full_url: String::new(),
+                                        title: fname,
+                                        sender: "Ảnh đính kèm (chưa gửi)".to_string(),
+                                        time: String::new(),
+                                        zoom: 1.0,
+                                        pan: Vec2::ZERO,
+                                        gallery,
+                                        gallery_index: 0,
+                                    });
+                                }
+                            }
                         }
                     }
 
@@ -10627,6 +10889,9 @@ impl ZaloGuiApp {
                                     || ((i.modifiers.command || i.modifiers.ctrl) && i.modifiers.shift && i.key_pressed(Key::X))
                             });
                             if trigger_screenshot_hotkey {
+                                #[cfg(target_os = "windows")]
+                                self.begin_screenshot_capture(ui.ctx());
+                                #[cfg(not(target_os = "windows"))]
                                 if let Some(tx) = WORKER_TX.get() {
                                     let _ = tx.send(WorkerCmd::TriggerScreenshot);
                                     self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");
@@ -11542,11 +11807,19 @@ impl ZaloGuiApp {
                                         pal.text_secondary
                                     },
                                 );
+                                let screenshot_tooltip = if cfg!(target_os = "windows") {
+                                    "Chụp ảnh màn hình (Ctrl+Alt+S hoặc click)"
+                                } else {
+                                    "Chụp ảnh màn hình (Alt+A hoặc click)"
+                                };
                                 if cam_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Chụp ảnh màn hình (Alt+A hoặc click)")
+                                    .on_hover_text(screenshot_tooltip)
                                     .clicked()
                                 {
+                                    #[cfg(target_os = "windows")]
+                                    self.begin_screenshot_capture(ui.ctx());
+                                    #[cfg(not(target_os = "windows"))]
                                     if let Some(tx) = WORKER_TX.get() {
                                         let _ = tx.send(WorkerCmd::TriggerScreenshot);
                                         self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");
@@ -11637,7 +11910,6 @@ impl ZaloGuiApp {
                                 {
                                     self.schedule_modal_open = !self.schedule_modal_open;
                                 }
-
                                 if self.settings.suggest_mentions {
                                     let mention_active = !mention_candidates.is_empty();
                                     let (at_rect, at_resp) = ui.allocate_exact_size(
@@ -11714,6 +11986,53 @@ impl ZaloGuiApp {
                                             self.composer_mention_follow_selection = true;
                                         }
                                         self.composer_focus_pending = true;
+                                    }
+                                }
+                                if is_group {
+                                    let poll_open = self.create_poll_modal.is_some();
+                                    let (poll_rect, poll_resp) = ui.allocate_exact_size(
+                                        Vec2::new(30.0, 28.0),
+                                        Sense::click(),
+                                    );
+                                    if poll_open || poll_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            poll_rect,
+                                            CornerRadius::same(6),
+                                            if poll_open {
+                                                pal.bg_selected
+                                            } else {
+                                                pal.bg_hover
+                                            },
+                                        );
+                                    }
+                                    let bar_col = if poll_open || poll_resp.hovered() {
+                                        pal.primary_hover
+                                    } else {
+                                        pal.text_secondary
+                                    };
+                                    let base_y = poll_rect.center().y + 6.5;
+                                    let start_x = poll_rect.center().x - 6.5;
+                                    for (i, h) in [(0, 6.5_f32), (1, 13.0_f32), (2, 9.5_f32)] {
+                                        let x = start_x + (i as f32) * 5.0;
+                                        let bar = Rect::from_min_max(
+                                            Pos2::new(x, base_y - h),
+                                            Pos2::new(x + 3.2, base_y),
+                                        );
+                                        ui.painter().rect_filled(
+                                            bar,
+                                            CornerRadius::same(1),
+                                            bar_col,
+                                        );
+                                    }
+                                    if poll_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Tạo bình chọn nhóm")
+                                        .clicked()
+                                    {
+                                        self.create_poll_modal = Some(CreatePollModalState::new(
+                                            thread_id.clone(),
+                                            thread_name.clone(),
+                                        ));
                                     }
                                 }
                             });
@@ -12830,6 +13149,8 @@ impl ZaloGuiApp {
         self.render_folder_modal(ctx, pal);
         self.render_settings_modal(ctx, pal);
         self.render_hidden_pin_modal(ctx, pal);
+        self.render_poll_detail_modal(ctx, pal);
+        self.render_create_poll_modal(ctx, pal);
 
         if let Some((del_idx, del_tid, del_name, del_is_group, del_last_id)) =
             self.pending_delete_thread.clone()
@@ -14874,10 +15195,19 @@ impl ZaloGuiApp {
 
     /// Tổng unread của mọi thread lọt folder (badge trên tab).
     pub(super) fn folder_unread_count(&self, f: &crate::gui::ChatFolder) -> usize {
+        let now_unix = crate::login::unix_now() as i64;
         self.threads
             .iter()
             .filter(|t| self.thread_matches_folder(t, f))
-            .map(|t| self.unread_counts.get(&t.id).copied().unwrap_or(0))
+            .map(|t| {
+                let count = self.unread_counts.get(&t.id).copied().unwrap_or(0);
+                crate::unread::thread_global_unread_contribution(
+                    t,
+                    count,
+                    &self.settings.muted_threads,
+                    now_unix,
+                )
+            })
             .sum()
     }
 
