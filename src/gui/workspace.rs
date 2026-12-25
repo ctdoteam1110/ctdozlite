@@ -11697,6 +11697,7 @@ impl ZaloGuiApp {
                                                 self.input_message.push(' ');
                                             }
                                             self.input_message.push('@');
+                                            self.composer_prev_text = self.input_message.clone();
                                             let new_cursor = self.input_message.chars().count();
                                             if let Some(mut st) =
                                                 egui::TextEdit::load_state(ui.ctx(), composer_id)
@@ -12036,11 +12037,24 @@ impl ZaloGuiApp {
                                                 }
                                             }).inner;
                                             if self.input_message != self.composer_prev_text {
+                                                let post_edit_cursor =
+                                                    egui::TextEdit::load_state(
+                                                        ui.ctx(),
+                                                        composer_id,
+                                                    )
+                                                    .and_then(|st| st.cursor.char_range())
+                                                    .map(|r| r.primary.index.0);
                                                 self.composer_text_effect
                                                     .adjust_spans_for_text_edit(
                                                         &self.composer_prev_text,
                                                         &self.input_message,
                                                     );
+                                                crate::chat::adjust_composer_mentions_for_text_edit_with_cursor(
+                                                    &mut self.composer_mentions,
+                                                    &self.composer_prev_text,
+                                                    &self.input_message,
+                                                    post_edit_cursor,
+                                                );
                                                 self.composer_prev_text =
                                                     self.input_message.clone();
                                             }
@@ -12150,33 +12164,6 @@ impl ZaloGuiApp {
                                         && !self.composer_mentions.is_empty()
                                     {
                                         self.composer_mentions.clear();
-                                    } else if response.changed()
-                                        && !self.composer_mentions.is_empty()
-                                    {
-                                        let mut kept_counts: HashMap<String, usize> =
-                                            HashMap::new();
-                                        let current_text = self.input_message.as_str();
-                                        self.composer_mentions.retain(|entry| {
-                                            let name = entry
-                                                .display_name
-                                                .trim()
-                                                .trim_start_matches('@')
-                                                .trim();
-                                            if name.is_empty() {
-                                                return false;
-                                            }
-                                            let max_occ =
-                                                count_mention_tag_occurrences(current_text, name);
-                                            let seen = kept_counts
-                                                .entry(name.to_string())
-                                                .or_insert(0);
-                                            if *seen < max_occ {
-                                                *seen += 1;
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        });
                                     }
                                     composer_cursor_char =
                                         egui::TextEdit::load_state(ui.ctx(), composer_id)
@@ -12427,12 +12414,27 @@ impl ZaloGuiApp {
                                                 m_name,
                                             )
                                         {
+                                            let prev_before = self.input_message.clone();
                                             self.input_message = new_text;
+                                            self.composer_text_effect
+                                                .adjust_spans_for_text_edit(
+                                                    &prev_before,
+                                                    &self.input_message,
+                                                );
+                                            crate::chat::adjust_composer_mentions_for_text_edit(
+                                                &mut self.composer_mentions,
+                                                &prev_before,
+                                                &self.input_message,
+                                            );
+                                            self.composer_prev_text = self.input_message.clone();
+                                            let char_start = new_cursor_char
+                                                .saturating_sub(m_name.chars().count() + 2);
                                             if !m_uid.trim().is_empty() {
                                                 self.composer_mentions.push(
                                                     crate::chat::ComposerMention {
                                                         uid: m_uid.clone(),
                                                         display_name: m_name.clone(),
+                                                        char_start: Some(char_start),
                                                     },
                                                 );
                                                 self.dismissed_mention_suggest_for = None;
@@ -12510,6 +12512,7 @@ impl ZaloGuiApp {
 
                                     if let Some(chosen) = send_selected_sticker {
                                         self.input_message.clear();
+                                        self.composer_prev_text.clear();
                                         self.composer_mentions.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
@@ -12533,6 +12536,7 @@ impl ZaloGuiApp {
                                             .collect();
                                         let cap = self.input_message.trim().to_string();
                                         self.input_message.clear();
+                                        self.composer_prev_text.clear();
                                         self.composer_mentions.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
@@ -12566,6 +12570,7 @@ impl ZaloGuiApp {
                                             Vec::new()
                                         };
                                         self.input_message.clear();
+                                        self.composer_prev_text.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
                                         response.request_focus();
@@ -12719,11 +12724,26 @@ impl ZaloGuiApp {
                                 &mention_name,
                             )
                         {
+                            let prev_before = self.input_message.clone();
                             self.input_message = new_text;
+                            self.composer_text_effect
+                                .adjust_spans_for_text_edit(
+                                    &prev_before,
+                                    &self.input_message,
+                                );
+                            crate::chat::adjust_composer_mentions_for_text_edit(
+                                &mut self.composer_mentions,
+                                &prev_before,
+                                &self.input_message,
+                            );
+                            self.composer_prev_text = self.input_message.clone();
+                            let char_start = new_cursor_char
+                                .saturating_sub(mention_name.chars().count() + 2);
                             if !mention_uid.trim().is_empty() {
                                 self.composer_mentions.push(crate::chat::ComposerMention {
                                     uid: mention_uid,
                                     display_name: mention_name,
+                                    char_start: Some(char_start),
                                 });
                                 self.dismissed_mention_suggest_for = None;
                             } else {

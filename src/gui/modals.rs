@@ -13539,11 +13539,14 @@ impl ZaloGuiApp {
                 if !self.input_message.is_empty() && !self.input_message.ends_with(' ') {
                     self.input_message.push(' ');
                 }
+                let char_start = self.input_message.chars().count();
                 self.input_message.push_str(&tag);
+                self.composer_prev_text = self.input_message.clone();
                 if !sheet.uid.trim().is_empty() {
                     self.composer_mentions.push(crate::chat::ComposerMention {
                         uid: sheet.uid.clone(),
                         display_name: sheet.name.clone(),
+                        char_start: Some(char_start),
                     });
                 }
             }

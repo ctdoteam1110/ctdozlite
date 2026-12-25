@@ -5691,6 +5691,7 @@ impl ZaloGuiApp {
         }
         if text.is_empty() {
             self.draft_map.remove(thread_id);
+            self.draft_mentions_map.remove(thread_id);
         } else {
             self.draft_map
                 .insert(thread_id.to_string(), text.to_string());
@@ -5711,11 +5712,33 @@ impl ZaloGuiApp {
             return;
         }
         let text = self.draft_text_for(thread_id);
+        let mentions_json = if text.trim().is_empty() {
+            String::new()
+        } else {
+            let active_tid = self
+                .threads
+                .get(self.selected_thread_index)
+                .map(|t| t.id.as_str());
+            let slice = if active_tid == Some(thread_id) {
+                self.composer_mentions.as_slice()
+            } else {
+                self.draft_mentions_map
+                    .get(thread_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            };
+            if slice.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(slice).unwrap_or_default()
+            }
+        };
         let now = crate::login::unix_now() as i64;
         self.persist_gui_db_write_async(worker::GuiDbWrite::SetDraft {
             thread_id: thread_id.to_owned(),
             text,
             reply_ref: reply_ref.to_owned(),
+            mentions_json,
             updated_at: now,
         });
     }
@@ -5725,6 +5748,7 @@ impl ZaloGuiApp {
         self.draft_reply_msgs.remove(thread_id);
         if self.draft_text_for(thread_id).trim().is_empty() {
             self.draft_map.remove(thread_id);
+            self.draft_mentions_map.remove(thread_id);
             self.draft_threads.remove(thread_id);
         } else {
             self.draft_threads.insert(thread_id.to_string());
@@ -5957,11 +5981,17 @@ impl ZaloGuiApp {
             }
             self.draft_threads.insert(old_tid.clone());
         }
+        let mentions_json = if text.trim().is_empty() || self.composer_mentions.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&self.composer_mentions).unwrap_or_default()
+        };
         let now = crate::login::unix_now() as i64;
         self.persist_gui_db_write_async(worker::GuiDbWrite::SetDraft {
             thread_id: old_tid,
             text,
             reply_ref,
+            mentions_json,
             updated_at: now,
         });
     }
@@ -5979,6 +6009,7 @@ impl ZaloGuiApp {
             self.input_message.clear();
             self.composer_mentions.clear();
         }
+        self.composer_prev_text = self.input_message.clone();
         if let Some(ref_id) = self.draft_reply_map.get(thread_id).cloned() {
             let found = {
                 let messages = self
@@ -6172,6 +6203,16 @@ impl ZaloGuiApp {
                     if let Some(d) = store.get_draft(&tid) {
                         if !d.text.is_empty() {
                             self.draft_map.insert(tid.clone(), d.text);
+                            if !d.mentions_json.trim().is_empty() {
+                                if let Ok(ms) = serde_json::from_str::<
+                                    Vec<crate::chat::ComposerMention>,
+                                >(&d.mentions_json)
+                                {
+                                    if !ms.is_empty() {
+                                        self.draft_mentions_map.insert(tid.clone(), ms);
+                                    }
+                                }
+                            }
                         }
                         if !d.reply_ref.is_empty() {
                             self.draft_reply_map.insert(tid, d.reply_ref);
@@ -8590,6 +8631,7 @@ impl ZaloGuiApp {
                     self.remind_custom_open = false;
                     self.remind_custom_input.clear();
                     self.input_message.clear();
+                    self.composer_prev_text.clear();
                     self.replying_to = None;
                     self.incoming_popup = None;
                     self.reaction_inbox = crate::reactions::ReactionInbox::default();
@@ -10019,12 +10061,38 @@ impl ZaloGuiApp {
                         && (thread_id.is_empty() || active_tid == Some(thread_id.as_str()))
                     {
                         self.input_message = text;
+                        self.composer_prev_text = self.input_message.clone();
+                        self.composer_mentions = mentions;
+                    } else if !thread_id.is_empty()
+                        && !text.is_empty()
+                        && active_tid != Some(thread_id.as_str())
+                        && !self.draft_map.contains_key(&thread_id)
+                    {
+                        let mentions_json = if mentions.is_empty() {
+                            String::new()
+                        } else {
+                            serde_json::to_string(&mentions).unwrap_or_default()
+                        };
+                        self.draft_map.insert(thread_id.clone(), text.clone());
                         if !mentions.is_empty() {
-                            self.composer_mentions = mentions;
+                            self.draft_mentions_map
+                                .insert(thread_id.clone(), mentions);
+                        } else {
+                            self.draft_mentions_map.remove(&thread_id);
                         }
-                    } else if !thread_id.is_empty() && !text.is_empty() && !mentions.is_empty() {
-                        self.draft_map.entry(thread_id.clone()).or_insert(text);
-                        self.draft_mentions_map.entry(thread_id).or_insert(mentions);
+                        self.draft_threads.insert(thread_id.clone());
+                        let reply_ref = self
+                            .draft_reply_map
+                            .get(&thread_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.persist_gui_db_write_async(worker::GuiDbWrite::SetDraft {
+                            thread_id,
+                            text,
+                            reply_ref,
+                            mentions_json,
+                            updated_at: crate::login::unix_now() as i64,
+                        });
                     }
                     self.status_msg = format!("Không gửi được: {error}");
                 }

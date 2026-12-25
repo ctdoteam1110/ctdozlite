@@ -49,6 +49,8 @@ pub struct DraftEntry {
     pub thread_id: String,
     pub text: String,
     pub reply_ref: String,
+    #[serde(default)]
+    pub mentions_json: String,
     pub updated_at: i64,
 }
 
@@ -1875,6 +1877,7 @@ impl MessageStore {
                 thread_id TEXT PRIMARY KEY,
                 text TEXT NOT NULL DEFAULT '',
                 reply_ref TEXT NOT NULL DEFAULT '',
+                mentions_json TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS message_reminders (
@@ -1887,6 +1890,10 @@ impl MessageStore {
             );
             CREATE INDEX IF NOT EXISTS idx_reminders_due ON message_reminders(due_at);",
         )?;
+        let _ = conn.execute(
+            "ALTER TABLE drafts ADD COLUMN mentions_json TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         Ok(())
     }
 
@@ -2449,6 +2456,21 @@ impl MessageStore {
         if thread_id.is_empty() {
             return None;
         }
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT thread_id, text, reply_ref, updated_at, mentions_json FROM drafts WHERE thread_id = ?1",
+        ) {
+            return stmt
+                .query_row(params![thread_id], |r| {
+                    Ok(DraftEntry {
+                        thread_id: r.get(0).unwrap_or_default(),
+                        text: r.get(1).unwrap_or_default(),
+                        reply_ref: r.get(2).unwrap_or_default(),
+                        updated_at: r.get(3).unwrap_or(0),
+                        mentions_json: r.get(4).unwrap_or_default(),
+                    })
+                })
+                .ok();
+        }
         let mut stmt = self
             .conn
             .prepare("SELECT thread_id, text, reply_ref, updated_at FROM drafts WHERE thread_id = ?1")
@@ -2459,6 +2481,7 @@ impl MessageStore {
                 text: r.get(1).unwrap_or_default(),
                 reply_ref: r.get(2).unwrap_or_default(),
                 updated_at: r.get(3).unwrap_or(0),
+                mentions_json: String::new(),
             })
         })
         .ok()
@@ -2466,6 +2489,18 @@ impl MessageStore {
 
     /// Lưu/đè nháp composer của 1 thread (text rỗng + không reply → xoá row).
     pub fn set_draft(&mut self, thread_id: &str, text: &str, reply_ref: &str, updated_at: i64) -> Result<()> {
+        self.set_draft_with_mentions(thread_id, text, reply_ref, "", updated_at)
+    }
+
+    /// Persist a thread composer draft together with serialized `@mention` identities.
+    pub fn set_draft_with_mentions(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+        reply_ref: &str,
+        mentions_json: &str,
+        updated_at: i64,
+    ) -> Result<()> {
         if thread_id.is_empty() {
             return Ok(());
         }
@@ -2476,12 +2511,19 @@ impl MessageStore {
                 .execute("DELETE FROM drafts WHERE thread_id = ?1", params![thread_id]);
             return Ok(());
         }
+        let clean_mentions = if text.trim().is_empty() {
+            ""
+        } else {
+            mentions_json
+        };
         self.conn.execute(
-            "INSERT INTO drafts (thread_id, text, reply_ref, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO drafts (thread_id, text, reply_ref, mentions_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(thread_id) DO UPDATE SET text = excluded.text,
-                 reply_ref = excluded.reply_ref, updated_at = excluded.updated_at",
-            params![thread_id, text, reply_ref, updated_at],
+                 reply_ref = excluded.reply_ref,
+                 mentions_json = excluded.mentions_json,
+                 updated_at = excluded.updated_at",
+            params![thread_id, text, reply_ref, clean_mentions, updated_at],
         )?;
         Ok(())
     }

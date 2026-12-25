@@ -637,6 +637,7 @@ pub enum GuiDbWrite {
         thread_id: String,
         text: String,
         reply_ref: String,
+        mentions_json: String,
         updated_at: i64,
     },
     DeleteDraft {
@@ -3857,12 +3858,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     thread_id,
                                                     text,
                                                     reply_ref,
+                                                    mentions_json,
                                                     updated_at,
                                                 } => {
-                                                    let _ = st.set_draft(
+                                                    let _ = st.set_draft_with_mentions(
                                                         &thread_id,
                                                         &text,
                                                         &reply_ref,
+                                                        &mentions_json,
                                                         updated_at,
                                                     );
                                                 }

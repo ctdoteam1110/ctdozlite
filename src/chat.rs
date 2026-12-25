@@ -3607,10 +3607,160 @@ pub struct OutgoingMention {
 }
 
 /// Pending mention recorded in the composer before final UTF-16 offset resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ComposerMention {
     pub uid: String,
     pub display_name: String,
+    /// Optional 0-based char offset of `@display_name` inside the raw composer text so
+    /// edits can shift surviving mentions and drop deleted duplicate-name tags accurately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub char_start: Option<usize>,
+}
+
+fn mention_span_at_char_start(
+    text: &str,
+    char_start: usize,
+    tag_text: &str,
+) -> Option<(usize, usize)> {
+    if tag_text.len() < 2 {
+        return None;
+    }
+    let byte_start = text.char_indices().nth(char_start).map(|(b, _)| b)?;
+    if !text[byte_start..].starts_with(tag_text) {
+        return None;
+    }
+    let byte_end = byte_start + tag_text.len();
+    if is_mention_start_boundary(text, byte_start) && is_mention_end_boundary(text, byte_end) {
+        Some((byte_start, byte_end))
+    } else {
+        None
+    }
+}
+
+fn count_exact_mention_spans(text: &str, name: &str) -> usize {
+    let clean = name.trim().trim_start_matches('@').trim();
+    if clean.is_empty() {
+        return 0;
+    }
+    let tag = format!("@{clean}");
+    let mut occupied = Vec::new();
+    while let Some(span) = find_unoccupied_mention_span(text, &tag, &occupied) {
+        occupied.push(span);
+    }
+    occupied.len()
+}
+
+/// Update tracked composer mention char offsets after a text edit (`prev_text` -> `new_text`).
+/// Entries whose `@display_name` span was modified or deleted are dropped; entries after the
+/// edited region shift by the character delta so deleting the first duplicate-name tag keeps
+/// the remaining member's UID intact.
+pub fn adjust_composer_mentions_for_text_edit(
+    mentions: &mut Vec<ComposerMention>,
+    prev_text: &str,
+    new_text: &str,
+) {
+    adjust_composer_mentions_for_text_edit_with_cursor(mentions, prev_text, new_text, None);
+}
+
+/// Update tracked composer mention char offsets using the post-edit cursor
+/// character index when available to disambiguate edits on adjacent identical tags.
+pub fn adjust_composer_mentions_for_text_edit_with_cursor(
+    mentions: &mut Vec<ComposerMention>,
+    prev_text: &str,
+    new_text: &str,
+    cursor_after: Option<usize>,
+) {
+    if mentions.is_empty() || prev_text == new_text {
+        return;
+    }
+    if new_text.is_empty() {
+        mentions.clear();
+        return;
+    }
+    let old_chars: Vec<char> = prev_text.chars().collect();
+    let new_chars: Vec<char> = new_text.chars().collect();
+    let old_len = old_chars.len();
+    let new_len = new_chars.len();
+    let mut prefix = 0usize;
+    while prefix < old_len && prefix < new_len && old_chars[prefix] == new_chars[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (old_len - prefix)
+        && suffix < (new_len - prefix)
+        && old_chars[old_len - 1 - suffix] == new_chars[new_len - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let mut old_end = old_len - suffix;
+    let mut new_end = new_len - suffix;
+    if let Some(c) = cursor_after {
+        if new_len < old_len {
+            let del = old_len - new_len;
+            if c < prefix
+                && c <= new_len
+                && old_chars[..c] == new_chars[..c]
+                && old_chars[c + del..] == new_chars[c..]
+            {
+                prefix = c;
+                old_end = c + del;
+                new_end = c;
+            }
+        } else if new_len > old_len {
+            let ins = new_len - old_len;
+            if c >= ins && c <= new_len {
+                let s = c - ins;
+                if s < prefix
+                    && old_chars[..s] == new_chars[..s]
+                    && old_chars[s..] == new_chars[c..]
+                {
+                    prefix = s;
+                    old_end = s;
+                    new_end = c;
+                }
+            }
+        }
+    }
+    let delta = new_end as isize - old_end as isize;
+
+    let mut unanchored_kept: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    mentions.retain_mut(|entry| {
+        let name = entry.display_name.trim().trim_start_matches('@').trim();
+        if entry.uid.trim().is_empty() || name.is_empty() {
+            return false;
+        }
+        let tag = format!("@{name}");
+        if let Some(start) = entry.char_start {
+            let span_len = 1 + name.chars().count();
+            let end = start.saturating_add(span_len);
+            let shifted = if end <= prefix {
+                Some(start)
+            } else if start >= old_end {
+                start.checked_add_signed(delta)
+            } else {
+                None
+            };
+            match shifted {
+                Some(new_start)
+                    if mention_span_at_char_start(new_text, new_start, &tag).is_some() =>
+                {
+                    entry.char_start = Some(new_start);
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            let max_occ = count_exact_mention_spans(new_text, name);
+            let seen = unanchored_kept.entry(name.to_string()).or_insert(0);
+            if *seen < max_occ {
+                *seen += 1;
+                true
+            } else {
+                false
+            }
+        }
+    });
 }
 
 fn is_mention_start_boundary(text: &str, at_byte: usize) -> bool {
@@ -3730,7 +3880,34 @@ pub fn resolve_outgoing_mentions(
             *idx,
         )
     });
+    let mut deferred_selected: Vec<&ComposerMention> = Vec::new();
     for (_, entry) in ordered_selected {
+        let uid = entry.uid.trim();
+        let name = entry.display_name.trim().trim_start_matches('@').trim();
+        if uid.is_empty() || name.is_empty() {
+            continue;
+        }
+        if let Some(char_start) = entry.char_start {
+            let tag = format!("@{name}");
+            if let Some((start, end)) = mention_span_at_char_start(clean_text, char_start, &tag) {
+                let overlaps = occupied.iter().any(|&(s, e)| start < e && end > s);
+                if !overlaps {
+                    occupied.push((start, end));
+                    let pos = clean_text[..start].encode_utf16().count();
+                    let len = clean_text[start..end].encode_utf16().count();
+                    raw.push(OutgoingMention {
+                        pos,
+                        uid: uid.to_string(),
+                        len,
+                        mention_type: if uid == MENTION_ALL_UID { 1 } else { 0 },
+                    });
+                    continue;
+                }
+            }
+        }
+        deferred_selected.push(entry);
+    }
+    for entry in deferred_selected {
         let uid = entry.uid.trim();
         let name = entry.display_name.trim().trim_start_matches('@').trim();
         if uid.is_empty() || name.is_empty() {
@@ -3902,9 +4079,14 @@ pub fn composer_mentions_from_outgoing(
         clean_text.as_str()
     };
     let valid = filter_valid_outgoing_mentions(source_text, mentions);
-    let utf16: Vec<u16> = source_text.encode_utf16().collect();
-    let mut out = Vec::with_capacity(valid.len());
-    for m in valid {
+    let raw_aligned = if source_text != raw_text && mentions_slice_at_tokens(source_text, &valid) {
+        realign_outgoing_mentions(source_text, raw_text, &valid)
+    } else {
+        valid
+    };
+    let utf16: Vec<u16> = raw_text.encode_utf16().collect();
+    let mut out = Vec::with_capacity(raw_aligned.len());
+    for m in raw_aligned {
         let Some(slice) = utf16.get(m.pos..m.pos + m.len) else {
             continue;
         };
@@ -3913,9 +4095,14 @@ pub fn composer_mentions_from_outgoing(
         };
         let name = raw_tag.trim().trim_start_matches('@').trim();
         if !name.is_empty() {
+            let char_start = utf16
+                .get(..m.pos)
+                .and_then(|prefix| String::from_utf16(prefix).ok())
+                .map(|prefix_str| prefix_str.chars().count());
             out.push(ComposerMention {
                 uid: m.uid,
                 display_name: name.to_string(),
+                char_start,
             });
         }
     }
@@ -7938,10 +8125,7 @@ pub(crate) async fn send_quote_message_with_mentions_and_client_id(
             anyhow::bail!("quoted message has no server id");
         }
         if is_group {
-            let clean_grid = to_id
-                .trim_start_matches("group_")
-                .trim_start_matches('g')
-                .trim_start_matches('G');
+            let clean_grid = canonical_group_id(to_id);
             let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties(text);
             let mut body = obj(&[
                 ("grid", json!(clean_grid)),
