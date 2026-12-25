@@ -1044,6 +1044,27 @@ pub enum WorkerCmd {
         poll_id: String,
         option_ids: Vec<i64>,
     },
+    /// Create a new group poll (`/api/poll/create`); answered by `GuiEvent::PollCreated`.
+    CreatePoll {
+        epoch: u64,
+        group_id: String,
+        input: crate::poll::CreatePollInput,
+    },
+    /// Add a new option to a group poll (`/api/poll/option/add`) and re-read detail.
+    AddPollOption {
+        poll_id: String,
+        content: String,
+        voted_option_ids: Vec<i64>,
+    },
+    /// Lock/close a group poll (`/api/poll/end`) and re-read detail.
+    LockPoll {
+        poll_id: String,
+    },
+    /// Fetch all polls from a group's board (`/api/board/list`).
+    FetchGroupPolls {
+        epoch: u64,
+        group_id: String,
+    },
     /// Pin/unpin a single chat message through the group/friend board API (#119 follow-up).
     PinMessage {
         epoch: u64,
@@ -4414,6 +4435,127 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         .send(GuiEvent::PollDetailLoaded { poll_id, result });
                                     ctx.request_repaint();
                                 }
+                            });
+                        }
+                        WorkerCmd::CreatePoll {
+                            epoch,
+                            group_id,
+                            input,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let result = tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    crate::chat::create_poll(&s, &group_id, &input),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")))
+                                .map_err(|e| e.to_string());
+                                let _ = gui_tx_clone.send(GuiEvent::PollCreated {
+                                    epoch,
+                                    group_id,
+                                    result,
+                                });
+                                ctx.request_repaint();
+                            });
+                        }
+                        WorkerCmd::AddPollOption {
+                            poll_id,
+                            content,
+                            voted_option_ids,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let result = tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    crate::chat::add_poll_options(
+                                        &s,
+                                        &poll_id,
+                                        &content,
+                                        &voted_option_ids,
+                                    ),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")))
+                                .map_err(|e| e.to_string());
+                                let added = result.is_ok();
+                                let _ = gui_tx_clone.send(GuiEvent::PollOptionAdded {
+                                    poll_id: poll_id.clone(),
+                                    result,
+                                });
+                                ctx.request_repaint();
+                                if added {
+                                    let result = tokio::time::timeout(
+                                        Duration::from_secs(20),
+                                        crate::chat::get_poll_detail(&s, &poll_id),
+                                    )
+                                    .await
+                                    .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")))
+                                    .map_err(|e| e.to_string());
+                                    let _ = gui_tx_clone
+                                        .send(GuiEvent::PollDetailLoaded { poll_id, result });
+                                    ctx.request_repaint();
+                                }
+                            });
+                        }
+                        WorkerCmd::LockPoll { poll_id } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let result = tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    crate::chat::lock_poll(&s, &poll_id),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")))
+                                .map_err(|e| e.to_string());
+                                let locked = result.is_ok();
+                                let _ = gui_tx_clone.send(GuiEvent::PollLocked {
+                                    poll_id: poll_id.clone(),
+                                    result,
+                                });
+                                ctx.request_repaint();
+                                if locked {
+                                    let result = tokio::time::timeout(
+                                        Duration::from_secs(20),
+                                        crate::chat::get_poll_detail(&s, &poll_id),
+                                    )
+                                    .await
+                                    .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")))
+                                    .map_err(|e| e.to_string());
+                                    let _ = gui_tx_clone
+                                        .send(GuiEvent::PollDetailLoaded { poll_id, result });
+                                    ctx.request_repaint();
+                                }
+                            });
+                        }
+                        WorkerCmd::FetchGroupPolls { epoch, group_id } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let result = tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    crate::chat::list_group_board_polls(&s, &group_id),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("hết thời gian chờ")))
+                                .map_err(|e| e.to_string());
+                                let _ = gui_tx_clone.send(GuiEvent::GroupPollsLoaded {
+                                    epoch,
+                                    group_id,
+                                    result,
+                                });
+                                ctx.request_repaint();
                             });
                         }
                         WorkerCmd::PinMessage {

@@ -545,7 +545,13 @@ fn merge_raw_json_preserving_oa_card(
     if let Some(backup_wire) = existing_obj.get("backup_wire").filter(|v| v.is_object()) {
         incoming_obj.insert("backup_wire".into(), backup_wire.clone());
     }
-    for key in ["media_group", "media_size", "photo_original_url", "cli_msg_id"] {
+    for key in [
+        "media_group",
+        "media_size",
+        "photo_original_url",
+        "cli_msg_id",
+        "poll_ref",
+    ] {
         let missing_in_incoming = incoming_obj
             .get(key)
             .is_none_or(|v| v.is_null() || v.as_str().is_some_and(str::is_empty));
@@ -4445,6 +4451,7 @@ impl MessageStore {
                 let mut media_size: Option<[u32; 2]> = None;
                 let mut text_effect: Option<crate::chat::TextEffect> = None;
                 let mut voice_duration: Option<serde_json::Value> = None;
+                let mut poll_ref_meta: Option<crate::poll::PollRef> = None;
                 if !sm.raw_json.is_empty() {
                     // Expiry tombstone (`{"vanished":true}`): authoritative —
                     // keep the tombstone text, restore NO metadata, and never
@@ -4612,6 +4619,27 @@ impl MessageStore {
                             .get("duration")
                             .or_else(|| val.get("duration_ms"))
                             .cloned();
+                        if let Some(pr) = val.get("poll_ref").and_then(|v| v.as_object()) {
+                            if let Some(pid) = pr.get("poll_id").and_then(|v| v.as_str()) {
+                                let pid = pid.trim();
+                                if !pid.is_empty() && pid != "0" {
+                                    poll_ref_meta = Some(crate::poll::PollRef {
+                                        poll_id: pid.to_string(),
+                                        action: pr
+                                            .get("action")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        question: pr
+                                            .get("question")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or_default()
+                                            .trim()
+                                            .to_string(),
+                                    });
+                                }
+                            }
+                        }
                         let is_location_tombstone =
                             crate::chat::is_location_tombstone_text(&sm.text);
                         if !is_location_tombstone {
@@ -4652,6 +4680,8 @@ impl MessageStore {
                 let parsed_kind = crate::message_model::MessageKind::from_wire_name(&sm.msg_type);
                 let mut final_kind = if is_tombstone {
                     crate::message_model::MessageKind::Text
+                } else if sm.msg_type == "group.poll" || poll_ref_meta.is_some() {
+                    crate::message_model::MessageKind::System
                 } else if location.is_some() || crate::location::is_location_msg_type(&sm.msg_type)
                 {
                     crate::message_model::MessageKind::Location
@@ -4660,6 +4690,12 @@ impl MessageStore {
                 } else {
                     parsed_kind
                 };
+                if t.is_group
+                    && final_kind == crate::message_model::MessageKind::Text
+                    && crate::poll::extract_legacy_poll_question_from_text(&final_text).is_some()
+                {
+                    final_kind = crate::message_model::MessageKind::System;
+                }
                 if sm.msg_type == "chat.ecall"
                     || link_title.as_deref() == Some("sendBubbleMessage")
                 {
@@ -4820,6 +4856,12 @@ impl MessageStore {
                     cm.wire_ref = crate::message_model::WireMessageRef::from_raw(&wire);
                     cm.backup_local_id = Some(cm.id.clone());
                 }
+                if let Some(pr) = poll_ref_meta {
+                    cm.wire_ref.original_type = Some(serde_json::Value::String("group.poll".into()));
+                    cm.wire_ref
+                        .fields
+                        .insert("content".into(), crate::poll::wire_content_for_poll_ref(&pr));
+                }
                 if cm.wire_ref.sender.is_none() {
                     if let Some(sid) = numeric_sender_id {
                         cm.wire_ref.sender = Some(serde_json::Value::String(sid));
@@ -4882,7 +4924,12 @@ impl MessageStore {
                     }
                     let exact_storage_id = !cm.id.is_empty() && existing.storage_message_id() == cm.id;
                     if exact_storage_id {
-                        if existing.wire_ref == Default::default() {
+                        if existing.wire_ref == Default::default()
+                            || (existing.wire_ref.original_type.as_ref().and_then(|v| v.as_str())
+                                != Some("group.poll")
+                                && cm.wire_ref.original_type.as_ref().and_then(|v| v.as_str())
+                                    == Some("group.poll"))
+                        {
                             existing.wire_ref = cm.wire_ref.clone();
                         }
                         if existing.backup_local_id.is_none() {
@@ -5133,7 +5180,18 @@ impl From<&ChatMessage> for StoredMessage {
                 }
             }
         }
-        let msg_type = if let Some(sid) = m.sticker_id {
+        let poll_ref_opt = crate::poll::poll_ref(m);
+        let msg_type = if let Some(ref pr) = poll_ref_opt {
+            meta.insert(
+                "poll_ref".into(),
+                serde_json::json!({
+                    "poll_id": pr.poll_id,
+                    "action": pr.action,
+                    "question": pr.question,
+                }),
+            );
+            "group.poll".to_string()
+        } else if let Some(sid) = m.sticker_id {
             let cid = m.sticker_cate_id.unwrap_or(0);
             let st = m.sticker_type.unwrap_or(7);
             meta.insert("stickerId".into(), serde_json::json!(sid));
@@ -5150,6 +5208,7 @@ impl From<&ChatMessage> for StoredMessage {
                 crate::message_model::MessageKind::Action => "chat.list.action".to_string(),
                 crate::message_model::MessageKind::WebContent => "chat.webcontent".to_string(),
                 crate::message_model::MessageKind::Voice => "chat.voice".to_string(),
+                crate::message_model::MessageKind::System => "chat.system".to_string(),
                 kind if m.is_restored() => {
                     use crate::message_model::MessageKind;
                     match kind {

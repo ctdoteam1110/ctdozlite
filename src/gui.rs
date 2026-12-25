@@ -1772,6 +1772,28 @@ pub enum GuiEvent {
         poll_id: String,
         result: Result<Vec<crate::poll::PollOption>, String>,
     },
+    /// Outcome of `WorkerCmd::CreatePoll`.
+    PollCreated {
+        epoch: u64,
+        group_id: String,
+        result: Result<crate::poll::PollDetail, String>,
+    },
+    /// Outcome of `WorkerCmd::AddPollOption`.
+    PollOptionAdded {
+        poll_id: String,
+        result: Result<Vec<crate::poll::PollOption>, String>,
+    },
+    /// Outcome of `WorkerCmd::LockPoll`.
+    PollLocked {
+        poll_id: String,
+        result: Result<(), String>,
+    },
+    /// Polls fetched from a group's board (`/api/board/list`).
+    GroupPollsLoaded {
+        epoch: u64,
+        group_id: String,
+        result: Result<Vec<crate::poll::PollDetail>, String>,
+    },
     /// Server-side pinned board items for one conversation.
     BoardPinsUpdated {
         epoch: u64,
@@ -3743,6 +3765,14 @@ pub struct ZaloGuiApp {
     pub(crate) pending_leave_group: Option<(usize, String, String)>,
     /// Group poll cards (session-only), keyed by poll id.
     polls: HashMap<String, PollCardState>,
+    /// Ordered poll ids loaded from `/api/board/list` per group thread id.
+    group_polls_by_thread: HashMap<String, Vec<String>>,
+    /// Unix timestamp (seconds) of the last group poll list refresh per thread id.
+    group_polls_fetched_at: HashMap<String, i64>,
+    /// Open poll detail & voters modal: `(thread_id, poll_id)`.
+    poll_detail_modal: Option<(String, String)>,
+    /// Open create-poll dialog state for the active group.
+    create_poll_modal: Option<CreatePollModalState>,
     /// Server-side pinned board topics cached per thread id.
     board_pins_by_thread: HashMap<String, Vec<crate::chat::BoardTopic>>,
     /// Unix timestamp (seconds) of the last board pin refresh per thread id.
@@ -4371,6 +4401,10 @@ impl ZaloGuiApp {
             pending_delete_thread: None,
             pending_leave_group: None,
             polls: HashMap::new(),
+            group_polls_by_thread: HashMap::new(),
+            group_polls_fetched_at: HashMap::new(),
+            poll_detail_modal: None,
+            create_poll_modal: None,
             board_pins_by_thread: HashMap::new(),
             board_pins_fetched_at: HashMap::new(),
             composer_text_effect: crate::chat::TextEffect::default(),
@@ -6240,8 +6274,40 @@ impl ZaloGuiApp {
         if let Some(wtx) = WORKER_TX.get() {
             let _ = wtx.send(WorkerCmd::RefreshBoardPins {
                 epoch: self.active_account_epoch,
-                thread_id,
+                thread_id: thread_id.clone(),
                 is_group,
+            });
+        }
+        if is_group {
+            self.maybe_refresh_group_polls(force);
+        }
+    }
+
+    /// Re-read group polls from `/api/board/list`, throttled to once per 30s unless `force`.
+    pub(super) fn maybe_refresh_group_polls(&mut self, force: bool) {
+        if !self.is_logged_in || self.account_switch_in_flight {
+            return;
+        }
+        let Some(thread) = self.threads.get(self.selected_thread_index) else {
+            return;
+        };
+        if !thread.is_group || thread.id.is_empty() {
+            return;
+        }
+        let group_id = thread.id.clone();
+        let now = crate::login::unix_now();
+        if !force {
+            if let Some(&last) = self.group_polls_fetched_at.get(&group_id) {
+                if now.saturating_sub(last) < 30 {
+                    return;
+                }
+            }
+        }
+        self.group_polls_fetched_at.insert(group_id.clone(), now);
+        if let Some(wtx) = WORKER_TX.get() {
+            let _ = wtx.send(WorkerCmd::FetchGroupPolls {
+                epoch: self.active_account_epoch,
+                group_id,
             });
         }
     }
@@ -6775,6 +6841,11 @@ impl ZaloGuiApp {
         self.group_note_drafts.clear();
         self.board_pins_by_thread.clear();
         self.board_pins_fetched_at.clear();
+        self.polls.clear();
+        self.group_polls_by_thread.clear();
+        self.group_polls_fetched_at.clear();
+        self.poll_detail_modal = None;
+        self.create_poll_modal = None;
         self.group_note_loaded.clear();
         self.group_note_edited_at.clear();
         self.group_note_save_retry_at.clear();
@@ -7462,6 +7533,11 @@ impl ZaloGuiApp {
                         self.group_note_drafts.clear();
         self.board_pins_by_thread.clear();
         self.board_pins_fetched_at.clear();
+        self.polls.clear();
+        self.group_polls_by_thread.clear();
+        self.group_polls_fetched_at.clear();
+        self.poll_detail_modal = None;
+        self.create_poll_modal = None;
                         self.group_note_loaded.clear();
                         self.group_note_edited_at.clear();
                         self.group_note_save_retry_at.clear();
@@ -8303,6 +8379,11 @@ impl ZaloGuiApp {
                     self.group_note_drafts.clear();
         self.board_pins_by_thread.clear();
         self.board_pins_fetched_at.clear();
+        self.polls.clear();
+        self.group_polls_by_thread.clear();
+        self.group_polls_fetched_at.clear();
+        self.poll_detail_modal = None;
+        self.create_poll_modal = None;
                     self.group_note_loaded.clear();
                     self.group_note_edited_at.clear();
                     self.group_note_save_retry_at.clear();
@@ -8412,6 +8493,11 @@ impl ZaloGuiApp {
                     self.group_note_drafts.clear();
         self.board_pins_by_thread.clear();
         self.board_pins_fetched_at.clear();
+        self.polls.clear();
+        self.group_polls_by_thread.clear();
+        self.group_polls_fetched_at.clear();
+        self.poll_detail_modal = None;
+        self.create_poll_modal = None;
                     self.group_note_loaded.clear();
                     self.group_note_edited_at.clear();
                     self.group_note_save_retry_at.clear();
@@ -10659,6 +10745,148 @@ impl ZaloGuiApp {
                         Err(e) => format!("Có lỗi xảy ra trong quá trình bình chọn: {e}"),
                     };
                     self.show_toast(toast);
+                }
+                GuiEvent::PollCreated {
+                    epoch,
+                    group_id,
+                    result,
+                } => {
+                    if epoch != self.active_account_epoch {
+                        continue;
+                    }
+                    match result {
+                        Ok(detail) => {
+                            let pid = detail.poll_id.clone();
+                            if !pid.is_empty() {
+                                let st = self.polls.entry(pid.clone()).or_default();
+                                st.detail = Some(detail);
+                                st.loading = false;
+                                st.error = None;
+                                let list = self
+                                    .group_polls_by_thread
+                                    .entry(group_id)
+                                    .or_default();
+                                if !list.contains(&pid) {
+                                    list.insert(0, pid);
+                                }
+                            }
+                            self.create_poll_modal = None;
+                            self.show_toast("Đã tạo cuộc bình chọn mới");
+                            self.maybe_refresh_group_polls(true);
+                        }
+                        Err(e) => {
+                            if let Some(m) = self.create_poll_modal.as_mut() {
+                                m.submitting = false;
+                                m.error = Some(e.clone());
+                            }
+                            self.show_toast(format!("Không tạo được bình chọn: {e}"));
+                        }
+                    }
+                }
+                GuiEvent::PollOptionAdded { poll_id, result } => {
+                    let st = self.polls.entry(poll_id).or_default();
+                    st.adding_option = false;
+                    let toast = match result {
+                        Ok(options) => {
+                            st.new_option_draft.clear();
+                            st.adding_option_open = false;
+                            st.draft = None;
+                            if let Some(d) = st.detail.as_mut() {
+                                d.apply_vote_reply(options);
+                            }
+                            st.loading = true;
+                            "Đã thêm phương án và bình chọn".to_string()
+                        }
+                        Err(e) => format!("Không thêm được phương án: {e}"),
+                    };
+                    self.show_toast(toast);
+                }
+                GuiEvent::PollLocked { poll_id, result } => {
+                    let st = self.polls.entry(poll_id).or_default();
+                    st.locking = false;
+                    st.confirm_lock = false;
+                    let toast = match result {
+                        Ok(()) => {
+                            if let Some(d) = st.detail.as_mut() {
+                                d.closed = true;
+                            }
+                            st.draft = None;
+                            st.loading = true;
+                            "Đã khóa cuộc bình chọn".to_string()
+                        }
+                        Err(e) => format!("Không khóa được bình chọn: {e}"),
+                    };
+                    self.show_toast(toast);
+                }
+                GuiEvent::GroupPollsLoaded {
+                    epoch,
+                    group_id,
+                    result,
+                } => {
+                    if epoch != self.active_account_epoch {
+                        continue;
+                    }
+                    if let Ok(polls) = result {
+                        let mut by_question: HashMap<String, (String, String)> = HashMap::new();
+                        let mut ids: Vec<String> = Vec::new();
+                        for detail in polls {
+                            let pid = detail.poll_id.clone();
+                            if pid.is_empty() {
+                                continue;
+                            }
+                            let q_norm = crate::poll::normalize_poll_question(&detail.question);
+                            if !q_norm.is_empty() {
+                                by_question
+                                    .entry(q_norm)
+                                    .or_insert_with(|| (pid.clone(), detail.question.clone()));
+                            }
+                            if !ids.contains(&pid) {
+                                ids.push(pid.clone());
+                            }
+                            let st = self.polls.entry(pid).or_default();
+                            if !st.voting && !st.adding_option && !st.locking {
+                                st.detail = Some(detail);
+                                st.loading = false;
+                                st.error = None;
+                            }
+                        }
+                        self.group_polls_by_thread.insert(group_id.clone(), ids);
+                        if !by_question.is_empty() {
+                            if let Some(t) = self.threads.iter_mut().find(|t| t.id == group_id) {
+                                let mut repaired = Vec::new();
+                                for m in &mut t.messages {
+                                    if crate::poll::poll_ref(m).is_some() {
+                                        continue;
+                                    }
+                                    if let Some(q_extracted) =
+                                        crate::poll::extract_legacy_poll_question_from_text(&m.text)
+                                    {
+                                        let q_norm =
+                                            crate::poll::normalize_poll_question(&q_extracted);
+                                        if let Some((pid, real_q)) = by_question.get(&q_norm) {
+                                            let pr = crate::poll::PollRef {
+                                                poll_id: pid.clone(),
+                                                action: "vote".to_string(),
+                                                question: real_q.clone(),
+                                            };
+                                            m.kind = crate::message_model::MessageKind::System;
+                                            m.wire_ref.original_type =
+                                                Some(serde_json::Value::String("group.poll".into()));
+                                            m.wire_ref.fields.insert(
+                                                "content".into(),
+                                                crate::poll::wire_content_for_poll_ref(&pr),
+                                            );
+                                            repaired.push(m.clone());
+                                        }
+                                    }
+                                }
+                                if !repaired.is_empty() {
+                                    let delta = t.delta_clone(repaired);
+                                    self.persist_message_delta_async(vec![delta]);
+                                }
+                            }
+                        }
+                    }
                 }
                 GuiEvent::BoardPinsUpdated {
                     epoch,

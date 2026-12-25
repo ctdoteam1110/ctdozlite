@@ -12885,6 +12885,111 @@ pub async fn vote_poll(
     Ok(crate::poll::parse_options(&data).unwrap_or_default())
 }
 
+/// Create a new group poll (`POST group_poll /api/poll/create`, cmd `12080`).
+pub async fn create_poll(
+    s: &Session,
+    group_id: &str,
+    input: &crate::poll::CreatePollInput,
+) -> Result<crate::poll::PollDetail> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    if input.question.trim().is_empty() {
+        anyhow::bail!("câu hỏi bình chọn không được để trống");
+    }
+    let non_empty_opts = input
+        .options
+        .iter()
+        .filter(|o| !o.trim().is_empty())
+        .count();
+    if non_empty_opts < 2 {
+        anyhow::bail!("cần ít nhất 2 phương án bình chọn");
+    }
+    let grid = board_grid(group_id, true);
+    let body = crate::poll::create_poll_params(&grid, input, &s.imei);
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/poll/create?{}", s.common_params());
+    let resp = s
+        .post_endpoint_form("group_poll", &path, format!("params={params}"))
+        .await?;
+    let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    crate::poll::parse_poll_detail(&resp)
+}
+
+/// Add a new option to an existing group poll and optionally vote for it
+/// (`GET group_poll /api/poll/option/add`, cmd `12083`).
+pub async fn add_poll_options(
+    s: &Session,
+    poll_id: &str,
+    content: &str,
+    voted_option_ids: &[i64],
+) -> Result<Vec<crate::poll::PollOption>> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("nội dung phương án không được để trống");
+    }
+    let body = crate::poll::add_poll_options_params(
+        poll_id,
+        &[(trimmed, true)],
+        voted_option_ids,
+        &s.imei,
+    );
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/poll/option/add?{}&params={params}", s.common_params());
+    let resp = s.get_endpoint("group_poll", &path).await?;
+    let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    let data = crate::poll::poll_response_data(&resp)?;
+    Ok(crate::poll::parse_options(&data).unwrap_or_default())
+}
+
+/// Lock (close) a group poll (`POST group_poll /api/poll/end`, cmd `12089`).
+pub async fn lock_poll(s: &Session, poll_id: &str) -> Result<()> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let body = crate::poll::lock_poll_params(poll_id, &s.imei);
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/poll/end?{}", s.common_params());
+    let resp = s
+        .post_endpoint_form("group_poll", &path, format!("params={params}"))
+        .await?;
+    let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    let code = resp.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+    if code != 0 {
+        let msg = resp
+            .get("error_message")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("không thể khóa bình chọn");
+        anyhow::bail!("mã lỗi {code}: {msg}");
+    }
+    Ok(())
+}
+
+/// List polls from a group's board (`GET groupboard-wpa /api/board/list`).
+pub async fn list_group_board_polls(
+    s: &Session,
+    group_id: &str,
+) -> Result<Vec<crate::poll::PollDetail>> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let grid = board_grid(group_id, true);
+    let body = crate::poll::list_group_board_polls_params(&grid, 20, &s.imei);
+    let params = s.encoded_params(&body)?;
+    let url = format!(
+        "{}/api/board/list?{}&params={params}",
+        crate::endpoints::GROUP_BOARD,
+        s.common_params()
+    );
+    let resp = s.get(&url).await?;
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    crate::poll::parse_board_polls(&dec)
+}
+
 /// Board topic type for a pinned chat message (`MSG_TOPIC` = 2 in Zalo's topic enum:
 /// `TEXT_TOPIC=0`, `LINK_TOPIC=1`, `MSG_TOPIC=2`, `POLL_TOPIC=3`, `REMINDER_TOPIC=4`).
 pub const MSG_TOPIC: i32 = 2;

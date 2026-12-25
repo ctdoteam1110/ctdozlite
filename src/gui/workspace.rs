@@ -4797,18 +4797,31 @@ impl ZaloGuiApp {
                                             ui.painter().rect_stroke(ir, CornerRadius::same(8), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
                                             draw_lucide_icon(ui.painter(), ir.center(), lucide::FILE_TEXT, 13.5, pal.text_secondary);
                                             ui.add_space(6.0);
+                                            let group_poll_ids = self
+                                                .group_polls_by_thread
+                                                .get(d_id)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            let board_summary_label = match (
+                                                pinned_msgs.len(),
+                                                group_poll_ids.len(),
+                                            ) {
+                                                (0, 0) => "Ghi chú, ghim, bình chọn".to_string(),
+                                                (p, 0) => {
+                                                    format!("Ghi chú, ghim ({p}), bình chọn")
+                                                }
+                                                (0, q) => {
+                                                    format!("Ghi chú, ghim, bình chọn ({q})")
+                                                }
+                                                (p, q) => {
+                                                    format!("Ghi chú, ghim ({p}), bình chọn ({q})")
+                                                }
+                                            };
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(if pinned_msgs.is_empty() {
-                                                        "Ghi chú, ghim, bình chọn".to_string()
-                                                    } else {
-                                                        format!(
-                                                            "Ghi chú, ghim ({}), bình chọn",
-                                                            pinned_msgs.len()
-                                                        )
-                                                    })
-                                                    .size(12.5)
-                                                    .color(pal.text_primary),
+                                                    RichText::new(board_summary_label)
+                                                        .size(12.5)
+                                                        .color(pal.text_primary),
                                                 )
                                                 .selectable(false),
                                             );
@@ -4817,10 +4830,108 @@ impl ZaloGuiApp {
                                             notes_expanded = !notes_expanded;
                                             ui.ctx()
                                                 .data_mut(|d| d.insert_temp(notes_expand_id, notes_expanded));
+                                            if notes_expanded && d_is_group {
+                                                self.maybe_refresh_group_polls(true);
+                                            }
                                         }
 
-                                        if notes_expanded || !pinned_msgs.is_empty() {
+                                        let group_poll_cards: Vec<(String, String, i64, bool)> =
+                                            if d_is_group {
+                                                self.group_polls_by_thread
+                                                    .get(d_id)
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .filter_map(|pid| {
+                                                        let d = self
+                                                            .polls
+                                                            .get(pid)
+                                                            .and_then(|s| s.detail.as_ref())?;
+                                                        Some((
+                                                            pid.clone(),
+                                                            d.question.clone(),
+                                                            d.voter_count(),
+                                                            d.closed,
+                                                        ))
+                                                    })
+                                                    .collect()
+                                            } else {
+                                                Vec::new()
+                                            };
+
+                                        if notes_expanded
+                                            || !pinned_msgs.is_empty()
+                                            || !group_poll_cards.is_empty()
+                                        {
                                             ui.add_space(6.0);
+                                            if d_is_group {
+                                                for (pid, pq, pvoters, pclosed) in
+                                                    group_poll_cards.iter().take(12)
+                                                {
+                                                    let status = if *pclosed {
+                                                        "Đã kết thúc"
+                                                    } else {
+                                                        "Đang mở"
+                                                    };
+                                                    let poll_btn = egui::Button::new(
+                                                        RichText::new(format!(
+                                                            "📊 {} · {} người bình chọn\n{}",
+                                                            status,
+                                                            pvoters,
+                                                            truncate_chars(pq, 48)
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(pal.text_primary),
+                                                    )
+                                                    .fill(pal.bg_elevated)
+                                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .min_size(Vec2::new(
+                                                        ui.available_width(),
+                                                        0.0,
+                                                    ))
+                                                    .wrap();
+                                                    if ui
+                                                        .add(poll_btn)
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .on_hover_text(
+                                                            "Mở chi tiết & tham gia bình chọn",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.poll_detail_modal =
+                                                            Some((d_id.clone(), pid.clone()));
+                                                    }
+                                                }
+                                                if notes_expanded {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(format!(
+                                                                    "{} Tạo bình chọn mới",
+                                                                    lucide::PLUS
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(pal.primary_hover),
+                                                            )
+                                                            .fill(pal.soft_tint(pal.primary))
+                                                            .corner_radius(CornerRadius::same(6))
+                                                            .min_size(Vec2::new(
+                                                                ui.available_width(),
+                                                                26.0,
+                                                            )),
+                                                        )
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .clicked()
+                                                    {
+                                                        self.create_poll_modal =
+                                                            Some(CreatePollModalState::new(
+                                                                d_id.clone(),
+                                                                d_name.clone(),
+                                                            ));
+                                                    }
+                                                    ui.add_space(4.0);
+                                                }
+                                            }
                                             for (pmid, psender, ptext, ptime) in pinned_msgs.iter().take(20) {
                                                 let pbtn = egui::Button::new(
                                                     RichText::new(format!(
@@ -8913,14 +9024,35 @@ impl ZaloGuiApp {
                                             // (Zalo Web `getLastMessagePoll`); index -> (poll id, question, ts).
                                             let mut poll_card_at: HashMap<usize, (String, String, i64)> =
                                                 HashMap::new();
+                                            let mut need_poll_member_fetch = false;
                                             if is_group {
+                                                let mut question_to_poll: HashMap<String, (String, String)> =
+                                                    HashMap::new();
+                                                if let Some(pids) =
+                                                    self.group_polls_by_thread.get(&thread_id)
+                                                {
+                                                    for pid in pids {
+                                                        if let Some(d) = self
+                                                            .polls
+                                                            .get(pid)
+                                                            .and_then(|s| s.detail.as_ref())
+                                                        {
+                                                            let norm =
+                                                                crate::poll::normalize_poll_question(
+                                                                    &d.question,
+                                                                );
+                                                            if !norm.is_empty() {
+                                                                question_to_poll.entry(norm).or_insert_with(
+                                                                    || (pid.clone(), d.question.clone()),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 let mut newest: HashMap<String, (usize, String, i64)> =
                                                     HashMap::new();
                                                 for &i in &visible_indices {
                                                     let m = &thread.messages[i];
-                                                    if m.kind != crate::message_model::MessageKind::System {
-                                                        continue;
-                                                    }
                                                     if let Some(r) = crate::poll::poll_ref(m) {
                                                         let ts = crate::clock::normalize_ts_ms(m.ts);
                                                         let question = match newest.get(&r.poll_id) {
@@ -8928,7 +9060,20 @@ impl ZaloGuiApp {
                                                             _ => r.question,
                                                         };
                                                         newest.insert(r.poll_id, (i, question, ts));
+                                                    } else if let Some(q_legacy) =
+                                                        crate::poll::extract_legacy_poll_question_from_text(&m.text)
+                                                    {
+                                                        let norm = crate::poll::normalize_poll_question(&q_legacy);
+                                                        if let Some((pid, real_q)) = question_to_poll.get(&norm) {
+                                                            let ts = crate::clock::normalize_ts_ms(m.ts);
+                                                            newest.insert(pid.clone(), (i, real_q.clone(), ts));
+                                                        }
                                                     }
+                                                }
+                                                if !newest.is_empty()
+                                                    && !self.group_members_map.contains_key(&thread_id)
+                                                {
+                                                    need_poll_member_fetch = true;
                                                 }
                                                 for (poll_id, (i, question, ts)) in newest {
                                                     let fetch = match self.polls.get(&poll_id) {
@@ -8939,6 +9084,15 @@ impl ZaloGuiApp {
                                                         poll_fetches.push((poll_id.clone(), ts));
                                                     }
                                                     poll_card_at.insert(i, (poll_id, question, ts));
+                                                }
+                                            }
+                                            if need_poll_member_fetch
+                                                && self.fetching_group_members.insert(thread_id.clone())
+                                            {
+                                                if let Some(tx) = WORKER_TX.get() {
+                                                    let _ = tx.send(WorkerCmd::FetchGroupMembers {
+                                                        group_id: thread_id.clone(),
+                                                    });
                                                 }
                                             }
 
@@ -8959,7 +9113,9 @@ impl ZaloGuiApp {
                                                 || self.map_viewer.is_some()
                                                 || self.video_player.is_some()
                                                 || self.doc_viewer.is_some()
-                                                || self.edit_history_open.is_some();
+                                                || self.edit_history_open.is_some()
+                                                || self.poll_detail_modal.is_some()
+                                                || self.create_poll_modal.is_some();
                                             ctx.data_mut(|d| {
                                                 d.insert_temp(
                                                     Id::new("pref_double_click_to_reply"),
@@ -9023,6 +9179,7 @@ impl ZaloGuiApp {
                                                         if let Some((poll_id, question, _)) = poll_card_at.get(&idx) {
                                                             if let Some(a) = render_poll_card(
                                                                 ui,
+                                                                &thread_id,
                                                                 question,
                                                                 self.polls.get(poll_id),
                                                                 &self.user_uin,
@@ -11661,6 +11818,53 @@ impl ZaloGuiApp {
                                 {
                                     self.schedule_modal_open = !self.schedule_modal_open;
                                 }
+                                if is_group {
+                                    let poll_open = self.create_poll_modal.is_some();
+                                    let (poll_rect, poll_resp) = ui.allocate_exact_size(
+                                        Vec2::new(30.0, 28.0),
+                                        Sense::click(),
+                                    );
+                                    if poll_open || poll_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            poll_rect,
+                                            CornerRadius::same(6),
+                                            if poll_open {
+                                                pal.bg_selected
+                                            } else {
+                                                pal.bg_hover
+                                            },
+                                        );
+                                    }
+                                    let bar_col = if poll_open || poll_resp.hovered() {
+                                        pal.primary_hover
+                                    } else {
+                                        pal.text_secondary
+                                    };
+                                    let base_y = poll_rect.center().y + 6.5;
+                                    let start_x = poll_rect.center().x - 6.5;
+                                    for (i, h) in [(0, 6.5_f32), (1, 13.0_f32), (2, 9.5_f32)] {
+                                        let x = start_x + (i as f32) * 5.0;
+                                        let bar = Rect::from_min_max(
+                                            Pos2::new(x, base_y - h),
+                                            Pos2::new(x + 3.2, base_y),
+                                        );
+                                        ui.painter().rect_filled(
+                                            bar,
+                                            CornerRadius::same(1),
+                                            bar_col,
+                                        );
+                                    }
+                                    if poll_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Tạo bình chọn nhóm")
+                                        .clicked()
+                                    {
+                                        self.create_poll_modal = Some(CreatePollModalState::new(
+                                            thread_id.clone(),
+                                            thread_name.clone(),
+                                        ));
+                                    }
+                                }
                             });
 
                             ui.add_space(8.0);
@@ -12598,6 +12802,8 @@ impl ZaloGuiApp {
         self.render_folder_modal(ctx, pal);
         self.render_settings_modal(ctx, pal);
         self.render_hidden_pin_modal(ctx, pal);
+        self.render_poll_detail_modal(ctx, pal);
+        self.render_create_poll_modal(ctx, pal);
 
         if let Some((del_idx, del_tid, del_name, del_is_group, del_last_id)) =
             self.pending_delete_thread.clone()
