@@ -6561,7 +6561,8 @@ impl ZaloGuiApp {
                     }
                 }
                 if let Some((ambient, decorations)) = self.active_theme_scene() {
-                    let focused = ui.ctx().input(|i| i.focused);
+                    let (focused, now) = ui.ctx().input(|i| (i.focused, i.time));
+                    let idle_secs = (now - self.app_lock_ui.last_activity_ui_time).max(0.0);
                     super::theme::paint_theme_scene(
                         ui,
                         central_rect,
@@ -6569,6 +6570,7 @@ impl ZaloGuiApp {
                         decorations,
                         self.settings.animations_enabled,
                         focused,
+                        idle_secs,
                     );
                 }
                 let header_narrow = central_rect.width() < 460.0;

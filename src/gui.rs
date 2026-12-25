@@ -518,6 +518,31 @@ mod win32_frameless {
         ex_style & !STRIP_EX_STYLE_MASK
     }
 
+    /// Extended style the frameless subclass wants for `kind`. Windows re-adds
+    /// `WS_EX_WINDOWEDGE` to any window with a caption or sizing frame, so stripping it from the
+    /// main window would never stick and re-applying it every frame kept the GUI repainting (#379).
+    #[inline]
+    fn desired_ex_style_bits(kind: SubclassKind, ex_style: u32) -> u32 {
+        match kind {
+            SubclassKind::Main => ex_style & !(STRIP_EX_STYLE_MASK & !WS_EX_WINDOWEDGE),
+            SubclassKind::Popup => strip_ex_style_bits(ex_style),
+        }
+    }
+
+    #[cfg(test)]
+    mod ex_style_tests {
+        use super::*;
+
+        #[test]
+        fn main_window_keeps_the_edge_windows_forces_back() {
+            let ex = WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | 0x0004_0000;
+            let main = desired_ex_style_bits(SubclassKind::Main, ex);
+            assert_eq!(main, WS_EX_WINDOWEDGE | 0x0004_0000);
+            assert_eq!(desired_ex_style_bits(SubclassKind::Main, main), main, "stable");
+            assert_eq!(desired_ex_style_bits(SubclassKind::Popup, ex), 0x0004_0000);
+        }
+    }
+
     unsafe fn set_window_long_ptr(hwnd: usize, index: i32, new_val: isize) -> isize {
         #[cfg(target_pointer_width = "64")]
         // SAFETY: Caller passes a valid Win32 `HWND` and pointer-sized index/value on 64-bit Windows.
@@ -935,7 +960,7 @@ mod win32_frameless {
                 SubclassKind::Main => style | MAIN_REQUIRED_STYLE_MASK,
                 SubclassKind::Popup => strip_popup_style_bits(style),
             };
-            let desired_ex_style = strip_ex_style_bits(ex_style);
+            let desired_ex_style = desired_ex_style_bits(kind, ex_style);
             if desired_style == style && desired_ex_style == ex_style {
                 return false;
             }

@@ -562,6 +562,7 @@ pub(super) fn paint_theme_scene(
     decorations: &[crate::theme_plugin::DecorationSpec],
     animations_enabled: bool,
     is_focused: bool,
+    idle_secs: f64,
 ) {
     use crate::theme_plugin::AmbientKind;
     if rect.width() < 120.0 || rect.height() < 160.0 {
@@ -583,9 +584,11 @@ pub(super) fn paint_theme_scene(
     }
 
     let has_motion = (spec.kind != AmbientKind::None && spec.density > 0) || !decorations.is_empty();
-    if has_motion && animations_enabled && is_focused {
+    // ~15 fps is smooth enough for drifting snow; freeze after 30 s without input so an idle,
+    // focused window costs no CPU/GPU (#379). The next pointer or key event resumes it.
+    if has_motion && animations_enabled && is_focused && idle_secs < 30.0 {
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(40));
+            .request_repaint_after(std::time::Duration::from_millis(66));
     }
 }
 
@@ -2417,6 +2420,15 @@ fn use_bundled_emoji_font(fonts: &mut egui::FontDefinitions) {
             *name = EMOJI_FONT.to_owned();
         }
     }
+    // egui 0.38 no longer lists its emoji font in the default families (`monochrome_emoji_fonts`
+    // is off), so the replacement above finds nothing. Without an emoji font every emoji fell back
+    // to a half-em placeholder, and the Twemoji images painted over it overlapped (#382).
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        let entry = fonts.families.entry(family).or_default();
+        if !entry.iter().any(|name| name == EMOJI_FONT) {
+            entry.push(EMOJI_FONT.to_owned());
+        }
+    }
 }
 
 pub(super) fn style_context_menu(ui: &mut egui::Ui, pal: &ThemePalette, width: f32) {
@@ -2574,3 +2586,39 @@ pub(super) fn clickable_full_row(
 ) -> egui::Response {
     clickable_row_with_bg(ui, pal.bg_hover, 26.0, add_contents)
 }
+
+#[cfg(test)]
+mod emoji_layout_tests {
+    use eframe::egui;
+
+    /// Each emoji must take at least the width of the Twemoji image painted over it, or a run of
+    /// emoji overlaps (#382). This failed when the bundled emoji font was not in the families.
+    #[test]
+    fn emoji_glyphs_are_as_wide_as_the_painted_image() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        super::build_fonts(&ctx, "default", false);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for size in [14.0_f32, 28.0] {
+                let id = egui::FontId::proportional(size);
+                for emoji in ["😭", "👍", "🤣"] {
+                    assert!(ui.fonts_mut(|f| f.has_glyphs(&id, emoji)), "{emoji} has no glyph");
+                }
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap("😭😭😭".to_owned(), id, egui::Color32::WHITE);
+                for glyph in galley.rows.iter().flat_map(|row| row.glyphs.iter()) {
+                    let side = glyph.font_height * super::super::color_emoji::IMAGE_SCALE;
+                    assert!(
+                        glyph.advance_width >= side * 0.95,
+                        "size {size}: advance {} narrower than image {side}",
+                        glyph.advance_width
+                    );
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
+}
+

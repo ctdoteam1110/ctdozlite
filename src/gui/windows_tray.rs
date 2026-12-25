@@ -20,6 +20,28 @@ const KEY_SELECT: u32 = NIN_SELECT | 1;
 const OPEN_COMMAND: u32 = 1;
 const QUIT_COMMAND: u32 = 2;
 const CLASS: windows_sys::core::PCWSTR = w!("ctdozlite.NotificationArea");
+/// `DWMWA_CLOAK`: hides a window from the compositor while it stays visible to Win32.
+const DWMWA_CLOAK: u32 = 13;
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *const u32,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+/// Cloak or uncloak `hwnd`. The parked window keeps a DWM frame and shadow that an empty
+/// region does not remove, which Windows 11 draws as an empty box at the screen corner.
+fn set_cloaked(hwnd: HWND, cloaked: bool) {
+    let value = u32::from(cloaked);
+    // SAFETY: hwnd is owned by the app; `value` outlives the call and is 4 bytes.
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &value, size_of::<u32>() as u32);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 /// A user action or lifecycle event from the Windows shell.
@@ -106,6 +128,7 @@ impl ParkedWindow {
                 self.restore();
                 return Err(io::Error::other("Windows did not minimize the tray window"));
             }
+            set_cloaked(self.hwnd, true);
         }
         Ok(())
     }
@@ -122,6 +145,7 @@ impl ParkedWindow {
         // SAFETY: The app still owns hwnd and placement was read from this window.
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
+            set_cloaked(self.hwnd, false);
             SetWindowRgn(self.hwnd, null_mut(), 0);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, self.style);
             if SetWindowPlacement(self.hwnd, &placement) == 0 {
