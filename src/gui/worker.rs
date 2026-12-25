@@ -3222,6 +3222,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 );
                                                 ctx_ws.request_repaint();
                                             }
+                                            let group_evs =
+                                                crate::chat::extract_group_control_events(data_node);
+                                            if !group_evs.is_empty()
+                                                && session_matches_activation(
+                                                    &s_snap, &ws_uin, ws_gen,
+                                                )
+                                            {
+                                                let _ = gui_tx_ws.send(
+                                                    GuiEvent::GroupEventsReceived {
+                                                        account: ws_uin.clone(),
+                                                        epoch: ws_gen,
+                                                        events: group_evs,
+                                                    },
+                                                );
+                                                ctx_ws.request_repaint();
+                                            }
                                             let (typing_evs, mut seen_evs) =
                                                 crate::chat::extract_typing_and_seen_controls(data_node);
                                             let status_seen_evs = crate::chat::extract_status_seen_events(
@@ -3509,6 +3525,16 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             account: cur_uin.clone(),
                                             epoch: poll_gen,
                                             events: batch.mute,
+                                        });
+                                        ctx_ctrl.request_repaint();
+                                    }
+                                    if !batch.group.is_empty()
+                                        && session_matches_activation(&s_snap, &cur_uin, poll_gen)
+                                    {
+                                        let _ = gui_tx_ctrl.send(GuiEvent::GroupEventsReceived {
+                                            account: cur_uin.clone(),
+                                            epoch: poll_gen,
+                                            events: batch.group,
                                         });
                                         ctx_ctrl.request_repaint();
                                     }

@@ -1222,6 +1222,7 @@ pub struct PolledControlEvents {
     pub typing: Vec<crate::chat::TypingEvent>,
     pub seen: Vec<crate::chat::SeenEvent>,
     pub sync: Vec<crate::chat::SyncControlEventV2>,
+    pub group: Vec<crate::chat::GroupControlEvent>,
     pub archived_chat: Vec<crate::chat::ArchivedChatControlEvent>,
     pub archived_chat_status: Vec<crate::chat::ArchivedChatStatusEvent>,
     /// True on an initial-cursor poll when historical `my_settings` events contained
@@ -1247,10 +1248,15 @@ pub fn decode_polled_control_events(
 ) -> PolledControlEvents {
     let mute = crate::chat::extract_mute_controls(data_node, now_sec);
     let (typing, seen) = crate::chat::extract_typing_and_seen_controls(data_node);
+    let group_all = crate::chat::extract_group_control_events(data_node);
     let archived_chat = crate::chat::extract_archived_chat_controls(data_node);
     let archived_chat_status = crate::chat::extract_archived_chat_status_controls(data_node);
     if is_initial_cursor {
         let now_ms = now_sec.saturating_mul(1000);
+        let fresh_group: Vec<crate::chat::GroupControlEvent> = group_all
+            .into_iter()
+            .filter(|ev| ev.ts_ms > 0 && now_ms.saturating_sub(ev.ts_ms) <= 24 * 3600 * 1000)
+            .collect();
         let fresh_invites: Vec<Value> = extract_voip_controls(data_node)
             .into_iter()
             .filter(|ev| {
@@ -1280,6 +1286,7 @@ pub fn decode_polled_control_events(
             typing,
             seen,
             sync: Vec::new(),
+            group: fresh_group,
             archived_chat,
             archived_chat_status: Vec::new(),
             archived_status_needs_resync: !archived_chat_status.is_empty(),
@@ -1294,6 +1301,7 @@ pub fn decode_polled_control_events(
         typing,
         seen,
         sync,
+        group: group_all,
         archived_chat,
         archived_chat_status,
         archived_status_needs_resync: false,

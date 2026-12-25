@@ -11636,7 +11636,10 @@ pub(crate) fn parse_chat_message_for_account(
         }
     }
 
-    let msg_kind = if is_poll_event {
+    let msg_kind = if is_poll_event
+        || msg_type == "chat.system"
+        || msg_type == "group.event"
+    {
         crate::message_model::MessageKind::System
     } else if sticker_meta.is_some() {
         crate::message_model::MessageKind::Sticker
@@ -16662,6 +16665,517 @@ pub fn extract_archived_chat_status_controls(data_node: &Value) -> Vec<ArchivedC
         }
     }
     out
+}
+
+/// Member descriptor inside a Zalo `act_type == "group"` control event payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupEventMember {
+    pub id: String,
+    pub d_name: String,
+    pub avatar: String,
+}
+
+/// Real-time or polled group membership/metadata control event (`act_type == "group"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupControlEvent {
+    /// Canonical bare numeric group ID (normalized via [`canonical_group_id`]).
+    pub group_id: String,
+    /// Normalized lowercase action name (e.g. `"join"`, `"leave"`, `"remove_member"`, `"block_member"`, `"add_admin"`, `"remove_admin"`, `"update"`, `"update_avatar"`, `"new_link"`).
+    pub act: String,
+    pub sub_type: i64,
+    /// Actor user ID when reported by Zalo (`sourceId`); empty when absent or `"0"`.
+    pub source_id: String,
+    pub group_name: String,
+    pub update_members: Vec<GroupEventMember>,
+    /// Event timestamp in epoch milliseconds (`0` when absent).
+    pub ts_ms: i64,
+}
+
+fn json_id_string(val: Option<&Value>) -> String {
+    let raw = match val {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    if raw == "0" {
+        String::new()
+    } else {
+        raw
+    }
+}
+
+/// Extract `act_type == "group"` control events from WebSocket (`cmd 601`/`602`/`603`)
+/// or `lp_control` payloads.
+pub fn extract_group_control_events(data_node: &Value) -> Vec<GroupControlEvent> {
+    let mut out = Vec::new();
+    for item in collect_control_items(data_node) {
+        let Some(c) = unwrap_control_content(item) else {
+            continue;
+        };
+        if c.get("act_type").and_then(Value::as_str) != Some("group") {
+            continue;
+        }
+        let act = c
+            .get("act")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if act.is_empty() || act == "join_reject" {
+            continue;
+        }
+        let d = match c.get("data") {
+            Some(raw) => {
+                let Some(parsed) = parse_json_object_or_str(raw) else {
+                    continue;
+                };
+                parsed
+            }
+            None => std::borrow::Cow::Borrowed(c.as_ref()),
+        };
+        let raw_gid = json_id_string(
+            d.get("groupId")
+                .or_else(|| d.get("group_id"))
+                .or_else(|| d.get("grid")),
+        );
+        let group_id = canonical_group_id(&raw_gid);
+        if group_id.is_empty() || group_id == "0" {
+            continue;
+        }
+        let sub_type = parse_json_i64(d.get("subType").or_else(|| d.get("sub_type"))).unwrap_or(0);
+        let source_id = json_id_string(d.get("sourceId").or_else(|| d.get("source_id")));
+        let group_name = d
+            .get("groupName")
+            .or_else(|| d.get("group_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let raw_ts = parse_json_i64(
+            d.get("time")
+                .or_else(|| d.get("ts"))
+                .or_else(|| d.get("createdTime")),
+        )
+        .or_else(|| {
+            parse_json_i64(
+                c.get("time")
+                    .or_else(|| item.get("time"))
+                    .or_else(|| item.get("ts")),
+            )
+        })
+        .unwrap_or(0);
+        let ts_ms = if raw_ts > 0 {
+            crate::clock::normalize_ts_ms(raw_ts)
+        } else {
+            0
+        };
+        let mut update_members = Vec::new();
+        if let Some(arr) = d
+            .get("updateMembers")
+            .or_else(|| d.get("update_members"))
+            .and_then(Value::as_array)
+        {
+            for m in arr {
+                let id = json_id_string(m.get("id").or_else(|| m.get("uid")));
+                let d_name = m
+                    .get("dName")
+                    .or_else(|| m.get("displayName"))
+                    .or_else(|| m.get("zaloName"))
+                    .or_else(|| m.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                let avatar = m
+                    .get("avatar")
+                    .or_else(|| m.get("avt"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                if !id.is_empty() || !d_name.is_empty() {
+                    update_members.push(GroupEventMember { id, d_name, avatar });
+                }
+            }
+        }
+        out.push(GroupControlEvent {
+            group_id,
+            act,
+            sub_type,
+            source_id,
+            group_name,
+            update_members,
+            ts_ms,
+        });
+    }
+    out
+}
+
+/// Deterministic message ID for a [`GroupControlEvent`] so duplicate deliveries
+/// across WebSocket and `lp_control` collapse into one stored system notice.
+pub fn group_control_event_msg_id(ev: &GroupControlEvent) -> String {
+    let mut member_keys: Vec<&str> = ev
+        .update_members
+        .iter()
+        .map(|m| {
+            if !m.id.is_empty() {
+                m.id.as_str()
+            } else {
+                m.d_name.as_str()
+            }
+        })
+        .collect();
+    member_keys.sort_unstable();
+    let mut hash: u32 = 0x811c_9dc5;
+    let mut feed = |s: &str| {
+        for &b in s.as_bytes() {
+            hash ^= u32::from(b);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0193);
+    };
+    feed(&ev.group_id);
+    feed(&ev.act);
+    feed(&ev.source_id);
+    feed(&ev.group_name);
+    for key in member_keys {
+        feed(key);
+    }
+    let ts_part = if ev.ts_ms > 0 { ev.ts_ms } else { 0 };
+    format!("sys_grp_{}_{}_{:08x}", ev.act, ts_part, hash)
+}
+
+fn resolve_group_event_name(
+    uid: &str,
+    inline_name: &str,
+    my_uid: &str,
+    subject_case: bool,
+    member_names: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    if !my_uid.is_empty() && !uid.is_empty() && uid == my_uid {
+        return Some(if subject_case { "Bạn" } else { "bạn" }.to_string());
+    }
+    let trimmed_inline = inline_name.trim();
+    if !trimmed_inline.is_empty() && trimmed_inline != uid {
+        return Some(trimmed_inline.to_string());
+    }
+    if !uid.is_empty() {
+        if let Some(mapped) = member_names.get(uid) {
+            let trimmed = mapped.trim();
+            if !trimmed.is_empty() && trimmed != uid {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if !trimmed_inline.is_empty() && !trimmed_inline.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(trimmed_inline.to_string());
+    }
+    None
+}
+
+fn collect_unique_member_names(
+    members: &[GroupEventMember],
+    exclude_uid: Option<&str>,
+    my_uid: &str,
+    subject_case: bool,
+    member_names: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    let fallback = if subject_case {
+        "Một thành viên"
+    } else {
+        "một thành viên"
+    };
+    for m in members {
+        if exclude_uid.is_some_and(|ex| !ex.is_empty() && m.id == ex) {
+            continue;
+        }
+        let resolved =
+            resolve_group_event_name(&m.id, &m.d_name, my_uid, subject_case, member_names)
+                .unwrap_or_else(|| fallback.to_string());
+        if !names.contains(&resolved) {
+            names.push(resolved);
+        }
+    }
+    names
+}
+
+/// Format a [`GroupControlEvent`] into a localized Vietnamese system notice for the chat timeline.
+///
+/// Returns `None` for non-timeline control events (such as settings/board/join-request updates).
+pub fn format_group_control_event_notice(
+    ev: &GroupControlEvent,
+    my_uid: &str,
+    member_names: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let actor_inline = ev
+        .update_members
+        .iter()
+        .find(|m| !ev.source_id.is_empty() && m.id == ev.source_id)
+        .map(|m| m.d_name.as_str())
+        .unwrap_or("");
+    let actor = if ev.source_id.is_empty() {
+        None
+    } else {
+        resolve_group_event_name(&ev.source_id, actor_inline, my_uid, true, member_names)
+    };
+
+    match ev.act.as_str() {
+        "join" => {
+            let is_self_join = ev.source_id.is_empty()
+                || ev.update_members.is_empty()
+                || (ev.update_members.len() == 1 && ev.update_members[0].id == ev.source_id);
+            if is_self_join {
+                let mut names = collect_unique_member_names(
+                    &ev.update_members,
+                    None,
+                    my_uid,
+                    true,
+                    member_names,
+                );
+                if names.is_empty() {
+                    if let Some(a) = actor {
+                        names.push(a);
+                    }
+                }
+                if names.is_empty() {
+                    return None;
+                }
+                return Some(format!("{} đã tham gia nhóm.", names.join(", ")));
+            }
+            let mut obj_targets = collect_unique_member_names(
+                &ev.update_members,
+                Some(&ev.source_id),
+                my_uid,
+                false,
+                member_names,
+            );
+            if obj_targets.is_empty() {
+                obj_targets = collect_unique_member_names(
+                    &ev.update_members,
+                    None,
+                    my_uid,
+                    false,
+                    member_names,
+                );
+            }
+            if obj_targets.is_empty() {
+                return None;
+            }
+            if let Some(actor_name) = actor {
+                Some(format!(
+                    "{actor_name} đã thêm {} vào nhóm.",
+                    obj_targets.join(", ")
+                ))
+            } else {
+                let mut subj_targets = collect_unique_member_names(
+                    &ev.update_members,
+                    Some(&ev.source_id),
+                    my_uid,
+                    true,
+                    member_names,
+                );
+                if subj_targets.is_empty() {
+                    subj_targets = collect_unique_member_names(
+                        &ev.update_members,
+                        None,
+                        my_uid,
+                        true,
+                        member_names,
+                    );
+                }
+                Some(format!("{} đã được thêm vào nhóm.", subj_targets.join(", ")))
+            }
+        }
+        "leave" => {
+            let mut names = collect_unique_member_names(
+                &ev.update_members,
+                None,
+                my_uid,
+                true,
+                member_names,
+            );
+            if names.is_empty() {
+                if let Some(a) = actor {
+                    names.push(a);
+                }
+            }
+            if names.is_empty() {
+                return None;
+            }
+            Some(format!("{} đã rời khỏi nhóm.", names.join(", ")))
+        }
+        "remove_member" => {
+            let obj_targets = collect_unique_member_names(
+                &ev.update_members,
+                None,
+                my_uid,
+                false,
+                member_names,
+            );
+            if obj_targets.is_empty() {
+                return None;
+            }
+            if let Some(actor_name) = actor {
+                Some(format!(
+                    "{actor_name} đã xóa {} khỏi nhóm.",
+                    obj_targets.join(", ")
+                ))
+            } else {
+                let subj_targets = collect_unique_member_names(
+                    &ev.update_members,
+                    None,
+                    my_uid,
+                    true,
+                    member_names,
+                );
+                Some(format!("{} đã bị xóa khỏi nhóm.", subj_targets.join(", ")))
+            }
+        }
+        "block_member" => {
+            let obj_targets = collect_unique_member_names(
+                &ev.update_members,
+                None,
+                my_uid,
+                false,
+                member_names,
+            );
+            if obj_targets.is_empty() {
+                return None;
+            }
+            if let Some(actor_name) = actor {
+                Some(format!(
+                    "{actor_name} đã chặn {} khỏi nhóm.",
+                    obj_targets.join(", ")
+                ))
+            } else {
+                let subj_targets = collect_unique_member_names(
+                    &ev.update_members,
+                    None,
+                    my_uid,
+                    true,
+                    member_names,
+                );
+                Some(format!("{} đã bị chặn khỏi nhóm.", subj_targets.join(", ")))
+            }
+        }
+        "add_admin" => {
+            let obj_targets = collect_unique_member_names(
+                &ev.update_members,
+                None,
+                my_uid,
+                false,
+                member_names,
+            );
+            if obj_targets.is_empty() {
+                return None;
+            }
+            if let Some(actor_name) = actor {
+                Some(format!(
+                    "{actor_name} đã bổ nhiệm {} làm phó nhóm.",
+                    obj_targets.join(", ")
+                ))
+            } else {
+                let subj_targets = collect_unique_member_names(
+                    &ev.update_members,
+                    None,
+                    my_uid,
+                    true,
+                    member_names,
+                );
+                Some(format!("{} đã trở thành phó nhóm.", subj_targets.join(", ")))
+            }
+        }
+        "remove_admin" => {
+            let obj_targets = collect_unique_member_names(
+                &ev.update_members,
+                None,
+                my_uid,
+                false,
+                member_names,
+            );
+            if obj_targets.is_empty() {
+                return None;
+            }
+            if let Some(actor_name) = actor {
+                Some(format!(
+                    "{actor_name} đã gỡ quyền phó nhóm của {}.",
+                    obj_targets.join(", ")
+                ))
+            } else {
+                let subj_targets = collect_unique_member_names(
+                    &ev.update_members,
+                    None,
+                    my_uid,
+                    true,
+                    member_names,
+                );
+                Some(format!(
+                    "{} không còn là phó nhóm.",
+                    subj_targets.join(", ")
+                ))
+            }
+        }
+        "update" => {
+            if ev.group_name.is_empty() {
+                return None;
+            }
+            if let Some(actor_name) = actor {
+                Some(format!(
+                    "{actor_name} đã đổi tên nhóm thành \"{}\".",
+                    ev.group_name
+                ))
+            } else {
+                Some(format!(
+                    "Tên nhóm đã được đổi thành \"{}\".",
+                    ev.group_name
+                ))
+            }
+        }
+        "update_avatar" => {
+            if let Some(actor_name) = actor {
+                Some(format!("{actor_name} đã đổi ảnh đại diện nhóm."))
+            } else {
+                Some("Ảnh đại diện nhóm đã được thay đổi.".to_string())
+            }
+        }
+        "new_link" => {
+            if let Some(actor_name) = actor {
+                Some(format!("{actor_name} đã đổi liên kết tham gia nhóm."))
+            } else {
+                Some("Liên kết tham gia nhóm đã được thay đổi.".to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Detect whether plain message text matches a Vietnamese Zalo group membership/metadata
+/// system notice (including legacy phone-synced notices stored as `chat.text`).
+pub fn is_group_system_notice_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.contains('\n') || t.len() > 280 || t.starts_with('@') {
+        return false;
+    }
+    let core = t.strip_suffix('.').map(str::trim_end).unwrap_or(t);
+    core.ends_with(" đã rời khỏi nhóm")
+        || core.ends_with(" rời khỏi nhóm")
+        || core.ends_with(" đã tham gia nhóm")
+        || core.ends_with(" tham gia nhóm")
+        || (core.contains(" được ") && core.ends_with(" thêm vào nhóm"))
+        || (core.contains(" đã thêm ") && core.ends_with(" vào nhóm"))
+        || ((core.contains(" đã xóa ") || core.contains(" đã xoá ") || core.contains(" bị "))
+            && core.ends_with(" khỏi nhóm"))
+        || ((core.contains(" đã chặn ") || core.contains(" bị chặn "))
+            && core.ends_with(" khỏi nhóm"))
+        || core.ends_with(" làm phó nhóm")
+        || core.contains(" quyền phó nhóm")
+        || core.contains(" không còn là phó nhóm")
+        || core.contains(" đã đổi tên nhóm")
+        || core.contains(" đổi tên nhóm từ ")
+        || core.contains(" đổi ảnh đại diện nhóm")
+        || core.contains(" cập nhật ảnh đại diện nhóm")
+        || core.contains(" đổi liên kết tham gia nhóm")
 }
 
 /// Fetch the archived conversation list via `GET {label}/api/archivedchat/list` (`commandId 12076`).

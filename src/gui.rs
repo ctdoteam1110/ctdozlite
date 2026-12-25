@@ -1697,6 +1697,12 @@ pub enum GuiEvent {
         epoch: u64,
         events: Vec<crate::chat::MuteControlEvent>,
     },
+    /// Real-time or polled group membership/metadata control events (`act_type == "group"`).
+    GroupEventsReceived {
+        account: String,
+        epoch: u64,
+        events: Vec<crate::chat::GroupControlEvent>,
+    },
     /// Server-synced `archived_chat_status` setting for the active account.
     ArchivedChatStatusSynced {
         uin: String,
@@ -4569,6 +4575,74 @@ pub(crate) fn apply_mute_snapshot_to_state(
     }
 }
 
+/// Live-sync a cached member list from a group membership/admin control event.
+/// Returns the signed member-count delta applied to `members`.
+fn apply_group_event_to_member_list(
+    members: &mut Vec<crate::chat::SidebarMember>,
+    ev: &crate::chat::GroupControlEvent,
+    names: &HashMap<String, String>,
+) -> i64 {
+    match ev.act.as_str() {
+        "join" => {
+            let mut added = 0_i64;
+            for m in &ev.update_members {
+                if m.id.is_empty() || members.iter().any(|cur| cur.id == m.id) {
+                    continue;
+                }
+                let display_name = if !m.d_name.trim().is_empty() {
+                    m.d_name.clone()
+                } else {
+                    names.get(&m.id).cloned().unwrap_or_default()
+                };
+                members.push(crate::chat::SidebarMember {
+                    id: m.id.clone(),
+                    name: display_name,
+                    avatar: (!m.avatar.is_empty()).then(|| m.avatar.clone()),
+                    role: String::new(),
+                });
+                added += 1;
+            }
+            added
+        }
+        "leave" | "remove_member" | "block_member" => {
+            let mut removed_ids: Vec<&str> = ev
+                .update_members
+                .iter()
+                .filter(|m| !m.id.is_empty())
+                .map(|m| m.id.as_str())
+                .collect();
+            if ev.act == "leave" && removed_ids.is_empty() && !ev.source_id.is_empty() {
+                removed_ids.push(ev.source_id.as_str());
+            }
+            if removed_ids.is_empty() {
+                return 0;
+            }
+            let before = members.len();
+            members.retain(|cur| !removed_ids.contains(&cur.id.as_str()));
+            -((before.saturating_sub(members.len())) as i64)
+        }
+        "add_admin" => {
+            for m in &ev.update_members {
+                if let Some(cur) = members.iter_mut().find(|cur| !m.id.is_empty() && cur.id == m.id) {
+                    cur.role = "admin".to_string();
+                }
+            }
+            0
+        }
+        "remove_admin" => {
+            for m in &ev.update_members {
+                if let Some(cur) = members.iter_mut().find(|cur| !m.id.is_empty() && cur.id == m.id) {
+                    if cur.role == "admin" {
+                        cur.role.clear();
+                    }
+                }
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
 /// Apply real-time mute/unmute control events to `muted_threads` and matching threads.
 pub(crate) fn apply_mute_events_to_state(
     muted_threads: &mut HashMap<String, i64>,
@@ -6215,6 +6289,173 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Build a `uid -> display_name` lookup for resolving actor/target names in group control events.
+    fn build_group_event_name_map(&self, thread_id: &str) -> HashMap<String, String> {
+        let mut names: HashMap<String, String> = HashMap::new();
+        if let Some(members) = self.group_members_map.get(thread_id) {
+            for m in members {
+                if !m.id.is_empty() && !m.name.trim().is_empty() && m.name != m.id {
+                    names.insert(m.id.clone(), m.name.clone());
+                }
+            }
+        }
+        if let Some(t) = self.threads.iter().find(|t| t.id == thread_id) {
+            for m in &t.presentation.members {
+                if !m.id.is_empty() && !m.name.trim().is_empty() && m.name != m.id {
+                    names.entry(m.id.clone()).or_insert_with(|| m.name.clone());
+                }
+            }
+            for m in &t.messages {
+                if let Some(uid) = crate::chat::sidebar_sender_id(m) {
+                    if !m.sender.trim().is_empty() && m.sender != uid {
+                        names.entry(uid).or_insert_with(|| m.sender.clone());
+                    }
+                }
+            }
+        }
+        for t in &self.threads {
+            if !t.is_group && !t.id.is_empty() && !t.name.trim().is_empty() && t.name != t.id {
+                names.entry(t.id.clone()).or_insert_with(|| t.name.clone());
+            }
+        }
+        if !self.user_uin.is_empty() && !self.user_name.trim().is_empty() {
+            names
+                .entry(self.user_uin.clone())
+                .or_insert_with(|| self.user_name.clone());
+        }
+        names
+    }
+
+    /// Apply a batch of `act_type == "group"` control events: append deduplicated system notices
+    /// to matching group timelines, persist them to SQLite without bumping unread counts, and
+    /// live-sync cached group members, titles, and board pins.
+    fn apply_group_control_events(&mut self, events: Vec<crate::chat::GroupControlEvent>) {
+        let my_uid = self.user_uin.clone();
+        let fallback_ts_ms = (crate::login::unix_now() * 1000) as i64;
+        let selected_tid = self
+            .threads
+            .get(self.selected_thread_index)
+            .map(|t| t.id.clone());
+        let mut delta_threads: Vec<Thread> = Vec::new();
+        let mut members_to_refresh: Vec<String> = Vec::new();
+        let mut threads_changed = false;
+        let mut refresh_active_board = false;
+
+        for ev in events {
+            let Some(tidx) = self.threads.iter().position(|t| {
+                t.is_group && crate::chat::canonical_group_id(&t.id) == ev.group_id
+            }) else {
+                continue;
+            };
+            let tid = self.threads[tidx].id.clone();
+            let names = self.build_group_event_name_map(&tid);
+
+            if ev.act == "update"
+                && !ev.group_name.is_empty()
+                && self.threads[tidx].name != ev.group_name
+            {
+                self.threads[tidx].name = ev.group_name.clone();
+                threads_changed = true;
+            }
+
+            if matches!(
+                ev.act.as_str(),
+                "join" | "leave" | "remove_member" | "block_member" | "add_admin" | "remove_admin"
+            ) {
+                let delta = apply_group_event_to_member_list(
+                    &mut self.threads[tidx].presentation.members,
+                    &ev,
+                    &names,
+                );
+                if let Some(cached) = self.group_members_map.get_mut(&tid) {
+                    apply_group_event_to_member_list(cached, &ev, &names);
+                }
+                if let Some(count) = self.threads[tidx].presentation.member_count {
+                    let next = if delta >= 0 {
+                        count.saturating_add(delta as u64)
+                    } else {
+                        count.saturating_sub(delta.unsigned_abs())
+                    };
+                    self.threads[tidx].presentation.member_count = Some(next);
+                }
+                if !members_to_refresh.contains(&tid) {
+                    members_to_refresh.push(tid.clone());
+                }
+                threads_changed = true;
+            }
+
+            if matches!(
+                ev.act.as_str(),
+                "new_pin_topic" | "unpin_topic" | "update_board" | "update_topic"
+            ) && selected_tid.as_deref() == Some(tid.as_str())
+            {
+                refresh_active_board = true;
+            }
+
+            let Some(notice_text) =
+                crate::chat::format_group_control_event_notice(&ev, &my_uid, &names)
+            else {
+                continue;
+            };
+            let ts_ms = if ev.ts_ms > 0 {
+                ev.ts_ms
+            } else {
+                fallback_ts_ms
+            };
+            let mut ev_for_id = ev.clone();
+            ev_for_id.ts_ms = ts_ms;
+            let msg_id = crate::chat::group_control_event_msg_id(&ev_for_id);
+
+            let t = &mut self.threads[tidx];
+            if t.messages.iter().any(|m| m.id == msg_id) {
+                continue;
+            }
+            let mut msg = ChatMessage {
+                id: msg_id,
+                kind: crate::message_model::MessageKind::System,
+                sender: String::new(),
+                text: notice_text.clone(),
+                time: crate::clock::message_time(ts_ms),
+                is_outgoing: false,
+                ts: ts_ms,
+                ..Default::default()
+            };
+            msg.wire_ref.original_type =
+                Some(serde_json::Value::String("chat.system".into()));
+            let insert_pos = t
+                .messages
+                .iter()
+                .rposition(|m| crate::clock::normalize_ts_ms(m.ts) <= ts_ms)
+                .map(|idx| idx + 1)
+                .unwrap_or(0);
+            t.messages.insert(insert_pos, msg.clone());
+            if ts_ms >= crate::clock::normalize_ts_ms(t.presentation.last_message_ts) {
+                t.preview = notice_text;
+                t.time = msg.time.clone();
+                t.refresh_sidebar_presentation();
+            }
+            delta_threads.push(t.delta_clone(vec![msg]));
+            threads_changed = true;
+        }
+
+        if !delta_threads.is_empty() {
+            self.persist_message_delta_async(delta_threads);
+        }
+        if threads_changed {
+            self.thread_list_cache = None;
+            self.persist_threads_async();
+        }
+        if refresh_active_board {
+            self.maybe_refresh_board_pins(true);
+        }
+        if let Some(wtx) = WORKER_TX.get() {
+            for group_id in members_to_refresh {
+                self.fetching_group_members.insert(group_id.clone());
+                let _ = wtx.send(WorkerCmd::FetchGroupMembers { group_id });
+            }
+        }
+    }
+
     /// Re-read the pinned board of the open thread, throttled to once per 30s unless `force`.
     fn maybe_refresh_board_pins(&mut self, force: bool) {
         if !self.is_logged_in || self.account_switch_in_flight {
@@ -7336,6 +7577,24 @@ impl ZaloGuiApp {
                         continue;
                     }
                     GuiEvent::MuteEventsReceived {
+                        account,
+                        epoch,
+                        events,
+                    }
+                }
+                GuiEvent::GroupEventsReceived {
+                    account,
+                    epoch,
+                    events,
+                } => {
+                    if !event_matches_active
+                        || self.user_uin != account
+                        || self.active_account_epoch != epoch
+                        || cur_epoch != epoch
+                    {
+                        continue;
+                    }
+                    GuiEvent::GroupEventsReceived {
                         account,
                         epoch,
                         events,
@@ -10319,6 +10578,9 @@ impl ZaloGuiApp {
                         self.settings.save();
                         self.persist_threads_async();
                     }
+                }
+                GuiEvent::GroupEventsReceived { events, .. } => {
+                    self.apply_group_control_events(events);
                 }
                 GuiEvent::ArchivedChatStatusSynced {
                     uin,

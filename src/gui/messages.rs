@@ -1112,11 +1112,9 @@ pub(super) fn is_system_notice_message(msg: &ChatMessage) -> bool {
         || t.starts_with("[Thông báo]")
         || (t.starts_with("Bạn và ") && t.contains("đã trở thành bạn bè"))
         || t.contains("đã thêm bạn vào nhóm")
-        || t.contains("đã tham gia nhóm")
-        || t.contains("đã rời khỏi nhóm")
-        || t.contains("đã đổi tên nhóm")
         || t.contains("đã ghim tin nhắn")
         || t.contains("đã bỏ ghim tin nhắn")
+        || crate::chat::is_group_system_notice_text(t)
 }
 
 /// Render a centered system event pill (e.g., friend connected, group event).
