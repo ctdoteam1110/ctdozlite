@@ -2169,8 +2169,14 @@ impl ZaloGuiApp {
                     .with_inner_size([popup_w, popup_h]);
 
                 let tid_cl = popup.thread_id.clone();
+                let global_unread = crate::unread::global_unread_badge_total(
+                    &self.threads,
+                    &self.unread_counts,
+                    &self.settings.muted_threads,
+                    crate::login::unix_now() as i64,
+                );
                 let simple_text = super::format_simple_tray_notification(
-                    self.unread_counts.values().sum::<usize>().max(popup.unread_total),
+                    global_unread.max(popup.unread_total),
                 );
                 let mut paused = false;
                 let anim_enabled = self.settings.animations_enabled;

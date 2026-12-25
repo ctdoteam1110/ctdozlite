@@ -7026,7 +7026,24 @@ impl ZaloGuiApp {
             });
         }
         self.maybe_send_seen_receipt(self.selected_thread_index);
-        let total_unread: usize = self.unread_counts.values().sum();
+        self.sync_window_title_unread(ctx);
+    }
+
+    /// Global unread total excluding ordinary unread messages from muted threads.
+    pub(super) fn global_unread_count(&self) -> usize {
+        let now_unix = crate::login::unix_now() as i64;
+        crate::unread::global_unread_badge_total(
+            &self.threads,
+            &self.unread_counts,
+            &self.settings.muted_threads,
+            now_unix,
+        )
+    }
+
+    /// Sync the native window title with the current global unread count.
+    pub(super) fn sync_window_title_unread(&self, ctx: &egui::Context) {
+        let total_unread =
+            self.global_unread_count() + self.background_unread.values().sum::<usize>();
         let title = if total_unread > 0 {
             format!("({total_unread}) ctdozlite")
         } else {
@@ -8128,7 +8145,7 @@ impl ZaloGuiApp {
                             crate::os_notify::notify_chat_batch(&chat_banners);
                             #[cfg(target_os = "windows")]
                             {
-                                let total_unread: usize = self.unread_counts.values().sum();
+                                let total_unread = self.global_unread_count();
                                 let fallback_popup = self.incoming_popup.take();
                                 let tid = last_notify_thread_id
                                     .clone()
@@ -8167,13 +8184,7 @@ impl ZaloGuiApp {
                             }
                         }
                         if notify || (parked && unread_changed) {
-                            let total_unread: usize = self.unread_counts.values().sum();
-                            let title = if total_unread > 0 {
-                                format!("({total_unread}) ctdozlite")
-                            } else {
-                                "ctdozlite".to_string()
-                            };
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                            self.sync_window_title_unread(ctx);
                         }
                         crate::chat::deduplicate_threads(&mut self.threads, Some(&live_ids));
                         // Restore selected thread by exact `id` first so contacts sharing the
@@ -9397,13 +9408,7 @@ impl ZaloGuiApp {
                             }
                         }
                     }
-                    let total_unread: usize = self.unread_counts.values().sum();
-                    let title = if total_unread > 0 {
-                        format!("({total_unread}) ctdozlite")
-                    } else {
-                        "ctdozlite".to_string()
-                    };
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                    self.sync_window_title_unread(ctx);
                     ctx.request_repaint();
                 }
                 GuiEvent::VideoFramesReady(mailbox) => {
@@ -10298,6 +10303,7 @@ impl ZaloGuiApp {
                     );
                     self.settings.save();
                     self.persist_threads_async();
+                    self.sync_window_title_unread(ctx);
                 }
                 GuiEvent::PinnedSnapshotSynced { pinned_ids, .. } => {
                     let sanitized = crate::chat::sanitize_pinned_thread_ids(&pinned_ids);
@@ -10318,6 +10324,7 @@ impl ZaloGuiApp {
                     ) {
                         self.settings.save();
                         self.persist_threads_async();
+                        self.sync_window_title_unread(ctx);
                     }
                 }
                 GuiEvent::ArchivedChatStatusSynced {
@@ -11453,12 +11460,11 @@ impl ZaloGuiApp {
         }
         #[cfg(target_os = "linux")]
         if let Some(tray) = self.tray.as_mut() {
-            tray.set_unread(self.unread_counts.values().sum());
+            tray.set_unread(self.global_unread_count());
         }
         #[cfg(target_os = "macos")]
         crate::os_notify::set_macos_dock_badge(
-            self.unread_counts.values().sum::<usize>()
-                + self.background_unread.values().sum::<usize>(),
+            self.global_unread_count() + self.background_unread.values().sum::<usize>(),
         );
         #[cfg(target_os = "windows")]
         {
@@ -11477,8 +11483,8 @@ impl ZaloGuiApp {
         if !self.is_parked_in_windows_tray() {
             let hwnd = self.resolve_windows_hwnd();
             if hwnd != 0 {
-                let total_unread = self.unread_counts.values().sum::<usize>()
-                    + self.background_unread.values().sum::<usize>();
+                let total_unread =
+                    self.global_unread_count() + self.background_unread.values().sum::<usize>();
                 crate::os_notify::set_windows_taskbar_badge(hwnd, total_unread);
             }
         }
@@ -12053,12 +12059,14 @@ impl ZaloGuiApp {
         let mut toggle_max_requested = false;
         let mut drag_started = false;
         let resizing_now = false;
-        let total_unread: usize = self.unread_counts.values().sum();
+        let total_unread =
+            self.global_unread_count() + self.background_unread.values().sum::<usize>();
         if self.last_synced_icon_unread != Some(total_unread) {
             self.last_synced_icon_unread = Some(total_unread);
             if let Some(icon) = crate::gui::theme::load_app_icon_with_badge(total_unread) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
             }
+            self.sync_window_title_unread(ctx);
         }
 
         egui::Panel::top("custom_title_bar")
@@ -13750,7 +13758,7 @@ impl ZaloGuiApp {
             match self.settings.tray_bubble_mode {
                 TrayBubbleMode::Off => {}
                 TrayBubbleMode::Simple => {
-                    let total_unread = self.unread_counts.values().sum::<usize>()
+                    let total_unread = self.global_unread_count()
                         + self.background_unread.values().sum::<usize>();
                     let simple_body = format_simple_tray_notification(total_unread);
                     #[cfg(target_os = "windows")]
@@ -13780,7 +13788,7 @@ impl ZaloGuiApp {
                 TrayBubbleMode::Full => {
                     #[cfg(target_os = "windows")]
                     {
-                        let total_unread = self.unread_counts.values().sum::<usize>()
+                        let total_unread = self.global_unread_count()
                             + self.background_unread.values().sum::<usize>();
                         if let Some((title, body, icon)) = banners.last().cloned() {
                             let req = crate::windows_toast::ToastRequest {
@@ -14331,7 +14339,7 @@ impl ZaloGuiApp {
     /// Show a Windows tray balloon while leaving sound preference to the application chime.
     #[cfg(windows)]
     fn notify_windows_tray_with_body(&self, body: &str) {
-        self.notify_windows_tray_with_count(body, self.unread_counts.values().sum());
+        self.notify_windows_tray_with_count(body, self.global_unread_count());
     }
 
     /// Show a Windows tray balloon with optional sender title and explicit unread count.

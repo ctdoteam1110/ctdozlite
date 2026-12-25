@@ -618,7 +618,7 @@ impl ZaloGuiApp {
                             pal.text_secondary
                         },
                     );
-                    let nav_unread: usize = self.unread_counts.values().sum();
+                    let nav_unread = self.global_unread_count();
                     if nav_unread > 0 {
                         let badge_txt = if nav_unread > 99 {
                             "99+".to_string()
@@ -3151,13 +3151,7 @@ impl ZaloGuiApp {
                         self.user_engaged_active_thread = true;
                         self.reaction_unread_counts.remove(&tid);
                         if self.unread_counts.remove(&tid).is_some() {
-                            let total_unread: usize = self.unread_counts.values().sum();
-                            let title = if total_unread > 0 {
-                                format!("({total_unread}) ctdozlite")
-                            } else {
-                                "ctdozlite".to_string()
-                            };
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                            self.sync_window_title_unread(ctx);
                         }
                         // Lưu read-point để mở app lại không đếm lại (#119, #146).
                         if let Some(t) = self.threads.get_mut(resolved_idx) {
@@ -3293,13 +3287,7 @@ impl ZaloGuiApp {
                                 self.unread_counts.remove(&tid);
                                 self.reaction_unread_counts.remove(&tid);
                             }
-                            let total_unread: usize = self.unread_counts.values().sum();
-                            let title = if total_unread > 0 {
-                                format!("({total_unread}) ctdozlite")
-                            } else {
-                                "ctdozlite".to_string()
-                            };
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                            self.sync_window_title_unread(ctx);
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::MarkThreadUnread {
                                     thread_id: tid,
@@ -3353,6 +3341,7 @@ impl ZaloGuiApp {
                             }
                             self.settings.save();
                             self.persist_threads_async();
+                            self.sync_window_title_unread(ctx);
                             self.show_toast(toast_txt);
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::MuteThread {
@@ -4204,6 +4193,7 @@ impl ZaloGuiApp {
                                             }
                                             self.settings.save();
                                             self.persist_threads_async();
+                                            self.sync_window_title_unread(ctx);
                                             self.show_toast(if new_mute {
                                                 "🔕 Đã tắt thông báo hội thoại"
                                             } else {
@@ -14349,10 +14339,19 @@ impl ZaloGuiApp {
 
     /// Tổng unread của mọi thread lọt folder (badge trên tab).
     pub(super) fn folder_unread_count(&self, f: &crate::gui::ChatFolder) -> usize {
+        let now_unix = crate::login::unix_now() as i64;
         self.threads
             .iter()
             .filter(|t| self.thread_matches_folder(t, f))
-            .map(|t| self.unread_counts.get(&t.id).copied().unwrap_or(0))
+            .map(|t| {
+                let count = self.unread_counts.get(&t.id).copied().unwrap_or(0);
+                crate::unread::thread_global_unread_contribution(
+                    t,
+                    count,
+                    &self.settings.muted_threads,
+                    now_unix,
+                )
+            })
             .sum()
     }
 
