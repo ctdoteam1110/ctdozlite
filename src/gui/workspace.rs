@@ -10460,24 +10460,45 @@ impl ZaloGuiApp {
                                     .map(|(w, h)| format!("{w}×{h} px"))
                                     .unwrap_or_default();
                                 let key = format!(
-                                    "pending_preview:{}:{}:{}",
-                                    idx,
+                                    "pending_preview:{}:{}",
                                     dims_label,
                                     att.path.display()
                                 );
                                 let tex_ready = self.sticker_textures.contains_key(&key) || {
-                                    let tex_handle =
+                                    let tex_entry =
                                         super::attachments::decode_full_preview_image(&att.path)
                                             .map(|img| {
-                                                ctx.load_texture(
+                                                let [w, h] = img.resolution();
+                                                let bytes = (w as u64)
+                                                    .saturating_mul(h as u64)
+                                                    .saturating_mul(4);
+                                                let tex = ctx.load_texture(
                                                     key.clone(),
                                                     img,
                                                     egui::TextureOptions::LINEAR,
-                                                )
+                                                );
+                                                (tex, bytes)
                                             })
-                                            .or_else(|| att.thumb.clone());
-                                    if let Some(tex) = tex_handle {
-                                        self.sticker_textures.insert(key.clone(), tex);
+                                            .or_else(|| {
+                                                att.thumb.clone().map(|tex| {
+                                                    let [w, h] = tex.resolution();
+                                                    let bytes = (w as u64)
+                                                        .saturating_mul(h as u64)
+                                                        .saturating_mul(4);
+                                                    (tex, bytes)
+                                                })
+                                            });
+                                    if let Some((tex, bytes)) = tex_entry {
+                                        self.last_frame_textures.insert(key.clone());
+                                        crate::gui::insert_texture_with_lru(
+                                            &mut self.sticker_textures,
+                                            &mut self.texture_lru,
+                                            &mut self.last_frame_textures,
+                                            key.clone(),
+                                            tex,
+                                            bytes,
+                                            false,
+                                        );
                                         true
                                     } else {
                                         false
