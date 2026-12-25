@@ -40,6 +40,7 @@ mod windows_tray;
 pub(crate) mod worker;
 pub(crate) mod workspace;
 
+pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
 pub use workspace::{
     render_chat_stream_frame, render_clamped_centered_banner, sanitize_sidebar_preview_text,
     ChatStreamFrameOpts,
@@ -65,7 +66,7 @@ pub use modals::{
 pub use i18n::UiLang;
 pub use theme::{
     clickable_row_with_bg, emoji_to_tex_key, load_app_icon, load_app_icon_with_badge, lucide,
-    REACTION_LIST,
+    render_tray_icon_with_badge, REACTION_LIST,
 };
 pub use worker::WorkerCmd;
 #[cfg(windows)]
@@ -518,6 +519,31 @@ mod win32_frameless {
         ex_style & !STRIP_EX_STYLE_MASK
     }
 
+    /// Extended style the frameless subclass wants for `kind`. Windows re-adds
+    /// `WS_EX_WINDOWEDGE` to any window with a caption or sizing frame, so stripping it from the
+    /// main window would never stick and re-applying it every frame kept the GUI repainting (#379).
+    #[inline]
+    fn desired_ex_style_bits(kind: SubclassKind, ex_style: u32) -> u32 {
+        match kind {
+            SubclassKind::Main => ex_style & !(STRIP_EX_STYLE_MASK & !WS_EX_WINDOWEDGE),
+            SubclassKind::Popup => strip_ex_style_bits(ex_style),
+        }
+    }
+
+    #[cfg(test)]
+    mod ex_style_tests {
+        use super::*;
+
+        #[test]
+        fn main_window_keeps_the_edge_windows_forces_back() {
+            let ex = WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | 0x0004_0000;
+            let main = desired_ex_style_bits(SubclassKind::Main, ex);
+            assert_eq!(main, WS_EX_WINDOWEDGE | 0x0004_0000);
+            assert_eq!(desired_ex_style_bits(SubclassKind::Main, main), main, "stable");
+            assert_eq!(desired_ex_style_bits(SubclassKind::Popup, ex), 0x0004_0000);
+        }
+    }
+
     unsafe fn set_window_long_ptr(hwnd: usize, index: i32, new_val: isize) -> isize {
         #[cfg(target_pointer_width = "64")]
         // SAFETY: Caller passes a valid Win32 `HWND` and pointer-sized index/value on 64-bit Windows.
@@ -935,7 +961,7 @@ mod win32_frameless {
                 SubclassKind::Main => style | MAIN_REQUIRED_STYLE_MASK,
                 SubclassKind::Popup => strip_popup_style_bits(style),
             };
-            let desired_ex_style = strip_ex_style_bits(ex_style);
+            let desired_ex_style = desired_ex_style_bits(kind, ex_style);
             if desired_style == style && desired_ex_style == ex_style {
                 return false;
             }
@@ -11479,15 +11505,6 @@ impl ZaloGuiApp {
             }
             self.drain_windows_toast_actions(ctx);
         }
-        #[cfg(target_os = "windows")]
-        if !self.is_parked_in_windows_tray() {
-            let hwnd = self.resolve_windows_hwnd();
-            if hwnd != 0 {
-                let total_unread =
-                    self.global_unread_count() + self.background_unread.values().sum::<usize>();
-                crate::os_notify::set_windows_taskbar_badge(hwnd, total_unread);
-            }
-        }
         if !self.app_locked
             && self.app_lock_config.enabled
             && ctx.input(|i| {
@@ -11550,6 +11567,20 @@ impl ZaloGuiApp {
         );
 
         self.check_events(ctx);
+        // After the events, so a parked window shows the message that woke this pass.
+        #[cfg(target_os = "windows")]
+        {
+            let total_unread =
+                self.global_unread_count() + self.background_unread.values().sum::<usize>();
+            if let Some(tray) = &mut self.windows_tray {
+                tray.set_unread(total_unread);
+            } else {
+                let hwnd = self.resolve_windows_hwnd();
+                if hwnd != 0 {
+                    crate::os_notify::set_windows_taskbar_badge(hwnd, total_unread);
+                }
+            }
+        }
         if self
             .voice_player
             .as_ref()

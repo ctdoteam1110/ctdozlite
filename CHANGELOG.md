@@ -3,6 +3,12 @@
 Mọi thay đổi đáng chú ý của `ctdozlite` được ghi nhận tại tệp này theo chuẩn [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/) và [Semantic Versioning](https://semver.org/).
 Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes](docs/adr/0003-changelog-policy.md).
 
+## [Unreleased]
+
+### Sửa lỗi
+
+- **Huy hiệu số tin chưa đọc trên icon khay hệ thống (Windows):** Khi ứng dụng thu xuống khay, icon hiện số tin chưa đọc màu đỏ và tooltip ghi số tin; đọc hết thì trở về icon thường (`#370`).
+
 ## [0.2.1] - 2026-12-24
 
 > **Bản vá cho `v0.2.0`:** Sửa cửa sổ cuộc gọi bật nhầm khi gọi từ điện thoại, sửa cập nhật tự động cho bản cài `.deb`/`.rpm` trên Linux và lỗi tiến trình mới không mở lại sau khi cập nhật, cho phép xem trước/tải file từ các CDN Zalo mới.

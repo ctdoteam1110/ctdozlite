@@ -6551,7 +6551,8 @@ impl ZaloGuiApp {
                     }
                 }
                 if let Some((ambient, decorations)) = self.active_theme_scene() {
-                    let focused = ui.ctx().input(|i| i.focused);
+                    let (focused, now) = ui.ctx().input(|i| (i.focused, i.time));
+                    let idle_secs = (now - self.app_lock_ui.last_activity_ui_time).max(0.0);
                     super::theme::paint_theme_scene(
                         ui,
                         central_rect,
@@ -6559,6 +6560,7 @@ impl ZaloGuiApp {
                         decorations,
                         self.settings.animations_enabled,
                         focused,
+                        idle_secs,
                     );
                 }
                 let header_narrow = central_rect.width() < 460.0;
@@ -10275,11 +10277,15 @@ impl ZaloGuiApp {
                             i.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
                         });
                     }
-                    if !self.pending_attachments.is_empty() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if !self.pending_attachments.is_empty()
+                        && self.image_viewer.is_none()
+                        && ui.input(|i| i.key_pressed(Key::Escape))
+                    {
                         self.pending_attachments.clear();
                     }
                     if !self.pending_attachments.is_empty() {
                         let mut remove_idx: Option<usize> = None;
+                        let mut preview_idx: Option<usize> = None;
                         let mut clear_all = false;
                         egui::Frame::NONE
                             .fill(pal.bg_elevated)
@@ -10289,7 +10295,7 @@ impl ZaloGuiApp {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} {} / {} tệp đính kèm — nhập chú thích rồi nhấn Enter để gửi",
+                                            "{} {} / {} tệp đính kèm — bấm ảnh để phóng to, bấm × để bỏ, Enter để gửi",
                                             lucide::PAPERCLIP,
                                             self.pending_attachments.len(),
                                             super::attachments::MAX_PENDING_ATTACHMENTS
@@ -10325,6 +10331,7 @@ impl ZaloGuiApp {
                                                     .file_name()
                                                     .map(|n| n.to_string_lossy().into_owned())
                                                     .unwrap_or_default();
+                                                let is_previewable_img = att.thumb.is_some();
                                                 match &att.thumb {
                                                     Some(tex) => {
                                                         egui::Image::new(tex)
@@ -10378,24 +10385,52 @@ impl ZaloGuiApp {
                                                         );
                                                     }
                                                 }
-                                                if tile_resp.hovered() {
-                                                    let badge = tile.right_top() + Vec2::new(-8.0, 8.0);
-                                                    ui.painter().circle_filled(badge, 7.0, pal.bg_sidebar);
-                                                    draw_lucide_icon(ui.painter(), badge, lucide::X, 10.0, pal.text_primary);
-                                                }
-                                                let hover_text = match att.dims {
-                                                    Some((w, h)) => format!("{fname} · {w}×{h} px — bấm để bỏ"),
-                                                    None if super::attachments::is_video_path(&att.path) => {
-                                                        format!("{fname} (Gửi dạng Video) — bấm để bỏ")
-                                                    }
-                                                    None => format!("{fname} — bấm để bỏ"),
-                                                };
-                                                if tile_resp
+                                                let badge_center = tile.right_top() + Vec2::new(-8.0, 8.0);
+                                                let x_rect = Rect::from_center_size(badge_center, Vec2::splat(16.0));
+                                                let x_resp = ui
+                                                    .interact(
+                                                        x_rect,
+                                                        ui.scope_id().with(("pending_att_remove", idx)),
+                                                        Sense::click(),
+                                                    )
                                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                                    .on_hover_text(hover_text)
-                                                    .clicked()
-                                                {
+                                                    .on_hover_text(format!("Bỏ \"{fname}\""));
+                                                let badge_fill = if x_resp.hovered() {
+                                                    pal.danger
+                                                } else {
+                                                    Color32::from_black_alpha(190)
+                                                };
+                                                ui.painter().circle_filled(badge_center, 7.5, badge_fill);
+                                                draw_lucide_icon(
+                                                    ui.painter(),
+                                                    badge_center,
+                                                    lucide::X,
+                                                    9.5,
+                                                    Color32::WHITE,
+                                                );
+
+                                                let hover_text = match att.dims {
+                                                    Some((w, h)) => format!("{fname} · {w}×{h} px — bấm để xem phóng to"),
+                                                    None if super::attachments::is_video_path(&att.path) => {
+                                                        format!("{fname} (Gửi dạng Video) — bấm × để bỏ")
+                                                    }
+                                                    None => format!("{fname} — bấm × để bỏ"),
+                                                };
+                                                let tile_resp = if !x_resp.hovered() {
+                                                    if is_previewable_img {
+                                                        tile_resp
+                                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                                            .on_hover_text(hover_text)
+                                                    } else {
+                                                        tile_resp.on_hover_text(hover_text)
+                                                    }
+                                                } else {
+                                                    tile_resp
+                                                };
+                                                if x_resp.clicked() {
                                                     remove_idx = Some(idx);
+                                                } else if tile_resp.clicked() && is_previewable_img {
+                                                    preview_idx = Some(idx);
                                                 }
                                             }
                                         });
@@ -10405,6 +10440,86 @@ impl ZaloGuiApp {
                             self.pending_attachments.clear();
                         } else if let Some(idx) = remove_idx {
                             self.pending_attachments.remove(idx);
+                        } else if let Some(idx) = preview_idx {
+                            if let Some(att) = self.pending_attachments.get(idx) {
+                                let fname = att
+                                    .path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "Ảnh đính kèm".to_string());
+                                let dims_label = att
+                                    .dims
+                                    .map(|(w, h)| format!("{w}×{h} px"))
+                                    .unwrap_or_default();
+                                let key = format!(
+                                    "pending_preview:{}:{}",
+                                    dims_label,
+                                    att.path.display()
+                                );
+                                let tex_ready = self.sticker_textures.contains_key(&key) || {
+                                    let tex_entry =
+                                        super::attachments::decode_full_preview_image(&att.path)
+                                            .map(|img| {
+                                                let [w, h] = img.resolution();
+                                                let bytes = (w as u64)
+                                                    .saturating_mul(h as u64)
+                                                    .saturating_mul(4);
+                                                let tex = ctx.load_texture(
+                                                    key.clone(),
+                                                    img,
+                                                    egui::TextureOptions::LINEAR,
+                                                );
+                                                (tex, bytes)
+                                            })
+                                            .or_else(|| {
+                                                att.thumb.clone().map(|tex| {
+                                                    let [w, h] = tex.resolution();
+                                                    let bytes = (w as u64)
+                                                        .saturating_mul(h as u64)
+                                                        .saturating_mul(4);
+                                                    (tex, bytes)
+                                                })
+                                            });
+                                    if let Some((tex, bytes)) = tex_entry {
+                                        self.last_frame_textures.insert(key.clone());
+                                        crate::gui::insert_texture_with_lru(
+                                            &mut self.sticker_textures,
+                                            &mut self.texture_lru,
+                                            &mut self.last_frame_textures,
+                                            key.clone(),
+                                            tex,
+                                            bytes,
+                                            false,
+                                        );
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if tex_ready {
+                                    crate::gui::mark_texture_used(&key);
+                                    let gallery = vec![GalleryPhoto {
+                                        tex_key: key.clone(),
+                                        thumb_url: String::new(),
+                                        full_url: String::new(),
+                                        title: fname.clone(),
+                                        sender: "Ảnh đính kèm (chưa gửi)".to_string(),
+                                        time: String::new(),
+                                    }];
+                                    self.image_viewer = Some(ImageViewerModal {
+                                        tex_key: key.clone(),
+                                        hd_tex_key: Some(key),
+                                        full_url: String::new(),
+                                        title: fname,
+                                        sender: "Ảnh đính kèm (chưa gửi)".to_string(),
+                                        time: String::new(),
+                                        zoom: 1.0,
+                                        pan: Vec2::ZERO,
+                                        gallery,
+                                        gallery_index: 0,
+                                    });
+                                }
+                            }
                         }
                     }
 

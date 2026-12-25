@@ -1330,7 +1330,7 @@ mod windows_taskbar_badge {
         LAST_HWND.store(0, Ordering::Relaxed);
     }
 
-    pub(super) unsafe fn create_hicon_from_bgra(bgra: &[u8], size: i32) -> HICON {
+    pub(crate) unsafe fn create_hicon_from_bgra(bgra: &[u8], size: i32) -> HICON {
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = size;
@@ -1432,6 +1432,10 @@ mod windows_taskbar_badge {
         }
     }
 }
+
+/// Shared with the notification-area icon.
+#[cfg(target_os = "windows")]
+pub(crate) use windows_taskbar_badge::create_hicon_from_bgra;
 
 /// Sync the Windows Taskbar overlay badge icon with the current unread message count.
 #[cfg(target_os = "windows")]
