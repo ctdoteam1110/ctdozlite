@@ -84,6 +84,10 @@ pub mod mem_compact;
 pub mod updater;
 /// Scheduled message queue backed by SQLite (#38, #24).
 pub mod scheduler;
+/// Global screenshot capture, annotation rasterization and clipboard export.
+pub mod screen_capture;
+/// Newline command and result framing for the on-demand screenshot helper process.
+pub mod screenshot_ipc;
 /// Local HTTP REST API, MCP JSON-RPC 2.0 server, and auto-reply rules (#35).
 pub mod agent;
 pub mod api_mcp;

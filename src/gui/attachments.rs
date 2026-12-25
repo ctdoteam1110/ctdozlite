@@ -252,6 +252,30 @@ pub fn merge_into_queue(
     (added, rejected)
 }
 
+/// Maximum longest-edge dimension used when decoding a pending image preview for zoom inspection.
+pub const MAX_PREVIEW_EDGE: u32 = 2560;
+
+/// Decode a full-resolution preview image (aspect-ratio-preserving, capped at
+/// [`MAX_PREVIEW_EDGE`] px on the longest edge) for zooming a pending composer attachment
+/// in [`super::ImageViewerModal`].
+pub fn decode_full_preview_image(path: &Path) -> Option<egui::ColorImage> {
+    if !is_image_path(path) {
+        return None;
+    }
+    let img = image::open(path).ok()?;
+    let scaled = if img.width() > MAX_PREVIEW_EDGE || img.height() > MAX_PREVIEW_EDGE {
+        img.thumbnail(MAX_PREVIEW_EDGE, MAX_PREVIEW_EDGE)
+    } else {
+        img
+    };
+    let rgba = scaled.to_rgba8();
+    let (fw, fh) = rgba.dimensions();
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [fw as usize, fh as usize],
+        rgba.as_raw(),
+    ))
+}
+
 /// Decode a small preview for image files; other files return `None`.
 pub fn prepare_one(path: PathBuf) -> PreparedAttachment {
     let preview = if is_image_path(&path) {

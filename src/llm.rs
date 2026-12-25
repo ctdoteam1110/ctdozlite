@@ -353,6 +353,12 @@ pub const VENDOR_REGISTRY: &[VendorDef] = &[
         models: &["Qwen/Qwen3-235B-A22B", "moonshotai/Kimi-K2-Instruct"],
     },
     VendorDef {
+        name: "atlascloud",
+        base_url: "https://api.atlascloud.ai/v1",
+        env_key: "ATLASCLOUD_API_KEY",
+        models: &["deepseek-ai/deepseek-v4-flash", "moonshotai/kimi-k3"],
+    },
+    VendorDef {
         name: "xai",
         base_url: "https://api.x.ai/v1",
         env_key: "XAI_API_KEY",

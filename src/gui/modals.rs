@@ -2169,8 +2169,14 @@ impl ZaloGuiApp {
                     .with_inner_size([popup_w, popup_h]);
 
                 let tid_cl = popup.thread_id.clone();
+                let global_unread = crate::unread::global_unread_badge_total(
+                    &self.threads,
+                    &self.unread_counts,
+                    &self.settings.muted_threads,
+                    crate::login::unix_now() as i64,
+                );
                 let simple_text = super::format_simple_tray_notification(
-                    self.unread_counts.values().sum::<usize>().max(popup.unread_total),
+                    global_unread.max(popup.unread_total),
                 );
                 let mut paused = false;
                 let anim_enabled = self.settings.animations_enabled;
@@ -6684,6 +6690,22 @@ impl ZaloGuiApp {
                                                         }
                                                         self.settings.save();
                                                     }
+                                                    settings_row_divider(ui, card_w, pal);
+                                                    let prev_hotkey =
+                                                        self.settings.screenshot_hotkey_enabled;
+                                                    settings_toggle_row(
+                                                        ui,
+                                                        card_w,
+                                                        "Phím tắt chụp màn hình toàn cục (Ctrl+Alt+S)",
+                                                        Some("Chỉ hoạt động khi đã đăng nhập và mở khoá; tắt để nhường phím cho ứng dụng khác"),
+                                                        &mut self.settings.screenshot_hotkey_enabled,
+                                                        pal,
+                                                    );
+                                                    if self.settings.screenshot_hotkey_enabled
+                                                        != prev_hotkey
+                                                    {
+                                                        self.settings.save();
+                                                    }
                                                 }
                                             });
                                             ui.add_space(16.0);
@@ -7792,11 +7814,7 @@ impl ZaloGuiApp {
         }
         if let Some(target) = switch_to_uin {
             self.settings_modal_open = false;
-            // Lưu note pending của acc A vào đúng DB A trước khi worker snapshot/switch.
-            self.flush_group_note_pending();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SwitchAccount { target_uin: target });
-            }
+            self.switch_to_saved_account(target);
         }
         if add_new_account {
             self.settings_modal_open = false;
