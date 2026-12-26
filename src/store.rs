@@ -4168,7 +4168,8 @@ impl MessageStore {
     /// Populate sidebar fields without parsing raw JSON or loading message bodies.
     ///
     /// Rows without text are skipped: older versions saved `chat.delete` events as blank
-    /// `chat.text` rows, which would otherwise hide the newest real message.
+    /// `chat.text` rows, which would otherwise hide the newest real message. A startup snapshot
+    /// that still points at such a row is refreshed even though its timestamp is newer.
     pub fn hydrate_thread_summaries(&self, threads: &mut Vec<Thread>) -> Result<()> {
         use rusqlite::OptionalExtension;
 
@@ -4178,6 +4179,9 @@ impl MessageStore {
                     COALESCE(substr(text, 1, 512), ''), ts, COALESCE(is_outgoing, 0)
              FROM messages WHERE thread_id = ?1 AND TRIM(COALESCE(text, '')) != ''
              ORDER BY ts DESC LIMIT 1",
+        )?;
+        let mut is_blank_row = self.conn.prepare(
+            "SELECT 1 FROM messages WHERE msg_id = ?1 AND TRIM(COALESCE(text, '')) = ''",
         )?;
         for thread in threads {
             let row = latest
@@ -4194,7 +4198,10 @@ impl MessageStore {
                 .optional()?;
             if let Some((id, sender_id, sender, text, ts, outgoing)) = row {
                 let meta = &mut thread.presentation;
-                if thread.preview.is_empty() || ts > meta.last_message_ts {
+                if thread.preview.is_empty()
+                    || ts > meta.last_message_ts
+                    || is_blank_row.exists([&meta.last_message_id])?
+                {
                     thread.preview = text.replace('\n', " ");
                     thread.time = crate::clock::message_time(ts);
                     meta.last_message_ts = ts;

@@ -229,6 +229,20 @@ fn sidebar_summary_skips_blank_stubs_saved_by_older_versions() {
         name: format!("User {id}"),
         ..Default::default()
     };
+    // Startup snapshot of a group whose newest entry was the blank row.
+    let mut from_snapshot = shell(PEER);
+    from_snapshot.is_group = true;
+    from_snapshot.preview = "Nhóm · 12 thành viên".into();
+    from_snapshot.presentation.last_message_id = "7000000000002".into();
+    from_snapshot.presentation.last_message_ts = 1_700_000_001_000;
+    let mut snapshot_threads = vec![from_snapshot];
+    store.hydrate_thread_summaries(&mut snapshot_threads).unwrap();
+    assert_eq!(
+        snapshot_threads[0].preview, "Xin chào",
+        "a snapshot that points at a blank row must be refreshed from the newest real message"
+    );
+    assert_eq!(snapshot_threads[0].presentation.last_message_id, "7000000000001");
+
     let mut threads = vec![shell(PEER), shell(OTHER_PEER)];
     store.hydrate_thread_summaries(&mut threads).unwrap();
 
