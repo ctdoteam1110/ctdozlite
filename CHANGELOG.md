@@ -5,9 +5,30 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
-### Tính năng mới
+## [0.2.1-beta2] - 2026-12-27
 
-- **Thêm nhà cung cấp AI `martllm` vào `VENDOR_REGISTRY`.**
+> **Bản thử nghiệm `v0.2.1-beta2`:** Tổng hợp các bản vá tìm kiếm FTS5 (`from:` & chống rơi kết quả trùng nội dung khác hội thoại), lịch sử sửa tin nhắn, phím tắt khung soạn thảo, modal Thư mục chat mới đồng bộ giao diện, danh sách Đã lưu, xem ảnh/CSV, tối ưu RAM Linux và thêm `martllm`.
+
+### Tính năng mới & Giao diện
+
+- **Thiết kế lại modal Quản lý thư mục chat (`8187fc4`) & mở lối vào khi danh sách trống (`#399`, [PR #409](https://github.com/ctdoteam1110/ctdozlite/pull/409)):** Modal phẳng đồng bộ `ThemePalette` (backdrop mờ bấm ra ngoài/`Esc` để đóng, header icon Lucide, ô nhập full-width + nút `+ Thêm` màu chủ đạo, thẻ thư mục gọn) và nút tạo/quản lý thư mục luôn sẵn sàng ngay cả khi chưa có thư mục nào.
+- **Thêm nhà cung cấp AI `martllm` vào `VENDOR_REGISTRY` & sửa TUI đọc `env_key` theo provider ([PR #408](https://github.com/ctdoteam1110/ctdozlite/pull/408)).**
+
+### Sửa lỗi & Hiệu năng
+
+- **Sửa tìm kiếm bỏ sót tin trùng nội dung ở hội thoại khác & đồng nhất bộ lọc `from:`/`has:` trong chat (`#396`, [PR #410](https://github.com/ctdoteam1110/ctdozlite/pull/410)):** Khử trùng kết quả RAM + SQLite/FTS5 theo `(thread_id, msg_id)` thay vì so text; dùng chung bộ phân tích truy vấn có cấu trúc giữa thanh tìm kiếm bên trái và lọc trong hội thoại.
+- **Sửa "Xem lịch sử sửa" không tìm thấy bản cũ & lệch giờ chỉnh sửa (`#397`, [PR #409](https://github.com/ctdoteam1110/ctdozlite/pull/409)):** Di chuyển bản ghi `message_edits` sang `new_msg_id` theo transaction (hỗ trợ sửa nhiều lần liên tiếp) và chuẩn hóa timestamp ms/s không còn nhân `* 1000` hai lần.
+- **Sửa nút `★ Đã lưu` không mở modal & giữ nguyên ô nhập khi gõ ngày hạn sai (`#395`, [PR #409](https://github.com/ctdoteam1110/ctdozlite/pull/409)).**
+- **Sửa trùng phím `Ctrl+Shift+X` (tách khỏi chụp màn hình, chỉ bật/tắt thanh RTF) & `Shift+Enter` thay thế vùng văn bản đang chọn (`#398`, [PR #409](https://github.com/ctdoteam1110/ctdozlite/pull/409)).**
+- **Sửa trình xem ảnh kéo ngang ảnh dài & cuộn chuột nhảy bước zoom quá lớn (`#402`, [PR #409](https://github.com/ctdoteam1110/ctdozlite/pull/409)).**
+- **Bấm Lưu khi chưa sửa nội dung trong chế độ Sửa không còn gửi thêm tin trùng (`#385`, [PR #390](https://github.com/ctdoteam1110/ctdozlite/pull/390)).**
+- **Chặn sự kiện `chat.delete` làm trắng dòng xem trước ở sidebar & bỏ qua dòng rỗng cũ khi nạp SQLite ([PR #404](https://github.com/ctdoteam1110/ctdozlite/pull/404)).**
+- **Xem trước CSV giữ nguyên ô nhiều dòng trong ngoặc kép trên cùng một hàng (`#400`, [PR #406](https://github.com/ctdoteam1110/ctdozlite/pull/406)).**
+- **Tối ưu bộ nhớ trên Linux (`glibc` `mallopt`) trả bộ nhớ buffer worker về hệ điều hành ([PR #405](https://github.com/ctdoteam1110/ctdozlite/pull/405)).**
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@JayChauhan2](https://github.com/JayChauhan2) ([PR #390](https://github.com/ctdoteam1110/ctdozlite/pull/390)), [@trungdev05](https://github.com/trungdev05) ([PR #404](https://github.com/ctdoteam1110/ctdozlite/pull/404), [PR #405](https://github.com/ctdoteam1110/ctdozlite/pull/405)), [@mvanhorn](https://github.com/mvanhorn) ([PR #406](https://github.com/ctdoteam1110/ctdozlite/pull/406)) và [@al-global-tech](https://github.com/al-global-tech) ([PR #408](https://github.com/ctdoteam1110/ctdozlite/pull/408)).
 
 ## [0.2.1-beta] - 2026-12-26
 
