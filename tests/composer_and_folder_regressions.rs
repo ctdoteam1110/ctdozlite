@@ -1,36 +1,26 @@
 //! Regression tests for composer hotkeys/newline selection replacement (#398)
 //! and Chat Folder entry points when no folders exist yet (#399).
 
-use eframe::egui::{self, Event, Key, Modifiers, RawInput};
+use eframe::egui::{self, Event, Key, Modifiers};
 use zalo_rust::gui::{
     compute_chat_folder_entry_layout, insert_newline_replacing_selection,
     is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, ChatFolderEntryLayout,
 };
 
 fn probe_hotkeys(key: Key, modifiers: Modifiers) -> (bool, bool) {
-    let ctx = egui::Context::default();
-    let mut screenshot = false;
-    let mut rtf = false;
-    let mut out = ctx.run_ui(
-        RawInput {
-            focused: true,
-            modifiers,
-            events: vec![Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed: true,
-                repeat: false,
-                modifiers,
-            }],
-            ..Default::default()
-        },
-        |ui| {
-            screenshot = ui.input(is_screenshot_hotkey_pressed);
-            rtf = ui.input(is_rtf_toggle_hotkey_pressed);
-        },
-    );
-    out.textures_delta.clear();
-    (screenshot, rtf)
+    let mut input = egui::InputState::default();
+    input.modifiers = modifiers;
+    input.events.push(Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    });
+    (
+        is_screenshot_hotkey_pressed(&input),
+        is_rtf_toggle_hotkey_pressed(&input),
+    )
 }
 
 #[test]

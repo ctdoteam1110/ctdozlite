@@ -692,12 +692,20 @@ pub const IMAGE_VIEWER_WHEEL_ZOOM_STEP: f32 = 0.25;
 /// the returned accumulator until they add up to a notch (resetting at the clamp bounds).
 pub fn image_viewer_wheel_zoom(zoom: f32, accum: f32, scroll_y: f32, notch: f32) -> (f32, f32) {
     let total = accum + scroll_y / notch.max(1.0);
-    let steps = total.trunc();
+    let steps = if total.abs() >= 1.0 - 1e-3 {
+        (total + total.signum() * 1e-3).trunc()
+    } else {
+        0.0
+    };
     let new_zoom = (zoom + steps * IMAGE_VIEWER_WHEEL_ZOOM_STEP).clamp(0.25, 8.0);
-    let next_accum = if (new_zoom <= 0.25 && total < 0.0) || (new_zoom >= 8.0 && total > 0.0) {
+    let rem = total - steps;
+    let next_accum = if (new_zoom <= 0.25 && total < 0.0)
+        || (new_zoom >= 8.0 && total > 0.0)
+        || rem.abs() <= 1e-3
+    {
         0.0
     } else {
-        total - steps
+        rem
     };
     (new_zoom, next_accum)
 }

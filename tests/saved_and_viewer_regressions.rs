@@ -119,8 +119,8 @@ fn issue402_image_viewer_preserves_aspect_ratio_for_tall_wide_and_tiny_images() 
 fn issue402_wheel_scroll_scale_skipped_when_image_viewer_open() {
     let make_wheel = || {
         vec![egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: egui::vec2(0.0, 1.0),
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 40.0),
             phase: egui::TouchPhase::Move,
             source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
@@ -132,7 +132,7 @@ fn issue402_wheel_scroll_scale_skipped_when_image_viewer_open() {
     apply_wheel_scroll_scale(&mut viewer_events, 2.2, true);
     match viewer_events[0] {
         egui::Event::MouseWheel { delta, .. } => {
-            assert!((delta.y - 1.0).abs() < 1e-6, "unexpected delta: {delta:?}");
+            assert!((delta.y - 40.0).abs() < 1e-6, "unexpected delta: {delta:?}");
         }
         _ => panic!("expected MouseWheel event"),
     }
@@ -142,12 +142,12 @@ fn issue402_wheel_scroll_scale_skipped_when_image_viewer_open() {
     apply_wheel_scroll_scale(&mut normal_events, 2.2, false);
     match normal_events[0] {
         egui::Event::MouseWheel { delta, .. } => {
-            assert!((delta.y - 2.2).abs() < 1e-6, "unexpected delta: {delta:?}");
+            assert!((delta.y - 88.0).abs() < 1e-5, "unexpected delta: {delta:?}");
         }
         _ => panic!("expected MouseWheel event"),
     }
 
-    // Single wheel notch through egui with 2.2x user scroll speed still steps 100% -> 125%.
+    // Single wheel notch (40pt) through egui with 2.2x user scroll speed still steps 100% -> 125%.
     let ctx = egui::Context::default();
     let mut zoom = 1.0_f32;
     let mut accum = 0.0_f32;
