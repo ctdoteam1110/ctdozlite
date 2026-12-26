@@ -4119,6 +4119,80 @@ pub fn edit_save_action(
     }
 }
 
+/// Header label for one entry in the edit-history modal (`Bản N · HH:MM`).
+pub fn edit_history_entry_label(index: usize, edited_at: i64) -> String {
+    let when = crate::clock::message_time(crate::clock::normalize_ts_ms(edited_at));
+    format!("Bản {} · {}", index + 1, when)
+}
+
+/// Timezone-explicit variant of [`edit_history_entry_label`] for deterministic tests.
+pub fn edit_history_entry_label_in<T: chrono::TimeZone>(
+    index: usize,
+    edited_at: i64,
+    timezone: &T,
+) -> String
+where
+    T::Offset: std::fmt::Display,
+{
+    let when =
+        crate::clock::message_time_in(crate::clock::normalize_ts_ms(edited_at), timezone);
+    format!("Bản {} · {}", index + 1, when)
+}
+
+/// Migrate cached edit-history entries when an edit replaces `old_msg_id` with `new_msg_id`,
+/// appending the replaced text under the active message id.
+pub fn record_edit_history_cache_entry(
+    cache: &mut HashMap<String, Vec<crate::store::MessageEditRecord>>,
+    old_msg_id: &str,
+    new_msg_id: &str,
+    thread_id: &str,
+    old_text: &str,
+    edited_at: i64,
+) {
+    let target_id = if !new_msg_id.is_empty() {
+        new_msg_id
+    } else {
+        old_msg_id
+    };
+    if target_id.is_empty() {
+        return;
+    }
+    let mut entries = if !old_msg_id.is_empty() && old_msg_id != target_id {
+        cache.remove(old_msg_id).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if let Some(existing) = cache.remove(target_id) {
+        entries.extend(existing);
+    }
+    for entry in &mut entries {
+        entry.msg_id = target_id.to_string();
+    }
+    let mut ts_ms = crate::clock::normalize_ts_ms(edited_at);
+    let already_exact = entries.iter().any(|e| {
+        e.old_text == old_text && crate::clock::normalize_ts_ms(e.edited_at) == ts_ms
+    });
+    if !already_exact {
+        if let Some(prev_max) = entries
+            .iter()
+            .map(|e| crate::clock::normalize_ts_ms(e.edited_at))
+            .max()
+        {
+            if ts_ms > 0 && ts_ms <= prev_max {
+                ts_ms = prev_max.saturating_add(1);
+            }
+        }
+        entries.push(crate::store::MessageEditRecord {
+            msg_id: target_id.to_string(),
+            thread_id: thread_id.to_string(),
+            old_text: old_text.to_string(),
+            edited_at: ts_ms,
+        });
+    }
+    entries.sort_by_key(|e| crate::clock::normalize_ts_ms(e.edited_at));
+    cache.insert(target_id.to_string(), entries);
+}
+
 /// True when a quote can no longer show the text it had when the reply was saved.
 pub fn draft_reply_unavailable(message: &ChatMessage) -> bool {
     let text = message.text.trim();
@@ -9836,8 +9910,25 @@ impl ZaloGuiApp {
                         &new_msg_id,
                         new_ts,
                     );
+                    record_edit_history_cache_entry(
+                        &mut self.edit_history_cache,
+                        &old_msg_id,
+                        &new_msg_id,
+                        &thread_id,
+                        &old_text,
+                        new_ts,
+                    );
+                    if let Some((open_id, open_text)) = self.edit_history_open.as_mut() {
+                        if !old_msg_id.is_empty() && *open_id == old_msg_id {
+                            if !new_msg_id.is_empty() {
+                                *open_id = new_msg_id.clone();
+                            }
+                            *open_text = new_text.clone();
+                        }
+                    }
                     self.persist_gui_db_write_async(worker::GuiDbWrite::SaveMessageEdit {
-                        msg_id: old_msg_id,
+                        old_msg_id,
+                        new_msg_id,
                         thread_id,
                         old_text,
                         edited_at: new_ts,

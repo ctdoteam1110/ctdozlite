@@ -644,7 +644,8 @@ pub enum GuiDbWrite {
         thread_id: String,
     },
     SaveMessageEdit {
-        msg_id: String,
+        old_msg_id: String,
+        new_msg_id: String,
         thread_id: String,
         old_text: String,
         edited_at: i64,
@@ -3920,13 +3921,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     let _ = st.delete_draft(&thread_id);
                                                 }
                                                 GuiDbWrite::SaveMessageEdit {
-                                                    msg_id,
+                                                    old_msg_id,
+                                                    new_msg_id,
                                                     thread_id,
                                                     old_text,
                                                     edited_at,
                                                 } => {
-                                                    let _ = st.save_message_edit(
-                                                        &msg_id,
+                                                    let _ = st.record_message_edit(
+                                                        &old_msg_id,
+                                                        &new_msg_id,
                                                         &thread_id,
                                                         &old_text,
                                                         edited_at,
@@ -7525,7 +7528,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             old_text,
                                             new_text,
                                             new_msg_id: final_id,
-                                            new_ts: (crate::login::unix_now() * 1000) as i64,
+                                            new_ts: chrono::Utc::now().timestamp_millis(),
                                         });
                                     }
                                     Ok(resp) => {

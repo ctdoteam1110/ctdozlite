@@ -1972,7 +1972,7 @@ impl MessageStore {
     }
 
 
-    /// Lưu 1 bản cũ trước khi thay text mới. `edited_at`: epoch ms.
+    /// Lưu 1 bản cũ trước khi thay text mới. `edited_at`: epoch ms (chấp nhận cả epoch giây).
     pub fn save_message_edit(
         &mut self,
         msg_id: &str,
@@ -1980,15 +1980,78 @@ impl MessageStore {
         old_text: &str,
         edited_at: i64,
     ) -> Result<()> {
-        if msg_id.is_empty() {
+        self.record_message_edit("", msg_id, thread_id, old_text, edited_at)
+    }
+
+    /// Ghi nhận 1 lần sửa tin thay `old_msg_id` bằng `new_msg_id`: di chuyển toàn bộ lịch sử
+    /// trước đó sang `new_msg_id` rồi lưu thêm bản `old_text` dưới `new_msg_id`.
+    pub fn record_message_edit(
+        &mut self,
+        old_msg_id: &str,
+        new_msg_id: &str,
+        thread_id: &str,
+        old_text: &str,
+        edited_at: i64,
+    ) -> Result<()> {
+        let target_id = if !new_msg_id.is_empty() {
+            new_msg_id
+        } else {
+            old_msg_id
+        };
+        if target_id.is_empty() {
             return Ok(());
         }
         let _ = Self::ensure_edit_history_schema(&self.conn);
-        self.conn.execute(
-            "INSERT OR IGNORE INTO message_edits (msg_id, thread_id, old_text, edited_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![msg_id, thread_id, old_text, edited_at],
-        )?;
+        let tx = self.conn.transaction()?;
+        if !old_msg_id.is_empty() && old_msg_id != target_id {
+            tx.execute(
+                "INSERT OR IGNORE INTO message_edits (msg_id, thread_id, old_text, edited_at)
+                 SELECT ?2, thread_id, old_text, edited_at
+                 FROM message_edits
+                 WHERE msg_id = ?1",
+                params![old_msg_id, target_id],
+            )?;
+            tx.execute(
+                "DELETE FROM message_edits WHERE msg_id = ?1",
+                params![old_msg_id],
+            )?;
+        }
+        let mut ts_ms = crate::clock::normalize_ts_ms(edited_at);
+        let already_exact: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM message_edits
+                    WHERE msg_id = ?1
+                      AND old_text = ?2
+                      AND (CASE WHEN edited_at > 0 AND edited_at < 10000000000 THEN edited_at * 1000 ELSE edited_at END) = ?3
+                )",
+                params![target_id, old_text, ts_ms],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !already_exact {
+            let max_existing: Option<i64> = tx
+                .query_row(
+                    "SELECT MAX(CASE WHEN edited_at > 0 AND edited_at < 10000000000 THEN edited_at * 1000 ELSE edited_at END)
+                     FROM message_edits
+                     WHERE msg_id = ?1",
+                    params![target_id],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            if let Some(prev_max_ms) = max_existing {
+                if ts_ms > 0 && ts_ms <= prev_max_ms {
+                    ts_ms = prev_max_ms.saturating_add(1);
+                }
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO message_edits (msg_id, thread_id, old_text, edited_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![target_id, thread_id, old_text, ts_ms],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1999,7 +2062,11 @@ impl MessageStore {
         }
         let mut stmt = match self.conn.prepare(
             "SELECT msg_id, thread_id, old_text, edited_at FROM message_edits
-             WHERE msg_id = ?1 ORDER BY edited_at ASC",
+             WHERE msg_id = ?1
+             ORDER BY CASE
+                 WHEN edited_at > 0 AND edited_at < 10000000000 THEN edited_at * 1000
+                 ELSE edited_at
+             END ASC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),

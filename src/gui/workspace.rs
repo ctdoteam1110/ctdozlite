@@ -9769,7 +9769,9 @@ impl ZaloGuiApp {
                                     let items = crate::store::MessageStore::open_no_migrate(&db)
                                         .map(|s| s.list_message_edits(&m.id))
                                         .unwrap_or_default();
-                                    self.edit_history_cache.insert(m.id.clone(), items);
+                                    if !items.is_empty() || !self.edit_history_cache.contains_key(&m.id) {
+                                        self.edit_history_cache.insert(m.id.clone(), items);
+                                    }
                                     self.edit_history_open = Some((m.id.clone(), m.text.clone()));
                                 }
                                 BubbleAction::RemindMessage => {

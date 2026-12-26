@@ -9318,9 +9318,11 @@ impl ZaloGuiApp {
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for (i, rec) in items.iter().enumerate() {
-                            let when = crate::clock::message_time(rec.edited_at * 1000);
                             ui.label(
-                                egui::RichText::new(format!("Bản {} · {}", i + 1, when))
+                                egui::RichText::new(super::edit_history_entry_label(
+                                    i,
+                                    rec.edited_at,
+                                ))
                                     .size(11.5)
                                     .color(pal.text_muted)
                                     .strong(),
