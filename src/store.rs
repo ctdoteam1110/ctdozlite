@@ -4166,6 +4166,9 @@ impl MessageStore {
     }
 
     /// Populate sidebar fields without parsing raw JSON or loading message bodies.
+    ///
+    /// Rows without text are skipped: older versions saved `chat.delete` events as blank
+    /// `chat.text` rows, which would otherwise hide the newest real message.
     pub fn hydrate_thread_summaries(&self, threads: &mut Vec<Thread>) -> Result<()> {
         use rusqlite::OptionalExtension;
 
@@ -4173,7 +4176,8 @@ impl MessageStore {
         let mut latest = self.conn.prepare(
             "SELECT msg_id, COALESCE(sender_id, ''), COALESCE(sender_name, ''),
                     COALESCE(substr(text, 1, 512), ''), ts, COALESCE(is_outgoing, 0)
-             FROM messages WHERE thread_id = ?1 ORDER BY ts DESC LIMIT 1",
+             FROM messages WHERE thread_id = ?1 AND TRIM(COALESCE(text, '')) != ''
+             ORDER BY ts DESC LIMIT 1",
         )?;
         for thread in threads {
             let row = latest
@@ -4191,9 +4195,7 @@ impl MessageStore {
             if let Some((id, sender_id, sender, text, ts, outgoing)) = row {
                 let meta = &mut thread.presentation;
                 if thread.preview.is_empty() || ts > meta.last_message_ts {
-                    if !text.is_empty() {
-                        thread.preview = text.replace('\n', " ");
-                    }
+                    thread.preview = text.replace('\n', " ");
                     thread.time = crate::clock::message_time(ts);
                     meta.last_message_ts = ts;
                     meta.last_message_id = id;
@@ -5484,8 +5486,14 @@ fn persist_threads_inner(
         if t.id.is_empty() || t.id == "0" {
             continue;
         }
+        let is_delete_event =
+            |m: &&ChatMessage| m.kind == crate::message_model::MessageKind::Delete;
         let mut stored_msgs = Vec::new();
-        for m in t.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
+        for m in t
+            .messages
+            .iter()
+            .filter(|m| m.text != "sendBubbleMessage" && !is_delete_event(m))
+        {
             let mut sm = StoredMessage::from(m);
             sm.thread_id = t.id.clone();
             if sm.msg_id.is_empty() {
@@ -5525,6 +5533,7 @@ fn persist_threads_inner(
         let last_ts = t
             .messages
             .iter()
+            .filter(|m| !is_delete_event(m))
             .map(|m| m.ts)
             .max()
             .unwrap_or(0)

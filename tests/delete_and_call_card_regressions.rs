@@ -1,7 +1,10 @@
+use serde_json::json;
 use zalo_rust::chat::{
-    is_hidden_deleted_or_empty_message, merge_thread_into, ChatMessage, Thread,
+    is_hidden_deleted_or_empty_message, merge_group_history, merge_previews, merge_thread_into,
+    ChatMessage, Thread,
 };
 use zalo_rust::message_model::MessageKind;
+use zalo_rust::store::{persist_threads, MessageStore, StoredMessage};
 use zalo_rust::sync_proto::format_sync_v2_call_text;
 
 #[test]
@@ -126,4 +129,111 @@ fn issue_355_calltime_not_missed_and_server_call_replaces_local_synthetic_card()
     merge_thread_into(&mut target, incoming, false);
     assert_eq!(target.messages.len(), 1, "local synthetic call card must be replaced by server card");
     assert_eq!(target.messages[0].id, "777888999");
+}
+
+const PEER: &str = "1000000000000000001";
+const OTHER_PEER: &str = "1000000000000000002";
+
+/// Wire shape of a "delete for me" event: the content is an array of deleted message refs.
+fn delete_event(peer: &str, msg_type: serde_json::Value, ts: i64) -> serde_json::Value {
+    json!({
+        "msgId": "7000000000002",
+        "cliMsgId": "1700000001000",
+        "msgType": msg_type,
+        "uidFrom": "0",
+        "idTo": peer,
+        "ts": ts.to_string(),
+        "content": [{ "globalMsgId": "7000000000001", "cliMsgId": "1700000000000", "idTo": peer }]
+    })
+}
+
+fn thread_with_text(peer: &str) -> Thread {
+    Thread {
+        id: peer.into(),
+        name: "User A".into(),
+        preview: "Xin chào".into(),
+        messages: vec![ChatMessage {
+            id: "7000000000001".into(),
+            text: "Xin chào".into(),
+            ts: 1_700_000_000_000,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn delete_events_never_become_preview_messages_or_new_threads() {
+    for msg_type in [json!("chat.delete"), json!("chat.deleted"), json!(-27)] {
+        let mut threads = vec![thread_with_text(PEER)];
+        let payload = json!({ "data": { "msgs": [
+            delete_event(PEER, msg_type.clone(), 1_700_000_001_000),
+            delete_event(OTHER_PEER, msg_type.clone(), 1_700_000_001_000),
+        ] } });
+        merge_previews(&mut threads, &payload);
+
+        assert_eq!(threads.len(), 1, "{msg_type}: a delete event must not open a conversation");
+        assert_eq!(threads[0].messages.len(), 1, "{msg_type}: a delete event is not a message");
+        assert_eq!(threads[0].preview, "Xin chào");
+    }
+}
+
+#[test]
+fn delete_events_in_group_history_are_typed_and_not_persisted() {
+    let mut group = thread_with_text(PEER);
+    group.is_group = true;
+    let payload = json!({ "data": { "groupMsgs": [
+        delete_event(PEER, json!("chat.delete"), 1_700_000_001_000)
+    ] } });
+    merge_group_history(&mut group, &payload);
+    let stub = group.messages.iter().find(|m| m.id == "7000000000002");
+    assert_eq!(
+        stub.map(|m| m.kind),
+        Some(MessageKind::Delete),
+        "the page cursor still needs the event, typed as Delete"
+    );
+
+    let mut store = MessageStore::open(":memory:").unwrap();
+    persist_threads(&mut store, std::slice::from_ref(&group)).unwrap();
+    let stored = store.messages_for(PEER, 20).unwrap();
+    assert_eq!(
+        stored.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+        ["7000000000001"]
+    );
+    let row = store.all_threads().unwrap().into_iter().find(|t| t.thread_id == PEER);
+    assert_eq!(row.map(|t| t.last_ts), Some(1_700_000_000_000));
+}
+
+#[test]
+fn sidebar_summary_skips_blank_stubs_saved_by_older_versions() {
+    let mut store = MessageStore::open(":memory:").unwrap();
+    let row = |id: &str, thread_id: &str, text: &str, ts: i64| StoredMessage {
+        msg_id: id.into(),
+        thread_id: thread_id.into(),
+        sender_id: "0".into(),
+        sender_name: "Tôi".into(),
+        text: text.into(),
+        msg_type: "chat.text".into(),
+        ts,
+        is_outgoing: true,
+        raw_json: json!({ "cli_msg_id": format!("cli{id}") }).to_string(),
+    };
+    store.upsert_message(&row("7000000000001", PEER, "Xin chào", 1_700_000_000_000)).unwrap();
+    store.upsert_message(&row("7000000000002", PEER, "", 1_700_000_001_000)).unwrap();
+    store.upsert_message(&row("7000000000003", OTHER_PEER, "", 1_700_000_001_000)).unwrap();
+
+    assert_eq!(store.messages_for(PEER, 20).unwrap().len(), 2, "fixture must keep the blank row");
+
+    let shell = |id: &str| Thread {
+        id: id.into(),
+        name: format!("User {id}"),
+        ..Default::default()
+    };
+    let mut threads = vec![shell(PEER), shell(OTHER_PEER)];
+    store.hydrate_thread_summaries(&mut threads).unwrap();
+
+    assert_eq!(threads[0].preview, "Xin chào");
+    assert_eq!(threads[0].presentation.last_message_id, "7000000000001");
+    assert_eq!(threads[0].presentation.last_message_ts, 1_700_000_000_000);
+    assert_eq!(threads[1].preview, "");
 }
