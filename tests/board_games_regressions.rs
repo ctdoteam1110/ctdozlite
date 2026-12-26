@@ -4039,3 +4039,277 @@ fn p2p_out_of_order_decline_suppresses_delayed_invite_tombstone() {
     assert!(bob.pending_invite(tid).is_some());
     assert!(bob.has_thread_game_state(tid));
 }
+
+#[test]
+fn p2p_rematch_late_accept_reconciles_after_over_64_cancellations() {
+    let tid = "peer-rematch-late-accept-66";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 22_000;
+    let mut mid = 2200;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    assert!(alice.resign(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+
+    assert!(alice.request_rematch(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_rematch(tid).is_ok());
+    let b_acc = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_acc.action_id);
+
+    assert!(alice.cancel_rematch(tid).is_ok());
+    let a_can1 = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_can1.action_id);
+
+    for _ in 0..65 {
+        assert!(alice.request_rematch(tid).is_ok());
+        let offer = alice.drain_outbound()[0].clone();
+        alice.confirm_outbound_sent(tid, offer.action_id);
+        assert!(alice.cancel_rematch(tid).is_ok());
+        let cancel = alice.drain_outbound()[0].clone();
+        alice.confirm_outbound_sent(tid, cancel.action_id);
+    }
+
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, "late-acc-1", ts + 1, &b_acc.wire_text, false),
+        true,
+    );
+    for (peer, expected_side) in [(&alice, PlayerSide::Second), (&bob, PlayerSide::First)] {
+        let s = match peer.active_session(tid) {
+            Some(s) => s,
+            None => panic!("expected converged rematch session"),
+        };
+        assert_eq!(s.phase, SessionPhase::Playing);
+        assert_eq!(s.rematch_round, 1);
+        assert_eq!(s.local_side, expected_side);
+        assert_eq!(s.board.move_count(), 0);
+        assert!(!peer.has_pending_outbound(tid));
+    }
+
+    assert!(bob.make_local_move(tid, place(7, 7)).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    assert_eq!(
+        alice.active_session(tid).map(|s| s.board.move_count()),
+        Some(1)
+    );
+}
+
+#[test]
+fn p2p_rematch_out_of_order_cancel_survives_pending_request_rollback() {
+    let tid = "peer-rematch-ooo-cancel-rollback";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 23_000;
+    let mut mid = 2300;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    assert!(alice.resign(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+
+    assert!(bob.request_rematch(tid).is_ok());
+    let b_req = bob.drain_outbound()[0].clone();
+
+    assert!(alice.request_rematch(tid).is_ok());
+    let a_offer1 = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_offer1.action_id);
+    assert!(alice.cancel_rematch(tid).is_ok());
+    let a_cancel1 = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_cancel1.action_id);
+
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "ooo-rb-can-1", ts + 1, &a_cancel1.wire_text, false),
+        true,
+    );
+    bob.handle_outbound_failed(
+        tid,
+        b_req.action_id,
+        OutboundFailureKind::NotDelivered,
+        "Không kết nối được",
+    );
+    let b_s = match bob.active_session(tid) {
+        Some(s) => s,
+        None => panic!("expected Bob session after rollback"),
+    };
+    assert_eq!(b_s.phase, SessionPhase::Finished);
+    assert_eq!(b_s.rematch_round, 0);
+    assert!(!b_s.outgoing_rematch_offer);
+    assert!(!b_s.incoming_rematch_offer);
+    assert!(!bob.has_pending_outbound(tid));
+    let _ = bob.drain_toasts();
+
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "ooo-rb-off-1", ts + 2, &a_offer1.wire_text, false),
+        true,
+    );
+    assert!(!bob
+        .active_session(tid)
+        .is_some_and(|s| s.incoming_rematch_offer));
+    assert!(bob.drain_toasts().is_empty());
+
+    assert!(alice.request_rematch(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob
+        .active_session(tid)
+        .is_some_and(|s| s.incoming_rematch_offer));
+}
+
+#[test]
+fn p2p_rematch_out_of_order_cancels_over_64_suppress_delayed_offer() {
+    let tid = "peer-rematch-ooo-cancel-66";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 24_000;
+    let mut mid = 2400;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    assert!(alice.resign(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+
+    assert!(alice.request_rematch(tid).is_ok());
+    let a_offer1 = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_offer1.action_id);
+    assert!(alice.cancel_rematch(tid).is_ok());
+    let a_cancel1 = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_cancel1.action_id);
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "ooo66-can-1", ts + 1, &a_cancel1.wire_text, false),
+        true,
+    );
+
+    for i in 2..=66 {
+        assert!(alice.request_rematch(tid).is_ok());
+        let offer = alice.drain_outbound()[0].clone();
+        alice.confirm_outbound_sent(tid, offer.action_id);
+        assert!(alice.cancel_rematch(tid).is_ok());
+        let cancel = alice.drain_outbound()[0].clone();
+        alice.confirm_outbound_sent(tid, cancel.action_id);
+        bob.ingest_extracted(
+            tid,
+            "Alice",
+            false,
+            make_wire_delivery(
+                tid,
+                &format!("ooo66-can-{i}"),
+                ts + i,
+                &cancel.wire_text,
+                false,
+            ),
+            true,
+        );
+    }
+
+    let _ = bob.drain_toasts();
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "ooo66-off-1", ts + 100, &a_offer1.wire_text, false),
+        true,
+    );
+    assert!(!bob
+        .active_session(tid)
+        .is_some_and(|s| s.incoming_rematch_offer));
+    assert!(bob.drain_toasts().is_empty());
+
+    assert!(alice.request_rematch(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob
+        .active_session(tid)
+        .is_some_and(|s| s.incoming_rematch_offer));
+}
+
+#[test]
+fn rematch_wire_packets_require_positive_offer_id() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+
+    let zero_payloads = [
+        WirePayload::RematchOffer {
+            side: PlayerSide::First,
+            round: 0,
+            offer_id: 0,
+        },
+        WirePayload::RematchAccept {
+            side: PlayerSide::Second,
+            round: 0,
+            offer_id: 0,
+        },
+        WirePayload::RematchDecline {
+            side: PlayerSide::Second,
+            round: 0,
+            offer_id: 0,
+        },
+        WirePayload::RematchCancel {
+            side: PlayerSide::First,
+            round: 0,
+            offer_id: 0,
+        },
+    ];
+    for (idx, payload) in zero_payloads.into_iter().enumerate() {
+        let pkt = WirePacket {
+            v: WIRE_VERSION,
+            match_id: format!("rematch-zero-{idx}"),
+            seq: 1,
+            payload,
+        };
+        assert!(encode_packet(&pkt).is_err());
+        if let Ok(raw) = serde_json::to_vec(&pkt) {
+            let wire = format!("{WIRE_PREFIX}{}{WIRE_SUFFIX}", URL_SAFE_NO_PAD.encode(raw));
+            assert_eq!(decode_packet(&wire), None);
+        }
+    }
+
+    let variants = [
+        ("rematch_offer", "first"),
+        ("rematch_accept", "second"),
+        ("rematch_decline", "second"),
+        ("rematch_cancel", "first"),
+    ];
+    for (variant, side) in variants {
+        let missing_json = format!(
+            r#"{{"v":{WIRE_VERSION},"match_id":"rematch-missing","seq":1,"payload":{{"type":"{variant}","side":"{side}","round":0}}}}"#
+        );
+        let missing_wire = format!(
+            "{WIRE_PREFIX}{}{WIRE_SUFFIX}",
+            URL_SAFE_NO_PAD.encode(missing_json.as_bytes())
+        );
+        assert_eq!(decode_packet(&missing_wire), None);
+
+        let valid_json = format!(
+            r#"{{"v":{WIRE_VERSION},"match_id":"rematch-valid","seq":1,"payload":{{"type":"{variant}","side":"{side}","round":0,"offer_id":1}}}}"#
+        );
+        let valid_wire = format!(
+            "{WIRE_PREFIX}{}{WIRE_SUFFIX}",
+            URL_SAFE_NO_PAD.encode(valid_json.as_bytes())
+        );
+        assert!(decode_packet(&valid_wire).is_some());
+    }
+}

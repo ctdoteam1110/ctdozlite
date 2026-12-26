@@ -101,8 +101,7 @@ pub enum WirePayload {
         /// Rematch round counter scoping offers to the current finished game.
         #[serde(default)]
         round: u32,
-        /// Per-round offer identifier distinguishing successive offers after cancellations.
-        #[serde(default)]
+        /// Positive per-round offer identifier (>= 1) distinguishing successive offers after cancellations.
         offer_id: u32,
     },
     /// Accept a peer's rematch offer.
@@ -112,8 +111,7 @@ pub enum WirePayload {
         /// Rematch round counter matching the offer being accepted.
         #[serde(default)]
         round: u32,
-        /// Per-round offer identifier matching the offer being accepted.
-        #[serde(default)]
+        /// Positive per-round offer identifier (>= 1) matching the offer being accepted.
         offer_id: u32,
     },
     /// Decline a peer's incoming rematch offer after a finished match.
@@ -123,8 +121,7 @@ pub enum WirePayload {
         /// Rematch round counter matching the offer being declined.
         #[serde(default)]
         round: u32,
-        /// Per-round offer identifier matching the offer being declined.
-        #[serde(default)]
+        /// Positive per-round offer identifier (>= 1) matching the offer being declined.
         offer_id: u32,
     },
     /// Withdraw the sender's own outgoing rematch offer after a finished match.
@@ -134,8 +131,7 @@ pub enum WirePayload {
         /// Rematch round counter matching the offer being withdrawn.
         #[serde(default)]
         round: u32,
-        /// Per-round offer identifier matching the offer being withdrawn.
-        #[serde(default)]
+        /// Positive per-round offer identifier (>= 1) matching the offer being withdrawn.
         offer_id: u32,
     },
 }
@@ -161,6 +157,16 @@ fn is_valid_match_id(match_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn is_valid_payload(payload: &WirePayload) -> bool {
+    match payload {
+        WirePayload::RematchOffer { offer_id, .. }
+        | WirePayload::RematchAccept { offer_id, .. }
+        | WirePayload::RematchDecline { offer_id, .. }
+        | WirePayload::RematchCancel { offer_id, .. } => *offer_id > 0,
+        _ => true,
+    }
+}
+
 /// Returns `true` when `text` is wrapped in the board game protocol markers.
 pub fn is_game_protocol_text(text: &str) -> bool {
     let trimmed = text.trim();
@@ -176,6 +182,9 @@ pub fn encode_packet(packet: &WirePacket) -> Result<String, String> {
     }
     if !is_valid_match_id(&packet.match_id) {
         return Err("Mã ván đấu không hợp lệ.".to_string());
+    }
+    if !is_valid_payload(&packet.payload) {
+        return Err("Mã lời mời tái đấu không hợp lệ.".to_string());
     }
     let json = serde_json::to_vec(packet)
         .map_err(|e| format!("Không thể mã hóa gói tin trò chơi: {e}"))?;
@@ -201,7 +210,10 @@ pub fn decode_packet(text: &str) -> Option<WirePacket> {
     }
     let raw = URL_SAFE_NO_PAD.decode(body).ok()?;
     let packet: WirePacket = serde_json::from_slice(&raw).ok()?;
-    if packet.v != WIRE_VERSION || !is_valid_match_id(&packet.match_id) {
+    if packet.v != WIRE_VERSION
+        || !is_valid_match_id(&packet.match_id)
+        || !is_valid_payload(&packet.payload)
+    {
         return None;
     }
     Some(packet)
