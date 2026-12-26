@@ -348,6 +348,26 @@ pub fn cap_hash_set<K: Eq + Hash + Clone>(set: &mut HashSet<K>, max_entries: usi
     removed
 }
 
+/// Make the allocator return freed worker-thread buffers to the OS. Call once at startup,
+/// before any thread is spawned.
+///
+/// By default glibc creates up to eight arenas per core and raises its `mmap`/trim thresholds
+/// after large frees, so decoded images stay resident at the top of idle arenas, which
+/// `malloc_trim` never releases. Setting the thresholds explicitly keeps them fixed.
+pub fn configure_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const MAX_ARENAS: libc::c_int = 2;
+        const RELEASE_THRESHOLD_BYTES: libc::c_int = 128 * 1024;
+        // SAFETY: `mallopt` only updates allocator tunables and takes no pointers.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, MAX_ARENAS);
+            libc::mallopt(libc::M_MMAP_THRESHOLD, RELEASE_THRESHOLD_BYTES);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, RELEASE_THRESHOLD_BYTES);
+        }
+    }
+}
+
 /// Ask the OS allocator / virtual memory manager to reclaim cold working-set pages
 /// (e.g. idle GPU shader compiler DLLs and freed heap arenas) without losing data.
 /// Rate-limited to at most once every 15 seconds unless `force` is `true`.
