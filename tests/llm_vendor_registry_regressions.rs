@@ -51,3 +51,12 @@ fn martllm_starter_models_are_listed() {
         disp == "martllm/deepseek/deepseek-v4-flash" && id == "deepseek/deepseek-v4-flash"
     }));
 }
+
+#[test]
+fn resolve_key_for_prefers_vendor_env_key() {
+    std::env::set_var("MARTLLM_API_KEY", "ull_test_key");
+    let (key, src) = zalo_rust::auth::resolve_key_for("", Some("MARTLLM_API_KEY"));
+    std::env::remove_var("MARTLLM_API_KEY");
+    assert_eq!(key, "ull_test_key");
+    assert!(matches!(src, zalo_rust::auth::KeySource::Env));
+}
