@@ -15768,15 +15768,42 @@ impl ZaloGuiApp {
                                 if ui
                                     .add(
                                         egui::Button::new(
+                                            RichText::new("Nhắc +15p")
+                                                .size(12.0)
+                                                .color(pal.text_primary),
+                                        )
+                                        .fill(pal.bg_input)
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .on_hover_text("Hoãn tất cả lời nhắc đang hiện thêm 15 phút")
+                                    .clicked()
+                                {
+                                    let ids: Vec<i64> =
+                                        self.reminder_due_pending.iter().map(|r| r.id).collect();
+                                    let new_due = crate::login::unix_now() as i64 + 15 * 60;
+                                    let db = crate::store::db_path_for_account(&self.user_uin);
+                                    if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                                        let _ = st.snooze_reminders(&ids, new_due);
+                                    }
+                                    self.reminder_due_pending.clear();
+                                    self.refresh_draft_reminder_cache();
+                                    self.show_toast("⏰ Đã hoãn nhắc lại sau 15 phút");
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
                                             RichText::new("Để sau")
                                                 .size(12.0)
                                                 .color(pal.text_secondary),
                                         )
                                         .frame(false),
                                     )
+                                    .on_hover_text("Ẩn banner này và giữ nguyên trong Danh sách nhắc")
                                     .clicked()
                                 {
                                     self.reminder_due_pending.clear();
+                                    self.refresh_draft_reminder_cache();
+                                    self.show_toast("Đã giữ các lời nhắc trong Danh sách nhắc");
                                 }
                             });
                         });
@@ -15937,6 +15964,7 @@ impl ZaloGuiApp {
                 if let Ok(mut st) = crate::store::MessageStore::open(&db) {
                     let _ = st.delete_reminder(id);
                 }
+                self.reminder_due_pending.retain(|r| r.id != id);
                 self.refresh_draft_reminder_cache();
             }
             if close {

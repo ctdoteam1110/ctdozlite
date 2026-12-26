@@ -4099,6 +4099,22 @@ pub fn draft_still_matches_sent(
         && reply_ref.unwrap_or("") == sent_reply_ref.unwrap_or("")
 }
 
+/// Removes the targeted due reminder from `pending` only when the message is loaded and
+/// reachable (`has_msg == true`). When `has_msg == false`, keeps the item so the user can
+/// load older history and retry (#394).
+pub fn apply_reminder_jump_outcome(
+    pending: &mut Vec<crate::store::ReminderItem>,
+    thread_id: &str,
+    msg_id: &str,
+    has_msg: bool,
+) -> bool {
+    if !has_msg {
+        return false;
+    }
+    pending.retain(|r| !(r.thread_id == thread_id && r.msg_id == msg_id));
+    true
+}
+
 /// What saving the composer in edit mode does with the message being edited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditSaveAction {
@@ -6506,9 +6522,12 @@ impl ZaloGuiApp {
             .iter()
             .any(|m| crate::message_navigation::message_matches_reference(m, &reference));
         self.switch_thread_with_draft(idx);
-        self.reminder_due_pending
-            .retain(|r| !(r.thread_id == thread_id && r.msg_id == msg_id));
-        if has_msg {
+        if apply_reminder_jump_outcome(&mut self.reminder_due_pending, thread_id, msg_id, has_msg) {
+            let db = crate::store::db_path_for_account(&self.user_uin);
+            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                let _ = st.complete_due_reminder_target(thread_id, msg_id);
+            }
+            self.refresh_draft_reminder_cache();
             self.filter_starred_only = false;
             self.in_chat_search_open = false;
             self.in_chat_search_query.clear();
@@ -6518,6 +6537,7 @@ impl ZaloGuiApp {
                 Duration::from_secs(5),
             ));
         } else {
+            self.load_selected_local_history();
             self.show_toast("Chưa tải tin nhắn gốc — hãy tải thêm lịch sử rồi thử lại.");
         }
     }
