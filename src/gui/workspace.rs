@@ -1964,7 +1964,7 @@ impl ZaloGuiApp {
                     self.archived_state.version.hash(&mut h);
                     self.archived_ui_rev.hash(&mut h);
                     self.is_board_games_plugin_enabled().hash(&mut h);
-                    self.board_games.sidebar_state_revision().hash(&mut h);
+                    self.board_games_sidebar_state_revision().hash(&mut h);
                     h.finish()
                 };
                 let pin_query_matched = self.check_search_query_matches_hidden_pin(&query);
@@ -2038,8 +2038,7 @@ impl ZaloGuiApp {
                             // Chat Folders (WaveA3): folder active lọc thêm theo rule.
                             let pass_folder = self.thread_passes_active_folder(t);
                             let not_hidden = !thread_hidden || !query.is_empty();
-                            let has_game_thread_state = self.is_board_games_plugin_enabled()
-                                && self.board_games.has_thread_game_state(&t.id);
+                            let has_game_thread_state = self.has_board_game_thread_state(&t.id);
                             // Like official Zalo: hide contacts that have never had any messages unless
                             // actively searching, explicitly enabled in settings, or currently selected.
                             let has_messages = !t.messages.is_empty()
@@ -2499,14 +2498,11 @@ impl ZaloGuiApp {
                                     (None, format!("✍ {who} đang soạn thảo…"))
                                 } else {
                                     let latest_visible_msg = t.messages.iter().rev().find(|m| {
-                                        !crate::board_games::protocol::is_game_protocol_text(
-                                            &m.text,
-                                        ) && !crate::chat::is_hidden_deleted_or_empty_message(m)
+                                        !Self::is_hidden_board_game_text(&m.text)
+                                            && !crate::chat::is_hidden_deleted_or_empty_message(m)
                                     });
                                     let fallback_preview =
-                                        if crate::board_games::protocol::is_game_protocol_text(
-                                            &t.preview,
-                                        ) {
+                                        if Self::is_hidden_board_game_text(&t.preview) {
                                             latest_visible_msg
                                                 .map(|m| m.text.as_str())
                                                 .unwrap_or("")
@@ -8681,9 +8677,8 @@ impl ZaloGuiApp {
                         .scheduled_items
                         .iter()
                         .any(|s| s.thread_id == thread_id);
-                    let has_game_invite_banner = !is_group
-                        && self.is_board_games_plugin_enabled()
-                        && self.board_games.pending_invite(&thread_id).is_some();
+                    let has_game_invite_banner =
+                        !is_group && self.has_pending_board_game_invite(&thread_id);
                     let picker_reserve = if posting_restricted {
                         0.0
                     } else {
@@ -8938,7 +8933,7 @@ impl ZaloGuiApp {
                                                 .enumerate()
                                                 .filter(|(_, m)| {
                                                     !crate::chat::is_hidden_deleted_or_empty_message(m)
-                                                        && !crate::board_games::protocol::is_game_protocol_text(&m.text)
+                                                        && !Self::is_hidden_board_game_text(&m.text)
                                                         && (!only_starred || m.is_starred)
                                                         && (in_chat_q.is_empty()
                                                             || matches_vn_query(
@@ -10060,6 +10055,7 @@ impl ZaloGuiApp {
                                 });
                             });
                     } else {
+                    #[cfg(feature = "board-games")]
                     if !is_group && self.is_board_games_plugin_enabled() {
                         let game_ctx = board_games_ui::GameChatContext {
                             thread_id: &thread_id,
@@ -11952,6 +11948,7 @@ impl ZaloGuiApp {
                                 {
                                     self.schedule_modal_open = !self.schedule_modal_open;
                                 }
+                                #[cfg(feature = "board-games")]
                                 if !is_group
                                     && !posting_restricted
                                     && self.is_board_games_plugin_enabled()
@@ -12928,6 +12925,21 @@ impl ZaloGuiApp {
                                                 original_hd: self.send_hd_original,
                                             });
                                         }
+                                    } else if (send_clicked || enter_pressed)
+                                        && can_send
+                                        && self.editing_message.as_ref().is_some_and(|em| {
+                                            edit_save_action(
+                                                &em.thread_id,
+                                                &em.old_text,
+                                                &thread_id,
+                                                &self.input_message,
+                                            ) == EditSaveAction::Unchanged
+                                        })
+                                    {
+                                        if let Some(em) = self.editing_message.take() {
+                                            self.input_message = em.draft;
+                                            self.composer_focus_pending = true;
+                                        }
                                     } else if (send_clicked || enter_pressed) && can_send {
                                         let text = self.input_message.trim().to_string();
                                         let pending_mentions =
@@ -12958,7 +12970,13 @@ impl ZaloGuiApp {
                                         let quoted = self.replying_to.take();
                                         if let Some(tx) = WORKER_TX.get() {
                                             if let Some(em) = editing {
-                                                if em.thread_id == thread_id && text != em.old_text && !text.is_empty() {
+                                                let action = edit_save_action(
+                                                    &em.thread_id,
+                                                    &em.old_text,
+                                                    &thread_id,
+                                                    &text,
+                                                );
+                                                if action == EditSaveAction::Commit {
                                                     let old_msg = self
                                                         .threads
                                                         .iter()
@@ -12983,7 +13001,7 @@ impl ZaloGuiApp {
                                                         new_text: text,
                                                     });
                                                     self.show_toast("⏳ Đang lưu sửa đổi… (bên kia thấy thu hồi + tin mới)");
-                                                } else if !text.is_empty() {
+                                                } else if action == EditSaveAction::SendNew {
                                                     let _ = tx.send(WorkerCmd::SendMessage {
                                                         to_id: thread_id.clone(),
                                                         text,

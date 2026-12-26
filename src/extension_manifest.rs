@@ -466,30 +466,33 @@ impl ExtensionRegistry {
         let mut reg = Self::default();
         let mut seen_ids: BTreeSet<String> = BTreeSet::new();
 
-        let builtin_id = crate::board_games::BUILTIN_BOARD_GAMES_PLUGIN_ID;
-        seen_ids.insert(builtin_id.to_string());
-        reg.extensions.push(RegisteredExtension {
-            manifest: ExtensionManifest {
-                manifest_version: EXTENSION_MANIFEST_VERSION,
-                id: builtin_id.to_string(),
-                name: "Trò chơi bàn cờ P2P (Cờ Caro, Cờ Tướng, Cờ Vua)".to_string(),
-                version: "1.0.0".to_string(),
-                author: "ctdozlite".to_string(),
-                description:
-                    "Chơi Cờ Caro, Cờ Tướng và Cờ Vua P2P trực tiếp trong cửa sổ chat qua kênh tin nhắn ẩn."
-                        .to_string(),
-                tier: ExtensionTier::Declarative,
-                permissions: Vec::new(),
-                contributes: ExtensionContributes::default(),
-                runtime: None,
-            },
-            root_dir: None,
-            builtin: true,
-            enabled: state.entries.get(builtin_id).is_none_or(|st| st.enabled),
-            needs_reconsent: false,
-            resolved_runtime: None,
-            quick_replies: Vec::new(),
-        });
+        #[cfg(feature = "board-games")]
+        {
+            let builtin_id = crate::board_games::BUILTIN_BOARD_GAMES_PLUGIN_ID;
+            seen_ids.insert(builtin_id.to_string());
+            reg.extensions.push(RegisteredExtension {
+                manifest: ExtensionManifest {
+                    manifest_version: EXTENSION_MANIFEST_VERSION,
+                    id: builtin_id.to_string(),
+                    name: "Trò chơi bàn cờ P2P (Cờ Caro, Cờ Tướng, Cờ Vua)".to_string(),
+                    version: "1.0.0".to_string(),
+                    author: "ctdozlite".to_string(),
+                    description:
+                        "Chơi Cờ Caro, Cờ Tướng và Cờ Vua P2P trong chat 1-1 qua tin nhắn giao thức ẩn (lưu ý: máy khách Zalo chính thức sẽ thấy chuỗi mã [[CTDOZ_GAME_V1:...]] trong khung chat)."
+                            .to_string(),
+                    tier: ExtensionTier::Declarative,
+                    permissions: Vec::new(),
+                    contributes: ExtensionContributes::default(),
+                    runtime: None,
+                },
+                root_dir: None,
+                builtin: true,
+                enabled: state.entries.get(builtin_id).is_some_and(|st| st.enabled),
+                needs_reconsent: false,
+                resolved_runtime: None,
+                quick_replies: Vec::new(),
+            });
+        }
 
         if let Ok(entries) = std::fs::read_dir(extensions_dir) {
             let mut dirs: Vec<PathBuf> = Vec::new();

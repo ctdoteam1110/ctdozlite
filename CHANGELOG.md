@@ -5,6 +5,10 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+### Tính năng mới
+
+- **Thêm nhà cung cấp AI `martllm` vào `VENDOR_REGISTRY`.**
+
 ## [0.2.1-beta] - 2026-12-26
 
 > **Bản thử nghiệm `v0.2.1-beta`:** Tổng hợp các bản vá tối ưu hiệu năng CPU/khay hệ thống Windows, loại hội thoại tắt thông báo khỏi badge tổng, chụp màn hình toàn cục `Ctrl+Alt+S`, `@mention`/`@All`, bình chọn nhóm lưu SQLite, thông báo sự kiện nhóm và xem phóng to ảnh chờ gửi.

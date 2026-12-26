@@ -23,6 +23,7 @@ pub(super) fn session_matches_active(s: &Session) -> bool {
     !uin.is_empty() && uin == crate::account_manager::active_uin()
 }
 
+#[cfg(feature = "board-games")]
 struct SilentPluginSendJob {
     account_uin: String,
     epoch: u64,
@@ -32,13 +33,29 @@ struct SilentPluginSendJob {
     payload: String,
 }
 
+#[cfg(feature = "board-games")]
 type SilentPluginQueueKey = (String, u64, String, String);
 
+#[cfg(feature = "board-games")]
 struct SilentPluginQueueEntry {
     pending: std::collections::VecDeque<SilentPluginSendJob>,
 }
 
+/// Returns `true` when `text` is a hidden board-game protocol message (always `false` without `board-games`).
+fn is_hidden_board_game_text(text: &str) -> bool {
+    #[cfg(feature = "board-games")]
+    {
+        crate::board_games::protocol::is_game_protocol_text(text)
+    }
+    #[cfg(not(feature = "board-games"))]
+    {
+        let _ = text;
+        false
+    }
+}
+
 /// Classify a silent plugin send error into delivery certainty and a Vietnamese message.
+#[cfg(feature = "board-games")]
 fn classify_silent_plugin_send_error(
     err: &anyhow::Error,
 ) -> (crate::board_games::OutboundFailureKind, String) {
@@ -84,6 +101,7 @@ fn classify_silent_plugin_send_error(
 }
 
 /// Drain all queued silent plugin jobs and emit `NotDelivered` failures so GUI pending actions settle cleanly.
+#[cfg(feature = "board-games")]
 fn drain_silent_plugin_queues_with_failure(
     queues: &std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<SilentPluginQueueKey, SilentPluginQueueEntry>>,
@@ -814,14 +832,19 @@ async fn flush_storage_writer(
     }
 }
 
-fn enqueue_worker_message_delta(uin: &str, epoch: u64, wipe_gen: u64, mut threads: Vec<Thread>) {
-    threads.retain_mut(|t| {
-        let before_len = t.messages.len();
-        let had_game_preview = crate::board_games::protocol::is_game_protocol_text(&t.preview);
-        let _ = crate::board_games::protocol::strip_game_messages_from_thread(t);
-        let stripped_game = t.messages.len() < before_len || had_game_preview;
-        !(stripped_game && t.messages.is_empty() && t.preview.is_empty())
-    });
+fn enqueue_worker_message_delta(uin: &str, epoch: u64, wipe_gen: u64, threads: Vec<Thread>) {
+    #[cfg(feature = "board-games")]
+    let threads = {
+        let mut threads = threads;
+        threads.retain_mut(|t| {
+            let before_len = t.messages.len();
+            let had_game_preview = crate::board_games::protocol::is_game_protocol_text(&t.preview);
+            let _ = crate::board_games::protocol::strip_game_messages_from_thread(t);
+            let stripped_game = t.messages.len() < before_len || had_game_preview;
+            !(stripped_game && t.messages.is_empty() && t.preview.is_empty())
+        });
+        threads
+    };
     if threads.is_empty() || !crate::account_manager::is_safe_uin(uin) {
         return;
     }
@@ -864,6 +887,7 @@ pub enum WorkerCmd {
     BeginAddAccount,
     RequestQr,
     /// Automatically start QR login only if `account_uin` and `epoch` still match the active account.
+    #[cfg(feature = "board-games")]
     RequestQrForAccount {
         account_uin: String,
         epoch: u64,
@@ -902,6 +926,7 @@ pub enum WorkerCmd {
         mentions: Vec<crate::chat::OutgoingMention>,
     },
     /// Send a silent plugin payload through the normal chat transport without emitting UI chat bubbles.
+    #[cfg(feature = "board-games")]
     SendSilentPluginMessage {
         account_uin: String,
         epoch: u64,
@@ -3827,6 +3852,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 let mut current_qr_task: Option<tokio::task::JoinHandle<()>> = None;
                 let mut current_password_task: Option<tokio::task::JoinHandle<()>> = None;
                 let mut backup_operation: Option<std::sync::Arc<BackupOperation>> = None;
+                #[cfg(feature = "board-games")]
                 let silent_plugin_queues: std::sync::Arc<
                     std::sync::Mutex<
                         std::collections::HashMap<SilentPluginQueueKey, SilentPluginQueueEntry>,
@@ -4105,6 +4131,36 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         }
                     });
                 while let Some(cmd) = cmd_rx.recv().await {
+                    #[cfg(feature = "board-games")]
+                    let cmd = match cmd {
+                        WorkerCmd::RequestQrForAccount {
+                            account_uin,
+                            epoch,
+                            reason,
+                        } => {
+                            let should_start_qr = {
+                                let mut sl = session.lock().await;
+                                if sl.login.is_none()
+                                    || QR_LOGIN_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+                                    || !session_matches_activation(&sl, &account_uin, epoch)
+                                {
+                                    false
+                                } else {
+                                    sl.mark_expired();
+                                    let _ = sl.save_to_file("session.json");
+                                    sl.logout();
+                                    true
+                                }
+                            };
+                            if !should_start_qr {
+                                continue;
+                            }
+                            let _ = gui_tx.send(GuiEvent::SessionExpired(reason));
+                            egui_ctx.request_repaint();
+                            WorkerCmd::RequestQr
+                        }
+                        other => other,
+                    };
                     match cmd {
                         WorkerCmd::PickDesktopBackup { operation } => {
                             backup_operation = Some(operation.clone());
@@ -4291,6 +4347,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::Logout => {
+                            #[cfg(feature = "board-games")]
                             drain_silent_plugin_queues_with_failure(
                                 &silent_plugin_queues,
                                 &gui_tx,
@@ -4323,6 +4380,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             egui_ctx.request_repaint();
                         }
                         WorkerCmd::ForgetLockAndSignOutAll => {
+                            #[cfg(feature = "board-games")]
                             drain_silent_plugin_queues_with_failure(
                                 &silent_plugin_queues,
                                 &gui_tx,
@@ -4390,6 +4448,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let ava = s.login.as_ref().and_then(|l| if l.avatar.is_empty() { None } else { Some(l.avatar.clone()) });
                                     let send2me_id = s.login.as_ref().map(|l| l.send2me_id.clone()).unwrap_or_default();
                                     activate_account(&uin);
+                                    #[cfg(feature = "board-games")]
                                     drain_silent_plugin_queues_with_failure(
                                         &silent_plugin_queues,
                                         &gui_tx,
@@ -5054,37 +5113,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                             });
                         }
-                        WorkerCmd::BeginAddAccount
-                        | WorkerCmd::RequestQr
-                        | WorkerCmd::RequestQrForAccount { .. } => {
-                            if let WorkerCmd::RequestQrForAccount {
-                                ref account_uin,
-                                epoch,
-                                ref reason,
-                            } = cmd
-                            {
-                                let should_start_qr = {
-                                    let mut sl = session.lock().await;
-                                    if sl.login.is_none()
-                                        || QR_LOGIN_ACTIVE
-                                            .load(std::sync::atomic::Ordering::SeqCst)
-                                        || !session_matches_activation(&sl, account_uin, epoch)
-                                    {
-                                        false
-                                    } else {
-                                        sl.mark_expired();
-                                        let _ = sl.save_to_file("session.json");
-                                        sl.logout();
-                                        true
-                                    }
-                                };
-                                if !should_start_qr {
-                                    continue;
-                                }
-                                let _ = gui_tx.send(GuiEvent::SessionExpired(reason.clone()));
-                                egui_ctx.request_repaint();
-                            }
+                        #[cfg(feature = "board-games")]
+                        WorkerCmd::RequestQrForAccount { .. } => continue,
+                        WorkerCmd::BeginAddAccount | WorkerCmd::RequestQr => {
                             if matches!(cmd, WorkerCmd::BeginAddAccount) {
+                                #[cfg(feature = "board-games")]
                                 drain_silent_plugin_queues_with_failure(
                                     &silent_plugin_queues,
                                     &gui_tx,
@@ -5669,15 +5702,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     ));
                                     ctx_clone.request_repaint();
                                     let mut fresh_ps = crate::chat::PollState::default();
+                                    #[cfg(feature = "board-games")]
                                     let mut live_polled: Vec<Thread> = Vec::new();
-                                    if let Err(e) = crate::chat::poll_gui_messages_with_live_delta(
+                                    #[cfg(feature = "board-games")]
+                                    let poll_res = crate::chat::poll_gui_messages_with_live_delta(
                                         &s,
                                         &mut fresh_ps,
                                         &mut list,
                                         &mut live_polled,
                                     )
-                                    .await
-                                    {
+                                    .await;
+                                    #[cfg(not(feature = "board-games"))]
+                                    let poll_res = crate::chat::poll_gui_messages(
+                                        &s,
+                                        &mut fresh_ps,
+                                        &mut list,
+                                    )
+                                    .await;
+                                    if let Err(e) = poll_res {
                                         crate::logger::log_error("gui::refresh_poll", &e.to_string());
                                         errors.push(format!("Tin nhắn: {e}"));
                                     }
@@ -5688,11 +5730,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let mut ps = poll_clone.lock().await;
                                         *ps = fresh_ps;
                                     }
+                                    #[cfg(feature = "board-games")]
                                     if session_matches_activation(&s, &refresh_uin, req_epoch)
                                         && refresh_wipe_gen == storage_wipe_gen()
                                     {
                                         let mut live_game_packets = Vec::new();
                                         for mut lp_thread in live_polled {
+                                            if lp_thread.is_group {
+                                                continue;
+                                            }
                                             let extracted = crate::board_games::protocol::strip_game_messages_from_thread(&mut lp_thread);
                                             if !extracted.is_empty() {
                                                 let peer_name = if !lp_thread.name.trim().is_empty() {
@@ -6028,7 +6074,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     for t in &temp_threads {
                                                         for m in &t.messages {
                                                             if !m.is_outgoing
-                                                                && !crate::board_games::protocol::is_game_protocol_text(&m.text)
+                                                                && !is_hidden_board_game_text(&m.text)
                                                             {
                                                                 if let Some(matched) = crate::api_mcp::match_autoreply_rule(&rules, &m.text, t.is_group) {
                                                                     let reply_text = matched.reply_text;
@@ -7321,6 +7367,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                             });
                         }
+                        #[cfg(feature = "board-games")]
                         WorkerCmd::SendSilentPluginMessage {
                             account_uin,
                             epoch,

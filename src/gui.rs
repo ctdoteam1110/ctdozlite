@@ -23,6 +23,7 @@ use crate::session::Session;
 
 mod app_lock_ui;
 pub(crate) mod attachments;
+#[cfg(feature = "board-games")]
 mod board_games_ui;
 mod color_emoji;
 mod extension_ui;
@@ -1464,6 +1465,7 @@ pub enum GuiEvent {
         threads: Vec<Thread>,
     },
     /// Live hidden board game packets obtained via HTTP polling during a thread refresh.
+    #[cfg(feature = "board-games")]
     LiveBoardGamePackets {
         account: String,
         epoch: u64,
@@ -1498,6 +1500,7 @@ pub enum GuiEvent {
         mentions: Vec<crate::chat::OutgoingMention>,
     },
     /// Emitted when a silent plugin message is acknowledged by the chat transport.
+    #[cfg(feature = "board-games")]
     SilentPluginSendSucceeded {
         account_uin: String,
         epoch: u64,
@@ -1505,6 +1508,7 @@ pub enum GuiEvent {
         action_id: u64,
     },
     /// Emitted when a silent plugin message fails to send through the chat transport.
+    #[cfg(feature = "board-games")]
     SilentPluginSendFailed {
         account_uin: String,
         epoch: u64,
@@ -3593,6 +3597,7 @@ pub struct ZaloGuiApp {
     theme_registry: crate::theme_plugin::ThemeRegistry,
     extension_state: crate::extension_manifest::ExtensionStateStore,
     extension_registry: crate::extension_manifest::ExtensionRegistry,
+    #[cfg(feature = "board-games")]
     board_games: crate::board_games::BoardGamePluginState,
     extension_host: Option<crate::extension_host::ExtensionHostManager>,
     extension_events_rx: Receiver<crate::extension_host::HostInboundEvent>,
@@ -4115,6 +4120,36 @@ pub fn draft_still_matches_sent(
         && reply_ref.unwrap_or("") == sent_reply_ref.unwrap_or("")
 }
 
+/// What saving the composer in edit mode does with the message being edited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditSaveAction {
+    /// Text is empty or still matches the original: leave edit mode, send and recall nothing.
+    Unchanged,
+    /// Recall the original and send the new text (`WorkerCmd::EditMessageCommit`).
+    Commit,
+    /// The edit was opened in another thread: send the text as a new message.
+    SendNew,
+}
+
+/// Decides how a Save/Enter in edit mode is handled; `text` is the composer text.
+pub fn edit_save_action(
+    edit_thread_id: &str,
+    old_text: &str,
+    thread_id: &str,
+    text: &str,
+) -> EditSaveAction {
+    let text = text.trim();
+    if text.is_empty() {
+        EditSaveAction::Unchanged
+    } else if edit_thread_id != thread_id {
+        EditSaveAction::SendNew
+    } else if text == old_text.trim() {
+        EditSaveAction::Unchanged
+    } else {
+        EditSaveAction::Commit
+    }
+}
+
 /// True when a quote can no longer show the text it had when the reply was saved.
 pub fn draft_reply_unavailable(message: &ChatMessage) -> bool {
     let text = message.text.trim();
@@ -4291,6 +4326,7 @@ impl ZaloGuiApp {
             theme_registry,
             extension_state,
             extension_registry,
+            #[cfg(feature = "board-games")]
             board_games: crate::board_games::BoardGamePluginState::new(),
             extension_host,
             extension_events_rx,
@@ -7016,9 +7052,7 @@ impl ZaloGuiApp {
         if hide {
             self.settings.hidden_threads.insert(tid.clone());
             self.unlocked_hidden_threads.remove(&tid);
-            if self.board_games.open_window_thread() == Some(tid.as_str()) {
-                self.board_games.close_session_window();
-            }
+            self.close_board_game_window_if_thread(&tid);
             if self.settings.has_hidden_chat_pin() {
                 self.show_toast("🙈 Đã ẩn trò chuyện (nhập mã PIN vào ô Tìm kiếm để mở lại)");
             } else {
@@ -7182,11 +7216,112 @@ impl ZaloGuiApp {
 
     /// Return whether the built-in Board Games P2P plugin is currently enabled.
     fn is_board_games_plugin_enabled(&self) -> bool {
-        self.extension_registry
-            .is_plugin_enabled(crate::board_games::BUILTIN_BOARD_GAMES_PLUGIN_ID)
+        #[cfg(feature = "board-games")]
+        {
+            self.extension_registry
+                .is_plugin_enabled(crate::board_games::BUILTIN_BOARD_GAMES_PLUGIN_ID)
+        }
+        #[cfg(not(feature = "board-games"))]
+        {
+            false
+        }
+    }
+
+    /// Return the sidebar invalidation revision for board-game state (`0` when feature is off).
+    fn board_games_sidebar_state_revision(&self) -> u64 {
+        #[cfg(feature = "board-games")]
+        {
+            self.board_games.sidebar_state_revision()
+        }
+        #[cfg(not(feature = "board-games"))]
+        {
+            0
+        }
+    }
+
+    /// Return whether `tid` holds live board-game session or invite state when enabled.
+    fn has_board_game_thread_state(&self, tid: &str) -> bool {
+        #[cfg(feature = "board-games")]
+        {
+            self.is_board_games_plugin_enabled() && self.board_games.has_thread_game_state(tid)
+        }
+        #[cfg(not(feature = "board-games"))]
+        {
+            let _ = tid;
+            false
+        }
+    }
+
+    /// Return whether `tid` has a pending incoming board-game invitation when enabled.
+    fn has_pending_board_game_invite(&self, tid: &str) -> bool {
+        #[cfg(feature = "board-games")]
+        {
+            self.is_board_games_plugin_enabled() && self.board_games.pending_invite(tid).is_some()
+        }
+        #[cfg(not(feature = "board-games"))]
+        {
+            let _ = tid;
+            false
+        }
+    }
+
+    /// Return whether `text` is a hidden board-game protocol message (`false` when feature is off).
+    fn is_hidden_board_game_text(text: &str) -> bool {
+        #[cfg(feature = "board-games")]
+        {
+            crate::board_games::protocol::is_game_protocol_text(text)
+        }
+        #[cfg(not(feature = "board-games"))]
+        {
+            let _ = text;
+            false
+        }
+    }
+
+    /// Validate whether disabling `ext_id` is allowed; resets board-game state if disabling it.
+    fn prepare_disable_board_games(&mut self, ext_id: &str) -> bool {
+        #[cfg(feature = "board-games")]
+        {
+            if ext_id == crate::board_games::BUILTIN_BOARD_GAMES_PLUGIN_ID {
+                if self.board_games.has_blocking_state_for_disable() {
+                    self.show_toast("Không thể tắt tiện ích khi đang có ván cờ, lời mời/tái đấu chờ hoặc thao tác đang đồng bộ.");
+                    return false;
+                }
+                self.board_games.reset_on_logout();
+            }
+            true
+        }
+        #[cfg(not(feature = "board-games"))]
+        {
+            let _ = ext_id;
+            true
+        }
+    }
+
+    /// Close the floating board-game window if it belongs to `tid`.
+    fn close_board_game_window_if_thread(&mut self, tid: &str) {
+        #[cfg(feature = "board-games")]
+        {
+            if self.board_games.open_window_thread() == Some(tid) {
+                self.board_games.close_session_window();
+            }
+        }
+        #[cfg(not(feature = "board-games"))]
+        {
+            let _ = tid;
+        }
+    }
+
+    /// Clear all in-memory board-game plugin state.
+    fn reset_board_games_state(&mut self) {
+        #[cfg(feature = "board-games")]
+        {
+            self.board_games.reset_on_logout();
+        }
     }
 
     /// Return whether `tid` is currently hidden and locked behind the hidden-chat PIN.
+    #[cfg(feature = "board-games")]
     fn is_board_game_thread_hidden_locked(&self, tid: &str) -> bool {
         let presentation_hidden = self
             .threads
@@ -7196,82 +7331,119 @@ impl ZaloGuiApp {
         self.is_thread_hidden_locked(tid, presentation_hidden)
     }
 
-    /// Strip hidden board game wire packets from incoming threads, ingest live packets when
-    /// enabled, and drop game-only blank threads unless they hold a live pending invitation.
+    /// Strip hidden board game wire packets from incoming threads, ingest live 1-on-1 packets
+    /// when enabled, and drop game-only blank threads unless they hold a live pending invitation.
     fn intercept_board_game_threads(&mut self, threads: &mut Vec<Thread>, is_live: bool) {
-        let plugin_enabled = self.is_board_games_plugin_enabled();
-        let mut stripped_ids = std::collections::HashSet::new();
-        for thread in threads.iter_mut() {
-            let before_len = thread.messages.len();
-            let had_game_preview =
-                crate::board_games::protocol::is_game_protocol_text(&thread.preview);
-            let extracted = crate::board_games::protocol::strip_game_messages_from_thread(thread);
-            if thread.messages.len() < before_len || had_game_preview {
-                stripped_ids.insert(thread.id.clone());
+        #[cfg(feature = "board-games")]
+        {
+            let plugin_enabled = self.is_board_games_plugin_enabled();
+            let mut stripped_ids = std::collections::HashSet::new();
+            for thread in threads.iter_mut() {
+                let before_len = thread.messages.len();
+                let had_game_preview =
+                    crate::board_games::protocol::is_game_protocol_text(&thread.preview);
+                let extracted =
+                    crate::board_games::protocol::strip_game_messages_from_thread(thread);
+                if thread.messages.len() < before_len || had_game_preview {
+                    stripped_ids.insert(thread.id.clone());
+                }
+                if !extracted.is_empty() && is_live && plugin_enabled && !thread.is_group {
+                    let peer_name = if !thread.name.trim().is_empty() {
+                        thread.name.clone()
+                    } else {
+                        self.threads
+                            .iter()
+                            .find(|ex| ex.id == thread.id)
+                            .map(|ex| ex.name.clone())
+                            .unwrap_or_default()
+                    };
+                    self.board_games.ingest_extracted(
+                        &thread.id,
+                        &peer_name,
+                        thread.is_group,
+                        extracted,
+                        true,
+                    );
+                }
             }
-            if !extracted.is_empty() && is_live && plugin_enabled {
-                let peer_name = if !thread.name.trim().is_empty() {
-                    thread.name.clone()
-                } else {
-                    self.threads
-                        .iter()
-                        .find(|ex| ex.id == thread.id)
-                        .map(|ex| ex.name.clone())
-                        .unwrap_or_default()
-                };
-                self.board_games.ingest_extracted(
-                    &thread.id,
-                    &peer_name,
-                    thread.is_group,
-                    extracted,
-                    true,
-                );
-            }
+            threads.retain(|thread| {
+                crate::board_games::protocol::should_retain_thread_after_strip(
+                    stripped_ids.contains(&thread.id),
+                    thread,
+                    plugin_enabled && self.board_games.has_thread_game_state(&thread.id),
+                )
+            });
         }
-        threads.retain(|thread| {
-            crate::board_games::protocol::should_retain_thread_after_strip(
-                stripped_ids.contains(&thread.id),
-                thread,
-                plugin_enabled && self.board_games.has_thread_game_state(&thread.id),
-            )
-        });
+        #[cfg(not(feature = "board-games"))]
+        {
+            let _ = (threads, is_live);
+        }
     }
 
     /// Flush queued outbound game wire packets and user-facing Vietnamese toast notices.
     fn flush_board_game_effects(&mut self) {
-        let outbound = self.board_games.drain_outbound();
-        if !outbound.is_empty() {
-            let session_ready =
-                self.is_logged_in && !self.user_uin.is_empty() && !self.account_switch_in_flight;
-            if let (true, Some(tx)) = (session_ready, WORKER_TX.get()) {
-                for pkt in outbound {
-                    let _ = tx.send(WorkerCmd::SendSilentPluginMessage {
-                        account_uin: self.user_uin.clone(),
-                        epoch: self.active_account_epoch,
-                        to_id: pkt.thread_id,
-                        match_id: pkt.match_id,
-                        action_id: pkt.action_id,
-                        is_group: pkt.is_group,
-                        payload: pkt.wire_text,
-                    });
+        #[cfg(feature = "board-games")]
+        {
+            let outbound = self.board_games.drain_outbound();
+            if !outbound.is_empty() {
+                let session_ready = self.is_logged_in
+                    && !self.user_uin.is_empty()
+                    && !self.account_switch_in_flight;
+                if let (true, Some(tx)) = (session_ready, WORKER_TX.get()) {
+                    for pkt in outbound {
+                        let _ = tx.send(WorkerCmd::SendSilentPluginMessage {
+                            account_uin: self.user_uin.clone(),
+                            epoch: self.active_account_epoch,
+                            to_id: pkt.thread_id,
+                            match_id: pkt.match_id,
+                            action_id: pkt.action_id,
+                            is_group: pkt.is_group,
+                            payload: pkt.wire_text,
+                        });
+                    }
+                } else {
+                    for pkt in outbound {
+                        self.board_games.handle_outbound_failed(
+                            &pkt.thread_id,
+                            pkt.action_id,
+                            crate::board_games::OutboundFailureKind::NotDelivered,
+                            "Chưa sẵn sàng kết nối tài khoản",
+                        );
+                    }
                 }
-            } else {
-                for pkt in outbound {
-                    self.board_games.handle_outbound_failed(
-                        &pkt.thread_id,
-                        pkt.action_id,
-                        crate::board_games::OutboundFailureKind::NotDelivered,
-                        "Chưa sẵn sàng kết nối tài khoản",
-                    );
+            }
+            for toast in self.board_games.drain_toasts() {
+                if self.is_board_game_thread_hidden_locked(&toast.thread_id) {
+                    self.show_toast("🔔 Bạn có thông báo mới");
+                } else {
+                    self.show_toast(toast.message);
                 }
             }
         }
-        for toast in self.board_games.drain_toasts() {
-            if self.is_board_game_thread_hidden_locked(&toast.thread_id) {
-                self.show_toast("🔔 Bạn có thông báo mới");
-            } else {
-                self.show_toast(toast.message);
+    }
+
+    /// Render the floating board-game window and flush any resulting outbound packets/toasts.
+    fn render_board_games_window(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        #[cfg(feature = "board-games")]
+        {
+            if self
+                .board_games
+                .open_window_thread()
+                .is_some_and(|tid| self.is_board_game_thread_hidden_locked(tid))
+            {
+                self.board_games.close_session_window();
             }
+            if !self.app_locked
+                && !self.account_switch_in_flight
+                && self.is_board_games_plugin_enabled()
+            {
+                board_games_ui::render_game_window(ctx, &mut self.board_games, pal);
+            }
+            self.flush_board_game_effects();
+        }
+        #[cfg(not(feature = "board-games"))]
+        {
+            let _ = (ctx, pal);
         }
     }
 
@@ -7279,7 +7451,7 @@ impl ZaloGuiApp {
     fn reset_session_ui_after_logout(&mut self) {
         let prev_uin = self.user_uin.clone();
         self.invalidate_screenshot_capture();
-        self.board_games.reset_on_logout();
+        self.reset_board_games_state();
         self.pending_attachments.clear();
         self.reset_backup_ui();
         self.phone_sync_progress = 0.0;
@@ -7825,6 +7997,7 @@ impl ZaloGuiApp {
                         threads,
                     }
                 }
+                #[cfg(feature = "board-games")]
                 GuiEvent::LiveBoardGamePackets {
                     account,
                     epoch,
@@ -8071,7 +8244,7 @@ impl ZaloGuiApp {
                         self.pending_attachments.clear();
                     }
                     if self.user_uin != uin {
-                        self.board_games.reset_on_logout();
+                        self.reset_board_games_state();
                         self.reset_backup_ui();
                     self.phone_sync_progress = 0.0;
                     self.phone_sync_status.clear();
@@ -8243,9 +8416,13 @@ impl ZaloGuiApp {
                         );
                     }
                 }
+                #[cfg(feature = "board-games")]
                 GuiEvent::LiveBoardGamePackets { packets, .. } => {
                     if self.is_board_games_plugin_enabled() {
                         for (thread_id, peer_name, is_group, extracted) in packets {
+                            if is_group {
+                                continue;
+                            }
                             let resolved_name = if !peer_name.trim().is_empty() {
                                 peer_name
                             } else {
@@ -9010,7 +9187,7 @@ impl ZaloGuiApp {
                     self.status_msg = format!("Trực tuyến · Cập nhật {}", crate::ui::clock());
                 }
                 GuiEvent::SessionExpired(reason) => {
-                    self.board_games.reset_on_logout();
+                    self.reset_board_games_state();
                     self.reset_backup_ui();
                     self.phone_sync_progress = 0.0;
                     self.phone_sync_status.clear();
@@ -9033,7 +9210,7 @@ impl ZaloGuiApp {
                     self.status_msg = format!("⚠️ {reason} — đang thử lại…");
                 }
                 GuiEvent::LocalDataWiped { wipe_gen } => {
-                    self.board_games.reset_on_logout();
+                    self.reset_board_games_state();
                     self.local_wipe_gen = wipe_gen;
                     self.clear_map_cache_and_viewer();
                     self.reset_backup_ui();
@@ -9122,7 +9299,7 @@ impl ZaloGuiApp {
                         continue;
                     }
                     self.invalidate_screenshot_capture();
-                    self.board_games.reset_on_logout();
+                    self.reset_board_games_state();
                     self.pending_attachments.clear();
                     let prev_uin = self.user_uin.clone();
                     self.flush_group_note_pending();
@@ -9294,6 +9471,7 @@ impl ZaloGuiApp {
                     }
                     self.status_msg = format!("Đã gửi tin nhắn lúc {}", crate::ui::clock());
                 }
+                #[cfg(feature = "board-games")]
                 GuiEvent::SilentPluginSendSucceeded {
                     account_uin,
                     epoch,
@@ -9304,6 +9482,7 @@ impl ZaloGuiApp {
                         self.board_games.confirm_outbound_sent(&thread_id, action_id);
                     }
                 }
+                #[cfg(feature = "board-games")]
                 GuiEvent::SilentPluginSendFailed {
                     account_uin,
                     epoch,
@@ -9329,7 +9508,7 @@ impl ZaloGuiApp {
                     msg_id,
                     mentions,
                 } => {
-                    if crate::board_games::protocol::is_game_protocol_text(&text) {
+                    if Self::is_hidden_board_game_text(&text) {
                         continue;
                     }
                     let sent_matches_draft = self.draft_matches_sent(&thread_id, &text, None);
@@ -12842,20 +13021,7 @@ impl ZaloGuiApp {
             self.mark_active_thread_read_if_focused(ctx);
             self.render_app_lock_setup_modal(ctx, &pal);
             self.render_chat_workspace(ui, &pal);
-            if self
-                .board_games
-                .open_window_thread()
-                .is_some_and(|tid| self.is_board_game_thread_hidden_locked(tid))
-            {
-                self.board_games.close_session_window();
-            }
-            if !self.app_locked
-                && !self.account_switch_in_flight
-                && self.is_board_games_plugin_enabled()
-            {
-                board_games_ui::render_game_window(ctx, &mut self.board_games, &pal);
-            }
-            self.flush_board_game_effects();
+            self.render_board_games_window(ctx, &pal);
         }
 
         // Auto-notification modal for new GitHub Releases (works on both Login & Chat screens)
@@ -14922,7 +15088,7 @@ impl ZaloGuiApp {
             self.pending_add_account_uin = Some(self.user_uin.clone());
         }
         self.reset_backup_ui();
-        self.board_games.reset_on_logout();
+        self.reset_board_games_state();
         set_backup_media_scope("");
         self.image_viewer = None;
         self.image_print_modal = None;

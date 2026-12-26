@@ -10130,6 +10130,7 @@ pub async fn poll_new_messages(
 }
 
 /// Polls messages and previews while collecting raw `getChatFromPolling` payloads into `live_polled`.
+#[cfg(feature = "board-games")]
 pub(crate) async fn poll_gui_messages_with_live_delta(
     s: &Session,
     state: &mut PollState,
@@ -10137,6 +10138,15 @@ pub(crate) async fn poll_gui_messages_with_live_delta(
     live_polled: &mut Vec<Thread>,
 ) -> Result<()> {
     poll_messages_and_previews(s, state, threads, false, false, Some(live_polled)).await
+}
+
+#[cfg(not(feature = "board-games"))]
+pub(crate) async fn poll_gui_messages(
+    s: &Session,
+    state: &mut PollState,
+    threads: &mut Vec<Thread>,
+) -> Result<()> {
+    poll_messages_and_previews(s, state, threads, false, false, None).await
 }
 
 pub(crate) async fn poll_gui_login_messages(
@@ -12340,7 +12350,11 @@ pub(crate) fn parse_chat_message_for_account(
         }
     }
 
-    let msg_kind = if is_poll_event
+    let is_delete_event = crate::message_model::MessageKind::from_wire_name(&msg_type)
+        == crate::message_model::MessageKind::Delete;
+    let msg_kind = if is_delete_event {
+        crate::message_model::MessageKind::Delete
+    } else if is_poll_event
         || msg_type == "chat.system"
         || msg_type == "group.event"
     {
@@ -12719,6 +12733,10 @@ pub fn merge_previews_for_account(
             let Some(parsed) = parse_chat_message_for_account(m_val, self_uin) else {
                 continue;
             };
+            // A delete event refers to other messages; it is not a message of the conversation.
+            if parsed.kind == crate::message_model::MessageKind::Delete {
+                continue;
+            }
 
             let Some((tid, thread_is_group)) = (if is_page {
                 pick_str(m_val, &["uidFrom", "fromUid", "fromId", "senderId"])

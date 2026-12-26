@@ -1,3 +1,5 @@
+#![cfg(feature = "board-games")]
+
 use zalo_rust::board_games::caro::{CaroGame, BOARD_SIZE as CARO_SIZE};
 use zalo_rust::board_games::chess::{
     ChessGame, ChessPiece, ChessPieceKind, BOARD_SIZE as CHESS_SIZE,
@@ -1969,7 +1971,22 @@ fn extension_registry_registers_builtin_board_games_and_prevents_shadowing() {
         "external extension must not shadow builtin"
     );
     assert!(matches[0].builtin);
-    assert!(matches[0].enabled);
+    assert!(
+        !matches[0].enabled,
+        "builtin board games plugin must be opt-in (disabled by default)"
+    );
+    assert!(
+        matches[0].manifest.description.contains(WIRE_PREFIX),
+        "plugin description must warn about raw protocol text on official Zalo clients"
+    );
+
+    state.grant_and_enable(BUILTIN_BOARD_GAMES_PLUGIN_ID, &[]);
+    let reg_enabled = ExtensionRegistry::discover(&ext_dir, &themes_dir, &mut state);
+    let enabled_entry = reg_enabled
+        .extensions
+        .iter()
+        .find(|e| e.manifest.id == BUILTIN_BOARD_GAMES_PLUGIN_ID);
+    assert!(enabled_entry.is_some_and(|e| e.builtin && e.enabled));
 
     state.disable(BUILTIN_BOARD_GAMES_PLUGIN_ID);
     let reg_disabled = ExtensionRegistry::discover(&ext_dir, &themes_dir, &mut state);
@@ -4312,4 +4329,139 @@ fn rematch_wire_packets_require_positive_offer_id() {
         );
         assert!(decode_packet(&valid_wire).is_some());
     }
+}
+
+#[test]
+fn p2p_group_chat_packets_rejected_and_never_block_plugin_disable() {
+    let tid = "group-dos-1";
+    let mut state = BoardGamePluginState::new();
+    let rev_before = state.sidebar_state_revision();
+
+    let invite_wire = match encode_packet(&WirePacket {
+        v: WIRE_VERSION,
+        match_id: "grp-dos-m1".to_string(),
+        seq: 1,
+        payload: WirePayload::Invite {
+            game: GameKind::Caro,
+            host_side: PlayerSide::First,
+        },
+    }) {
+        Ok(s) => s,
+        Err(e) => panic!("encode invite failed: {e}"),
+    };
+    let decline_wire = match encode_packet(&WirePacket {
+        v: WIRE_VERSION,
+        match_id: "grp-dos-m1".to_string(),
+        seq: 2,
+        payload: WirePayload::Decline,
+    }) {
+        Ok(s) => s,
+        Err(e) => panic!("encode decline failed: {e}"),
+    };
+
+    state.ingest_extracted(
+        tid,
+        "Nhóm thử nghiệm",
+        true,
+        make_wire_delivery(tid, "grp-inv-1", 1000, &invite_wire, false),
+        true,
+    );
+    state.ingest_extracted(
+        tid,
+        "Nhóm thử nghiệm",
+        true,
+        make_wire_delivery(tid, "grp-dec-1", 1001, &decline_wire, false),
+        true,
+    );
+
+    assert!(state.pending_invite(tid).is_none());
+    assert!(state.active_session(tid).is_none());
+    assert!(!state.has_thread_game_state(tid));
+    assert!(!state.has_blocking_state_for_disable());
+    assert!(state.drain_toasts().is_empty());
+    assert!(state.drain_outbound().is_empty());
+    assert_eq!(state.sidebar_state_revision(), rev_before);
+    assert!(state
+        .create_invite(
+            tid,
+            "Nhóm thử nghiệm",
+            true,
+            GameKind::Caro,
+            PlayerSide::First
+        )
+        .is_err());
+}
+
+#[test]
+fn sqlite_hydrate_thread_summaries_truncates_512_and_refreshes_game_snapshot() {
+    let mut db = match MessageStore::open(":memory:") {
+        Ok(s) => s,
+        Err(e) => panic!("failed to open in-memory store: {e}"),
+    };
+    let game_wire = match encode_packet(&WirePacket {
+        v: WIRE_VERSION,
+        match_id: "sqlite-snap-1".to_string(),
+        seq: 1,
+        payload: WirePayload::Invite {
+            game: GameKind::Caro,
+            host_side: PlayerSide::First,
+        },
+    }) {
+        Ok(s) => s,
+        Err(e) => panic!("encode failed: {e}"),
+    };
+
+    let tid = "3000000000000000001";
+    let long_real = "x".repeat(700);
+    assert!(db
+        .upsert_thread(&StoredThread {
+            thread_id: tid.to_string(),
+            name: "Group".to_string(),
+            last_ts: 2000,
+            ..Default::default()
+        })
+        .is_ok());
+    assert!(db
+        .upsert_message(&StoredMessage {
+            msg_id: "m-long-real".to_string(),
+            thread_id: tid.to_string(),
+            sender_id: "u1".to_string(),
+            sender_name: "Alice".to_string(),
+            text: long_real,
+            msg_type: "text".to_string(),
+            ts: 1000,
+            is_outgoing: false,
+            raw_json: "{}".to_string(),
+        })
+        .is_ok());
+    assert!(db
+        .upsert_message(&StoredMessage {
+            msg_id: "m-game-snap".to_string(),
+            thread_id: tid.to_string(),
+            sender_id: "u1".to_string(),
+            sender_name: "Alice".to_string(),
+            text: game_wire,
+            msg_type: "text".to_string(),
+            ts: 2000,
+            is_outgoing: false,
+            raw_json: "{}".to_string(),
+        })
+        .is_ok());
+
+    let mut snapshot = Thread {
+        id: tid.to_string(),
+        name: "Group".to_string(),
+        is_group: true,
+        preview: "Nhóm · 2 thành viên".to_string(),
+        ..Default::default()
+    };
+    snapshot.presentation.last_message_id = "m-game-snap".to_string();
+    snapshot.presentation.last_message_ts = 2000;
+    let mut threads = vec![snapshot];
+    assert!(db.hydrate_thread_summaries(&mut threads).is_ok());
+
+    assert_eq!(threads[0].preview.chars().count(), 512);
+    assert_eq!(threads[0].preview, "x".repeat(512));
+    assert_eq!(threads[0].presentation.last_message_id, "m-long-real");
+    assert_eq!(threads[0].presentation.last_message_ts, 1000);
 }

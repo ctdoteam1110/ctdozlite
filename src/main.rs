@@ -28,6 +28,7 @@ fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> 
 }
 
 fn main() -> Result<()> {
+    zalo_rust::mem_compact::configure_allocator();
     let full_args: Vec<String> = std::env::args().collect();
     if ctdozlite_native_video_capture::run_helper_if_requested(&full_args)? {
         return Ok(());

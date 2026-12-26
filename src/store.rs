@@ -4166,33 +4166,70 @@ impl MessageStore {
     }
 
     /// Populate sidebar fields without parsing raw JSON or loading message bodies.
+    ///
+    /// Rows without text are skipped: older versions saved `chat.delete` events as blank
+    /// `chat.text` rows, which would otherwise hide the newest real message. A startup snapshot
+    /// that still points at such a row is refreshed even though its timestamp is newer.
     pub fn hydrate_thread_summaries(&self, threads: &mut Vec<Thread>) -> Result<()> {
-        self.merge_stored_thread_metadata(threads)?;
-        let mut latest = self.conn.prepare(
+        use rusqlite::OptionalExtension;
+
+        #[cfg(not(feature = "board-games"))]
+        const LATEST_SUMMARY_SQL: &str =
             "SELECT msg_id, COALESCE(sender_id, ''), COALESCE(sender_name, ''),
-                    COALESCE(text, ''), ts, COALESCE(is_outgoing, 0)
+                    COALESCE(substr(text, 1, 512), ''), ts, COALESCE(is_outgoing, 0)
+             FROM messages WHERE thread_id = ?1 AND TRIM(COALESCE(text, '')) != ''
+             ORDER BY ts DESC LIMIT 1";
+        #[cfg(feature = "board-games")]
+        const LATEST_SUMMARY_SQL: &str =
+            "SELECT msg_id, COALESCE(sender_id, ''), COALESCE(sender_name, ''),
+                    COALESCE(substr(text, 1, 512), ''), ts, COALESCE(is_outgoing, 0)
              FROM messages
              WHERE thread_id = ?1
-             ORDER BY ts DESC",
-        )?;
+               AND TRIM(COALESCE(text, '')) != ''
+               AND NOT (
+                   substr(TRIM(COALESCE(text, ''), char(9, 10, 11, 12, 13, 32)), 1, 16) = '[[CTDOZ_GAME_V1:'
+                   AND substr(TRIM(COALESCE(text, ''), char(9, 10, 11, 12, 13, 32)), -2) = ']]'
+               )
+             ORDER BY ts DESC LIMIT 1";
+
+        #[cfg(not(feature = "board-games"))]
+        const SKIPPABLE_SNAPSHOT_ROW_SQL: &str =
+            "SELECT 1 FROM messages WHERE msg_id = ?1 AND TRIM(COALESCE(text, '')) = ''";
+        #[cfg(feature = "board-games")]
+        const SKIPPABLE_SNAPSHOT_ROW_SQL: &str =
+            "SELECT 1 FROM messages
+             WHERE msg_id = ?1
+               AND (
+                   TRIM(COALESCE(text, '')) = ''
+                   OR (
+                       substr(TRIM(COALESCE(text, ''), char(9, 10, 11, 12, 13, 32)), 1, 16) = '[[CTDOZ_GAME_V1:'
+                       AND substr(TRIM(COALESCE(text, ''), char(9, 10, 11, 12, 13, 32)), -2) = ']]'
+                   )
+               )";
+
+        self.merge_stored_thread_metadata(threads)?;
+        let mut latest = self.conn.prepare(LATEST_SUMMARY_SQL)?;
+        let mut is_skippable_row = self.conn.prepare(SKIPPABLE_SNAPSHOT_ROW_SQL)?;
         for thread in threads {
-            let mut rows = latest.query(rusqlite::params![&thread.id])?;
-            while let Some(row) = rows.next()? {
-                let full_text: String = row.get(3)?;
-                if crate::board_games::protocol::is_game_protocol_text(&full_text) {
-                    continue;
-                }
-                let id: String = row.get(0)?;
-                let sender_id: String = row.get(1)?;
-                let sender: String = row.get(2)?;
-                let ts: i64 = row.get(4)?;
-                let outgoing: bool = row.get(5)?;
-                let text: String = full_text.chars().take(512).collect();
+            let row = latest
+                .query_row([&thread.id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, bool>(5)?,
+                    ))
+                })
+                .optional()?;
+            if let Some((id, sender_id, sender, text, ts, outgoing)) = row {
                 let meta = &mut thread.presentation;
-                if thread.preview.is_empty() || ts > meta.last_message_ts {
-                    if !text.is_empty() {
-                        thread.preview = text.replace('\n', " ");
-                    }
+                if thread.preview.is_empty()
+                    || ts > meta.last_message_ts
+                    || is_skippable_row.exists([&meta.last_message_id])?
+                {
+                    thread.preview = text.replace('\n', " ");
                     thread.time = crate::clock::message_time(ts);
                     meta.last_message_ts = ts;
                     meta.last_message_id = id;
@@ -4204,7 +4241,6 @@ impl MessageStore {
                     meta.last_sender_id = sender_id;
                     meta.last_outgoing = outgoing;
                 }
-                break;
             }
         }
         Ok(())
@@ -5484,8 +5520,14 @@ fn persist_threads_inner(
         if t.id.is_empty() || t.id == "0" {
             continue;
         }
+        let is_delete_event =
+            |m: &&ChatMessage| m.kind == crate::message_model::MessageKind::Delete;
         let mut stored_msgs = Vec::new();
-        for m in t.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
+        for m in t
+            .messages
+            .iter()
+            .filter(|m| m.text != "sendBubbleMessage" && !is_delete_event(m))
+        {
             let mut sm = StoredMessage::from(m);
             sm.thread_id = t.id.clone();
             if sm.msg_id.is_empty() {
@@ -5525,6 +5567,7 @@ fn persist_threads_inner(
         let last_ts = t
             .messages
             .iter()
+            .filter(|m| !is_delete_event(m))
             .map(|m| m.ts)
             .max()
             .unwrap_or(0)

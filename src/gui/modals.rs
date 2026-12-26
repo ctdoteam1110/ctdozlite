@@ -5700,20 +5700,9 @@ impl ZaloGuiApp {
                                                                 ext.needs_reconsent = false;
                                                             }
                                                         } else {
-                                                            let mut block_disable = false;
-                                                            if ext_id
-                                                                == crate::board_games::BUILTIN_BOARD_GAMES_PLUGIN_ID
-                                                            {
-                                                                if self
-                                                                    .board_games
-                                                                    .has_blocking_state_for_disable()
-                                                                {
-                                                                    self.show_toast("Không thể tắt tiện ích khi đang có ván cờ, lời mời/tái đấu chờ hoặc thao tác đang đồng bộ.");
-                                                                    block_disable = true;
-                                                                    should_save = false;
-                                                                } else {
-                                                                    self.board_games.reset_on_logout();
-                                                                }
+                                                            let block_disable = !self.prepare_disable_board_games(&ext_id);
+                                                            if block_disable {
+                                                                should_save = false;
                                                             }
                                                             if !block_disable {
                                                                 self.extension_state.disable(&ext_id);

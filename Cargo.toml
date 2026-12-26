@@ -173,6 +173,7 @@ assets = [
 [features]
 default = []
 wasm-zproto = ["dep:wasmtime"]
+board-games = []
 
 [profile.release]
 # Preserve PE debug/symbol metadata on Windows MSVC builds so unsigned binaries and

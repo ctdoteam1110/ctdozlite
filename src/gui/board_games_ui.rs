@@ -385,9 +385,19 @@ fn render_launcher_popup_contents(
                 .color(pal.text_primary),
         );
         ui.label(
-            RichText::new("Chơi trực tiếp qua kênh chat ẩn")
+            RichText::new("Chơi 1-1 qua tin nhắn giao thức ẩn")
                 .size(11.5)
                 .color(pal.text_muted),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Lưu ý: đối phương dùng ứng dụng Zalo chính thức (không cài ctdozlite) sẽ thấy chuỗi văn bản [[CTDOZ_GAME_V1:...]].",
+                )
+                .size(10.5)
+                .color(pal.warning),
+            )
+            .wrap(),
         );
 
         let stored_err = ui.ctx().data(|d| d.get_temp::<String>(err_id));

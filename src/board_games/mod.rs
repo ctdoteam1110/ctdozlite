@@ -343,6 +343,9 @@ impl BoardGamePluginState {
         if thread_id.trim().is_empty() {
             return Err("Không xác định được cuộc trò chuyện để gửi lời mời.".to_string());
         }
+        if is_group {
+            return Err("Trò chơi bàn cờ P2P chỉ hỗ trợ cuộc trò chuyện 1-1.".to_string());
+        }
         self.ensure_no_pending_outbound(thread_id)?;
         if self
             .sessions
@@ -1044,8 +1047,9 @@ impl BoardGamePluginState {
 
     /// Applies extracted incoming protocol messages to local plugin state.
     ///
-    /// Historical batches (`is_live == false`), duplicate message IDs, and outgoing echoes
-    /// are ignored so reconnecting or loading history never spawns stale matches.
+    /// Historical batches (`is_live == false`), group-chat packets (`is_group == true`),
+    /// duplicate message IDs, and outgoing echoes are ignored so reconnecting, loading history,
+    /// or crafted group messages never spawn invites or block disabling the plugin.
     pub fn ingest_extracted(
         &mut self,
         thread_id: &str,
@@ -1054,7 +1058,7 @@ impl BoardGamePluginState {
         extracted: Vec<ExtractedGameMessage>,
         is_live: bool,
     ) {
-        if !is_live {
+        if !is_live || is_group {
             return;
         }
         for msg in extracted {
