@@ -12334,7 +12334,11 @@ pub(crate) fn parse_chat_message_for_account(
         }
     }
 
-    let msg_kind = if is_poll_event
+    let is_delete_event = crate::message_model::MessageKind::from_wire_name(&msg_type)
+        == crate::message_model::MessageKind::Delete;
+    let msg_kind = if is_delete_event {
+        crate::message_model::MessageKind::Delete
+    } else if is_poll_event
         || msg_type == "chat.system"
         || msg_type == "group.event"
     {
@@ -12713,6 +12717,10 @@ pub fn merge_previews_for_account(
             let Some(parsed) = parse_chat_message_for_account(m_val, self_uin) else {
                 continue;
             };
+            // A delete event refers to other messages; it is not a message of the conversation.
+            if parsed.kind == crate::message_model::MessageKind::Delete {
+                continue;
+            }
 
             let Some((tid, thread_is_group)) = (if is_page {
                 pick_str(m_val, &["uidFrom", "fromUid", "fromId", "senderId"])
