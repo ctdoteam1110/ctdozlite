@@ -4086,6 +4086,36 @@ pub fn draft_still_matches_sent(
         && reply_ref.unwrap_or("") == sent_reply_ref.unwrap_or("")
 }
 
+/// What saving the composer in edit mode does with the message being edited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditSaveAction {
+    /// Text is empty or still matches the original: leave edit mode, send and recall nothing.
+    Unchanged,
+    /// Recall the original and send the new text (`WorkerCmd::EditMessageCommit`).
+    Commit,
+    /// The edit was opened in another thread: send the text as a new message.
+    SendNew,
+}
+
+/// Decides how a Save/Enter in edit mode is handled; `text` is the composer text.
+pub fn edit_save_action(
+    edit_thread_id: &str,
+    old_text: &str,
+    thread_id: &str,
+    text: &str,
+) -> EditSaveAction {
+    let text = text.trim();
+    if text.is_empty() {
+        EditSaveAction::Unchanged
+    } else if edit_thread_id != thread_id {
+        EditSaveAction::SendNew
+    } else if text == old_text.trim() {
+        EditSaveAction::Unchanged
+    } else {
+        EditSaveAction::Commit
+    }
+}
+
 /// True when a quote can no longer show the text it had when the reply was saved.
 pub fn draft_reply_unavailable(message: &ChatMessage) -> bool {
     let text = message.text.trim();

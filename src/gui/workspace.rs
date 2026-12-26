@@ -12869,6 +12869,21 @@ impl ZaloGuiApp {
                                                 original_hd: self.send_hd_original,
                                             });
                                         }
+                                    } else if (send_clicked || enter_pressed)
+                                        && can_send
+                                        && self.editing_message.as_ref().is_some_and(|em| {
+                                            edit_save_action(
+                                                &em.thread_id,
+                                                &em.old_text,
+                                                &thread_id,
+                                                &self.input_message,
+                                            ) == EditSaveAction::Unchanged
+                                        })
+                                    {
+                                        if let Some(em) = self.editing_message.take() {
+                                            self.input_message = em.draft;
+                                            self.composer_focus_pending = true;
+                                        }
                                     } else if (send_clicked || enter_pressed) && can_send {
                                         let text = self.input_message.trim().to_string();
                                         let pending_mentions =
@@ -12899,7 +12914,13 @@ impl ZaloGuiApp {
                                         let quoted = self.replying_to.take();
                                         if let Some(tx) = WORKER_TX.get() {
                                             if let Some(em) = editing {
-                                                if em.thread_id == thread_id && text != em.old_text && !text.is_empty() {
+                                                let action = edit_save_action(
+                                                    &em.thread_id,
+                                                    &em.old_text,
+                                                    &thread_id,
+                                                    &text,
+                                                );
+                                                if action == EditSaveAction::Commit {
                                                     let old_msg = self
                                                         .threads
                                                         .iter()
@@ -12924,7 +12945,7 @@ impl ZaloGuiApp {
                                                         new_text: text,
                                                     });
                                                     self.show_toast("⏳ Đang lưu sửa đổi… (bên kia thấy thu hồi + tin mới)");
-                                                } else if !text.is_empty() {
+                                                } else if action == EditSaveAction::SendNew {
                                                     let _ = tx.send(WorkerCmd::SendMessage {
                                                         to_id: thread_id.clone(),
                                                         text,
