@@ -1963,6 +1963,8 @@ impl ZaloGuiApp {
                     self.archived_state.archived_threads.len().hash(&mut h);
                     self.archived_state.version.hash(&mut h);
                     self.archived_ui_rev.hash(&mut h);
+                    self.is_board_games_plugin_enabled().hash(&mut h);
+                    self.board_games.sidebar_state_revision().hash(&mut h);
                     h.finish()
                 };
                 let pin_query_matched = self.check_search_query_matches_hidden_pin(&query);
@@ -2036,10 +2038,13 @@ impl ZaloGuiApp {
                             // Chat Folders (WaveA3): folder active lọc thêm theo rule.
                             let pass_folder = self.thread_passes_active_folder(t);
                             let not_hidden = !thread_hidden || !query.is_empty();
+                            let has_game_thread_state = self.is_board_games_plugin_enabled()
+                                && self.board_games.has_thread_game_state(&t.id);
                             // Like official Zalo: hide contacts that have never had any messages unless
                             // actively searching, explicitly enabled in settings, or currently selected.
                             let has_messages = !t.messages.is_empty()
                                 || !t.preview.trim().is_empty()
+                                || has_game_thread_state
                                 || t.name.contains("Cloud của tôi")
                                 || self.settings.show_all_contacts
                                 || !query.is_empty()

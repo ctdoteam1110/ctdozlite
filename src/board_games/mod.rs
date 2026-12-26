@@ -23,6 +23,9 @@ static FALLBACK_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// Process-monotonic action ID counter preserved across `reset_on_logout()` calls.
 static GLOBAL_ACTION_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Process-monotonic revision counter bumped whenever `pending_invites` or `sessions` membership changes.
+static GLOBAL_SIDEBAR_REV_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 /// Concrete game engine instance backing an active or finished session.
 #[derive(Debug, Clone)]
 pub enum GameBoard {
@@ -243,6 +246,7 @@ pub struct BoardGamePluginState {
     open_window_thread: Option<String>,
     /// Default side preference selected when creating a new invite.
     pub preferred_side: PlayerSide,
+    sidebar_state_rev: u64,
     outbound_queue: Vec<OutboundGamePacket>,
     toast_queue: Vec<GameToast>,
     seen_msg_ids: VecDeque<String>,
@@ -257,6 +261,7 @@ impl Default for BoardGamePluginState {
             pending_actions: HashMap::new(),
             open_window_thread: None,
             preferred_side: PlayerSide::First,
+            sidebar_state_rev: GLOBAL_SIDEBAR_REV_COUNTER.fetch_add(1, Ordering::Relaxed),
             outbound_queue: Vec::new(),
             toast_queue: Vec::new(),
             seen_msg_ids: VecDeque::new(),
@@ -269,6 +274,16 @@ impl BoardGamePluginState {
     /// Creates an empty board games plugin state.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns a monotonic revision token bumped whenever pending invitations or sessions change.
+    pub fn sidebar_state_revision(&self) -> u64 {
+        self.sidebar_state_rev
+    }
+
+    /// Returns `true` when `thread_id` currently has a pending invite or game session.
+    pub fn has_thread_game_state(&self, thread_id: &str) -> bool {
+        self.pending_invites.contains_key(thread_id) || self.sessions.contains_key(thread_id)
     }
 
     /// Returns `true` when any session is waiting for acceptance or actively playing.
@@ -354,6 +369,7 @@ impl BoardGamePluginState {
             pending_promotion: None,
         };
         self.sessions.insert(thread_id.to_string(), session);
+        self.bump_sidebar_state_rev();
         self.open_window_thread = Some(thread_id.to_string());
         self.enqueue_tracked_packet(thread_id, &match_id, is_group, wire_text, snapshot);
         Ok(())
@@ -381,6 +397,7 @@ impl BoardGamePluginState {
             if let Ok(wire_text) =
                 encode_for_queue(&session.match_id, next_seq, WirePayload::Decline)
             {
+                self.bump_sidebar_state_rev();
                 if self.open_window_thread.as_deref() == Some(thread_id) {
                     self.open_window_thread = None;
                 }
@@ -410,7 +427,9 @@ impl BoardGamePluginState {
             .get(thread_id)
             .is_some_and(|s| s.phase == SessionPhase::WaitingAccept && s.match_id < invite.match_id)
         {
-            self.pending_invites.remove(thread_id);
+            if self.pending_invites.remove(thread_id).is_some() {
+                self.bump_sidebar_state_rev();
+            }
             return Err("Lời mời của bạn đang được ưu tiên để tránh xung đột ván đấu.".to_string());
         }
         let wire_text = encode_for_queue(
@@ -422,7 +441,9 @@ impl BoardGamePluginState {
             thread_id,
             format!("xác nhận chơi {}", invite.game.display_name_vi()),
         );
-        self.pending_invites.remove(thread_id);
+        if self.pending_invites.remove(thread_id).is_some() {
+            self.bump_sidebar_state_rev();
+        }
         let local_side = invite.host_side.opposite();
         let match_id = invite.match_id.clone();
         let session = GameSession {
@@ -472,7 +493,9 @@ impl BoardGamePluginState {
         let wire_text = encode_for_queue(&invite.match_id, 0, WirePayload::Decline)?;
         let snapshot =
             self.capture_pending_snapshot(thread_id, "thao tác từ chối lời mời".to_string());
-        self.pending_invites.remove(thread_id);
+        if self.pending_invites.remove(thread_id).is_some() {
+            self.bump_sidebar_state_rev();
+        }
         self.enqueue_tracked_packet(
             &invite.thread_id,
             &invite.match_id,
@@ -798,6 +821,74 @@ impl BoardGamePluginState {
         Ok(())
     }
 
+    /// Declines a peer's incoming rematch offer for the current finished round.
+    pub fn decline_rematch(&mut self, thread_id: &str) -> Result<(), String> {
+        self.ensure_no_pending_outbound(thread_id)?;
+        let snapshot = self.capture_pending_snapshot(thread_id, "từ chối tái đấu".to_string());
+        let session = self
+            .sessions
+            .get_mut(thread_id)
+            .ok_or_else(|| "Không tìm thấy ván đấu.".to_string())?;
+        if session.phase != SessionPhase::Finished {
+            return Err("Ván đấu chưa kết thúc.".to_string());
+        }
+        if !session.incoming_rematch_offer {
+            return Err("Không có lời mời tái đấu nào từ đối thủ.".to_string());
+        }
+        let next_seq = session.seq.saturating_add(1);
+        let round = session.rematch_round;
+        let wire_text = encode_for_queue(
+            &session.match_id,
+            next_seq,
+            WirePayload::RematchDecline {
+                side: session.local_side,
+                round,
+            },
+        )?;
+        session.seq = next_seq;
+        session.incoming_rematch_offer = false;
+        session.status_notice = Some("Bạn đã từ chối lời mời tái đấu.".to_string());
+        let target_thread = session.thread_id.clone();
+        let match_id = session.match_id.clone();
+        let is_group = session.is_group;
+        self.enqueue_tracked_packet(&target_thread, &match_id, is_group, wire_text, snapshot);
+        Ok(())
+    }
+
+    /// Withdraws the local player's outgoing rematch offer for the current finished round.
+    pub fn cancel_rematch(&mut self, thread_id: &str) -> Result<(), String> {
+        self.ensure_no_pending_outbound(thread_id)?;
+        let snapshot = self.capture_pending_snapshot(thread_id, "hủy lời mời tái đấu".to_string());
+        let session = self
+            .sessions
+            .get_mut(thread_id)
+            .ok_or_else(|| "Không tìm thấy ván đấu.".to_string())?;
+        if session.phase != SessionPhase::Finished {
+            return Err("Ván đấu chưa kết thúc.".to_string());
+        }
+        if !session.outgoing_rematch_offer {
+            return Err("Bạn chưa gửi lời mời tái đấu nào.".to_string());
+        }
+        let next_seq = session.seq.saturating_add(1);
+        let round = session.rematch_round;
+        let wire_text = encode_for_queue(
+            &session.match_id,
+            next_seq,
+            WirePayload::RematchCancel {
+                side: session.local_side,
+                round,
+            },
+        )?;
+        session.seq = next_seq;
+        session.outgoing_rematch_offer = false;
+        session.status_notice = Some("Bạn đã hủy lời mời tái đấu.".to_string());
+        let target_thread = session.thread_id.clone();
+        let match_id = session.match_id.clone();
+        let is_group = session.is_group;
+        self.enqueue_tracked_packet(&target_thread, &match_id, is_group, wire_text, snapshot);
+        Ok(())
+    }
+
     /// Marks the outbound transport action identified by `action_id` as acknowledged by the server.
     pub fn confirm_outbound_sent(&mut self, thread_id: &str, action_id: u64) {
         if self
@@ -858,6 +949,7 @@ impl BoardGamePluginState {
                     self.pending_invites.remove(thread_id);
                 }
             }
+            self.bump_sidebar_state_rev();
             if pending.post_open_window != pending.pre_open_window
                 && self.open_window_thread == pending.post_open_window
             {
@@ -1016,6 +1108,10 @@ impl BoardGamePluginState {
         });
     }
 
+    fn bump_sidebar_state_rev(&mut self) {
+        self.sidebar_state_rev = GLOBAL_SIDEBAR_REV_COUNTER.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn mark_peer_mutation(&mut self, thread_id: &str) {
         if let Some(pending) = self.pending_actions.get_mut(thread_id) {
             pending.mutated_by_peer = true;
@@ -1077,6 +1173,7 @@ impl BoardGamePluginState {
                                 received_ts: msg.ts,
                             },
                         );
+                        self.bump_sidebar_state_rev();
                         self.push_toast(
                             thread_id,
                             format!(
@@ -1100,6 +1197,7 @@ impl BoardGamePluginState {
                         received_ts: msg.ts,
                     },
                 );
+                self.bump_sidebar_state_rev();
                 self.push_toast(
                     thread_id,
                     format!("{peer_name} mời bạn chơi {}.", game.display_name_vi()),
@@ -1139,6 +1237,7 @@ impl BoardGamePluginState {
                 if remove_waiting {
                     self.pending_actions.remove(thread_id);
                     self.sessions.remove(thread_id);
+                    self.bump_sidebar_state_rev();
                     if self.open_window_thread.as_deref() == Some(thread_id) {
                         self.open_window_thread = None;
                     }
@@ -1155,11 +1254,12 @@ impl BoardGamePluginState {
                 if remove_pending {
                     self.mark_peer_mutation(thread_id);
                     self.pending_invites.remove(thread_id);
+                    self.bump_sidebar_state_rev();
                     self.push_toast(thread_id, format!("{peer_name} đã hủy lời mời chơi cờ."));
                 }
             }
             WirePayload::Move { side, mv } => {
-                let toast_text = {
+                let (applied, toast_text) = {
                     let Some(session) = self.sessions.get_mut(thread_id) else {
                         return;
                     };
@@ -1175,7 +1275,7 @@ impl BoardGamePluginState {
                         session.outgoing_draw_offer_ply = None;
                         session.incoming_draw_offer_ply = None;
                         let outcome = session.effective_outcome();
-                        if outcome.is_finished() {
+                        let toast = if outcome.is_finished() {
                             session.phase = SessionPhase::Finished;
                             session.selected_cell = None;
                             session.pending_promotion = None;
@@ -1197,14 +1297,17 @@ impl BoardGamePluginState {
                         } else {
                             session.status_notice = None;
                             None
-                        }
+                        };
+                        (true, toast)
                     } else {
                         session.status_notice =
                             Some("Nhận được nước đi không hợp lệ từ đối thủ.".to_string());
-                        None
+                        (false, None)
                     }
                 };
-                self.mark_peer_mutation(thread_id);
+                if applied {
+                    self.mark_peer_mutation(thread_id);
+                }
                 if let Some(text) = toast_text {
                     self.push_toast(thread_id, text);
                 }
@@ -1446,6 +1549,99 @@ impl BoardGamePluginState {
                 self.push_toast(
                     thread_id,
                     format!("{peer_name} đã chấp nhận tái đấu ván {game_name}."),
+                );
+            }
+            WirePayload::RematchDecline { side, round } => {
+                let crossed_confirmed = self.sessions.get(thread_id).is_some_and(|session| {
+                    session.match_id == packet.match_id
+                        && session.phase == SessionPhase::Finished
+                        && side == session.local_side.opposite()
+                        && round == session.rematch_round
+                        && !session.outgoing_rematch_offer
+                        && self.pending_actions.get(thread_id).is_some_and(|pending| {
+                            pending.pre_session.as_ref().is_some_and(|pre| {
+                                pre.match_id == packet.match_id
+                                    && pre.phase == SessionPhase::Finished
+                                    && pre.rematch_round == round
+                                    && pre.outgoing_rematch_offer
+                            })
+                        })
+                });
+                if crossed_confirmed {
+                    if let Some(session) = self.sessions.get_mut(thread_id) {
+                        session.seq = session.seq.max(packet.seq);
+                    }
+                    self.pending_actions.remove(thread_id);
+                    return;
+                }
+                let game_name = {
+                    let Some(session) = self.sessions.get_mut(thread_id) else {
+                        return;
+                    };
+                    if session.match_id != packet.match_id
+                        || session.phase != SessionPhase::Finished
+                        || side != session.local_side.opposite()
+                        || round != session.rematch_round
+                        || !session.outgoing_rematch_offer
+                    {
+                        return;
+                    }
+                    session.seq = session.seq.max(packet.seq);
+                    session.outgoing_rematch_offer = false;
+                    session.status_notice =
+                        Some(format!("{peer_name} đã từ chối lời mời tái đấu."));
+                    session.board.kind().display_name_vi()
+                };
+                self.mark_peer_mutation(thread_id);
+                self.push_toast(
+                    thread_id,
+                    format!("{peer_name} đã từ chối lời mời tái đấu ván {game_name}."),
+                );
+            }
+            WirePayload::RematchCancel { side, round } => {
+                let crossed_confirmed = self.sessions.get(thread_id).is_some_and(|session| {
+                    session.match_id == packet.match_id
+                        && session.phase == SessionPhase::Finished
+                        && side == session.local_side.opposite()
+                        && round == session.rematch_round
+                        && !session.incoming_rematch_offer
+                        && self.pending_actions.get(thread_id).is_some_and(|pending| {
+                            pending.pre_session.as_ref().is_some_and(|pre| {
+                                pre.match_id == packet.match_id
+                                    && pre.phase == SessionPhase::Finished
+                                    && pre.rematch_round == round
+                                    && pre.incoming_rematch_offer
+                            })
+                        })
+                });
+                if crossed_confirmed {
+                    if let Some(session) = self.sessions.get_mut(thread_id) {
+                        session.seq = session.seq.max(packet.seq);
+                    }
+                    self.pending_actions.remove(thread_id);
+                    return;
+                }
+                let game_name = {
+                    let Some(session) = self.sessions.get_mut(thread_id) else {
+                        return;
+                    };
+                    if session.match_id != packet.match_id
+                        || session.phase != SessionPhase::Finished
+                        || side != session.local_side.opposite()
+                        || round != session.rematch_round
+                        || !session.incoming_rematch_offer
+                    {
+                        return;
+                    }
+                    session.seq = session.seq.max(packet.seq);
+                    session.incoming_rematch_offer = false;
+                    session.status_notice = Some(format!("{peer_name} đã hủy lời mời tái đấu."));
+                    session.board.kind().display_name_vi()
+                };
+                self.mark_peer_mutation(thread_id);
+                self.push_toast(
+                    thread_id,
+                    format!("{peer_name} đã hủy lời mời tái đấu ván {game_name}."),
                 );
             }
         }

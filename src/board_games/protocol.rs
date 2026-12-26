@@ -110,6 +110,22 @@ pub enum WirePayload {
         #[serde(default)]
         round: u32,
     },
+    /// Decline a peer's incoming rematch offer after a finished match.
+    RematchDecline {
+        /// Side declining the incoming rematch offer.
+        side: PlayerSide,
+        /// Rematch round counter matching the offer being declined.
+        #[serde(default)]
+        round: u32,
+    },
+    /// Withdraw the sender's own outgoing rematch offer after a finished match.
+    RematchCancel {
+        /// Side withdrawing its outgoing rematch offer.
+        side: PlayerSide,
+        /// Rematch round counter matching the offer being withdrawn.
+        #[serde(default)]
+        round: u32,
+    },
 }
 
 /// Decoded board game packet paired with metadata from its source chat message.
@@ -220,12 +236,11 @@ pub fn strip_game_messages_from_thread(
 /// Returns `true` when `thread` should be retained after stripping hidden game packets.
 ///
 /// Threads that became empty after stripping are dropped unless they hold a live pending
-/// invitation so first-contact peers still appear with accept/decline controls.
+/// invitation or game session so first-contact peers still appear in the sidebar.
 pub fn should_retain_thread_after_strip(
     stripped_game: bool,
     thread: &crate::chat::Thread,
-    has_pending_invite: bool,
+    has_game_state: bool,
 ) -> bool {
-    has_pending_invite
-        || !(stripped_game && thread.messages.is_empty() && thread.preview.is_empty())
+    has_game_state || !(stripped_game && thread.messages.is_empty() && thread.preview.is_empty())
 }

@@ -142,9 +142,9 @@ pub enum DrawReason {
     Stalemate,
     /// Neither side has sufficient mating material (Chess).
     InsufficientMaterial,
-    /// Fifty consecutive half-moves without a pawn move or capture (claimable in Chess).
+    /// Fifty consecutive moves by each player (100 half-moves) without a pawn move or capture (claimable in Chess).
     FiftyMoveRule,
-    /// Seventy-five consecutive half-moves without a pawn move or capture (automatic in Chess).
+    /// Seventy-five consecutive moves by each player (150 half-moves) without a pawn move or capture (automatic in Chess).
     SeventyFiveMoveRule,
     /// Same position occurred three times (claimable in Chess).
     ThreefoldRepetition,

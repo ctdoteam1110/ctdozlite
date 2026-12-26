@@ -863,6 +863,11 @@ pub enum WorkerCmd {
     /// Flush pending storage writes for the current account, clear activation, then start QR login.
     BeginAddAccount,
     RequestQr,
+    /// Automatically start QR login only if `account_uin` and `epoch` still match the active account.
+    RequestQrForAccount {
+        account_uin: String,
+        epoch: u64,
+    },
     LoginPassword {
         phone: String,
         pass: String,
@@ -5048,7 +5053,23 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                             });
                         }
-                        WorkerCmd::BeginAddAccount | WorkerCmd::RequestQr => {
+                        WorkerCmd::BeginAddAccount
+                        | WorkerCmd::RequestQr
+                        | WorkerCmd::RequestQrForAccount { .. } => {
+                            if let WorkerCmd::RequestQrForAccount {
+                                ref account_uin,
+                                epoch,
+                            } = cmd
+                            {
+                                if !crate::chat::matches_account_activation(
+                                    account_uin,
+                                    epoch,
+                                    &crate::account_manager::active_uin(),
+                                    crate::account_manager::account_epoch(),
+                                ) {
+                                    continue;
+                                }
+                            }
                             if matches!(cmd, WorkerCmd::BeginAddAccount) {
                                 drain_silent_plugin_queues_with_failure(
                                     &silent_plugin_queues,
@@ -5634,9 +5655,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     ));
                                     ctx_clone.request_repaint();
                                     let mut fresh_ps = crate::chat::PollState::default();
-                                    if let Err(e) =
-                                        crate::chat::poll_gui_messages(&s, &mut fresh_ps, &mut list)
-                                            .await
+                                    let mut live_polled: Vec<Thread> = Vec::new();
+                                    if let Err(e) = crate::chat::poll_gui_messages_with_live_delta(
+                                        &s,
+                                        &mut fresh_ps,
+                                        &mut list,
+                                        &mut live_polled,
+                                    )
+                                    .await
                                     {
                                         crate::logger::log_error("gui::refresh_poll", &e.to_string());
                                         errors.push(format!("Tin nhắn: {e}"));
@@ -5675,6 +5701,35 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     if session_matches_activation(&s, &refresh_uin, req_epoch)
                                         && refresh_wipe_gen == storage_wipe_gen()
                                     {
+                                        let mut live_game_packets = Vec::new();
+                                        for mut lp_thread in live_polled {
+                                            let extracted = crate::board_games::protocol::strip_game_messages_from_thread(&mut lp_thread);
+                                            if !extracted.is_empty() {
+                                                let peer_name = if !lp_thread.name.trim().is_empty() {
+                                                    lp_thread.name
+                                                } else {
+                                                    list.iter()
+                                                        .find(|t| t.id == lp_thread.id)
+                                                        .map(|t| t.name.clone())
+                                                        .unwrap_or_default()
+                                                };
+                                                live_game_packets.push((
+                                                    lp_thread.id,
+                                                    peer_name,
+                                                    lp_thread.is_group,
+                                                    extracted,
+                                                ));
+                                            }
+                                        }
+                                        if !live_game_packets.is_empty() {
+                                            let _ = gui_tx_clone.send(
+                                                GuiEvent::LiveBoardGamePackets {
+                                                    account: refresh_uin.clone(),
+                                                    epoch: req_epoch,
+                                                    packets: live_game_packets,
+                                                },
+                                            );
+                                        }
                                         enqueue_worker_message_delta(
                                             &refresh_uin,
                                             req_epoch,
@@ -7458,7 +7513,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             ),
                                                         );
                                                         if let Some(tx) = WORKER_TX.get() {
-                                                            let _ = tx.send(WorkerCmd::RequestQr);
+                                                            let _ = tx.send(
+                                                                WorkerCmd::RequestQrForAccount {
+                                                                    account_uin: job.account_uin,
+                                                                    epoch: job.epoch,
+                                                                },
+                                                            );
                                                         }
                                                     }
                                                 }

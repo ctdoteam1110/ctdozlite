@@ -73,6 +73,8 @@ enum WindowAction {
     ClaimDraw(Option<GameMove>),
     RequestRematch,
     AcceptRematch,
+    DeclineRematch,
+    CancelRematch,
     Minimize,
 }
 
@@ -745,6 +747,20 @@ fn apply_window_action(plugin: &mut BoardGamePluginState, thread_id: &str, actio
         }
         WindowAction::AcceptRematch => {
             if let Err(err) = plugin.accept_rematch(thread_id) {
+                if let Some(session) = plugin.active_session_mut(thread_id) {
+                    session.status_notice = Some(err);
+                }
+            }
+        }
+        WindowAction::DeclineRematch => {
+            if let Err(err) = plugin.decline_rematch(thread_id) {
+                if let Some(session) = plugin.active_session_mut(thread_id) {
+                    session.status_notice = Some(err);
+                }
+            }
+        }
+        WindowAction::CancelRematch => {
+            if let Err(err) = plugin.cancel_rematch(thread_id) {
                 if let Some(session) = plugin.active_session_mut(thread_id) {
                     session.status_notice = Some(err);
                 }
@@ -1935,6 +1951,20 @@ fn render_window_footer(
                                 if ui
                                     .add_enabled(
                                         controls_enabled,
+                                        secondary_button("Từ chối", pal, false),
+                                    )
+                                    .on_hover_cursor(if controls_enabled {
+                                        CursorIcon::PointingHand
+                                    } else {
+                                        CursorIcon::Default
+                                    })
+                                    .clicked()
+                                {
+                                    action = Some(WindowAction::DeclineRematch);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        controls_enabled,
                                         primary_button(
                                             &format!("{} Chấp nhận chơi lại", lucide::REFRESH),
                                             pal,
@@ -1955,16 +1985,26 @@ fn render_window_footer(
                 ui.add_space(4.0);
             }
             ui.horizontal(|ui| {
-                if !snap.incoming_rematch_offer {
-                    let rematch_enabled = controls_enabled && !snap.outgoing_rematch_offer;
-                    let label = if snap.outgoing_rematch_offer {
-                        "Đã gửi mời chơi lại".to_string()
-                    } else {
-                        format!("{} Chơi lại", lucide::REFRESH)
-                    };
+                if snap.outgoing_rematch_offer {
                     if ui
-                        .add_enabled(rematch_enabled, primary_button(&label, pal))
-                        .on_hover_cursor(if rematch_enabled {
+                        .add_enabled(
+                            controls_enabled,
+                            secondary_button("Hủy mời chơi lại", pal, false),
+                        )
+                        .on_hover_cursor(if controls_enabled {
+                            CursorIcon::PointingHand
+                        } else {
+                            CursorIcon::Default
+                        })
+                        .clicked()
+                    {
+                        action = Some(WindowAction::CancelRematch);
+                    }
+                } else if !snap.incoming_rematch_offer {
+                    let label = format!("{} Chơi lại", lucide::REFRESH);
+                    if ui
+                        .add_enabled(controls_enabled, primary_button(&label, pal))
+                        .on_hover_cursor(if controls_enabled {
                             CursorIcon::PointingHand
                         } else {
                             CursorIcon::Default

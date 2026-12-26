@@ -1454,6 +1454,14 @@ fn wire_protocol_roundtrip_all_variants() {
             side: PlayerSide::Second,
             round: 2,
         },
+        WirePayload::RematchDecline {
+            side: PlayerSide::Second,
+            round: 2,
+        },
+        WirePayload::RematchCancel {
+            side: PlayerSide::First,
+            round: 2,
+        },
     ];
 
     for (idx, payload) in payloads.into_iter().enumerate() {
@@ -3511,4 +3519,261 @@ fn board_games_disable_guard_blocks_invites_rematch_offers_and_pending_outbound(
     assert!(!bob.has_active_match());
     assert!(alice.has_blocking_state_for_disable());
     assert!(bob.has_blocking_state_for_disable());
+}
+
+#[test]
+fn p2p_invalid_peer_move_does_not_block_local_rollback() {
+    let tid = "peer-invalid-move-rollback-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 15_000;
+    let mut mid = 1500;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+
+    let (match_id, seq) = match alice.active_session(tid) {
+        Some(s) => (s.match_id.clone(), s.seq),
+        None => panic!("expected active Caro session for Alice"),
+    };
+
+    assert!(alice.make_local_move(tid, place(7, 7)).is_ok());
+    let mv_pkt = alice.drain_outbound()[0].clone();
+
+    let invalid_peer_pkt = WirePacket {
+        v: WIRE_VERSION,
+        match_id,
+        seq: seq.saturating_add(1),
+        payload: WirePayload::Move {
+            side: PlayerSide::Second,
+            mv: place(7, 7),
+        },
+    };
+    let wire_text = match encode_packet(&invalid_peer_pkt) {
+        Ok(text) => text,
+        Err(e) => panic!("failed to encode invalid peer move: {e}"),
+    };
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, "inv-mv-1", ts + 1, &wire_text, false),
+        true,
+    );
+
+    let notice = match alice
+        .active_session(tid)
+        .and_then(|s| s.status_notice.as_deref())
+    {
+        Some(text) => text,
+        None => panic!("expected status notice after invalid peer move"),
+    };
+    assert!(
+        notice.contains("không hợp lệ"),
+        "expected invalid-move notice in Vietnamese, got: {notice}"
+    );
+
+    alice.handle_outbound_failed(
+        tid,
+        mv_pkt.action_id,
+        OutboundFailureKind::NotDelivered,
+        "Không kết nối được",
+    );
+    let session = match alice.active_session(tid) {
+        Some(s) => s,
+        None => panic!("expected Alice session to remain after rollback"),
+    };
+    assert_eq!(session.board.move_count(), 0);
+    assert_eq!(session.board.turn(), PlayerSide::First);
+}
+
+#[test]
+fn p2p_rematch_decline_and_cancel_resolve_offers_and_release_disable_guard() {
+    let tid = "peer-rematch-resolve-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 16_000;
+    let mut mid = 1600;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    assert!(alice.resign(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+
+    assert!(alice.request_rematch(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob
+        .active_session(tid)
+        .is_some_and(|s| s.incoming_rematch_offer));
+    assert!(bob.has_blocking_state_for_disable());
+
+    assert!(bob.decline_rematch(tid).is_ok());
+    assert!(bob.has_blocking_state_for_disable());
+    let dec_pkt = bob.drain_outbound()[0].clone();
+    bob.handle_outbound_failed(
+        tid,
+        dec_pkt.action_id,
+        OutboundFailureKind::NotDelivered,
+        "Không kết nối được",
+    );
+    assert!(bob
+        .active_session(tid)
+        .is_some_and(|s| s.incoming_rematch_offer));
+
+    assert!(bob.decline_rematch(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    assert!(!alice
+        .active_session(tid)
+        .is_some_and(|s| s.outgoing_rematch_offer));
+    assert!(!bob
+        .active_session(tid)
+        .is_some_and(|s| s.incoming_rematch_offer));
+    assert!(!alice.has_blocking_state_for_disable());
+    assert!(!bob.has_blocking_state_for_disable());
+
+    assert!(alice.request_rematch(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(alice
+        .active_session(tid)
+        .is_some_and(|s| s.outgoing_rematch_offer));
+    assert!(alice.has_blocking_state_for_disable());
+
+    assert!(alice.cancel_rematch(tid).is_ok());
+    assert!(alice.has_blocking_state_for_disable());
+    let can_pkt = alice.drain_outbound()[0].clone();
+    alice.handle_outbound_failed(
+        tid,
+        can_pkt.action_id,
+        OutboundFailureKind::NotDelivered,
+        "Không kết nối được",
+    );
+    assert!(alice
+        .active_session(tid)
+        .is_some_and(|s| s.outgoing_rematch_offer));
+
+    assert!(alice.cancel_rematch(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(!alice
+        .active_session(tid)
+        .is_some_and(|s| s.outgoing_rematch_offer));
+    assert!(!bob
+        .active_session(tid)
+        .is_some_and(|s| s.incoming_rematch_offer));
+    assert!(!alice.has_blocking_state_for_disable());
+    assert!(!bob.has_blocking_state_for_disable());
+
+    assert!(alice.request_rematch(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(alice.cancel_rematch(tid).is_ok());
+    assert!(bob.decline_rematch(tid).is_ok());
+    let a_can = alice.drain_outbound()[0].clone();
+    let b_dec = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_dec.action_id);
+
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, "rm-cross-dec", ts + 1, &b_dec.wire_text, false),
+        true,
+    );
+    assert!(!alice.has_pending_outbound(tid));
+
+    alice.handle_outbound_failed(
+        tid,
+        a_can.action_id,
+        OutboundFailureKind::NotDelivered,
+        "Không kết nối được",
+    );
+    assert!(!alice
+        .active_session(tid)
+        .is_some_and(|s| s.outgoing_rematch_offer));
+}
+
+#[test]
+fn board_games_sidebar_state_revision_bumps_on_invite_and_session_lifecycle() {
+    let tid = "peer-sidebar-rev-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 17_000;
+    let mut mid = 1700;
+
+    assert!(!alice.has_thread_game_state(tid));
+    assert!(!bob.has_thread_game_state(tid));
+    let alice_rev0 = alice.sidebar_state_revision();
+    let bob_rev0 = bob.sidebar_state_revision();
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    let alice_rev1 = alice.sidebar_state_revision();
+    assert!(alice_rev1 > alice_rev0);
+    assert!(alice.has_thread_game_state(tid));
+    let inv_pkt = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, inv_pkt.action_id);
+
+    alice.cancel_invite(tid);
+    let alice_rev2 = alice.sidebar_state_revision();
+    assert!(alice_rev2 > alice_rev1);
+    assert!(!alice.has_thread_game_state(tid));
+    let can_pkt = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, can_pkt.action_id);
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    let alice_rev3 = alice.sidebar_state_revision();
+    assert!(alice_rev3 > alice_rev2);
+    assert!(alice.has_thread_game_state(tid));
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    let bob_rev1 = bob.sidebar_state_revision();
+    assert!(bob_rev1 > bob_rev0);
+    assert!(bob.has_thread_game_state(tid));
+
+    assert!(bob.decline_invite(tid).is_ok());
+    let bob_rev2 = bob.sidebar_state_revision();
+    assert!(bob_rev2 > bob_rev1);
+    assert!(!bob.has_thread_game_state(tid));
+    let dec_pkt = bob.drain_outbound()[0].clone();
+
+    bob.handle_outbound_failed(
+        tid,
+        dec_pkt.action_id,
+        OutboundFailureKind::NotDelivered,
+        "Không kết nối được",
+    );
+    let bob_rev3 = bob.sidebar_state_revision();
+    assert!(bob_rev3 > bob_rev2);
+    assert!(bob.pending_invite(tid).is_some());
+    assert!(bob.has_thread_game_state(tid));
+
+    assert!(bob.decline_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    let alice_rev4 = alice.sidebar_state_revision();
+    assert!(alice_rev4 > alice_rev3);
+    assert!(!alice.has_thread_game_state(tid));
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    let bob_rev4 = bob.sidebar_state_revision();
+    assert!(bob.accept_invite(tid).is_ok());
+    let bob_rev5 = bob.sidebar_state_revision();
+    assert!(bob_rev5 > bob_rev4);
+    assert!(bob.pending_invite(tid).is_none());
+    assert!(bob.has_thread_game_state(tid));
+
+    bob.reset_on_logout();
+    let bob_rev6 = bob.sidebar_state_revision();
+    assert!(bob_rev6 > bob_rev5);
+    assert!(!bob.has_thread_game_state(tid));
 }

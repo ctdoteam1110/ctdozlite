@@ -1463,6 +1463,17 @@ pub enum GuiEvent {
         epoch: u64,
         threads: Vec<Thread>,
     },
+    /// Live hidden board game packets obtained via HTTP polling during a thread refresh.
+    LiveBoardGamePackets {
+        account: String,
+        epoch: u64,
+        packets: Vec<(
+            String,
+            String,
+            bool,
+            Vec<crate::board_games::protocol::ExtractedGameMessage>,
+        )>,
+    },
     /// Hydrated historical messages loaded from SQLite/cloud; merged for display without firing live triggers.
     HistoryThreadsLoaded {
         threads: Vec<Thread>,
@@ -7221,7 +7232,7 @@ impl ZaloGuiApp {
             crate::board_games::protocol::should_retain_thread_after_strip(
                 stripped_ids.contains(&thread.id),
                 thread,
-                plugin_enabled && self.board_games.pending_invite(&thread.id).is_some(),
+                plugin_enabled && self.board_games.has_thread_game_state(&thread.id),
             )
         });
     }
@@ -7814,6 +7825,24 @@ impl ZaloGuiApp {
                         threads,
                     }
                 }
+                GuiEvent::LiveBoardGamePackets {
+                    account,
+                    epoch,
+                    packets,
+                } => {
+                    if !event_matches_active
+                        || self.user_uin != account
+                        || self.active_account_epoch != epoch
+                        || cur_epoch != epoch
+                    {
+                        continue;
+                    }
+                    GuiEvent::LiveBoardGamePackets {
+                        account,
+                        epoch,
+                        packets,
+                    }
+                }
                 GuiEvent::HistoryThreadsLoaded {
                     threads,
                     account_uin,
@@ -8212,6 +8241,30 @@ impl ZaloGuiApp {
                         self.show_toast(
                             "Không tải được tin nhắn đã lưu. Chọn lại hội thoại để thử lại.",
                         );
+                    }
+                }
+                GuiEvent::LiveBoardGamePackets { packets, .. } => {
+                    if self.is_board_games_plugin_enabled() {
+                        for (thread_id, peer_name, is_group, extracted) in packets {
+                            let resolved_name = if !peer_name.trim().is_empty() {
+                                peer_name
+                            } else {
+                                self.threads
+                                    .iter()
+                                    .find(|t| t.id == thread_id)
+                                    .map(|t| t.name.clone())
+                                    .unwrap_or_default()
+                            };
+                            self.board_games.ingest_extracted(
+                                &thread_id,
+                                &resolved_name,
+                                is_group,
+                                extracted,
+                                true,
+                            );
+                        }
+                        self.flush_board_game_effects();
+                        self.thread_list_cache = None;
                     }
                 }
                 GuiEvent::ThreadsUpdated {
