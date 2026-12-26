@@ -44,9 +44,11 @@ pub(crate) mod workspace;
 
 pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
 pub use workspace::{
-    extract_active_mention_query, is_active_mention_already_committed, render_chat_stream_frame,
+    compute_chat_folder_entry_layout, extract_active_mention_query,
+    insert_newline_replacing_selection, is_active_mention_already_committed,
+    is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, render_chat_stream_frame,
     render_clamped_centered_banner, replace_active_mention_in_text, sanitize_sidebar_preview_text,
-    ChatStreamFrameOpts,
+    ChatFolderEntryLayout, ChatStreamFrameOpts,
 };
 pub use messages::{
     classify_oa_banner_state, compute_oa_banner_size, compute_oa_card_width,
