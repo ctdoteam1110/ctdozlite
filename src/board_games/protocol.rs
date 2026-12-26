@@ -101,6 +101,9 @@ pub enum WirePayload {
         /// Rematch round counter scoping offers to the current finished game.
         #[serde(default)]
         round: u32,
+        /// Per-round offer identifier distinguishing successive offers after cancellations.
+        #[serde(default)]
+        offer_id: u32,
     },
     /// Accept a peer's rematch offer.
     RematchAccept {
@@ -109,6 +112,9 @@ pub enum WirePayload {
         /// Rematch round counter matching the offer being accepted.
         #[serde(default)]
         round: u32,
+        /// Per-round offer identifier matching the offer being accepted.
+        #[serde(default)]
+        offer_id: u32,
     },
     /// Decline a peer's incoming rematch offer after a finished match.
     RematchDecline {
@@ -117,6 +123,9 @@ pub enum WirePayload {
         /// Rematch round counter matching the offer being declined.
         #[serde(default)]
         round: u32,
+        /// Per-round offer identifier matching the offer being declined.
+        #[serde(default)]
+        offer_id: u32,
     },
     /// Withdraw the sender's own outgoing rematch offer after a finished match.
     RematchCancel {
@@ -125,6 +134,9 @@ pub enum WirePayload {
         /// Rematch round counter matching the offer being withdrawn.
         #[serde(default)]
         round: u32,
+        /// Per-round offer identifier matching the offer being withdrawn.
+        #[serde(default)]
+        offer_id: u32,
     },
 }
 

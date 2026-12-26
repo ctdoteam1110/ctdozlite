@@ -17,6 +17,12 @@ use self::protocol::{ExtractedGameMessage, WirePacket, WirePayload, WIRE_VERSION
 /// Maximum number of processed message IDs retained for deduplication.
 const SEEN_MSG_CAP: usize = 2048;
 
+/// Maximum number of declined match tombstones retained to suppress out-of-order invites.
+const MAX_DECLINED_MATCH_TOMBSTONES: usize = 256;
+
+/// Maximum number of cancelled rematch offer IDs tracked per session round.
+const MAX_TRACKED_REMATCH_OFFERS: usize = 64;
+
 /// Monotonic counter used only if the OS CSPRNG fails during match ID generation.
 static FALLBACK_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -138,6 +144,18 @@ pub struct GameSession {
     pub outgoing_rematch_offer: bool,
     /// Whether the peer has sent a rematch offer for `rematch_round`.
     pub incoming_rematch_offer: bool,
+    /// Identifier of the local player's active outgoing rematch offer, if any.
+    outgoing_rematch_offer_id: Option<u32>,
+    /// Identifier of the peer's active incoming rematch offer, if any.
+    incoming_rematch_offer_id: Option<u32>,
+    /// Monotonic counter allocating distinct rematch offer IDs across the match.
+    next_rematch_offer_id: u32,
+    /// Highest incoming rematch offer ID accepted during `rematch_round`.
+    highest_incoming_rematch_offer_id: u32,
+    /// Local outgoing rematch offer IDs cancelled during `rematch_round`.
+    cancelled_outgoing_rematch_offer_ids: Vec<u32>,
+    /// Peer incoming rematch offer IDs cancelled during `rematch_round`.
+    cancelled_incoming_rematch_offer_ids: Vec<u32>,
     /// Counter distinguishing successive rematches within the same `match_id`.
     pub rematch_round: u32,
     /// Optional localized status banner shown inside the game window.
@@ -251,6 +269,8 @@ pub struct BoardGamePluginState {
     toast_queue: Vec<GameToast>,
     seen_msg_ids: VecDeque<String>,
     seen_msg_set: HashSet<String>,
+    declined_match_ids: VecDeque<String>,
+    declined_match_set: HashSet<String>,
 }
 
 impl Default for BoardGamePluginState {
@@ -266,6 +286,8 @@ impl Default for BoardGamePluginState {
             toast_queue: Vec::new(),
             seen_msg_ids: VecDeque::new(),
             seen_msg_set: HashSet::new(),
+            declined_match_ids: VecDeque::new(),
+            declined_match_set: HashSet::new(),
         }
     }
 }
@@ -360,6 +382,12 @@ impl BoardGamePluginState {
             incoming_draw_offer_ply: None,
             outgoing_rematch_offer: false,
             incoming_rematch_offer: false,
+            outgoing_rematch_offer_id: None,
+            incoming_rematch_offer_id: None,
+            next_rematch_offer_id: 0,
+            highest_incoming_rematch_offer_id: 0,
+            cancelled_outgoing_rematch_offer_ids: Vec::new(),
+            cancelled_incoming_rematch_offer_ids: Vec::new(),
             rematch_round: 0,
             status_notice: Some(format!(
                 "Đã gửi lời mời chơi {} cho {peer_name}. Đang chờ phản hồi…",
@@ -460,6 +488,12 @@ impl BoardGamePluginState {
             incoming_draw_offer_ply: None,
             outgoing_rematch_offer: false,
             incoming_rematch_offer: false,
+            outgoing_rematch_offer_id: None,
+            incoming_rematch_offer_id: None,
+            next_rematch_offer_id: 0,
+            highest_incoming_rematch_offer_id: 0,
+            cancelled_outgoing_rematch_offer_ids: Vec::new(),
+            cancelled_incoming_rematch_offer_ids: Vec::new(),
             rematch_round: 0,
             status_notice: Some(format!(
                 "Đã bắt đầu ván {} với {} — bạn cầm {}.",
@@ -764,16 +798,20 @@ impl BoardGamePluginState {
         }
         let next_seq = session.seq.saturating_add(1);
         let round = session.rematch_round;
+        let offer_id = session.next_rematch_offer_id.saturating_add(1);
         let wire_text = encode_for_queue(
             &session.match_id,
             next_seq,
             WirePayload::RematchOffer {
                 side: session.local_side,
                 round,
+                offer_id,
             },
         )?;
         session.seq = next_seq;
+        session.next_rematch_offer_id = offer_id;
         session.outgoing_rematch_offer = true;
+        session.outgoing_rematch_offer_id = Some(offer_id);
         session.status_notice =
             Some("Đã gửi lời mời tái đấu. Đang chờ đối thủ phản hồi…".to_string());
         let target_thread = session.thread_id.clone();
@@ -797,6 +835,9 @@ impl BoardGamePluginState {
         if !session.incoming_rematch_offer {
             return Err("Không có lời mời tái đấu nào từ đối thủ.".to_string());
         }
+        let offer_id = session
+            .incoming_rematch_offer_id
+            .ok_or_else(|| "Không có lời mời tái đấu nào từ đối thủ.".to_string())?;
         let next_seq = session.seq.saturating_add(1);
         let round = session.rematch_round;
         let wire_text = encode_for_queue(
@@ -805,6 +846,7 @@ impl BoardGamePluginState {
             WirePayload::RematchAccept {
                 side: session.local_side,
                 round,
+                offer_id,
             },
         )?;
         session.seq = next_seq;
@@ -835,6 +877,9 @@ impl BoardGamePluginState {
         if !session.incoming_rematch_offer {
             return Err("Không có lời mời tái đấu nào từ đối thủ.".to_string());
         }
+        let offer_id = session
+            .incoming_rematch_offer_id
+            .ok_or_else(|| "Không có lời mời tái đấu nào từ đối thủ.".to_string())?;
         let next_seq = session.seq.saturating_add(1);
         let round = session.rematch_round;
         let wire_text = encode_for_queue(
@@ -843,10 +888,12 @@ impl BoardGamePluginState {
             WirePayload::RematchDecline {
                 side: session.local_side,
                 round,
+                offer_id,
             },
         )?;
         session.seq = next_seq;
         session.incoming_rematch_offer = false;
+        session.incoming_rematch_offer_id = None;
         session.status_notice = Some("Bạn đã từ chối lời mời tái đấu.".to_string());
         let target_thread = session.thread_id.clone();
         let match_id = session.match_id.clone();
@@ -869,6 +916,9 @@ impl BoardGamePluginState {
         if !session.outgoing_rematch_offer {
             return Err("Bạn chưa gửi lời mời tái đấu nào.".to_string());
         }
+        let offer_id = session
+            .outgoing_rematch_offer_id
+            .ok_or_else(|| "Bạn chưa gửi lời mời tái đấu nào.".to_string())?;
         let next_seq = session.seq.saturating_add(1);
         let round = session.rematch_round;
         let wire_text = encode_for_queue(
@@ -877,10 +927,17 @@ impl BoardGamePluginState {
             WirePayload::RematchCancel {
                 side: session.local_side,
                 round,
+                offer_id,
             },
         )?;
         session.seq = next_seq;
         session.outgoing_rematch_offer = false;
+        session.outgoing_rematch_offer_id = None;
+        push_bounded_u32(
+            &mut session.cancelled_outgoing_rematch_offer_ids,
+            offer_id,
+            MAX_TRACKED_REMATCH_OFFERS,
+        );
         session.status_notice = Some("Bạn đã hủy lời mời tái đấu.".to_string());
         let target_thread = session.thread_id.clone();
         let match_id = session.match_id.clone();
@@ -1136,6 +1193,27 @@ impl BoardGamePluginState {
         true
     }
 
+    fn declined_match_key(thread_id: &str, match_id: &str) -> String {
+        format!("{thread_id}\0{match_id}")
+    }
+
+    fn record_declined_match(&mut self, thread_id: &str, match_id: &str) {
+        let key = Self::declined_match_key(thread_id, match_id);
+        if self.declined_match_set.insert(key.clone()) {
+            self.declined_match_ids.push_back(key);
+            while self.declined_match_ids.len() > MAX_DECLINED_MATCH_TOMBSTONES {
+                if let Some(evicted) = self.declined_match_ids.pop_front() {
+                    self.declined_match_set.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn is_declined_match(&self, thread_id: &str, match_id: &str) -> bool {
+        let key = Self::declined_match_key(thread_id, match_id);
+        self.declined_match_set.contains(&key)
+    }
+
     fn apply_incoming_packet(
         &mut self,
         thread_id: &str,
@@ -1146,6 +1224,9 @@ impl BoardGamePluginState {
         let packet = msg.packet;
         match packet.payload {
             WirePayload::Invite { game, host_side } => {
+                if self.is_declined_match(thread_id, &packet.match_id) {
+                    return;
+                }
                 if let Some(existing) = self.sessions.get(thread_id) {
                     if existing.match_id == packet.match_id
                         && existing.phase != SessionPhase::Finished
@@ -1231,6 +1312,7 @@ impl BoardGamePluginState {
                 }
             }
             WirePayload::Decline => {
+                self.record_declined_match(thread_id, &packet.match_id);
                 let remove_waiting = self.sessions.get(thread_id).is_some_and(|s| {
                     s.match_id == packet.match_id && s.phase == SessionPhase::WaitingAccept
                 });
@@ -1476,7 +1558,11 @@ impl BoardGamePluginState {
                 self.mark_peer_mutation(thread_id);
                 self.push_toast(thread_id, toast_text);
             }
-            WirePayload::RematchOffer { side, round } => {
+            WirePayload::RematchOffer {
+                side,
+                round,
+                offer_id,
+            } => {
                 let game_name = {
                     let Some(session) = self.sessions.get_mut(thread_id) else {
                         return;
@@ -1488,8 +1574,19 @@ impl BoardGamePluginState {
                     {
                         return;
                     }
+                    if session
+                        .cancelled_incoming_rematch_offer_ids
+                        .contains(&offer_id)
+                        || (offer_id > 0 && offer_id <= session.highest_incoming_rematch_offer_id)
+                    {
+                        return;
+                    }
                     session.seq = session.seq.max(packet.seq);
+                    if offer_id > 0 {
+                        session.highest_incoming_rematch_offer_id = offer_id;
+                    }
                     session.incoming_rematch_offer = true;
+                    session.incoming_rematch_offer_id = Some(offer_id);
                     session.status_notice = Some(format!(
                         "{peer_name} mời tái đấu ván {}.",
                         session.board.kind().display_name_vi()
@@ -1502,7 +1599,11 @@ impl BoardGamePluginState {
                     format!("{peer_name} mời tái đấu ván {game_name}."),
                 );
             }
-            WirePayload::RematchAccept { side, round } => {
+            WirePayload::RematchAccept {
+                side,
+                round,
+                offer_id,
+            } => {
                 let crossed_confirmed = self.sessions.get(thread_id).is_some_and(|session| {
                     session.match_id == packet.match_id
                         && session.phase == SessionPhase::Playing
@@ -1513,8 +1614,11 @@ impl BoardGamePluginState {
                                 pre.match_id == packet.match_id
                                     && pre.phase == SessionPhase::Finished
                                     && pre.rematch_round == round
-                                    && pre.outgoing_rematch_offer
                                     && side == pre.local_side.opposite()
+                                    && (pre.outgoing_rematch_offer_id == Some(offer_id)
+                                        || pre
+                                            .cancelled_outgoing_rematch_offer_ids
+                                            .contains(&offer_id))
                             })
                         })
                 });
@@ -1533,45 +1637,99 @@ impl BoardGamePluginState {
                         || session.phase != SessionPhase::Finished
                         || side != session.local_side.opposite()
                         || round != session.rematch_round
-                        || !session.outgoing_rematch_offer
                     {
+                        return;
+                    }
+                    let matched_active = session.outgoing_rematch_offer
+                        && session.outgoing_rematch_offer_id == Some(offer_id);
+                    let matched_cancelled = session
+                        .cancelled_outgoing_rematch_offer_ids
+                        .contains(&offer_id);
+                    if !matched_active && !matched_cancelled {
                         return;
                     }
                     session.seq = session.seq.max(packet.seq);
                     reset_session_for_rematch(session);
-                    session.status_notice = Some(format!(
-                        "{peer_name} đã chấp nhận tái đấu — bạn cầm {}.",
-                        session.board.kind().side_label_vi(session.local_side)
-                    ));
+                    session.status_notice = Some(if matched_active {
+                        format!(
+                            "{peer_name} đã chấp nhận tái đấu — bạn cầm {}.",
+                            session.board.kind().side_label_vi(session.local_side)
+                        )
+                    } else {
+                        format!(
+                            "{peer_name} đã chấp nhận tái đấu trước khi nhận lệnh hủy — bạn cầm {}.",
+                            session.board.kind().side_label_vi(session.local_side)
+                        )
+                    });
                     session.board.kind().display_name_vi()
                 };
-                self.mark_peer_mutation(thread_id);
+                let reconcile_pending =
+                    self.pending_actions.get(thread_id).is_some_and(|pending| {
+                        pending.pre_session.as_ref().is_some_and(|pre| {
+                            pre.match_id == packet.match_id
+                                && pre.phase == SessionPhase::Finished
+                                && pre.rematch_round == round
+                        })
+                    });
+                if reconcile_pending {
+                    self.pending_actions.remove(thread_id);
+                } else {
+                    self.mark_peer_mutation(thread_id);
+                }
                 self.push_toast(
                     thread_id,
                     format!("{peer_name} đã chấp nhận tái đấu ván {game_name}."),
                 );
             }
-            WirePayload::RematchDecline { side, round } => {
+            WirePayload::RematchDecline {
+                side,
+                round,
+                offer_id,
+            } => {
                 let crossed_confirmed = self.sessions.get(thread_id).is_some_and(|session| {
                     session.match_id == packet.match_id
                         && session.phase == SessionPhase::Finished
                         && side == session.local_side.opposite()
                         && round == session.rematch_round
-                        && !session.outgoing_rematch_offer
+                        && session.outgoing_rematch_offer_id != Some(offer_id)
                         && self.pending_actions.get(thread_id).is_some_and(|pending| {
                             pending.pre_session.as_ref().is_some_and(|pre| {
                                 pre.match_id == packet.match_id
                                     && pre.phase == SessionPhase::Finished
                                     && pre.rematch_round == round
-                                    && pre.outgoing_rematch_offer
+                                    && pre.outgoing_rematch_offer_id == Some(offer_id)
                             })
                         })
                 });
                 if crossed_confirmed {
                     if let Some(session) = self.sessions.get_mut(thread_id) {
                         session.seq = session.seq.max(packet.seq);
+                        session
+                            .cancelled_outgoing_rematch_offer_ids
+                            .retain(|&id| id != offer_id);
                     }
                     self.pending_actions.remove(thread_id);
+                    return;
+                }
+                let stale_cancelled = self.sessions.get_mut(thread_id).is_some_and(|session| {
+                    if session.match_id == packet.match_id
+                        && session.phase == SessionPhase::Finished
+                        && side == session.local_side.opposite()
+                        && round == session.rematch_round
+                        && session
+                            .cancelled_outgoing_rematch_offer_ids
+                            .contains(&offer_id)
+                    {
+                        session
+                            .cancelled_outgoing_rematch_offer_ids
+                            .retain(|&id| id != offer_id);
+                        session.seq = session.seq.max(packet.seq);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if stale_cancelled {
                     return;
                 }
                 let game_name = {
@@ -1583,11 +1741,13 @@ impl BoardGamePluginState {
                         || side != session.local_side.opposite()
                         || round != session.rematch_round
                         || !session.outgoing_rematch_offer
+                        || session.outgoing_rematch_offer_id != Some(offer_id)
                     {
                         return;
                     }
                     session.seq = session.seq.max(packet.seq);
                     session.outgoing_rematch_offer = false;
+                    session.outgoing_rematch_offer_id = None;
                     session.status_notice =
                         Some(format!("{peer_name} đã từ chối lời mời tái đấu."));
                     session.board.kind().display_name_vi()
@@ -1598,30 +1758,70 @@ impl BoardGamePluginState {
                     format!("{peer_name} đã từ chối lời mời tái đấu ván {game_name}."),
                 );
             }
-            WirePayload::RematchCancel { side, round } => {
+            WirePayload::RematchCancel {
+                side,
+                round,
+                offer_id,
+            } => {
+                let accept_wins = self.sessions.get(thread_id).is_some_and(|session| {
+                    session.match_id == packet.match_id
+                        && session.phase == SessionPhase::Playing
+                        && session.rematch_round == round.saturating_add(1)
+                        && round < session.rematch_round
+                });
+                if accept_wins {
+                    if let Some(session) = self.sessions.get_mut(thread_id) {
+                        session.seq = session.seq.max(packet.seq);
+                    }
+                    if let Some(pending) = self.pending_actions.get_mut(thread_id) {
+                        if let Some(pre) = pending.pre_session.as_mut() {
+                            if pre.match_id == packet.match_id
+                                && pre.phase == SessionPhase::Finished
+                                && pre.rematch_round == round
+                                && side == pre.local_side.opposite()
+                            {
+                                if pre.incoming_rematch_offer_id == Some(offer_id) {
+                                    pre.incoming_rematch_offer = false;
+                                    pre.incoming_rematch_offer_id = None;
+                                }
+                                push_bounded_u32(
+                                    &mut pre.cancelled_incoming_rematch_offer_ids,
+                                    offer_id,
+                                    MAX_TRACKED_REMATCH_OFFERS,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
                 let crossed_confirmed = self.sessions.get(thread_id).is_some_and(|session| {
                     session.match_id == packet.match_id
                         && session.phase == SessionPhase::Finished
                         && side == session.local_side.opposite()
                         && round == session.rematch_round
-                        && !session.incoming_rematch_offer
+                        && session.incoming_rematch_offer_id != Some(offer_id)
                         && self.pending_actions.get(thread_id).is_some_and(|pending| {
                             pending.pre_session.as_ref().is_some_and(|pre| {
                                 pre.match_id == packet.match_id
                                     && pre.phase == SessionPhase::Finished
                                     && pre.rematch_round == round
-                                    && pre.incoming_rematch_offer
+                                    && pre.incoming_rematch_offer_id == Some(offer_id)
                             })
                         })
                 });
                 if crossed_confirmed {
                     if let Some(session) = self.sessions.get_mut(thread_id) {
                         session.seq = session.seq.max(packet.seq);
+                        push_bounded_u32(
+                            &mut session.cancelled_incoming_rematch_offer_ids,
+                            offer_id,
+                            MAX_TRACKED_REMATCH_OFFERS,
+                        );
                     }
                     self.pending_actions.remove(thread_id);
                     return;
                 }
-                let game_name = {
+                let cleared_game_name = {
                     let Some(session) = self.sessions.get_mut(thread_id) else {
                         return;
                     };
@@ -1629,23 +1829,43 @@ impl BoardGamePluginState {
                         || session.phase != SessionPhase::Finished
                         || side != session.local_side.opposite()
                         || round != session.rematch_round
-                        || !session.incoming_rematch_offer
                     {
                         return;
                     }
                     session.seq = session.seq.max(packet.seq);
+                    push_bounded_u32(
+                        &mut session.cancelled_incoming_rematch_offer_ids,
+                        offer_id,
+                        MAX_TRACKED_REMATCH_OFFERS,
+                    );
+                    if !session.incoming_rematch_offer
+                        || session.incoming_rematch_offer_id != Some(offer_id)
+                    {
+                        return;
+                    }
                     session.incoming_rematch_offer = false;
+                    session.incoming_rematch_offer_id = None;
                     session.status_notice = Some(format!("{peer_name} đã hủy lời mời tái đấu."));
                     session.board.kind().display_name_vi()
                 };
                 self.mark_peer_mutation(thread_id);
                 self.push_toast(
                     thread_id,
-                    format!("{peer_name} đã hủy lời mời tái đấu ván {game_name}."),
+                    format!("{peer_name} đã hủy lời mời tái đấu ván {cleared_game_name}."),
                 );
             }
         }
     }
+}
+
+fn push_bounded_u32(list: &mut Vec<u32>, val: u32, limit: usize) {
+    if list.contains(&val) || limit == 0 {
+        return;
+    }
+    if list.len() >= limit {
+        list.remove(0);
+    }
+    list.push(val);
 }
 
 fn encode_for_queue(match_id: &str, seq: u32, payload: WirePayload) -> Result<String, String> {
@@ -1666,6 +1886,11 @@ fn reset_session_for_rematch(session: &mut GameSession) {
     session.incoming_draw_offer_ply = None;
     session.outgoing_rematch_offer = false;
     session.incoming_rematch_offer = false;
+    session.outgoing_rematch_offer_id = None;
+    session.incoming_rematch_offer_id = None;
+    session.highest_incoming_rematch_offer_id = 0;
+    session.cancelled_outgoing_rematch_offer_ids.clear();
+    session.cancelled_incoming_rematch_offer_ids.clear();
     session.rematch_round = session.rematch_round.saturating_add(1);
     session.selected_cell = None;
     session.pending_promotion = None;

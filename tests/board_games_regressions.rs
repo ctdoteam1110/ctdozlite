@@ -1449,18 +1449,22 @@ fn wire_protocol_roundtrip_all_variants() {
         WirePayload::RematchOffer {
             side: PlayerSide::First,
             round: 2,
+            offer_id: 3,
         },
         WirePayload::RematchAccept {
             side: PlayerSide::Second,
             round: 2,
+            offer_id: 3,
         },
         WirePayload::RematchDecline {
             side: PlayerSide::Second,
             round: 2,
+            offer_id: 4,
         },
         WirePayload::RematchCancel {
             side: PlayerSide::First,
             round: 2,
+            offer_id: 5,
         },
     ];
 
@@ -2582,6 +2586,7 @@ fn p2p_crossed_rematch_offers_and_round_scoping() {
         payload: WirePayload::RematchOffer {
             side: PlayerSide::First,
             round: 0,
+            offer_id: 1,
         },
     }) {
         Ok(w) => w,
@@ -2594,6 +2599,7 @@ fn p2p_crossed_rematch_offers_and_round_scoping() {
         payload: WirePayload::RematchAccept {
             side: PlayerSide::First,
             round: 0,
+            offer_id: 1,
         },
     }) {
         Ok(w) => w,
@@ -3776,4 +3782,260 @@ fn board_games_sidebar_state_revision_bumps_on_invite_and_session_lifecycle() {
     let bob_rev6 = bob.sidebar_state_revision();
     assert!(bob_rev6 > bob_rev5);
     assert!(!bob.has_thread_game_state(tid));
+}
+
+#[test]
+fn p2p_rematch_cancel_crossing_accept_converges_in_both_orders() {
+    let tid = "peer-rematch-cancel-accept-1";
+    let mut ts = 18_000;
+    let mut mid = 1800;
+
+    let setup = |ts: &mut i64, mid: &mut u64| {
+        let mut alice = BoardGamePluginState::new();
+        let mut bob = BoardGamePluginState::new();
+        assert!(alice
+            .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+            .is_ok());
+        relay_outbound(&mut alice, &mut bob, tid, "Alice", false, ts, mid);
+        assert!(bob.accept_invite(tid).is_ok());
+        relay_outbound(&mut bob, &mut alice, tid, "Bob", false, ts, mid);
+        assert!(alice.resign(tid).is_ok());
+        relay_outbound(&mut alice, &mut bob, tid, "Alice", false, ts, mid);
+        assert!(alice.request_rematch(tid).is_ok());
+        relay_outbound(&mut alice, &mut bob, tid, "Alice", false, ts, mid);
+        (alice, bob)
+    };
+
+    let (mut alice, mut bob) = setup(&mut ts, &mut mid);
+    assert!(alice.cancel_rematch(tid).is_ok());
+    let a_can = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_can.action_id);
+    assert!(bob.accept_rematch(tid).is_ok());
+    let b_acc = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_acc.action_id);
+
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, "ca1-acc", ts + 1, &b_acc.wire_text, false),
+        true,
+    );
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "ca1-can", ts + 2, &a_can.wire_text, false),
+        true,
+    );
+    for (peer, expected_side) in [(&alice, PlayerSide::Second), (&bob, PlayerSide::First)] {
+        let s = match peer.active_session(tid) {
+            Some(s) => s,
+            None => panic!("expected converged rematch session"),
+        };
+        assert_eq!(s.phase, SessionPhase::Playing);
+        assert_eq!(s.rematch_round, 1);
+        assert_eq!(s.local_side, expected_side);
+        assert_eq!(s.board.move_count(), 0);
+        assert!(!peer.has_pending_outbound(tid));
+    }
+
+    let (mut alice, mut bob) = setup(&mut ts, &mut mid);
+    assert!(alice.cancel_rematch(tid).is_ok());
+    let a_can = alice.drain_outbound()[0].clone();
+    assert!(bob.accept_rematch(tid).is_ok());
+    let b_acc = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_acc.action_id);
+
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, "ca2-acc", ts + 3, &b_acc.wire_text, false),
+        true,
+    );
+    assert!(!alice.has_pending_outbound(tid));
+    alice.handle_outbound_failed(
+        tid,
+        a_can.action_id,
+        OutboundFailureKind::NotDelivered,
+        "Không kết nối được",
+    );
+    let a_s = match alice.active_session(tid) {
+        Some(s) => s,
+        None => panic!("expected Alice session to remain playing"),
+    };
+    assert_eq!(a_s.phase, SessionPhase::Playing);
+    assert_eq!(a_s.rematch_round, 1);
+
+    let (mut alice, mut bob) = setup(&mut ts, &mut mid);
+    assert!(alice.cancel_rematch(tid).is_ok());
+    let a_can = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_can.action_id);
+    assert!(bob.accept_rematch(tid).is_ok());
+    let b_acc = bob.drain_outbound()[0].clone();
+
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "ca3-can", ts + 4, &a_can.wire_text, false),
+        true,
+    );
+    bob.handle_outbound_failed(
+        tid,
+        b_acc.action_id,
+        OutboundFailureKind::NotDelivered,
+        "Không kết nối được",
+    );
+    let b_s = match bob.active_session(tid) {
+        Some(s) => s,
+        None => panic!("expected Bob session after accept rollback"),
+    };
+    assert_eq!(b_s.phase, SessionPhase::Finished);
+    assert_eq!(b_s.rematch_round, 0);
+    assert!(!b_s.incoming_rematch_offer);
+}
+
+#[test]
+fn p2p_rematch_delayed_decline_for_old_offer_does_not_clear_new_offer() {
+    let tid = "peer-rematch-offer-id-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 19_000;
+    let mut mid = 1900;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    assert!(alice.resign(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+
+    assert!(alice.request_rematch(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.decline_rematch(tid).is_ok());
+    let b_dec_old = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_dec_old.action_id);
+
+    assert!(alice.cancel_rematch(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(alice.request_rematch(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, "oid-dec-old", ts + 1, &b_dec_old.wire_text, false),
+        true,
+    );
+    assert!(alice
+        .active_session(tid)
+        .is_some_and(|s| s.outgoing_rematch_offer));
+
+    assert!(bob.accept_rematch(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    for peer in [&alice, &bob] {
+        let s = match peer.active_session(tid) {
+            Some(s) => s,
+            None => panic!("expected started rematch session"),
+        };
+        assert_eq!(s.phase, SessionPhase::Playing);
+        assert_eq!(s.rematch_round, 1);
+    }
+}
+
+#[test]
+fn p2p_rematch_out_of_order_cancel_suppresses_delayed_offer() {
+    let tid = "peer-rematch-ooo-cancel-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 20_000;
+    let mut mid = 2000;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    assert!(alice.resign(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+
+    assert!(alice.request_rematch(tid).is_ok());
+    let a_offer1 = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_offer1.action_id);
+    assert!(alice.cancel_rematch(tid).is_ok());
+    let a_cancel1 = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_cancel1.action_id);
+
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "ooo-can-1", ts + 1, &a_cancel1.wire_text, false),
+        true,
+    );
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "ooo-off-1", ts + 2, &a_offer1.wire_text, false),
+        true,
+    );
+    assert!(!bob
+        .active_session(tid)
+        .is_some_and(|s| s.incoming_rematch_offer));
+
+    assert!(alice.request_rematch(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob
+        .active_session(tid)
+        .is_some_and(|s| s.incoming_rematch_offer));
+}
+
+#[test]
+fn p2p_out_of_order_decline_suppresses_delayed_invite_tombstone() {
+    let tid = "peer-invite-tombstone-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 21_000;
+    let mut mid = 2100;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    let inv1 = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, inv1.action_id);
+    alice.cancel_invite(tid);
+    let can1 = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, can1.action_id);
+
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "tomb-dec-1", ts + 1, &can1.wire_text, false),
+        true,
+    );
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "tomb-inv-1", ts + 2, &inv1.wire_text, false),
+        true,
+    );
+    assert!(bob.pending_invite(tid).is_none());
+    assert!(!bob.has_thread_game_state(tid));
+    assert!(bob.drain_toasts().is_empty());
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Chess, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.pending_invite(tid).is_some());
+    assert!(bob.has_thread_game_state(tid));
 }

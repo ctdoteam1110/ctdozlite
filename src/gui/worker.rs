@@ -867,6 +867,7 @@ pub enum WorkerCmd {
     RequestQrForAccount {
         account_uin: String,
         epoch: u64,
+        reason: String,
     },
     LoginPassword {
         phone: String,
@@ -5059,16 +5060,29 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             if let WorkerCmd::RequestQrForAccount {
                                 ref account_uin,
                                 epoch,
+                                ref reason,
                             } = cmd
                             {
-                                if !crate::chat::matches_account_activation(
-                                    account_uin,
-                                    epoch,
-                                    &crate::account_manager::active_uin(),
-                                    crate::account_manager::account_epoch(),
-                                ) {
+                                let should_start_qr = {
+                                    let mut sl = session.lock().await;
+                                    if sl.login.is_none()
+                                        || QR_LOGIN_ACTIVE
+                                            .load(std::sync::atomic::Ordering::SeqCst)
+                                        || !session_matches_activation(&sl, account_uin, epoch)
+                                    {
+                                        false
+                                    } else {
+                                        sl.mark_expired();
+                                        let _ = sl.save_to_file("session.json");
+                                        sl.logout();
+                                        true
+                                    }
+                                };
+                                if !should_start_qr {
                                     continue;
                                 }
+                                let _ = gui_tx.send(GuiEvent::SessionExpired(reason.clone()));
+                                egui_ctx.request_repaint();
                             }
                             if matches!(cmd, WorkerCmd::BeginAddAccount) {
                                 drain_silent_plugin_queues_with_failure(
@@ -5674,30 +5688,6 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let mut ps = poll_clone.lock().await;
                                         *ps = fresh_ps;
                                     }
-                                    sync_mute_snapshot_for_session(
-                                        &s,
-                                        &mut list,
-                                        &gui_tx_clone,
-                                    )
-                                    .await;
-                                    if let Ok(pinned_resp) = crate::chat::get_pinned(&s).await {
-                                        if let Some(pids) = crate::chat::parse_pinned_conversations_checked(&pinned_resp) {
-                                            crate::chat::apply_pinned_threads(&mut list, &pids);
-                                            if session_matches_activation(&s, &refresh_uin, req_epoch) {
-                                                let _ = gui_tx_clone.send(GuiEvent::PinnedSnapshotSynced {
-                                                    account: refresh_uin.clone(),
-                                                    epoch: req_epoch,
-                                                    pinned_ids: pids,
-                                                });
-                                            }
-                                        }
-                                    }
-                                    if session_matches_activation(&s, &refresh_uin, req_epoch) {
-                                        spawn_archived_chat_sync_for_session(&s, &gui_tx_clone, &ctx_clone);
-                                    }
-                                    let total_msgs: usize =
-                                        list.iter().map(|t| t.messages.len()).sum();
-                                    let n_threads = list.len();
                                     if session_matches_activation(&s, &refresh_uin, req_epoch)
                                         && refresh_wipe_gen == storage_wipe_gen()
                                     {
@@ -5729,7 +5719,36 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     packets: live_game_packets,
                                                 },
                                             );
+                                            ctx_clone.request_repaint();
                                         }
+                                    }
+                                    sync_mute_snapshot_for_session(
+                                        &s,
+                                        &mut list,
+                                        &gui_tx_clone,
+                                    )
+                                    .await;
+                                    if let Ok(pinned_resp) = crate::chat::get_pinned(&s).await {
+                                        if let Some(pids) = crate::chat::parse_pinned_conversations_checked(&pinned_resp) {
+                                            crate::chat::apply_pinned_threads(&mut list, &pids);
+                                            if session_matches_activation(&s, &refresh_uin, req_epoch) {
+                                                let _ = gui_tx_clone.send(GuiEvent::PinnedSnapshotSynced {
+                                                    account: refresh_uin.clone(),
+                                                    epoch: req_epoch,
+                                                    pinned_ids: pids,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if session_matches_activation(&s, &refresh_uin, req_epoch) {
+                                        spawn_archived_chat_sync_for_session(&s, &gui_tx_clone, &ctx_clone);
+                                    }
+                                    let total_msgs: usize =
+                                        list.iter().map(|t| t.messages.len()).sum();
+                                    let n_threads = list.len();
+                                    if session_matches_activation(&s, &refresh_uin, req_epoch)
+                                        && refresh_wipe_gen == storage_wipe_gen()
+                                    {
                                         enqueue_worker_message_delta(
                                             &refresh_uin,
                                             req_epoch,
@@ -7479,47 +7498,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 if crate::session::SessionStatus::from_error(&e)
                                                     == crate::session::SessionStatus::Expired
                                                 {
-                                                    let had_login = {
-                                                        let mut sl = session_clone.lock().await;
-                                                        if sl.login.is_none()
-                                                            || QR_LOGIN_ACTIVE.load(
-                                                                std::sync::atomic::Ordering::SeqCst,
-                                                            )
-                                                            || !session_matches_activation(
-                                                                &sl,
-                                                                &job.account_uin,
-                                                                job.epoch,
-                                                            )
-                                                        {
-                                                            false
-                                                        } else {
-                                                            sl.mark_expired();
-                                                            let _ =
-                                                                sl.save_to_file("session.json");
-                                                            sl.logout();
-                                                            true
-                                                        }
-                                                    };
-                                                    if had_login
-                                                        && !QR_LOGIN_ACTIVE.swap(
-                                                            true,
-                                                            std::sync::atomic::Ordering::SeqCst,
-                                                        )
-                                                    {
-                                                        let _ = gui_tx_clone.send(
-                                                            GuiEvent::SessionExpired(
-                                                                "Không thể gửi vì phiên zpw_sek đã hết hạn"
-                                                                    .into(),
-                                                            ),
+                                                    if let Some(tx) = WORKER_TX.get() {
+                                                        let _ = tx.send(
+                                                            WorkerCmd::RequestQrForAccount {
+                                                                account_uin: job.account_uin,
+                                                                epoch: job.epoch,
+                                                                reason: "Không thể gửi vì phiên zpw_sek đã hết hạn"
+                                                                    .to_string(),
+                                                            },
                                                         );
-                                                        if let Some(tx) = WORKER_TX.get() {
-                                                            let _ = tx.send(
-                                                                WorkerCmd::RequestQrForAccount {
-                                                                    account_uin: job.account_uin,
-                                                                    epoch: job.epoch,
-                                                                },
-                                                            );
-                                                        }
                                                     }
                                                 }
                                                 ctx_clone.request_repaint();
