@@ -9116,6 +9116,7 @@ impl ZaloGuiApp {
                     self.voice_recorder = None;
                     self.voice_player = None;
                     self.voice_loading_msg_id = None;
+                    self.intercept_board_game_threads(&mut threads, false);
                     self.unread_counts = unread_counts_from_read_points(&threads);
                     self.user_name = name.clone();
                     self.user_avatar = avatar;

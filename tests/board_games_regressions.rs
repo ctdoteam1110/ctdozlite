@@ -3320,3 +3320,195 @@ fn protocol_should_retain_game_only_thread_only_with_pending_invite() {
         false
     ));
 }
+
+#[test]
+fn p2p_crossed_draw_and_rematch_accept_survive_not_delivered_failure() {
+    let tid = "peer-cross-accept-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 13_000;
+    let mut mid = 1300;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+
+    assert!(alice.offer_draw(tid).is_ok());
+    assert!(bob.offer_draw(tid).is_ok());
+    let a_do = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_do.action_id);
+    let b_do = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_do.action_id);
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "cd-a", ts + 1, &a_do.wire_text, false),
+        true,
+    );
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, "cd-b", ts + 2, &b_do.wire_text, false),
+        true,
+    );
+
+    assert!(alice.respond_draw(tid, true).is_ok());
+    assert!(bob.respond_draw(tid, true).is_ok());
+    let a_dr = alice.drain_outbound()[0].clone();
+    let b_dr = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_dr.action_id);
+
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, "cd-acc-b", ts + 3, &b_dr.wire_text, false),
+        true,
+    );
+    assert!(!alice.has_pending_outbound(tid));
+
+    alice.handle_outbound_failed(
+        tid,
+        a_dr.action_id,
+        OutboundFailureKind::NotDelivered,
+        "Không kết nối được",
+    );
+    for peer in [&alice, &bob] {
+        let s = match peer.active_session(tid) {
+            Some(s) => s,
+            None => panic!("expected finished draw session"),
+        };
+        assert_eq!(s.phase, SessionPhase::Finished);
+        assert_eq!(
+            s.effective_outcome(),
+            GameOutcome::Draw(DrawReason::Agreement)
+        );
+    }
+
+    assert!(alice.request_rematch(tid).is_ok());
+    assert!(bob.request_rematch(tid).is_ok());
+    let a_ro = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_ro.action_id);
+    let b_ro = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_ro.action_id);
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "cr-a", ts + 4, &a_ro.wire_text, false),
+        true,
+    );
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, "cr-b", ts + 5, &b_ro.wire_text, false),
+        true,
+    );
+
+    assert!(alice.accept_rematch(tid).is_ok());
+    assert!(bob.accept_rematch(tid).is_ok());
+    let a_ra = alice.drain_outbound()[0].clone();
+    let b_ra = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_ra.action_id);
+
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, "cr-acc-b", ts + 6, &b_ra.wire_text, false),
+        true,
+    );
+    assert!(!alice.has_pending_outbound(tid));
+
+    alice.handle_outbound_failed(
+        tid,
+        a_ra.action_id,
+        OutboundFailureKind::NotDelivered,
+        "Không kết nối được",
+    );
+    let a_rem = match alice.active_session(tid) {
+        Some(s) => s,
+        None => panic!("expected alice rematch session"),
+    };
+    let b_rem = match bob.active_session(tid) {
+        Some(s) => s,
+        None => panic!("expected bob rematch session"),
+    };
+    assert_eq!(a_rem.phase, SessionPhase::Playing);
+    assert_eq!(b_rem.phase, SessionPhase::Playing);
+    assert_eq!(a_rem.rematch_round, 1);
+    assert_eq!(b_rem.rematch_round, 1);
+    assert_eq!(a_rem.local_side, PlayerSide::Second);
+    assert_eq!(b_rem.local_side, PlayerSide::First);
+}
+
+#[test]
+fn board_games_disable_guard_blocks_invites_rematch_offers_and_pending_outbound() {
+    let tid = "peer-disable-guard-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 14_000;
+    let mut mid = 1400;
+
+    assert!(!alice.has_blocking_state_for_disable());
+    assert!(!bob.has_blocking_state_for_disable());
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    assert!(alice.has_blocking_state_for_disable());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.pending_invite(tid).is_some());
+    assert!(!bob.has_active_match());
+    assert!(bob.has_blocking_state_for_disable());
+
+    assert!(bob.decline_invite(tid).is_ok());
+    assert!(bob.pending_invite(tid).is_none());
+    assert!(bob.active_session(tid).is_none());
+    assert!(bob.has_blocking_state_for_disable());
+    let dec_pkt = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, dec_pkt.action_id);
+    assert!(!bob.has_blocking_state_for_disable());
+
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, "dg-dec-1", ts + 1, &dec_pkt.wire_text, false),
+        true,
+    );
+    assert!(alice.active_session(tid).is_none());
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+
+    assert!(alice.resign(tid).is_ok());
+    assert!(!alice.has_active_match());
+    assert!(alice.has_blocking_state_for_disable());
+    let res_pkt = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, res_pkt.action_id);
+    assert!(!alice.has_blocking_state_for_disable());
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "dg-res-1", ts + 2, &res_pkt.wire_text, false),
+        true,
+    );
+
+    assert!(alice.request_rematch(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(!alice.has_active_match());
+    assert!(!bob.has_active_match());
+    assert!(alice.has_blocking_state_for_disable());
+    assert!(bob.has_blocking_state_for_disable());
+}

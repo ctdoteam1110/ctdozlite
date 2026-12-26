@@ -83,6 +83,37 @@ fn classify_silent_plugin_send_error(
     )
 }
 
+/// Drain all queued silent plugin jobs and emit `NotDelivered` failures so GUI pending actions settle cleanly.
+fn drain_silent_plugin_queues_with_failure(
+    queues: &std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<SilentPluginQueueKey, SilentPluginQueueEntry>>,
+    >,
+    gui_tx: &GuiTx,
+    ctx: &egui::Context,
+    reason: &str,
+) {
+    let drained: Vec<SilentPluginSendJob> = {
+        let mut map = queues.lock().unwrap_or_else(|err| err.into_inner());
+        map.drain()
+            .flat_map(|(_, entry)| entry.pending.into_iter())
+            .collect()
+    };
+    if drained.is_empty() {
+        return;
+    }
+    for job in drained {
+        let _ = gui_tx.send(GuiEvent::SilentPluginSendFailed {
+            account_uin: job.account_uin,
+            epoch: job.epoch,
+            thread_id: job.to_id,
+            action_id: job.action_id,
+            failure_kind: crate::board_games::OutboundFailureKind::NotDelivered,
+            error: reason.to_string(),
+        });
+    }
+    ctx.request_repaint();
+}
+
 /// Download, decrypt, and import a single Sync V2 message batch (`batchType == 1`),
 /// releasing `inflight` before emitting UI updates.
 async fn process_sync_v2_msg_batch(
@@ -4254,7 +4285,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::Logout => {
-                            silent_plugin_queues.lock().unwrap_or_else(|err| err.into_inner()).clear();
+                            drain_silent_plugin_queues_with_failure(
+                                &silent_plugin_queues,
+                                &gui_tx,
+                                &egui_ctx,
+                                "Phiên tài khoản đã thay đổi.",
+                            );
                             if let Some(operation) = backup_operation.take() {
                                 operation.cancel();
                             }
@@ -4281,7 +4317,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             egui_ctx.request_repaint();
                         }
                         WorkerCmd::ForgetLockAndSignOutAll => {
-                            silent_plugin_queues.lock().unwrap_or_else(|err| err.into_inner()).clear();
+                            drain_silent_plugin_queues_with_failure(
+                                &silent_plugin_queues,
+                                &gui_tx,
+                                &egui_ctx,
+                                "Phiên tài khoản đã thay đổi.",
+                            );
                             if let Some(operation) = backup_operation.take() {
                                 operation.cancel();
                             }
@@ -4298,7 +4339,6 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             .await;
                         }
                         WorkerCmd::SwitchAccount { target_uin } => {
-                            silent_plugin_queues.lock().unwrap_or_else(|err| err.into_inner()).clear();
                             if let Some(operation) = backup_operation.take() {
                                 operation.cancel();
                             }
@@ -4344,6 +4384,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let ava = s.login.as_ref().and_then(|l| if l.avatar.is_empty() { None } else { Some(l.avatar.clone()) });
                                     let send2me_id = s.login.as_ref().map(|l| l.send2me_id.clone()).unwrap_or_default();
                                     activate_account(&uin);
+                                    drain_silent_plugin_queues_with_failure(
+                                        &silent_plugin_queues,
+                                        &gui_tx,
+                                        &egui_ctx,
+                                        "Phiên tài khoản đã thay đổi.",
+                                    );
                                     let epoch = crate::account_manager::account_epoch();
                                     reset_archived_chat_version();
                                     drop(s);
@@ -5004,7 +5050,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         }
                         WorkerCmd::BeginAddAccount | WorkerCmd::RequestQr => {
                             if matches!(cmd, WorkerCmd::BeginAddAccount) {
-                                silent_plugin_queues.lock().unwrap_or_else(|err| err.into_inner()).clear();
+                                drain_silent_plugin_queues_with_failure(
+                                    &silent_plugin_queues,
+                                    &gui_tx,
+                                    &egui_ctx,
+                                    "Phiên tài khoản đã thay đổi.",
+                                );
                                 if let Err(err) = flush_storage_writer(&persist_tx).await {
                                     crate::logger::log_error("storage::add_account_flush", err);
                                 }

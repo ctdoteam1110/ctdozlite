@@ -278,6 +278,18 @@ impl BoardGamePluginState {
             .any(|s| s.phase != SessionPhase::Finished)
     }
 
+    /// Returns `true` when disabling or resetting the plugin would discard an active match,
+    /// pending invitation, rematch offer, or unsettled outbound transport action.
+    pub fn has_blocking_state_for_disable(&self) -> bool {
+        !self.pending_actions.is_empty()
+            || !self.pending_invites.is_empty()
+            || self.sessions.values().any(|s| {
+                s.phase != SessionPhase::Finished
+                    || s.incoming_rematch_offer
+                    || s.outgoing_rematch_offer
+            })
+    }
+
     /// Returns `true` when an outbound packet for `thread_id` is still awaiting transport settlement.
     pub fn has_pending_outbound(&self, thread_id: &str) -> bool {
         self.pending_actions.contains_key(thread_id)
@@ -1258,6 +1270,31 @@ impl BoardGamePluginState {
                 accept,
                 board_ply,
             } => {
+                let crossed_confirmed = accept
+                    && self.sessions.get(thread_id).is_some_and(|session| {
+                        let ply = session.board.move_count();
+                        session.match_id == packet.match_id
+                            && session.phase == SessionPhase::Finished
+                            && session.forced_outcome
+                                == Some(GameOutcome::Draw(DrawReason::Agreement))
+                            && side == session.local_side.opposite()
+                            && board_ply.is_none_or(|p| p == ply)
+                            && self.pending_actions.get(thread_id).is_some_and(|pending| {
+                                pending.pre_session.as_ref().is_some_and(|pre| {
+                                    pre.match_id == packet.match_id
+                                        && pre.phase == SessionPhase::Playing
+                                        && pre.board.move_count() == ply
+                                        && pre.has_outgoing_draw_offer()
+                                })
+                            })
+                    });
+                if crossed_confirmed {
+                    if let Some(session) = self.sessions.get_mut(thread_id) {
+                        session.seq = session.seq.max(packet.seq);
+                    }
+                    self.pending_actions.remove(thread_id);
+                    return;
+                }
                 let toast_text = {
                     let Some(session) = self.sessions.get_mut(thread_id) else {
                         return;
@@ -1363,6 +1400,28 @@ impl BoardGamePluginState {
                 );
             }
             WirePayload::RematchAccept { side, round } => {
+                let crossed_confirmed = self.sessions.get(thread_id).is_some_and(|session| {
+                    session.match_id == packet.match_id
+                        && session.phase == SessionPhase::Playing
+                        && session.rematch_round == round.saturating_add(1)
+                        && round < session.rematch_round
+                        && self.pending_actions.get(thread_id).is_some_and(|pending| {
+                            pending.pre_session.as_ref().is_some_and(|pre| {
+                                pre.match_id == packet.match_id
+                                    && pre.phase == SessionPhase::Finished
+                                    && pre.rematch_round == round
+                                    && pre.outgoing_rematch_offer
+                                    && side == pre.local_side.opposite()
+                            })
+                        })
+                });
+                if crossed_confirmed {
+                    if let Some(session) = self.sessions.get_mut(thread_id) {
+                        session.seq = session.seq.max(packet.seq);
+                    }
+                    self.pending_actions.remove(thread_id);
+                    return;
+                }
                 let game_name = {
                     let Some(session) = self.sessions.get_mut(thread_id) else {
                         return;

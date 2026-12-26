@@ -5704,8 +5704,11 @@ impl ZaloGuiApp {
                                                             if ext_id
                                                                 == crate::board_games::BUILTIN_BOARD_GAMES_PLUGIN_ID
                                                             {
-                                                                if self.board_games.has_active_match() {
-                                                                    self.show_toast("Không thể tắt tiện ích khi đang có ván cờ hoạt động hoặc lời mời chờ. Hãy kết thúc ván trước.");
+                                                                if self
+                                                                    .board_games
+                                                                    .has_blocking_state_for_disable()
+                                                                {
+                                                                    self.show_toast("Không thể tắt tiện ích khi đang có ván cờ, lời mời/tái đấu chờ hoặc thao tác đang đồng bộ.");
                                                                     block_disable = true;
                                                                     should_save = false;
                                                                 } else {
