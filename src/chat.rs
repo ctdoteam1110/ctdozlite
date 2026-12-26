@@ -10126,15 +10126,27 @@ pub async fn poll_new_messages(
     state: &mut PollState,
     threads: &mut Vec<Thread>,
 ) -> Result<()> {
-    poll_messages_and_previews(s, state, threads, true, true).await
+    poll_messages_and_previews(s, state, threads, true, true, None).await
 }
 
+/// Polls messages and previews while collecting raw `getChatFromPolling` payloads into `live_polled`.
+#[cfg(feature = "board-games")]
+pub(crate) async fn poll_gui_messages_with_live_delta(
+    s: &Session,
+    state: &mut PollState,
+    threads: &mut Vec<Thread>,
+    live_polled: &mut Vec<Thread>,
+) -> Result<()> {
+    poll_messages_and_previews(s, state, threads, false, false, Some(live_polled)).await
+}
+
+#[cfg(not(feature = "board-games"))]
 pub(crate) async fn poll_gui_messages(
     s: &Session,
     state: &mut PollState,
     threads: &mut Vec<Thread>,
 ) -> Result<()> {
-    poll_messages_and_previews(s, state, threads, false, false).await
+    poll_messages_and_previews(s, state, threads, false, false, None).await
 }
 
 pub(crate) async fn poll_gui_login_messages(
@@ -10142,7 +10154,7 @@ pub(crate) async fn poll_gui_login_messages(
     state: &mut PollState,
     threads: &mut Vec<Thread>,
 ) -> Result<()> {
-    poll_messages_and_previews(s, state, threads, true, false).await
+    poll_messages_and_previews(s, state, threads, true, false, None).await
 }
 
 async fn poll_messages_and_previews(
@@ -10151,6 +10163,7 @@ async fn poll_messages_and_previews(
     threads: &mut Vec<Thread>,
     preload_group_history: bool,
     persist_local: bool,
+    mut live_polled: Option<&mut Vec<Thread>>,
 ) -> Result<()> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
@@ -10165,6 +10178,9 @@ async fn poll_messages_and_previews(
         let Ok(lp_resp) = get_chat_from_polling(s, state).await else {
             break;
         };
+        if let Some(live_threads) = live_polled.as_deref_mut() {
+            merge_previews_for_account(live_threads, &lp_resp, self_uin.as_deref());
+        }
         merge_previews_for_account(threads, &lp_resp, self_uin.as_deref());
         let data_node = lp_resp.get("data").unwrap_or(&lp_resp);
         let more = data_node.get("more").and_then(Value::as_i64).unwrap_or(0);

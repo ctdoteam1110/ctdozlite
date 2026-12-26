@@ -5686,6 +5686,7 @@ impl ZaloGuiApp {
                                                         self.extension_consent_pending = Some(ext_id);
                                                     }
                                                     super::extension_ui::ExtensionUiAction::ToggleEnable { ext_id, enable } => {
+                                                        let mut should_save = true;
                                                         if enable {
                                                             if let Some(ext) = self
                                                                 .extension_registry
@@ -5699,29 +5700,37 @@ impl ZaloGuiApp {
                                                                 ext.needs_reconsent = false;
                                                             }
                                                         } else {
-                                                            self.extension_state.disable(&ext_id);
-                                                            if let Some(host) = &self.extension_host {
-                                                                host.stop_extension(&ext_id);
+                                                            let block_disable = !self.prepare_disable_board_games(&ext_id);
+                                                            if block_disable {
+                                                                should_save = false;
                                                             }
-                                                            if self
-                                                                .extension_active_tab
-                                                                .as_ref()
-                                                                .is_some_and(|(eid, _)| eid == &ext_id)
-                                                            {
-                                                                self.extension_active_tab = None;
-                                                            }
-                                                            if let Some(ext) = self
-                                                                .extension_registry
-                                                                .extensions
-                                                                .iter_mut()
-                                                                .find(|e| e.manifest.id == ext_id)
-                                                            {
-                                                                ext.enabled = false;
+                                                            if !block_disable {
+                                                                self.extension_state.disable(&ext_id);
+                                                                if let Some(host) = &self.extension_host {
+                                                                    host.stop_extension(&ext_id);
+                                                                }
+                                                                if self
+                                                                    .extension_active_tab
+                                                                    .as_ref()
+                                                                    .is_some_and(|(eid, _)| eid == &ext_id)
+                                                                {
+                                                                    self.extension_active_tab = None;
+                                                                }
+                                                                if let Some(ext) = self
+                                                                    .extension_registry
+                                                                    .extensions
+                                                                    .iter_mut()
+                                                                    .find(|e| e.manifest.id == ext_id)
+                                                                {
+                                                                    ext.enabled = false;
+                                                                }
                                                             }
                                                         }
-                                                        let _ = self.extension_state.save(
-                                                            std::path::Path::new("extensions_state.json"),
-                                                        );
+                                                        if should_save {
+                                                            let _ = self.extension_state.save(
+                                                                std::path::Path::new("extensions_state.json"),
+                                                            );
+                                                        }
                                                     }
                                                     super::extension_ui::ExtensionUiAction::RestartSidecar { ext_id } => {
                                                         if let Some(host) = &self.extension_host {

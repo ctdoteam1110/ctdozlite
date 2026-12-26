@@ -4173,16 +4173,43 @@ impl MessageStore {
     pub fn hydrate_thread_summaries(&self, threads: &mut Vec<Thread>) -> Result<()> {
         use rusqlite::OptionalExtension;
 
-        self.merge_stored_thread_metadata(threads)?;
-        let mut latest = self.conn.prepare(
+        #[cfg(not(feature = "board-games"))]
+        const LATEST_SUMMARY_SQL: &str =
             "SELECT msg_id, COALESCE(sender_id, ''), COALESCE(sender_name, ''),
                     COALESCE(substr(text, 1, 512), ''), ts, COALESCE(is_outgoing, 0)
              FROM messages WHERE thread_id = ?1 AND TRIM(COALESCE(text, '')) != ''
-             ORDER BY ts DESC LIMIT 1",
-        )?;
-        let mut is_blank_row = self.conn.prepare(
-            "SELECT 1 FROM messages WHERE msg_id = ?1 AND TRIM(COALESCE(text, '')) = ''",
-        )?;
+             ORDER BY ts DESC LIMIT 1";
+        #[cfg(feature = "board-games")]
+        const LATEST_SUMMARY_SQL: &str =
+            "SELECT msg_id, COALESCE(sender_id, ''), COALESCE(sender_name, ''),
+                    COALESCE(substr(text, 1, 512), ''), ts, COALESCE(is_outgoing, 0)
+             FROM messages
+             WHERE thread_id = ?1
+               AND TRIM(COALESCE(text, '')) != ''
+               AND NOT (
+                   substr(TRIM(COALESCE(text, ''), char(9, 10, 11, 12, 13, 32)), 1, 16) = '[[CTDOZ_GAME_V1:'
+                   AND substr(TRIM(COALESCE(text, ''), char(9, 10, 11, 12, 13, 32)), -2) = ']]'
+               )
+             ORDER BY ts DESC LIMIT 1";
+
+        #[cfg(not(feature = "board-games"))]
+        const SKIPPABLE_SNAPSHOT_ROW_SQL: &str =
+            "SELECT 1 FROM messages WHERE msg_id = ?1 AND TRIM(COALESCE(text, '')) = ''";
+        #[cfg(feature = "board-games")]
+        const SKIPPABLE_SNAPSHOT_ROW_SQL: &str =
+            "SELECT 1 FROM messages
+             WHERE msg_id = ?1
+               AND (
+                   TRIM(COALESCE(text, '')) = ''
+                   OR (
+                       substr(TRIM(COALESCE(text, ''), char(9, 10, 11, 12, 13, 32)), 1, 16) = '[[CTDOZ_GAME_V1:'
+                       AND substr(TRIM(COALESCE(text, ''), char(9, 10, 11, 12, 13, 32)), -2) = ']]'
+                   )
+               )";
+
+        self.merge_stored_thread_metadata(threads)?;
+        let mut latest = self.conn.prepare(LATEST_SUMMARY_SQL)?;
+        let mut is_skippable_row = self.conn.prepare(SKIPPABLE_SNAPSHOT_ROW_SQL)?;
         for thread in threads {
             let row = latest
                 .query_row([&thread.id], |row| {
@@ -4200,7 +4227,7 @@ impl MessageStore {
                 let meta = &mut thread.presentation;
                 if thread.preview.is_empty()
                     || ts > meta.last_message_ts
-                    || is_blank_row.exists([&meta.last_message_id])?
+                    || is_skippable_row.exists([&meta.last_message_id])?
                 {
                     thread.preview = text.replace('\n', " ");
                     thread.time = crate::clock::message_time(ts);
