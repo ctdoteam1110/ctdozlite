@@ -1892,12 +1892,17 @@ impl MessageStore {
                 msg_id TEXT NOT NULL DEFAULT '',
                 due_at INTEGER NOT NULL DEFAULT 0,
                 text_preview TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL DEFAULT 0
+                created_at INTEGER NOT NULL DEFAULT 0,
+                notified_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_reminders_due ON message_reminders(due_at);",
         )?;
         let _ = conn.execute(
             "ALTER TABLE drafts ADD COLUMN mentions_json TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE message_reminders ADD COLUMN notified_at INTEGER NOT NULL DEFAULT 0",
             [],
         );
         Ok(())
@@ -2683,11 +2688,16 @@ impl MessageStore {
         .unwrap_or_default()
     }
 
-    /// Claim + xoá atomically các reminder tới hạn (`due_at <= now`) để worker bắn toast đúng 1 lần.
+    /// Claim các reminder tới hạn (`due_at <= now` và chưa bắn thông báo) để worker bắn toast
+    /// đúng 1 lần, nhưng GIỮ nguyên dòng trong SQLite (`notified_at = now_sec`) để không mất mục
+    /// khi người dùng bấm "Để sau" hoặc chưa tải kịp tin nhắn gốc (#394).
     pub fn claim_due_reminders(&mut self, now_sec: i64) -> Vec<ReminderItem> {
+        let _ = Self::ensure_draft_reminder_schema(&self.conn);
         let mut stmt = match self.conn.prepare(
             "SELECT id, thread_id, msg_id, due_at, text_preview, created_at
-             FROM message_reminders WHERE due_at > 0 AND due_at <= ?1 ORDER BY due_at ASC",
+             FROM message_reminders
+             WHERE due_at > 0 AND due_at <= ?1 AND notified_at = 0
+             ORDER BY due_at ASC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -2710,13 +2720,53 @@ impl MessageStore {
             return due;
         }
         let ids: Vec<i64> = due.iter().map(|r| r.id).collect();
-        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("DELETE FROM message_reminders WHERE id IN ({placeholders})");
-        let _ = self.conn.execute(
-            &sql,
-            rusqlite::params_from_iter(ids.iter()),
+        let placeholders = (0..ids.len())
+            .map(|idx| format!("?{}", idx + 2))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "UPDATE message_reminders SET notified_at = ?1 WHERE id IN ({placeholders})"
         );
+        let mut bind_vals: Vec<i64> = Vec::with_capacity(ids.len() + 1);
+        bind_vals.push(now_sec.max(1));
+        bind_vals.extend(ids);
+        let _ = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(bind_vals.iter()));
         due
+    }
+
+    /// Hoãn các reminder đã chọn sang mốc `new_due_at` mới và đặt lại `notified_at = 0`
+    /// để worker nhắc lại khi đến hạn (#394).
+    pub fn snooze_reminders(&mut self, ids: &[i64], new_due_at: i64) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let _ = Self::ensure_draft_reminder_schema(&self.conn);
+        let placeholders = (0..ids.len())
+            .map(|idx| format!("?{}", idx + 2))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "UPDATE message_reminders SET due_at = ?1, notified_at = 0 WHERE id IN ({placeholders})"
+        );
+        let mut bind_vals: Vec<i64> = Vec::with_capacity(ids.len() + 1);
+        bind_vals.push(new_due_at);
+        bind_vals.extend_from_slice(ids);
+        let updated = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(bind_vals.iter()))?;
+        Ok(updated)
+    }
+
+    /// Xoá các reminder đã tới hạn ứng với `(thread_id, msg_id)` sau khi người dùng nhảy tới tin thành công.
+    pub fn complete_due_reminder_target(&mut self, thread_id: &str, msg_id: &str) -> Result<usize> {
+        let _ = Self::ensure_draft_reminder_schema(&self.conn);
+        let rows = self.conn.execute(
+            "DELETE FROM message_reminders WHERE thread_id = ?1 AND msg_id = ?2 AND notified_at > 0",
+            params![thread_id, msg_id],
+        )?;
+        Ok(rows)
     }
 
     /// Xoá 1 reminder theo id. Trả `true` nếu có row bị xoá.
