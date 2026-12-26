@@ -4600,6 +4600,7 @@ impl ZaloGuiApp {
                                         {
                                             self.refresh_saved_items();
                                             self.toast_due_saved();
+                                            self.saved_modal_open = true;
                                         }
                                     });
                                     ui.add_space(12.0);

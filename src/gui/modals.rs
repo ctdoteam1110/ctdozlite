@@ -702,6 +702,60 @@ pub fn image_viewer_wheel_zoom(zoom: f32, accum: f32, scroll_y: f32, notch: f32)
     (new_zoom, next_accum)
 }
 
+/// Computes the 100%-zoom base size that fits a `tex_w x tex_h` texture inside
+/// `max_stage_w x max_stage_h` (up to 1.5x upscale) while preserving aspect ratio.
+pub fn image_viewer_fit_base_size(
+    tex_w: usize,
+    tex_h: usize,
+    max_stage_w: f32,
+    max_stage_h: f32,
+) -> (f32, f32) {
+    let tw_f = tex_w.max(1) as f32;
+    let th_f = tex_h.max(1) as f32;
+    let stage_w = max_stage_w.max(1.0);
+    let stage_h = max_stage_h.max(1.0);
+    let fit_scale = (stage_w / tw_f).min(stage_h / th_f).min(1.5);
+    (tw_f * fit_scale, th_f * fit_scale)
+}
+
+/// Computes the aspect-ratio-preserving display size for the image viewer.
+///
+/// Scales `(base_w, base_h)` by `zoom` uniformly. If the larger side would fall
+/// below `48.0` points, both dimensions are scaled up by the same factor so the
+/// image remains visible without stretching either axis.
+pub fn image_viewer_display_size(base_w: f32, base_h: f32, zoom: f32) -> (f32, f32) {
+    if !base_w.is_finite() || !base_h.is_finite() || base_w <= 0.0 || base_h <= 0.0 {
+        return (48.0, 48.0);
+    }
+    let z = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        0.25
+    };
+    let raw_w = base_w * z;
+    let raw_h = base_h * z;
+    let max_side = raw_w.max(raw_h);
+    if max_side < 48.0 && max_side > 0.0 {
+        let lift = 48.0 / max_side;
+        (raw_w * lift, raw_h * lift)
+    } else {
+        (raw_w, raw_h)
+    }
+}
+
+/// Parses an optional due-date edit string for a saved message.
+///
+/// Empty or whitespace-only input returns `Ok(None)` (clear due date).
+/// Valid schedule input returns `Ok(Some(ts))`.
+/// Non-empty invalid input returns `Err(msg)`.
+pub fn parse_saved_due_edit(raw: &str, now_ts: i64) -> Result<Option<i64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    crate::scheduler::parse_custom_schedule_input(trimmed, now_ts).map(Some)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PhoneSyncUiAction {
     None,
@@ -9475,6 +9529,7 @@ impl ZaloGuiApp {
         let mut jump_to: Option<(usize, String)> = None;
         let mut unsave: Option<String> = None;
         let mut save_note: Option<(String, String, String, i64)> = None;
+        let mut due_error: Option<String> = None;
         let screen = ctx.content_rect();
         egui::Window::new("Đã lưu")
             .open(&mut open)
@@ -9563,15 +9618,35 @@ impl ZaloGuiApp {
                                         .clicked()
                                     {
                                         let note = self.saved_note_drafts.get(&item.msg_id).cloned().unwrap_or_else(|| item.note.clone());
-                                        let due_raw = self.saved_due_drafts.get(&item.msg_id).cloned().unwrap_or_default();
-                                        let due_at = if due_raw.trim().is_empty() { item.due_at } else { crate::scheduler::parse_custom_schedule_input(&due_raw, chrono::Local::now().timestamp()).unwrap_or(item.due_at) };
-                                        save_note = Some((item.msg_id.clone(), item.thread_id.clone(), note, due_at));
+                                        let due_res = match self.saved_due_drafts.get(&item.msg_id) {
+                                            Some(due_raw) => parse_saved_due_edit(
+                                                due_raw,
+                                                chrono::Local::now().timestamp(),
+                                            ),
+                                            None => Ok((item.due_at > 0).then_some(item.due_at)),
+                                        };
+                                        match due_res {
+                                            Ok(due_opt) => {
+                                                save_note = Some((
+                                                    item.msg_id.clone(),
+                                                    item.thread_id.clone(),
+                                                    note,
+                                                    due_opt.unwrap_or(0),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                due_error = Some(err);
+                                            }
+                                        }
                                     }
                                 });
                             });
                     }
                 });
             });
+        if let Some(err) = due_error {
+            self.show_toast(format!("⚠️ {err}"));
+        }
         if let Some(mid) = unsave {
             if !self.account_switch_in_flight {
                 self.persist_gui_db_write_async(super::worker::GuiDbWrite::UnsaveMessageItem {
@@ -13701,10 +13776,8 @@ impl ZaloGuiApp {
 
         let (base_w, base_h, natural_dims) = if let Some(ref tex) = active_tex {
             let [tw, th] = tex.size();
-            let tw_f = (tw.max(1)) as f32;
-            let th_f = (th.max(1)) as f32;
-            let fit_scale = (max_stage_w / tw_f).min(max_stage_h / th_f).min(1.5);
-            (tw_f * fit_scale, th_f * fit_scale, Some((tw, th)))
+            let (bw, bh) = image_viewer_fit_base_size(tw, th, max_stage_w, max_stage_h);
+            (bw, bh, Some((tw, th)))
         } else {
             (340.0_f32.min(max_stage_w), 220.0_f32.min(max_stage_h), None)
         };
@@ -13727,8 +13800,7 @@ impl ZaloGuiApp {
             viewer.zoom = new_zoom;
         }
 
-        let disp_w = (base_w * viewer.zoom).max(48.0);
-        let disp_h = (base_h * viewer.zoom).max(48.0);
+        let (disp_w, disp_h) = image_viewer_display_size(base_w, base_h, viewer.zoom);
 
         // Clamp pan so the image stays centered when <= stage size, and pans within bounds when enlarged
         let max_pan_x = ((disp_w - stage_area_rect.width() + 40.0) * 0.5).max(0.0);

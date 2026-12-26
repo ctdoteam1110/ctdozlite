@@ -65,7 +65,8 @@ use theme::*;
 pub use crate::media::run_bounded_pipe_command;
 pub use modals::{
     call_bottom_panel_height, clamp_progress_fraction, compute_call_incoming_columns,
-    compute_call_top_bar_layout, image_viewer_fetch_exhausted, image_viewer_wheel_zoom,
+    compute_call_top_bar_layout, image_viewer_display_size, image_viewer_fetch_exhausted,
+    image_viewer_fit_base_size, image_viewer_wheel_zoom, parse_saved_due_edit,
     toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
 pub use i18n::UiLang;
@@ -12138,16 +12139,30 @@ const HIDDEN_HEARTBEAT: Duration = Duration::from_millis(150);
 pub(super) static URGENT_UI_WAKEUP: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Scales `egui::Event::MouseWheel` events by `scroll_scale` unless an image viewer
+/// overlay is open (where one wheel notch must always map to one zoom step).
+pub fn apply_wheel_scroll_scale(
+    events: &mut [egui::Event],
+    scroll_scale: f32,
+    image_viewer_open: bool,
+) {
+    if image_viewer_open || (scroll_scale - 1.0).abs() <= f32::EPSILON {
+        return;
+    }
+    for event in events {
+        if let egui::Event::MouseWheel { delta, .. } = event {
+            *delta *= scroll_scale;
+        }
+    }
+}
+
 impl eframe::App for ZaloGuiApp {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        let scroll_scale = self.settings.normalized_scroll_speed();
-        if (scroll_scale - 1.0).abs() > f32::EPSILON {
-            for event in &mut raw_input.events {
-                if let egui::Event::MouseWheel { delta, .. } = event {
-                    *delta *= scroll_scale;
-                }
-            }
-        }
+        apply_wheel_scroll_scale(
+            &mut raw_input.events,
+            self.settings.normalized_scroll_speed(),
+            self.image_viewer.is_some(),
+        );
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
