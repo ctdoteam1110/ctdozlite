@@ -6,8 +6,8 @@ use crate::board_games::{
     caro::CaroGame,
     chess::{ChessGame, ChessPiece, ChessPieceKind},
     xiangqi::{XiangqiGame, XiangqiPiece, XiangqiPieceKind},
-    BoardGamePluginState, BoardPos, GameBoard, GameKind, GameMove, GameOutcome, GameSession,
-    PlayerSide, PromotionPiece, SessionPhase,
+    BoardGamePluginState, BoardPos, DrawReason, GameBoard, GameKind, GameMove, GameOutcome,
+    GameSession, PlayerSide, PromotionPiece, SessionPhase,
 };
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Pos2, Rect,
@@ -35,8 +35,12 @@ struct SessionSnapshot {
     turn: PlayerSide,
     move_count: usize,
     outcome: GameOutcome,
-    pending_draw_offer_from: Option<PlayerSide>,
-    pending_rematch_from: Option<PlayerSide>,
+    has_outgoing_draw_offer: bool,
+    has_incoming_draw_offer: bool,
+    outgoing_rematch_offer: bool,
+    incoming_rematch_offer: bool,
+    has_pending_outbound: bool,
+    claimable_draw_reason: Option<DrawReason>,
     status_notice: Option<String>,
     selected_cell: Option<BoardPos>,
     pending_promotion: Option<(BoardPos, BoardPos)>,
@@ -66,6 +70,7 @@ enum WindowAction {
     Resign,
     OfferDraw,
     RespondDraw(bool),
+    ClaimDraw,
     RequestRematch,
     AcceptRematch,
     Minimize,
@@ -172,6 +177,7 @@ pub(super) fn render_incoming_invite_banner(
     let pal = chat.pal;
     let user_side = invite.host_side.opposite();
 
+    let invite_controls_enabled = !plugin.has_pending_outbound(chat.thread_id);
     let mut accept_clicked = false;
     let mut decline_clicked = false;
 
@@ -207,19 +213,29 @@ pub(super) fn render_incoming_invite_banner(
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add(secondary_button(
-                            &format!("{} Từ chối", lucide::X),
-                            pal,
-                            false,
-                        ))
-                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .add_enabled(
+                            invite_controls_enabled,
+                            secondary_button(&format!("{} Từ chối", lucide::X), pal, false),
+                        )
+                        .on_hover_cursor(if invite_controls_enabled {
+                            CursorIcon::PointingHand
+                        } else {
+                            CursorIcon::Default
+                        })
                         .clicked()
                     {
                         decline_clicked = true;
                     }
                     if ui
-                        .add(primary_button(&format!("{} Chấp nhận", lucide::CHECK), pal))
-                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .add_enabled(
+                            invite_controls_enabled,
+                            primary_button(&format!("{} Chấp nhận", lucide::CHECK), pal),
+                        )
+                        .on_hover_cursor(if invite_controls_enabled {
+                            CursorIcon::PointingHand
+                        } else {
+                            CursorIcon::Default
+                        })
                         .clicked()
                     {
                         accept_clicked = true;
@@ -246,8 +262,9 @@ pub(super) fn render_game_window(
         None => return,
     };
 
+    let has_pending_outbound = plugin.has_pending_outbound(&thread_id);
     let snapshot = match plugin.active_session(&thread_id) {
-        Some(session) => snapshot_session(session),
+        Some(session) => snapshot_session(session, has_pending_outbound),
         None => {
             plugin.close_session_window();
             return;
@@ -288,10 +305,19 @@ pub(super) fn render_game_window(
                 ui.add_space(4.0);
                 render_notice_banner(ui, notice, &snapshot, pal);
             }
+            if snapshot.has_pending_outbound {
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new("Đang đồng bộ thao tác qua kênh chat ẩn…")
+                        .size(11.0)
+                        .color(pal.warning),
+                );
+            }
 
             ui.add_space(6.0);
-            let can_move =
-                snapshot.phase == SessionPhase::Playing && snapshot.turn == snapshot.local_side;
+            let can_move = !snapshot.has_pending_outbound
+                && snapshot.phase == SessionPhase::Playing
+                && snapshot.turn == snapshot.local_side;
             let render_state = BoardRenderState {
                 local_side: snapshot.local_side,
                 can_move,
@@ -352,7 +378,7 @@ fn render_launcher_popup_contents(
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.label(
-            RichText::new("Board Games P2P")
+            RichText::new("Trò chơi bàn cờ P2P")
                 .font(FontId::new(14.0, font_family_semibold()))
                 .color(pal.text_primary),
         );
@@ -445,6 +471,7 @@ fn render_launcher_popup_contents(
                 host_side: inv.host_side,
             });
         if let Some(inv) = invite_summary {
+            let invite_controls_enabled = !plugin.has_pending_outbound(chat.thread_id);
             let mut accept_inv = false;
             let mut decline_inv = false;
             egui::Frame::NONE
@@ -474,19 +501,29 @@ fn render_launcher_popup_contents(
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .add(primary_button(&format!("{} Chấp nhận", lucide::CHECK), pal))
-                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .add_enabled(
+                                invite_controls_enabled,
+                                primary_button(&format!("{} Chấp nhận", lucide::CHECK), pal),
+                            )
+                            .on_hover_cursor(if invite_controls_enabled {
+                                CursorIcon::PointingHand
+                            } else {
+                                CursorIcon::Default
+                            })
                             .clicked()
                         {
                             accept_inv = true;
                         }
                         if ui
-                            .add(secondary_button(
-                                &format!("{} Từ chối", lucide::X),
-                                pal,
-                                false,
-                            ))
-                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .add_enabled(
+                                invite_controls_enabled,
+                                secondary_button(&format!("{} Từ chối", lucide::X), pal, false),
+                            )
+                            .on_hover_cursor(if invite_controls_enabled {
+                                CursorIcon::PointingHand
+                            } else {
+                                CursorIcon::Default
+                            })
                             .clicked()
                         {
                             decline_inv = true;
@@ -626,7 +663,7 @@ fn render_game_card(ui: &mut egui::Ui, kind: GameKind, pal: &ThemePalette) -> bo
 }
 
 /// Captures an immutable snapshot of session state for safe UI rendering.
-fn snapshot_session(session: &GameSession) -> SessionSnapshot {
+fn snapshot_session(session: &GameSession, has_pending_outbound: bool) -> SessionSnapshot {
     SessionSnapshot {
         kind: session.board.kind(),
         peer_name: session.peer_name.clone(),
@@ -635,8 +672,12 @@ fn snapshot_session(session: &GameSession) -> SessionSnapshot {
         turn: session.board.turn(),
         move_count: session.board.move_count(),
         outcome: session.effective_outcome(),
-        pending_draw_offer_from: session.pending_draw_offer_from,
-        pending_rematch_from: session.pending_rematch_from,
+        has_outgoing_draw_offer: session.has_outgoing_draw_offer(),
+        has_incoming_draw_offer: session.has_incoming_draw_offer(),
+        outgoing_rematch_offer: session.outgoing_rematch_offer,
+        incoming_rematch_offer: session.incoming_rematch_offer,
+        has_pending_outbound,
+        claimable_draw_reason: session.claimable_draw_reason(),
         status_notice: session.status_notice.clone(),
         selected_cell: session.selected_cell,
         pending_promotion: session.pending_promotion,
@@ -683,6 +724,13 @@ fn apply_window_action(plugin: &mut BoardGamePluginState, thread_id: &str, actio
         }
         WindowAction::RespondDraw(accept) => {
             if let Err(err) = plugin.respond_draw(thread_id, accept) {
+                if let Some(session) = plugin.active_session_mut(thread_id) {
+                    session.status_notice = Some(err);
+                }
+            }
+        }
+        WindowAction::ClaimDraw => {
+            if let Err(err) = plugin.claim_draw(thread_id) {
                 if let Some(session) = plugin.active_session_mut(thread_id) {
                     session.status_notice = Some(err);
                 }
@@ -1719,14 +1767,18 @@ fn render_window_footer(
     pal: &ThemePalette,
 ) -> Option<WindowAction> {
     let mut action: Option<WindowAction> = None;
-    let opp = snap.local_side.opposite();
+    let controls_enabled = !snap.has_pending_outbound;
 
     match snap.phase {
         SessionPhase::WaitingAccept => {
             ui.horizontal(|ui| {
                 if ui
-                    .add(secondary_button("Hủy lời mời", pal, true))
-                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .add_enabled(controls_enabled, secondary_button("Hủy lời mời", pal, true))
+                    .on_hover_cursor(if controls_enabled {
+                        CursorIcon::PointingHand
+                    } else {
+                        CursorIcon::Default
+                    })
                     .clicked()
                 {
                     action = Some(WindowAction::CancelInvite);
@@ -1747,7 +1799,7 @@ fn render_window_footer(
             });
         }
         SessionPhase::Playing => {
-            if snap.pending_draw_offer_from == Some(opp) {
+            if snap.has_incoming_draw_offer {
                 egui::Frame::NONE
                     .fill(pal.soft_tint(pal.warning))
                     .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.warning)))
@@ -1763,15 +1815,29 @@ fn render_window_footer(
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
-                                    .add(secondary_button("Từ chối", pal, false))
-                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .add_enabled(
+                                        controls_enabled,
+                                        secondary_button("Từ chối", pal, false),
+                                    )
+                                    .on_hover_cursor(if controls_enabled {
+                                        CursorIcon::PointingHand
+                                    } else {
+                                        CursorIcon::Default
+                                    })
                                     .clicked()
                                 {
                                     action = Some(WindowAction::RespondDraw(false));
                                 }
                                 if ui
-                                    .add(primary_button("Đồng ý hòa", pal))
-                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .add_enabled(
+                                        controls_enabled,
+                                        primary_button("Đồng ý hòa", pal),
+                                    )
+                                    .on_hover_cursor(if controls_enabled {
+                                        CursorIcon::PointingHand
+                                    } else {
+                                        CursorIcon::Default
+                                    })
                                     .clicked()
                                 {
                                     action = Some(WindowAction::RespondDraw(true));
@@ -1781,29 +1847,52 @@ fn render_window_footer(
                     });
                 ui.add_space(4.0);
             }
-            ui.horizontal(|ui| {
-                if snap.pending_draw_offer_from != Some(opp) {
-                    let already_offered = snap.pending_draw_offer_from == Some(snap.local_side);
-                    let label = if already_offered {
-                        "Đã gửi xin hòa"
-                    } else {
-                        "Xin hòa"
+            if snap.turn == snap.local_side {
+                if let Some(reason) = snap.claimable_draw_reason {
+                    let claim_label = match reason {
+                        DrawReason::ThreefoldRepetition => "Yêu cầu hòa (lặp 3 lần)",
+                        DrawReason::FiftyMoveRule => "Yêu cầu hòa (50 nước)",
+                        _ => "Yêu cầu hòa theo luật",
                     };
                     if ui
-                        .add_enabled(!already_offered, secondary_button(label, pal, false))
-                        .on_hover_cursor(if already_offered {
-                            CursorIcon::Default
-                        } else {
+                        .add_enabled(controls_enabled, primary_button(claim_label, pal))
+                        .on_hover_cursor(if controls_enabled {
                             CursorIcon::PointingHand
+                        } else {
+                            CursorIcon::Default
                         })
                         .clicked()
                     {
-                        action = Some(WindowAction::OfferDraw);
+                        action = Some(WindowAction::ClaimDraw);
                     }
+                    ui.add_space(4.0);
+                }
+            }
+            ui.horizontal(|ui| {
+                let draw_enabled = controls_enabled && !snap.has_outgoing_draw_offer;
+                let label = if snap.has_outgoing_draw_offer {
+                    "Đã gửi xin hòa"
+                } else {
+                    "Xin hòa"
+                };
+                if ui
+                    .add_enabled(draw_enabled, secondary_button(label, pal, false))
+                    .on_hover_cursor(if draw_enabled {
+                        CursorIcon::PointingHand
+                    } else {
+                        CursorIcon::Default
+                    })
+                    .clicked()
+                {
+                    action = Some(WindowAction::OfferDraw);
                 }
                 if ui
-                    .add(secondary_button("Đầu hàng", pal, true))
-                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .add_enabled(controls_enabled, secondary_button("Đầu hàng", pal, true))
+                    .on_hover_cursor(if controls_enabled {
+                        CursorIcon::PointingHand
+                    } else {
+                        CursorIcon::Default
+                    })
                     .clicked()
                 {
                     action = Some(WindowAction::Resign);
@@ -1824,7 +1913,7 @@ fn render_window_footer(
             });
         }
         SessionPhase::Finished => {
-            if snap.pending_rematch_from == Some(opp) {
+            if snap.incoming_rematch_offer {
                 egui::Frame::NONE
                     .fill(pal.soft_tint(pal.primary))
                     .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.primary)))
@@ -1840,11 +1929,18 @@ fn render_window_footer(
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
-                                    .add(primary_button(
-                                        &format!("{} Chơi lại", lucide::REFRESH),
-                                        pal,
-                                    ))
-                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .add_enabled(
+                                        controls_enabled,
+                                        primary_button(
+                                            &format!("{} Chấp nhận chơi lại", lucide::REFRESH),
+                                            pal,
+                                        ),
+                                    )
+                                    .on_hover_cursor(if controls_enabled {
+                                        CursorIcon::PointingHand
+                                    } else {
+                                        CursorIcon::Default
+                                    })
                                     .clicked()
                                 {
                                     action = Some(WindowAction::AcceptRematch);
@@ -1855,19 +1951,19 @@ fn render_window_footer(
                 ui.add_space(4.0);
             }
             ui.horizontal(|ui| {
-                if snap.pending_rematch_from != Some(opp) {
-                    let already_sent = snap.pending_rematch_from == Some(snap.local_side);
-                    let label = if already_sent {
-                        "Đã mời chơi lại".to_string()
+                if !snap.incoming_rematch_offer {
+                    let rematch_enabled = controls_enabled && !snap.outgoing_rematch_offer;
+                    let label = if snap.outgoing_rematch_offer {
+                        "Đã gửi mời chơi lại".to_string()
                     } else {
                         format!("{} Chơi lại", lucide::REFRESH)
                     };
                     if ui
-                        .add_enabled(!already_sent, primary_button(&label, pal))
-                        .on_hover_cursor(if already_sent {
-                            CursorIcon::Default
-                        } else {
+                        .add_enabled(rematch_enabled, primary_button(&label, pal))
+                        .on_hover_cursor(if rematch_enabled {
                             CursorIcon::PointingHand
+                        } else {
+                            CursorIcon::Default
                         })
                         .clicked()
                     {

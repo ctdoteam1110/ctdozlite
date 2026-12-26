@@ -125,6 +125,7 @@ fn relay_outbound(
         assert_eq!(pkt.thread_id, thread_id);
         assert_eq!(pkt.is_group, is_group);
         assert!(is_game_protocol_text(&pkt.wire_text));
+        sender.confirm_outbound_sent(&pkt.thread_id, pkt.action_id);
         *ts_counter += 1;
         *msg_id_counter += 1;
         let mut thread = Thread {
@@ -1073,8 +1074,11 @@ fn chess_castling_kingside_queenside_and_revocations() {
     let mut through_check = ChessGame::new();
     play_chess_moves(
         &mut through_check,
-        &["e2e4", "b7b6", "g2g3", "c8a6", "f1h3", "e7e6", "g1f3"],
+        &[
+            "e2e4", "b7b6", "g2g3", "c8a6", "f1h3", "e7e6", "g1f3", "h7h6",
+        ],
     );
+    assert_eq!(through_check.turn(), PlayerSide::First);
     assert!(!through_check.is_in_check(PlayerSide::First));
     assert_vi_err(
         through_check.apply_move(&step(sq("e1"), sq("g1"))),
@@ -1212,17 +1216,83 @@ fn chess_stalemate_draw() {
 }
 
 #[test]
-fn chess_fifty_move_rule_draw() {
+fn chess_fifty_move_claim_and_seventy_five_move_auto_draw() {
+    let white_cycle = [
+        "d1e2", "e2f3", "f3f4", "f4e4", "e4d4", "d4c4", "c4h4", "h4g4", "g4d1",
+    ];
+    let black_cycle = [
+        "d8e7", "e7f6", "f6f5", "f5e5", "e5d5", "d5c5", "c5b5", "b5h5", "h5g5", "g5d8",
+    ];
     let mut game = ChessGame::new();
-    for cycle in 0..25 {
-        play_chess_moves(&mut game, &["g1f3", "g8f6", "f3g1"]);
-        if cycle == 24 {
+    play_chess_moves(&mut game, &["e2e3", "e7e6"]);
+    for round in 0..50 {
+        play_chess_moves(&mut game, &[white_cycle[round % white_cycle.len()]]);
+        if round == 49 {
+            assert_eq!(game.move_count(), 101);
+            assert!(!game.can_claim_fifty_move_draw());
             assert_eq!(game.outcome(), GameOutcome::Ongoing);
         }
-        play_chess_moves(&mut game, &["f6g8"]);
+        play_chess_moves(&mut game, &[black_cycle[round % black_cycle.len()]]);
     }
-    assert_eq!(game.move_count(), 100);
-    assert_eq!(game.outcome(), GameOutcome::Draw(DrawReason::FiftyMoveRule));
+    assert_eq!(game.move_count(), 102);
+    assert_eq!(game.outcome(), GameOutcome::Ongoing);
+    assert!(!game.can_claim_threefold_repetition());
+    assert!(game.can_claim_fifty_move_draw());
+    assert_eq!(
+        game.claimable_draw_reason(),
+        Some(DrawReason::FiftyMoveRule)
+    );
+
+    let mut claimed = game.clone();
+    assert!(claimed.apply_draw_claim(DrawReason::FiftyMoveRule).is_ok());
+    assert_eq!(
+        claimed.outcome(),
+        GameOutcome::Draw(DrawReason::FiftyMoveRule)
+    );
+
+    for round in 50..75 {
+        play_chess_moves(&mut game, &[white_cycle[round % white_cycle.len()]]);
+        if round == 74 {
+            assert_eq!(game.outcome(), GameOutcome::Ongoing);
+        }
+        play_chess_moves(&mut game, &[black_cycle[round % black_cycle.len()]]);
+    }
+    assert_eq!(game.move_count(), 152);
+    assert_eq!(
+        game.outcome(),
+        GameOutcome::Draw(DrawReason::SeventyFiveMoveRule)
+    );
+}
+
+#[test]
+fn chess_threefold_and_fivefold_repetition_draws() {
+    let mut game = ChessGame::new();
+    for _ in 0..2 {
+        play_chess_moves(&mut game, &["g1f3", "g8f6", "f3g1", "f6g8"]);
+    }
+    assert_eq!(game.outcome(), GameOutcome::Ongoing);
+    assert!(game.can_claim_threefold_repetition());
+    assert_eq!(
+        game.claimable_draw_reason(),
+        Some(DrawReason::ThreefoldRepetition)
+    );
+
+    let mut claimed = game.clone();
+    assert!(claimed
+        .apply_draw_claim(DrawReason::ThreefoldRepetition)
+        .is_ok());
+    assert_eq!(
+        claimed.outcome(),
+        GameOutcome::Draw(DrawReason::ThreefoldRepetition)
+    );
+
+    for _ in 0..2 {
+        play_chess_moves(&mut game, &["g1f3", "g8f6", "f3g1", "f6g8"]);
+    }
+    assert_eq!(
+        game.outcome(),
+        GameOutcome::Draw(DrawReason::FivefoldRepetition)
+    );
 }
 
 #[test]
@@ -1350,20 +1420,30 @@ fn wire_protocol_roundtrip_all_variants() {
         },
         WirePayload::DrawOffer {
             side: PlayerSide::First,
+            board_ply: Some(12),
         },
         WirePayload::DrawResponse {
             side: PlayerSide::Second,
             accept: true,
+            board_ply: Some(12),
         },
         WirePayload::DrawResponse {
             side: PlayerSide::First,
             accept: false,
+            board_ply: Some(14),
+        },
+        WirePayload::DrawClaim {
+            side: PlayerSide::First,
+            reason: DrawReason::ThreefoldRepetition,
+            board_ply: 16,
         },
         WirePayload::RematchOffer {
             side: PlayerSide::First,
+            round: 2,
         },
         WirePayload::RematchAccept {
             side: PlayerSide::Second,
+            round: 2,
         },
     ];
 
@@ -1496,34 +1576,40 @@ fn strip_game_messages_from_thread_filters_sorts_and_sanitizes_preview() {
     let mut thread = Thread {
         id: "100".to_string(),
         preview: p1.clone(),
+        time: "10:05".to_string(),
         messages: vec![
             ChatMessage {
                 id: "real-1".to_string(),
                 text: "Chào bạn".to_string(),
+                time: "09:50".to_string(),
                 ts: 10,
                 ..Default::default()
             },
             ChatMessage {
                 id: "g-late".to_string(),
                 text: p1,
+                time: "10:05".to_string(),
                 ts: 20,
                 ..Default::default()
             },
             ChatMessage {
                 id: "g-early".to_string(),
                 text: p2,
+                time: "10:04".to_string(),
                 ts: 20,
                 ..Default::default()
             },
             ChatMessage {
                 id: "g-bad".to_string(),
                 text: malformed,
+                time: "10:05".to_string(),
                 ts: 25,
                 ..Default::default()
             },
             ChatMessage {
                 id: "real-2".to_string(),
                 text: "Tin thật cuối".to_string(),
+                time: "10:00".to_string(),
                 ts: 30,
                 ..Default::default()
             },
@@ -1536,6 +1622,7 @@ fn strip_game_messages_from_thread_filters_sorts_and_sanitizes_preview() {
     assert_eq!(thread.messages[0].id, "real-1");
     assert_eq!(thread.messages[1].id, "real-2");
     assert_eq!(thread.preview, "Tin thật cuối");
+    assert_eq!(thread.time, "10:00");
     assert_eq!(extracted.len(), 2);
     assert_eq!(extracted[0].packet.seq, 1);
     assert_eq!(extracted[1].packet.seq, 2);
@@ -1543,9 +1630,11 @@ fn strip_game_messages_from_thread_filters_sorts_and_sanitizes_preview() {
     let mut only_game = Thread {
         id: "101".to_string(),
         preview: format!("{WIRE_PREFIX}bad{WIRE_SUFFIX}"),
+        time: "10:15".to_string(),
         messages: vec![ChatMessage {
             id: "g-only".to_string(),
             text: format!("{WIRE_PREFIX}bad{WIRE_SUFFIX}"),
+            time: "10:15".to_string(),
             ts: 50,
             ..Default::default()
         }],
@@ -1555,6 +1644,7 @@ fn strip_game_messages_from_thread_filters_sorts_and_sanitizes_preview() {
     assert!(only_game.messages.is_empty());
     assert!(extracted_empty.is_empty());
     assert_eq!(only_game.preview, "");
+    assert_eq!(only_game.time, "");
 }
 
 #[test]
@@ -1724,7 +1814,9 @@ fn p2p_ignores_outgoing_echo_duplicates_and_history() {
     assert!(alice
         .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
         .is_ok());
-    let inv_wire = alice.drain_outbound()[0].wire_text.clone();
+    let inv_pkt = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, inv_pkt.action_id);
+    let inv_wire = inv_pkt.wire_text;
 
     let extract = |id: &str, wire: &str, is_outgoing: bool| {
         let mut t = Thread {
@@ -1773,7 +1865,9 @@ fn p2p_ignores_outgoing_echo_duplicates_and_history() {
     relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
 
     assert!(alice.make_local_move(tid, place(7, 7)).is_ok());
-    let mv_wire = alice.drain_outbound()[0].wire_text.clone();
+    let mv_pkt = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, mv_pkt.action_id);
+    let mv_wire = mv_pkt.wire_text;
     bob.ingest_extracted(tid, "Alice", false, extract("mv-1", &mv_wire, false), true);
     bob.ingest_extracted(tid, "Alice", false, extract("mv-1", &mv_wire, false), true);
     let b_moves = bob.active_session(tid).map(|s| s.board.move_count());
@@ -1954,4 +2048,917 @@ fn sqlite_hydrate_thread_summaries_skips_hidden_game_packets() {
     let s2 = threads.iter().find(|t| t.id == t2);
     assert!(s2.is_some());
     assert!(!s2.is_some_and(|t| t.preview.contains(WIRE_PREFIX)));
+}
+
+fn make_wire_delivery(
+    thread_id: &str,
+    msg_id: &str,
+    ts: i64,
+    wire: &str,
+    is_outgoing: bool,
+) -> Vec<zalo_rust::board_games::protocol::ExtractedGameMessage> {
+    let mut thread = Thread {
+        id: thread_id.to_string(),
+        messages: vec![ChatMessage {
+            id: msg_id.to_string(),
+            text: wire.to_string(),
+            ts,
+            is_outgoing,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    strip_game_messages_from_thread(&mut thread)
+}
+
+#[test]
+fn chess_checkmate_takes_precedence_over_seventy_five_move_rule() {
+    let mut game = ChessGame::new();
+    play_chess_moves(&mut game, &["e2e4", "f7f6", "a2a3", "g7g5", "h2h3"]);
+    let black_cycle = ["b8a6", "a6c5", "a8b8", "c5a6", "b8a8", "a6b8"];
+    let white_cycle = [
+        "d1e2", "e2d3", "d3c3", "c3b3", "b3b4", "b4c4", "c4d4", "d4e3", "e3f4", "f4g4", "g4h4",
+        "h4g3", "g3f3", "f3d1",
+    ];
+    for round in 0..70 {
+        play_chess_moves(
+            &mut game,
+            &[
+                black_cycle[round % black_cycle.len()],
+                white_cycle[round % white_cycle.len()],
+            ],
+        );
+    }
+    let final_white = ["d1e2", "e2f3", "f3e2", "e2d1"];
+    for (idx, w_mv) in final_white.iter().enumerate() {
+        let round = 70 + idx;
+        play_chess_moves(&mut game, &[black_cycle[round % black_cycle.len()], w_mv]);
+    }
+    play_chess_moves(&mut game, &["a8b8"]);
+    assert_eq!(game.outcome(), GameOutcome::Ongoing);
+    assert!(game.can_claim_fifty_move_draw());
+
+    play_chess_moves(&mut game, &["d1h5"]);
+    assert_eq!(
+        game.outcome(),
+        GameOutcome::Won {
+            winner: PlayerSide::First,
+            reason: WinReason::Checkmate,
+        }
+    );
+}
+
+#[test]
+fn chess_repetition_key_distinguishes_legal_en_passant() {
+    let mut game = ChessGame::new();
+    play_chess_moves(&mut game, &["e2e4", "a7a6", "e4e5", "d7d5"]);
+    for _ in 0..2 {
+        play_chess_moves(&mut game, &["g1f3", "g8f6", "f3g1", "f6g8"]);
+    }
+    assert_eq!(game.outcome(), GameOutcome::Ongoing);
+    assert!(
+        !game.can_claim_threefold_repetition(),
+        "initial position with legal en passant must not match positions without en passant"
+    );
+
+    play_chess_moves(&mut game, &["g1f3", "g8f6", "f3g1", "f6g8"]);
+    assert!(game.can_claim_threefold_repetition());
+    assert_eq!(
+        game.claimable_draw_reason(),
+        Some(DrawReason::ThreefoldRepetition)
+    );
+}
+
+#[test]
+fn p2p_chess_draw_claim_roundtrip_and_ineligible_rejection() {
+    let tid = "peer-chess-claim-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 5000;
+    let mut mid = 400;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Chess, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+
+    assert_vi_err(alice.claim_draw(tid), "ineligible claim draw on move 0");
+    assert_vi_err(bob.claim_draw(tid), "claim draw out of turn");
+
+    for _ in 0..2 {
+        for (is_alice, uci) in [
+            (true, "g1f3"),
+            (false, "g8f6"),
+            (true, "f3g1"),
+            (false, "f6g8"),
+        ] {
+            let from = sq(&uci[0..2]);
+            let to = sq(&uci[2..4]);
+            if is_alice {
+                assert!(alice.make_local_move(tid, step(from, to)).is_ok());
+                relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+            } else {
+                assert!(bob.make_local_move(tid, step(from, to)).is_ok());
+                relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+            }
+        }
+    }
+
+    assert!(alice.claim_draw(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+
+    for peer in [&alice, &bob] {
+        let s = match peer.active_session(tid) {
+            Some(s) => s,
+            None => panic!("expected chess session after draw claim"),
+        };
+        assert_eq!(s.phase, SessionPhase::Finished);
+        assert_eq!(
+            s.effective_outcome(),
+            GameOutcome::Draw(DrawReason::ThreefoldRepetition)
+        );
+    }
+}
+
+#[test]
+fn p2p_crossed_invitations_converge_deterministically() {
+    let tid = "peer-cross-inv-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 6000;
+    let mut mid = 500;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    assert!(bob
+        .create_invite(tid, "Alice", false, GameKind::Chess, PlayerSide::First)
+        .is_ok());
+
+    let a_id = match alice.active_session(tid) {
+        Some(s) => s.match_id.clone(),
+        None => panic!("expected alice waiting session"),
+    };
+    let b_id = match bob.active_session(tid) {
+        Some(s) => s.match_id.clone(),
+        None => panic!("expected bob waiting session"),
+    };
+    assert_ne!(a_id, b_id);
+
+    let a_pkt = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_pkt.action_id);
+    let b_pkt = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_pkt.action_id);
+
+    ts += 1;
+    mid += 1;
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, &format!("m-{mid}"), ts, &a_pkt.wire_text, false),
+        true,
+    );
+    ts += 1;
+    mid += 1;
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, &format!("m-{mid}"), ts, &b_pkt.wire_text, false),
+        true,
+    );
+
+    let (winner_id, winner, loser, loser_name) = if a_id < b_id {
+        (a_id, &mut alice, &mut bob, "Bob")
+    } else {
+        (b_id, &mut bob, &mut alice, "Alice")
+    };
+
+    assert_eq!(
+        winner.active_session(tid).map(|s| s.phase),
+        Some(SessionPhase::WaitingAccept)
+    );
+    assert_eq!(
+        winner.active_session(tid).map(|s| s.match_id.as_str()),
+        Some(winner_id.as_str())
+    );
+    assert!(winner.pending_invite(tid).is_none());
+
+    assert!(loser.active_session(tid).is_none());
+    assert_eq!(loser.open_window_thread(), None);
+    assert_eq!(
+        loser.pending_invite(tid).map(|i| i.match_id.as_str()),
+        Some(winner_id.as_str())
+    );
+
+    assert!(loser.accept_invite(tid).is_ok());
+    relay_outbound(loser, winner, tid, loser_name, false, &mut ts, &mut mid);
+
+    assert_eq!(
+        winner.active_session(tid).map(|s| s.phase),
+        Some(SessionPhase::Playing)
+    );
+    assert_eq!(
+        loser.active_session(tid).map(|s| s.phase),
+        Some(SessionPhase::Playing)
+    );
+    assert_eq!(
+        winner.active_session(tid).map(|s| s.match_id.as_str()),
+        Some(winner_id.as_str())
+    );
+    assert_eq!(
+        loser.active_session(tid).map(|s| s.match_id.as_str()),
+        Some(winner_id.as_str())
+    );
+
+    let kind = match winner.active_session(tid) {
+        Some(s) => s.board.kind(),
+        None => panic!("expected winner session"),
+    };
+    let opening = match kind {
+        GameKind::Caro => place(7, 7),
+        GameKind::Chess => step(sq("e2"), sq("e4")),
+        GameKind::Xiangqi => step(pos(7, 1), pos(7, 4)),
+    };
+    assert!(winner.make_local_move(tid, opening).is_ok());
+    let winner_name = if loser_name == "Bob" { "Alice" } else { "Bob" };
+    relay_outbound(winner, loser, tid, winner_name, false, &mut ts, &mut mid);
+    assert_eq!(
+        loser.active_session(tid).map(|s| s.board.move_count()),
+        Some(1)
+    );
+
+    let tid2 = "peer-accept-clears-pending";
+    let mut host = BoardGamePluginState::new();
+    let mut guest = BoardGamePluginState::new();
+    assert!(host
+        .create_invite(tid2, "Guest", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    assert!(host.has_pending_outbound(tid2));
+    let inv = host.drain_outbound()[0].clone();
+    guest.ingest_extracted(
+        tid2,
+        "Host",
+        false,
+        make_wire_delivery(tid2, "acc-inv", 1, &inv.wire_text, false),
+        true,
+    );
+    assert!(guest.accept_invite(tid2).is_ok());
+    let acc = guest.drain_outbound()[0].clone();
+    guest.confirm_outbound_sent(tid2, acc.action_id);
+    host.ingest_extracted(
+        tid2,
+        "Guest",
+        false,
+        make_wire_delivery(tid2, "acc-msg", 2, &acc.wire_text, false),
+        true,
+    );
+    assert!(
+        !host.has_pending_outbound(tid2),
+        "receiving Accept must clear pending invite send immediately"
+    );
+    assert!(host.make_local_move(tid2, place(7, 7)).is_ok());
+}
+
+#[test]
+fn p2p_draw_offer_invalidated_across_concurrent_move_and_crossed_offers() {
+    let tid = "peer-draw-sync-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 7000;
+    let mut mid = 600;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+
+    assert!(alice.make_local_move(tid, place(7, 7)).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+
+    assert!(alice.offer_draw(tid).is_ok());
+    let stale_offer = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, stale_offer.action_id);
+
+    assert!(bob.make_local_move(tid, place(7, 8)).is_ok());
+    let bob_move = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, bob_move.action_id);
+
+    ts += 1;
+    mid += 1;
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, &format!("m-{mid}"), ts, &stale_offer.wire_text, false),
+        true,
+    );
+    assert!(!bob
+        .active_session(tid)
+        .is_some_and(|s| s.has_incoming_draw_offer()));
+    assert_vi_err(bob.respond_draw(tid, true), "stale ply-1 draw offer");
+
+    ts += 1;
+    mid += 1;
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, &format!("m-{mid}"), ts, &bob_move.wire_text, false),
+        true,
+    );
+    for peer in [&alice, &bob] {
+        let s = match peer.active_session(tid) {
+            Some(s) => s,
+            None => panic!("expected ongoing session after concurrent move"),
+        };
+        assert_eq!(s.phase, SessionPhase::Playing);
+        assert_eq!(s.board.move_count(), 2);
+        assert!(!s.has_outgoing_draw_offer());
+        assert!(!s.has_incoming_draw_offer());
+    }
+
+    assert!(alice.offer_draw(tid).is_ok());
+    assert!(bob.offer_draw(tid).is_ok());
+    let a_offer = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_offer.action_id);
+    let b_offer = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_offer.action_id);
+
+    ts += 1;
+    mid += 1;
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, &format!("m-{mid}"), ts, &a_offer.wire_text, false),
+        true,
+    );
+    ts += 1;
+    mid += 1;
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, &format!("m-{mid}"), ts, &b_offer.wire_text, false),
+        true,
+    );
+    for peer in [&alice, &bob] {
+        let s = match peer.active_session(tid) {
+            Some(s) => s,
+            None => panic!("expected session with crossed draw offers"),
+        };
+        assert!(s.has_outgoing_draw_offer());
+        assert!(s.has_incoming_draw_offer());
+    }
+
+    assert!(alice.respond_draw(tid, false).is_ok());
+    assert!(bob.respond_draw(tid, true).is_ok());
+    let a_resp = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_resp.action_id);
+    let b_resp = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_resp.action_id);
+
+    ts += 1;
+    mid += 1;
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, &format!("m-{mid}"), ts, &a_resp.wire_text, false),
+        true,
+    );
+    ts += 1;
+    mid += 1;
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, &format!("m-{mid}"), ts, &b_resp.wire_text, false),
+        true,
+    );
+    for peer in [&alice, &bob] {
+        let s = match peer.active_session(tid) {
+            Some(s) => s,
+            None => panic!("expected finished draw session"),
+        };
+        assert_eq!(s.phase, SessionPhase::Finished);
+        assert_eq!(
+            s.effective_outcome(),
+            GameOutcome::Draw(DrawReason::Agreement)
+        );
+    }
+}
+
+#[test]
+fn p2p_crossed_rematch_offers_and_round_scoping() {
+    let tid = "peer-rematch-cross-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 8000;
+    let mut mid = 700;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    assert!(alice.resign(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+
+    let match_id = match alice.active_session(tid) {
+        Some(s) => s.match_id.clone(),
+        None => panic!("expected finished session"),
+    };
+
+    assert!(alice.request_rematch(tid).is_ok());
+    assert!(bob.request_rematch(tid).is_ok());
+    let a_offer = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_offer.action_id);
+    let b_offer = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_offer.action_id);
+
+    ts += 1;
+    mid += 1;
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, &format!("m-{mid}"), ts, &a_offer.wire_text, false),
+        true,
+    );
+    ts += 1;
+    mid += 1;
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, &format!("m-{mid}"), ts, &b_offer.wire_text, false),
+        true,
+    );
+    for peer in [&alice, &bob] {
+        let s = match peer.active_session(tid) {
+            Some(s) => s,
+            None => panic!("expected session with crossed rematch offers"),
+        };
+        assert!(s.outgoing_rematch_offer);
+        assert!(s.incoming_rematch_offer);
+    }
+
+    assert!(alice.accept_rematch(tid).is_ok());
+    assert!(bob.accept_rematch(tid).is_ok());
+    let a_acc = alice.drain_outbound()[0].clone();
+    alice.confirm_outbound_sent(tid, a_acc.action_id);
+    let b_acc = bob.drain_outbound()[0].clone();
+    bob.confirm_outbound_sent(tid, b_acc.action_id);
+
+    ts += 1;
+    mid += 1;
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, &format!("m-{mid}"), ts, &a_acc.wire_text, false),
+        true,
+    );
+    ts += 1;
+    mid += 1;
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, &format!("m-{mid}"), ts, &b_acc.wire_text, false),
+        true,
+    );
+
+    assert_eq!(
+        alice.active_session(tid).map(|s| s.local_side),
+        Some(PlayerSide::Second)
+    );
+    assert_eq!(
+        bob.active_session(tid).map(|s| s.local_side),
+        Some(PlayerSide::First)
+    );
+    for peer in [&alice, &bob] {
+        let s = match peer.active_session(tid) {
+            Some(s) => s,
+            None => panic!("expected rematch session"),
+        };
+        assert_eq!(s.phase, SessionPhase::Playing);
+        assert_eq!(s.rematch_round, 1);
+        assert_eq!(s.board.move_count(), 0);
+    }
+
+    assert!(bob.resign(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+
+    let stale_offer = match encode_packet(&WirePacket {
+        v: WIRE_VERSION,
+        match_id: match_id.clone(),
+        seq: 99,
+        payload: WirePayload::RematchOffer {
+            side: PlayerSide::First,
+            round: 0,
+        },
+    }) {
+        Ok(w) => w,
+        Err(e) => panic!("encode stale rematch offer failed: {e}"),
+    };
+    let stale_accept = match encode_packet(&WirePacket {
+        v: WIRE_VERSION,
+        match_id,
+        seq: 100,
+        payload: WirePayload::RematchAccept {
+            side: PlayerSide::First,
+            round: 0,
+        },
+    }) {
+        Ok(w) => w,
+        Err(e) => panic!("encode stale rematch accept failed: {e}"),
+    };
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, "stale-ro", ts + 1, &stale_offer, false),
+        true,
+    );
+    alice.ingest_extracted(
+        tid,
+        "Bob",
+        false,
+        make_wire_delivery(tid, "stale-ra", ts + 2, &stale_accept, false),
+        true,
+    );
+    let a_finished = match alice.active_session(tid) {
+        Some(s) => s,
+        None => panic!("expected finished session"),
+    };
+    assert_eq!(a_finished.phase, SessionPhase::Finished);
+    assert!(!a_finished.incoming_rematch_offer);
+}
+
+#[test]
+fn p2p_outbound_failure_rollback_single_inflight_and_peer_mutation() {
+    let tid = "peer-rollback-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 9000;
+    let mut mid = 800;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    assert!(alice.has_pending_outbound(tid));
+    assert_vi_err(
+        alice.create_invite(tid, "Bob", false, GameKind::Chess, PlayerSide::First),
+        "second concurrent action while invite pending",
+    );
+    let inv_fail = alice.drain_outbound()[0].clone();
+    alice.handle_outbound_failed(tid, inv_fail.action_id, "mạng lỗi");
+    assert!(!alice.has_pending_outbound(tid));
+    assert!(alice.active_session(tid).is_none());
+    assert_eq!(alice.open_window_thread(), None);
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.decline_invite(tid).is_ok());
+    let dec_fail = bob.drain_outbound()[0].clone();
+    bob.handle_outbound_failed(tid, dec_fail.action_id, "mạng lỗi");
+    assert!(bob.pending_invite(tid).is_some());
+
+    assert!(bob.accept_invite(tid).is_ok());
+    let acc_fail = bob.drain_outbound()[0].clone();
+    bob.handle_outbound_failed(tid, acc_fail.action_id, "mạng lỗi");
+    assert!(bob.pending_invite(tid).is_some());
+    assert!(bob.active_session(tid).is_none());
+    assert_eq!(bob.open_window_thread(), None);
+
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+
+    assert!(alice.make_local_move(tid, place(7, 7)).is_ok());
+    assert_vi_err(
+        alice.offer_draw(tid),
+        "offer_draw while move packet is still in flight",
+    );
+    let mv_fail = alice.drain_outbound()[0].clone();
+    alice.handle_outbound_failed(tid, mv_fail.action_id, "mạng lỗi");
+    assert_eq!(
+        alice.active_session(tid).map(|s| s.board.move_count()),
+        Some(0)
+    );
+    assert_eq!(
+        alice.active_session(tid).map(|s| s.board.turn()),
+        Some(PlayerSide::First)
+    );
+
+    assert!(alice.offer_draw(tid).is_ok());
+    let do_fail = alice.drain_outbound()[0].clone();
+    alice.handle_outbound_failed(tid, do_fail.action_id, "mạng lỗi");
+    assert!(!alice
+        .active_session(tid)
+        .is_some_and(|s| s.has_outgoing_draw_offer()));
+
+    assert!(alice.offer_draw(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.respond_draw(tid, true).is_ok());
+    let dr_fail = bob.drain_outbound()[0].clone();
+    bob.handle_outbound_failed(tid, dr_fail.action_id, "mạng lỗi");
+    assert_eq!(
+        bob.active_session(tid).map(|s| s.phase),
+        Some(SessionPhase::Playing)
+    );
+    assert!(bob
+        .active_session(tid)
+        .is_some_and(|s| s.has_incoming_draw_offer()));
+
+    assert!(alice.resign(tid).is_ok());
+    let res_fail = alice.drain_outbound()[0].clone();
+    alice.handle_outbound_failed(tid, res_fail.action_id, "mạng lỗi");
+    assert_eq!(
+        alice.active_session(tid).map(|s| s.phase),
+        Some(SessionPhase::Playing)
+    );
+
+    assert!(alice.resign(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(alice.request_rematch(tid).is_ok());
+    let ro_fail = alice.drain_outbound()[0].clone();
+    alice.handle_outbound_failed(tid, ro_fail.action_id, "mạng lỗi");
+    assert!(!alice
+        .active_session(tid)
+        .is_some_and(|s| s.outgoing_rematch_offer));
+
+    assert!(alice.request_rematch(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_rematch(tid).is_ok());
+    let ra_fail = bob.drain_outbound()[0].clone();
+    bob.handle_outbound_failed(tid, ra_fail.action_id, "mạng lỗi");
+    let b_post = match bob.active_session(tid) {
+        Some(s) => s,
+        None => panic!("expected restored finished session"),
+    };
+    assert_eq!(b_post.phase, SessionPhase::Finished);
+    assert_eq!(b_post.local_side, PlayerSide::Second);
+    assert!(b_post.incoming_rematch_offer);
+
+    let ctid = "peer-rollback-chess-1";
+    let mut ca = BoardGamePluginState::new();
+    let mut cb = BoardGamePluginState::new();
+    assert!(ca
+        .create_invite(ctid, "Bob", false, GameKind::Chess, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut ca, &mut cb, ctid, "Alice", false, &mut ts, &mut mid);
+    assert!(cb.accept_invite(ctid).is_ok());
+    relay_outbound(&mut cb, &mut ca, ctid, "Bob", false, &mut ts, &mut mid);
+    for _ in 0..2 {
+        for (is_a, uci) in [
+            (true, "g1f3"),
+            (false, "g8f6"),
+            (true, "f3g1"),
+            (false, "f6g8"),
+        ] {
+            let mv = step(sq(&uci[0..2]), sq(&uci[2..4]));
+            if is_a {
+                assert!(ca.make_local_move(ctid, mv).is_ok());
+                relay_outbound(&mut ca, &mut cb, ctid, "Alice", false, &mut ts, &mut mid);
+            } else {
+                assert!(cb.make_local_move(ctid, mv).is_ok());
+                relay_outbound(&mut cb, &mut ca, ctid, "Bob", false, &mut ts, &mut mid);
+            }
+        }
+    }
+    assert!(ca.claim_draw(ctid).is_ok());
+    let claim_fail = ca.drain_outbound()[0].clone();
+    ca.handle_outbound_failed(ctid, claim_fail.action_id, "mạng lỗi");
+    assert_eq!(
+        ca.active_session(ctid).map(|s| s.phase),
+        Some(SessionPhase::Playing)
+    );
+    assert!(ca
+        .active_session(ctid)
+        .and_then(|s| s.claimable_draw_reason())
+        .is_some());
+
+    let mtid = "peer-mutated-1";
+    let mut ma = BoardGamePluginState::new();
+    let mut mb = BoardGamePluginState::new();
+    assert!(ma
+        .create_invite(mtid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut ma, &mut mb, mtid, "Alice", false, &mut ts, &mut mid);
+    assert!(mb.accept_invite(mtid).is_ok());
+    relay_outbound(&mut mb, &mut ma, mtid, "Bob", false, &mut ts, &mut mid);
+    assert!(mb.offer_draw(mtid).is_ok());
+    let pending_offer = mb.drain_outbound()[0].clone();
+    assert!(ma.make_local_move(mtid, place(5, 5)).is_ok());
+    relay_outbound(&mut ma, &mut mb, mtid, "Alice", false, &mut ts, &mut mid);
+    let _ = mb.drain_toasts();
+    mb.handle_outbound_failed(mtid, pending_offer.action_id, "timeout");
+    let mb_session = match mb.active_session(mtid) {
+        Some(s) => s,
+        None => panic!("expected bob session preserved after peer mutation"),
+    };
+    assert_eq!(mb_session.board.move_count(), 1);
+    assert!(mb_session
+        .status_notice
+        .as_deref()
+        .is_some_and(|n| n.contains("thất bại") && n.contains("đối thủ")));
+    let toasts = mb.drain_toasts();
+    assert!(toasts.iter().any(|t| t.thread_id == mtid));
+}
+
+#[test]
+fn board_games_toast_thread_scoping_active_match_and_vietnamese_manifest() {
+    let tid = "peer-meta-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 9500;
+    let mut mid = 900;
+
+    assert!(!alice.has_active_match());
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    assert!(alice.has_active_match());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    let bob_toasts = bob.drain_toasts();
+    assert!(!bob_toasts.is_empty());
+    assert!(bob_toasts.iter().all(|t| t.thread_id == tid));
+
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    assert!(alice.has_active_match());
+
+    assert!(alice.resign(tid).is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(!alice.has_active_match());
+    assert!(!bob.has_active_match());
+
+    alice.reset_on_logout();
+    assert!(!alice.has_active_match());
+
+    let tmp = match tempfile::tempdir() {
+        Ok(d) => d,
+        Err(e) => panic!("failed to create tempdir: {e}"),
+    };
+    let mut state = ExtensionStateStore::default();
+    let reg = ExtensionRegistry::discover(
+        &tmp.path().join("extensions"),
+        &tmp.path().join("themes"),
+        &mut state,
+    );
+    let entry = reg
+        .extensions
+        .iter()
+        .find(|e| e.manifest.id == BUILTIN_BOARD_GAMES_PLUGIN_ID);
+    assert_eq!(
+        entry.map(|e| e.manifest.name.as_str()),
+        Some("Trò chơi bàn cờ P2P (Cờ Caro, Cờ Tướng, Cờ Vua)")
+    );
+}
+
+#[test]
+fn sqlite_hydrate_thread_summaries_edge_cases() {
+    let mut db = match MessageStore::open(":memory:") {
+        Ok(s) => s,
+        Err(e) => panic!("failed to open in-memory store: {e}"),
+    };
+    let valid_wire = match encode_packet(&WirePacket {
+        v: WIRE_VERSION,
+        match_id: "sqlite-edge-1".to_string(),
+        seq: 1,
+        payload: WirePayload::Invite {
+            game: GameKind::Caro,
+            host_side: PlayerSide::First,
+        },
+    }) {
+        Ok(s) => s,
+        Err(e) => panic!("encode failed: {e}"),
+    };
+
+    let t_lower = "2000000000000000001";
+    let t_tab = "2000000000000000002";
+    let t_long = "2000000000000000003";
+    let t_empty = "2000000000000000004";
+
+    for (tid, name, last_ts) in [
+        (t_lower, "Lower", 1000_i64),
+        (t_tab, "Tab", 2000),
+        (t_long, "Long", 2000),
+        (t_empty, "Empty", 2000),
+    ] {
+        assert!(db
+            .upsert_thread(&StoredThread {
+                thread_id: tid.to_string(),
+                name: name.to_string(),
+                last_ts,
+                ..Default::default()
+            })
+            .is_ok());
+    }
+
+    assert!(db
+        .upsert_message(&StoredMessage {
+            msg_id: "e-lower".to_string(),
+            thread_id: t_lower.to_string(),
+            sender_id: "u1".to_string(),
+            sender_name: "Lower".to_string(),
+            text: "[[ctdoz-game-v1:hello".to_string(),
+            msg_type: "text".to_string(),
+            ts: 1000,
+            is_outgoing: false,
+            raw_json: "{}".to_string(),
+        })
+        .is_ok());
+
+    for (tid, old_id, old_text, new_id, new_text) in [
+        (
+            t_tab,
+            "e-tab-old",
+            "Tin nhắn trước",
+            "e-tab-new",
+            format!("\t{valid_wire}"),
+        ),
+        (
+            t_long,
+            "e-long-old",
+            "Tin nhắn gốc",
+            "e-long-new",
+            format!("{WIRE_PREFIX}{}{WIRE_SUFFIX}", "A".repeat(600)),
+        ),
+        (
+            t_empty,
+            "e-empty-old",
+            "Vẫn giữ",
+            "e-empty-new",
+            String::new(),
+        ),
+    ] {
+        assert!(db
+            .upsert_message(&StoredMessage {
+                msg_id: old_id.to_string(),
+                thread_id: tid.to_string(),
+                sender_id: "u1".to_string(),
+                sender_name: "User".to_string(),
+                text: old_text.to_string(),
+                msg_type: "text".to_string(),
+                ts: 1000,
+                is_outgoing: false,
+                raw_json: "{}".to_string(),
+            })
+            .is_ok());
+        assert!(db
+            .upsert_message(&StoredMessage {
+                msg_id: new_id.to_string(),
+                thread_id: tid.to_string(),
+                sender_id: "u1".to_string(),
+                sender_name: "User".to_string(),
+                text: new_text,
+                msg_type: "text".to_string(),
+                ts: 2000,
+                is_outgoing: false,
+                raw_json: "{}".to_string(),
+            })
+            .is_ok());
+    }
+
+    let mut threads = Vec::new();
+    assert!(db.hydrate_thread_summaries(&mut threads).is_ok());
+
+    assert_eq!(
+        threads
+            .iter()
+            .find(|t| t.id == t_lower)
+            .map(|t| t.preview.as_str()),
+        Some("[[ctdoz-game-v1:hello")
+    );
+    assert_eq!(
+        threads
+            .iter()
+            .find(|t| t.id == t_tab)
+            .map(|t| t.preview.as_str()),
+        Some("Tin nhắn trước")
+    );
+    assert_eq!(
+        threads
+            .iter()
+            .find(|t| t.id == t_long)
+            .map(|t| t.preview.as_str()),
+        Some("Tin nhắn gốc")
+    );
+    let empty_preview = threads
+        .iter()
+        .find(|t| t.id == t_empty)
+        .map(|t| t.preview.as_str());
+    assert!(empty_preview.is_some_and(|p| !p.contains(WIRE_PREFIX)));
 }

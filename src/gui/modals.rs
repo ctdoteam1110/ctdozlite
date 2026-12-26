@@ -5686,6 +5686,7 @@ impl ZaloGuiApp {
                                                         self.extension_consent_pending = Some(ext_id);
                                                     }
                                                     super::extension_ui::ExtensionUiAction::ToggleEnable { ext_id, enable } => {
+                                                        let mut should_save = true;
                                                         if enable {
                                                             if let Some(ext) = self
                                                                 .extension_registry
@@ -5699,29 +5700,45 @@ impl ZaloGuiApp {
                                                                 ext.needs_reconsent = false;
                                                             }
                                                         } else {
-                                                            self.extension_state.disable(&ext_id);
-                                                            if let Some(host) = &self.extension_host {
-                                                                host.stop_extension(&ext_id);
-                                                            }
-                                                            if self
-                                                                .extension_active_tab
-                                                                .as_ref()
-                                                                .is_some_and(|(eid, _)| eid == &ext_id)
+                                                            let mut block_disable = false;
+                                                            if ext_id
+                                                                == crate::board_games::BUILTIN_BOARD_GAMES_PLUGIN_ID
                                                             {
-                                                                self.extension_active_tab = None;
+                                                                if self.board_games.has_active_match() {
+                                                                    self.show_toast("Không thể tắt tiện ích khi đang có ván cờ hoạt động hoặc lời mời chờ. Hãy kết thúc ván trước.");
+                                                                    block_disable = true;
+                                                                    should_save = false;
+                                                                } else {
+                                                                    self.board_games.reset_on_logout();
+                                                                }
                                                             }
-                                                            if let Some(ext) = self
-                                                                .extension_registry
-                                                                .extensions
-                                                                .iter_mut()
-                                                                .find(|e| e.manifest.id == ext_id)
-                                                            {
-                                                                ext.enabled = false;
+                                                            if !block_disable {
+                                                                self.extension_state.disable(&ext_id);
+                                                                if let Some(host) = &self.extension_host {
+                                                                    host.stop_extension(&ext_id);
+                                                                }
+                                                                if self
+                                                                    .extension_active_tab
+                                                                    .as_ref()
+                                                                    .is_some_and(|(eid, _)| eid == &ext_id)
+                                                                {
+                                                                    self.extension_active_tab = None;
+                                                                }
+                                                                if let Some(ext) = self
+                                                                    .extension_registry
+                                                                    .extensions
+                                                                    .iter_mut()
+                                                                    .find(|e| e.manifest.id == ext_id)
+                                                                {
+                                                                    ext.enabled = false;
+                                                                }
                                                             }
                                                         }
-                                                        let _ = self.extension_state.save(
-                                                            std::path::Path::new("extensions_state.json"),
-                                                        );
+                                                        if should_save {
+                                                            let _ = self.extension_state.save(
+                                                                std::path::Path::new("extensions_state.json"),
+                                                            );
+                                                        }
                                                     }
                                                     super::extension_ui::ExtensionUiAction::RestartSidecar { ext_id } => {
                                                         if let Some(host) = &self.extension_host {

@@ -4167,34 +4167,27 @@ impl MessageStore {
 
     /// Populate sidebar fields without parsing raw JSON or loading message bodies.
     pub fn hydrate_thread_summaries(&self, threads: &mut Vec<Thread>) -> Result<()> {
-        use rusqlite::OptionalExtension;
-
         self.merge_stored_thread_metadata(threads)?;
-        let wire_like = format!("{}%", crate::board_games::protocol::WIRE_PREFIX);
         let mut latest = self.conn.prepare(
             "SELECT msg_id, COALESCE(sender_id, ''), COALESCE(sender_name, ''),
-                    COALESCE(substr(text, 1, 512), ''), ts, COALESCE(is_outgoing, 0)
+                    COALESCE(text, ''), ts, COALESCE(is_outgoing, 0)
              FROM messages
-             WHERE thread_id = ?1 AND TRIM(COALESCE(text, '')) NOT LIKE ?2
-             ORDER BY ts DESC LIMIT 1",
+             WHERE thread_id = ?1
+             ORDER BY ts DESC",
         )?;
         for thread in threads {
-            let row = latest
-                .query_row(rusqlite::params![&thread.id, &wire_like], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, bool>(5)?,
-                    ))
-                })
-                .optional()?;
-            if let Some((id, sender_id, sender, text, ts, outgoing)) = row {
-                if crate::board_games::protocol::is_game_protocol_text(&text) {
+            let mut rows = latest.query(rusqlite::params![&thread.id])?;
+            while let Some(row) = rows.next()? {
+                let full_text: String = row.get(3)?;
+                if crate::board_games::protocol::is_game_protocol_text(&full_text) {
                     continue;
                 }
+                let id: String = row.get(0)?;
+                let sender_id: String = row.get(1)?;
+                let sender: String = row.get(2)?;
+                let ts: i64 = row.get(4)?;
+                let outgoing: bool = row.get(5)?;
+                let text: String = full_text.chars().take(512).collect();
                 let meta = &mut thread.presentation;
                 if thread.preview.is_empty() || ts > meta.last_message_ts {
                     if !text.is_empty() {
@@ -4211,6 +4204,7 @@ impl MessageStore {
                     meta.last_sender_id = sender_id;
                     meta.last_outgoing = outgoing;
                 }
+                break;
             }
         }
         Ok(())

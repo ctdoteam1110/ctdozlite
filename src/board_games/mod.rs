@@ -124,10 +124,16 @@ pub struct GameSession {
     pub seq: u32,
     /// Session-level outcome override for resignation or draw agreement.
     pub forced_outcome: Option<GameOutcome>,
-    /// Side that currently has an unanswered draw offer open.
-    pub pending_draw_offer_from: Option<PlayerSide>,
-    /// Side that currently has an unanswered rematch offer open.
-    pub pending_rematch_from: Option<PlayerSide>,
+    /// Board ply at which the local player currently has an unanswered outgoing draw offer.
+    pub outgoing_draw_offer_ply: Option<usize>,
+    /// Board ply at which the peer currently has an unanswered incoming draw offer.
+    pub incoming_draw_offer_ply: Option<usize>,
+    /// Whether the local player has sent a rematch offer for `rematch_round`.
+    pub outgoing_rematch_offer: bool,
+    /// Whether the peer has sent a rematch offer for `rematch_round`.
+    pub incoming_rematch_offer: bool,
+    /// Counter distinguishing successive rematches within the same `match_id`.
+    pub rematch_round: u32,
     /// Optional localized status banner shown inside the game window.
     pub status_notice: Option<String>,
     /// Currently selected source cell for two-step piece movement in the UI.
@@ -140,6 +146,24 @@ impl GameSession {
     /// Returns `forced_outcome` when set, otherwise delegates to `board.outcome()`.
     pub fn effective_outcome(&self) -> GameOutcome {
         self.forced_outcome.unwrap_or_else(|| self.board.outcome())
+    }
+
+    /// Returns `true` when the local player has an active outgoing draw offer for the current ply.
+    pub fn has_outgoing_draw_offer(&self) -> bool {
+        self.outgoing_draw_offer_ply == Some(self.board.move_count())
+    }
+
+    /// Returns `true` when the peer has an active incoming draw offer for the current ply.
+    pub fn has_incoming_draw_offer(&self) -> bool {
+        self.incoming_draw_offer_ply == Some(self.board.move_count())
+    }
+
+    /// Returns the claimable FIDE draw reason for the current board position, if applicable.
+    pub fn claimable_draw_reason(&self) -> Option<DrawReason> {
+        match &self.board {
+            GameBoard::Chess(game) => game.claimable_draw_reason(),
+            GameBoard::Caro(_) | GameBoard::Xiangqi(_) => None,
+        }
     }
 }
 
@@ -165,6 +189,10 @@ pub struct PendingInvite {
 /// Encoded protocol packet queued for transmission over the chat worker.
 #[derive(Debug, Clone)]
 pub struct OutboundGamePacket {
+    /// Unique identifier correlating this packet with its transport completion callback.
+    pub action_id: u64,
+    /// Match identifier used to scope FIFO transmission order per session.
+    pub match_id: String,
     /// Destination chat thread identifier.
     pub thread_id: String,
     /// Whether the destination thread is a group conversation.
@@ -173,15 +201,36 @@ pub struct OutboundGamePacket {
     pub wire_text: String,
 }
 
+/// Thread-scoped Vietnamese toast notification emitted by board game events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameToast {
+    /// Originating chat thread identifier so hosts can enforce hidden-chat PIN locks.
+    pub thread_id: String,
+    /// Localized Vietnamese notification text.
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+struct PendingLocalAction {
+    action_id: u64,
+    pre_session: Option<GameSession>,
+    pre_invite: Option<PendingInvite>,
+    pre_open_window: Option<String>,
+    description_vi: String,
+    mutated_by_peer: bool,
+}
+
 /// Plugin-wide in-memory state managing invitations, sessions, and outbound queues.
 pub struct BoardGamePluginState {
     sessions: HashMap<String, GameSession>,
     pending_invites: HashMap<String, PendingInvite>,
+    pending_actions: HashMap<String, PendingLocalAction>,
     open_window_thread: Option<String>,
     /// Default side preference selected when creating a new invite.
     pub preferred_side: PlayerSide,
+    next_action_id: u64,
     outbound_queue: Vec<OutboundGamePacket>,
-    toast_queue: Vec<String>,
+    toast_queue: Vec<GameToast>,
     seen_msg_ids: VecDeque<String>,
     seen_msg_set: HashSet<String>,
 }
@@ -191,8 +240,10 @@ impl Default for BoardGamePluginState {
         Self {
             sessions: HashMap::new(),
             pending_invites: HashMap::new(),
+            pending_actions: HashMap::new(),
             open_window_thread: None,
             preferred_side: PlayerSide::First,
+            next_action_id: 1,
             outbound_queue: Vec::new(),
             toast_queue: Vec::new(),
             seen_msg_ids: VecDeque::new(),
@@ -207,6 +258,18 @@ impl BoardGamePluginState {
         Self::default()
     }
 
+    /// Returns `true` when any session is waiting for acceptance or actively playing.
+    pub fn has_active_match(&self) -> bool {
+        self.sessions
+            .values()
+            .any(|s| s.phase != SessionPhase::Finished)
+    }
+
+    /// Returns `true` when an outbound packet for `thread_id` is still awaiting transport settlement.
+    pub fn has_pending_outbound(&self, thread_id: &str) -> bool {
+        self.pending_actions.contains_key(thread_id)
+    }
+
     /// Creates a new outgoing invitation and opens the game window for `thread_id`.
     pub fn create_invite(
         &mut self,
@@ -219,6 +282,7 @@ impl BoardGamePluginState {
         if thread_id.trim().is_empty() {
             return Err("Không xác định được cuộc trò chuyện để gửi lời mời.".to_string());
         }
+        self.ensure_no_pending_outbound(thread_id)?;
         if self
             .sessions
             .get(thread_id)
@@ -237,9 +301,13 @@ impl BoardGamePluginState {
                 host_side: local_side,
             },
         )?;
+        let snapshot = self.capture_pending_snapshot(
+            thread_id,
+            format!("lời mời chơi {}", game.display_name_vi()),
+        );
         self.pending_invites.remove(thread_id);
         let session = GameSession {
-            match_id,
+            match_id: match_id.clone(),
             thread_id: thread_id.to_string(),
             peer_name: peer_name.to_string(),
             is_group,
@@ -248,8 +316,11 @@ impl BoardGamePluginState {
             board: GameBoard::new(game),
             seq: 0,
             forced_outcome: None,
-            pending_draw_offer_from: None,
-            pending_rematch_from: None,
+            outgoing_draw_offer_ply: None,
+            incoming_draw_offer_ply: None,
+            outgoing_rematch_offer: false,
+            incoming_rematch_offer: false,
+            rematch_round: 0,
             status_notice: Some(format!(
                 "Đã gửi lời mời chơi {} cho {peer_name}. Đang chờ phản hồi…",
                 game.display_name_vi()
@@ -259,16 +330,19 @@ impl BoardGamePluginState {
         };
         self.sessions.insert(thread_id.to_string(), session);
         self.open_window_thread = Some(thread_id.to_string());
-        self.outbound_queue.push(OutboundGamePacket {
-            thread_id: thread_id.to_string(),
-            is_group,
-            wire_text,
-        });
+        self.enqueue_tracked_packet(thread_id, &match_id, is_group, wire_text, snapshot);
         Ok(())
     }
 
     /// Cancels an outgoing `WaitingAccept` invitation and notifies the peer.
     pub fn cancel_invite(&mut self, thread_id: &str) {
+        if self.pending_actions.contains_key(thread_id) {
+            if let Some(session) = self.sessions.get_mut(thread_id) {
+                session.status_notice =
+                    Some("Đang gửi thao tác trước tới máy chủ, vui lòng chờ giây lát.".to_string());
+            }
+            return;
+        }
         let should_remove = self
             .sessions
             .get(thread_id)
@@ -276,37 +350,56 @@ impl BoardGamePluginState {
         if !should_remove {
             return;
         }
+        let snapshot = self.capture_pending_snapshot(thread_id, "thao tác hủy lời mời".to_string());
         if let Some(session) = self.sessions.remove(thread_id) {
             let next_seq = session.seq.saturating_add(1);
             if let Ok(wire_text) =
                 encode_for_queue(&session.match_id, next_seq, WirePayload::Decline)
             {
-                self.outbound_queue.push(OutboundGamePacket {
-                    thread_id: session.thread_id,
-                    is_group: session.is_group,
+                if self.open_window_thread.as_deref() == Some(thread_id) {
+                    self.open_window_thread = None;
+                }
+                self.enqueue_tracked_packet(
+                    &session.thread_id,
+                    &session.match_id,
+                    session.is_group,
                     wire_text,
-                });
-            }
-            if self.open_window_thread.as_deref() == Some(thread_id) {
-                self.open_window_thread = None;
+                    snapshot,
+                );
+            } else {
+                self.sessions.insert(thread_id.to_string(), session);
             }
         }
     }
 
     /// Accepts an incoming pending invitation, starts play, and opens the game window.
     pub fn accept_invite(&mut self, thread_id: &str) -> Result<(), String> {
+        self.ensure_no_pending_outbound(thread_id)?;
         let invite = self
             .pending_invites
             .get(thread_id)
             .ok_or_else(|| "Không có lời mời nào đang chờ.".to_string())?
             .clone();
+        if self
+            .sessions
+            .get(thread_id)
+            .is_some_and(|s| s.phase == SessionPhase::WaitingAccept && s.match_id < invite.match_id)
+        {
+            self.pending_invites.remove(thread_id);
+            return Err("Lời mời của bạn đang được ưu tiên để tránh xung đột ván đấu.".to_string());
+        }
         let wire_text = encode_for_queue(
             &invite.match_id,
             0,
             WirePayload::Accept { game: invite.game },
         )?;
+        let snapshot = self.capture_pending_snapshot(
+            thread_id,
+            format!("xác nhận chơi {}", invite.game.display_name_vi()),
+        );
         self.pending_invites.remove(thread_id);
         let local_side = invite.host_side.opposite();
+        let match_id = invite.match_id.clone();
         let session = GameSession {
             match_id: invite.match_id,
             thread_id: invite.thread_id.clone(),
@@ -317,8 +410,11 @@ impl BoardGamePluginState {
             board: GameBoard::new(invite.game),
             seq: 0,
             forced_outcome: None,
-            pending_draw_offer_from: None,
-            pending_rematch_from: None,
+            outgoing_draw_offer_ply: None,
+            incoming_draw_offer_ply: None,
+            outgoing_rematch_offer: false,
+            incoming_rematch_offer: false,
+            rematch_round: 0,
             status_notice: Some(format!(
                 "Đã bắt đầu ván {} với {} — bạn cầm {}.",
                 invite.game.display_name_vi(),
@@ -330,34 +426,42 @@ impl BoardGamePluginState {
         };
         self.sessions.insert(thread_id.to_string(), session);
         self.open_window_thread = Some(thread_id.to_string());
-        self.outbound_queue.push(OutboundGamePacket {
-            thread_id: invite.thread_id,
-            is_group: invite.is_group,
+        self.enqueue_tracked_packet(
+            &invite.thread_id,
+            &match_id,
+            invite.is_group,
             wire_text,
-        });
+            snapshot,
+        );
         Ok(())
     }
 
     /// Declines an incoming pending invitation and notifies the host.
     pub fn decline_invite(&mut self, thread_id: &str) -> Result<(), String> {
+        self.ensure_no_pending_outbound(thread_id)?;
         let invite = self
             .pending_invites
             .get(thread_id)
-            .ok_or_else(|| "Không có lời mời nào đang chờ.".to_string())?;
+            .ok_or_else(|| "Không có lời mời nào đang chờ.".to_string())?
+            .clone();
         let wire_text = encode_for_queue(&invite.match_id, 0, WirePayload::Decline)?;
-        let target_thread = invite.thread_id.clone();
-        let is_group = invite.is_group;
+        let snapshot =
+            self.capture_pending_snapshot(thread_id, "thao tác từ chối lời mời".to_string());
         self.pending_invites.remove(thread_id);
-        self.outbound_queue.push(OutboundGamePacket {
-            thread_id: target_thread,
-            is_group,
+        self.enqueue_tracked_packet(
+            &invite.thread_id,
+            &invite.match_id,
+            invite.is_group,
             wire_text,
-        });
+            snapshot,
+        );
         Ok(())
     }
 
     /// Validates, applies, and queues a local move on the active match.
     pub fn make_local_move(&mut self, thread_id: &str, mv: GameMove) -> Result<(), String> {
+        self.ensure_no_pending_outbound(thread_id)?;
+        let snapshot = self.capture_pending_snapshot(thread_id, "nước đi".to_string());
         let session = self
             .sessions
             .get_mut(thread_id)
@@ -381,7 +485,8 @@ impl BoardGamePluginState {
         session.seq = next_seq;
         session.selected_cell = None;
         session.pending_promotion = None;
-        session.pending_draw_offer_from = None;
+        session.outgoing_draw_offer_ply = None;
+        session.incoming_draw_offer_ply = None;
         let outcome = session.effective_outcome();
         if outcome.is_finished() {
             session.phase = SessionPhase::Finished;
@@ -394,17 +499,16 @@ impl BoardGamePluginState {
             session.status_notice = None;
         }
         let target_thread = session.thread_id.clone();
+        let match_id = session.match_id.clone();
         let is_group = session.is_group;
-        self.outbound_queue.push(OutboundGamePacket {
-            thread_id: target_thread,
-            is_group,
-            wire_text,
-        });
+        self.enqueue_tracked_packet(&target_thread, &match_id, is_group, wire_text, snapshot);
         Ok(())
     }
 
     /// Resigns an active match on behalf of the local player and notifies the peer.
     pub fn resign(&mut self, thread_id: &str) -> Result<(), String> {
+        self.ensure_no_pending_outbound(thread_id)?;
+        let snapshot = self.capture_pending_snapshot(thread_id, "thao tác đầu hàng".to_string());
         let session = self
             .sessions
             .get_mut(thread_id)
@@ -427,22 +531,22 @@ impl BoardGamePluginState {
         session.seq = next_seq;
         session.forced_outcome = Some(outcome);
         session.phase = SessionPhase::Finished;
-        session.pending_draw_offer_from = None;
+        session.outgoing_draw_offer_ply = None;
+        session.incoming_draw_offer_ply = None;
         session.selected_cell = None;
         session.pending_promotion = None;
         session.status_notice = Some(outcome.describe_vi(session.board.kind(), session.local_side));
         let target_thread = session.thread_id.clone();
+        let match_id = session.match_id.clone();
         let is_group = session.is_group;
-        self.outbound_queue.push(OutboundGamePacket {
-            thread_id: target_thread,
-            is_group,
-            wire_text,
-        });
+        self.enqueue_tracked_packet(&target_thread, &match_id, is_group, wire_text, snapshot);
         Ok(())
     }
 
-    /// Sends a draw offer during an active match.
+    /// Sends a draw offer bound to the current board ply during an active match.
     pub fn offer_draw(&mut self, thread_id: &str) -> Result<(), String> {
+        self.ensure_no_pending_outbound(thread_id)?;
+        let snapshot = self.capture_pending_snapshot(thread_id, "lời mời hòa".to_string());
         let session = self
             .sessions
             .get_mut(thread_id)
@@ -450,32 +554,38 @@ impl BoardGamePluginState {
         if session.phase != SessionPhase::Playing {
             return Err("Chỉ có thể xin hòa khi ván đấu đang diễn ra.".to_string());
         }
-        if session.pending_draw_offer_from == Some(session.local_side) {
+        if session.has_outgoing_draw_offer() {
             return Err("Bạn đã gửi lời mời hòa rồi.".to_string());
         }
+        let ply = session.board.move_count();
         let next_seq = session.seq.saturating_add(1);
         let wire_text = encode_for_queue(
             &session.match_id,
             next_seq,
             WirePayload::DrawOffer {
                 side: session.local_side,
+                board_ply: Some(ply),
             },
         )?;
         session.seq = next_seq;
-        session.pending_draw_offer_from = Some(session.local_side);
+        session.outgoing_draw_offer_ply = Some(ply);
         session.status_notice = Some("Đã gửi lời mời hòa. Đang chờ đối thủ phản hồi…".to_string());
         let target_thread = session.thread_id.clone();
+        let match_id = session.match_id.clone();
         let is_group = session.is_group;
-        self.outbound_queue.push(OutboundGamePacket {
-            thread_id: target_thread,
-            is_group,
-            wire_text,
-        });
+        self.enqueue_tracked_packet(&target_thread, &match_id, is_group, wire_text, snapshot);
         Ok(())
     }
 
-    /// Accepts or rejects a peer's pending draw offer.
+    /// Accepts or rejects a peer's pending draw offer for the current board ply.
     pub fn respond_draw(&mut self, thread_id: &str, accept: bool) -> Result<(), String> {
+        self.ensure_no_pending_outbound(thread_id)?;
+        let desc = if accept {
+            "phản hồi đồng ý hòa"
+        } else {
+            "phản hồi từ chối hòa"
+        };
+        let snapshot = self.capture_pending_snapshot(thread_id, desc.to_string());
         let session = self
             .sessions
             .get_mut(thread_id)
@@ -483,9 +593,10 @@ impl BoardGamePluginState {
         if session.phase != SessionPhase::Playing {
             return Err("Ván đấu không ở trạng thái đang diễn ra.".to_string());
         }
-        if session.pending_draw_offer_from != Some(session.local_side.opposite()) {
+        if !session.has_incoming_draw_offer() {
             return Err("Không có lời mời hòa nào từ đối thủ.".to_string());
         }
+        let ply = session.board.move_count();
         let next_seq = session.seq.saturating_add(1);
         let wire_text = encode_for_queue(
             &session.match_id,
@@ -493,12 +604,14 @@ impl BoardGamePluginState {
             WirePayload::DrawResponse {
                 side: session.local_side,
                 accept,
+                board_ply: Some(ply),
             },
         )?;
         session.seq = next_seq;
-        session.pending_draw_offer_from = None;
+        session.incoming_draw_offer_ply = None;
         if accept {
             let outcome = GameOutcome::Draw(DrawReason::Agreement);
+            session.outgoing_draw_offer_ply = None;
             session.forced_outcome = Some(outcome);
             session.phase = SessionPhase::Finished;
             session.selected_cell = None;
@@ -509,17 +622,66 @@ impl BoardGamePluginState {
             session.status_notice = Some("Bạn đã từ chối lời mời hòa.".to_string());
         }
         let target_thread = session.thread_id.clone();
+        let match_id = session.match_id.clone();
         let is_group = session.is_group;
-        self.outbound_queue.push(OutboundGamePacket {
-            thread_id: target_thread,
-            is_group,
-            wire_text,
-        });
+        self.enqueue_tracked_packet(&target_thread, &match_id, is_group, wire_text, snapshot);
+        Ok(())
+    }
+
+    /// Claims an eligible FIDE rule-based draw (fifty-move rule or threefold repetition) in Chess.
+    pub fn claim_draw(&mut self, thread_id: &str) -> Result<(), String> {
+        self.ensure_no_pending_outbound(thread_id)?;
+        let snapshot =
+            self.capture_pending_snapshot(thread_id, "yêu cầu hòa theo luật".to_string());
+        let session = self
+            .sessions
+            .get_mut(thread_id)
+            .ok_or_else(|| "Không tìm thấy ván đấu đang mở.".to_string())?;
+        if session.phase != SessionPhase::Playing {
+            return Err("Chỉ có thể yêu cầu hòa khi ván đấu đang diễn ra.".to_string());
+        }
+        if session.board.turn() != session.local_side {
+            return Err("Chỉ có thể yêu cầu hòa khi đến lượt của bạn.".to_string());
+        }
+        let Some(reason) = session.claimable_draw_reason() else {
+            return Err("Chưa đủ điều kiện để yêu cầu hòa theo luật cờ vua.".to_string());
+        };
+        let ply = session.board.move_count();
+        let next_seq = session.seq.saturating_add(1);
+        let wire_text = encode_for_queue(
+            &session.match_id,
+            next_seq,
+            WirePayload::DrawClaim {
+                side: session.local_side,
+                reason,
+                board_ply: ply,
+            },
+        )?;
+        match &mut session.board {
+            GameBoard::Chess(game) => game.apply_draw_claim(reason)?,
+            GameBoard::Caro(_) | GameBoard::Xiangqi(_) => {
+                return Err("Trò chơi này không hỗ trợ yêu cầu hòa tự động.".to_string());
+            }
+        }
+        let outcome = session.effective_outcome();
+        session.seq = next_seq;
+        session.phase = SessionPhase::Finished;
+        session.outgoing_draw_offer_ply = None;
+        session.incoming_draw_offer_ply = None;
+        session.selected_cell = None;
+        session.pending_promotion = None;
+        session.status_notice = Some(outcome.describe_vi(session.board.kind(), session.local_side));
+        let target_thread = session.thread_id.clone();
+        let match_id = session.match_id.clone();
+        let is_group = session.is_group;
+        self.enqueue_tracked_packet(&target_thread, &match_id, is_group, wire_text, snapshot);
         Ok(())
     }
 
     /// Proposes a rematch with swapped sides after a finished match.
     pub fn request_rematch(&mut self, thread_id: &str) -> Result<(), String> {
+        self.ensure_no_pending_outbound(thread_id)?;
+        let snapshot = self.capture_pending_snapshot(thread_id, "lời mời tái đấu".to_string());
         let session = self
             .sessions
             .get_mut(thread_id)
@@ -527,30 +689,34 @@ impl BoardGamePluginState {
         if session.phase != SessionPhase::Finished {
             return Err("Chỉ có thể mời tái đấu sau khi ván đấu kết thúc.".to_string());
         }
+        if session.outgoing_rematch_offer {
+            return Err("Bạn đã gửi lời mời tái đấu rồi.".to_string());
+        }
         let next_seq = session.seq.saturating_add(1);
+        let round = session.rematch_round;
         let wire_text = encode_for_queue(
             &session.match_id,
             next_seq,
             WirePayload::RematchOffer {
                 side: session.local_side,
+                round,
             },
         )?;
         session.seq = next_seq;
-        session.pending_rematch_from = Some(session.local_side);
+        session.outgoing_rematch_offer = true;
         session.status_notice =
             Some("Đã gửi lời mời tái đấu. Đang chờ đối thủ phản hồi…".to_string());
         let target_thread = session.thread_id.clone();
+        let match_id = session.match_id.clone();
         let is_group = session.is_group;
-        self.outbound_queue.push(OutboundGamePacket {
-            thread_id: target_thread,
-            is_group,
-            wire_text,
-        });
+        self.enqueue_tracked_packet(&target_thread, &match_id, is_group, wire_text, snapshot);
         Ok(())
     }
 
     /// Accepts a peer's rematch offer, swaps sides, and resets the board for play.
     pub fn accept_rematch(&mut self, thread_id: &str) -> Result<(), String> {
+        self.ensure_no_pending_outbound(thread_id)?;
+        let snapshot = self.capture_pending_snapshot(thread_id, "xác nhận tái đấu".to_string());
         let session = self
             .sessions
             .get_mut(thread_id)
@@ -558,15 +724,17 @@ impl BoardGamePluginState {
         if session.phase != SessionPhase::Finished {
             return Err("Ván đấu chưa kết thúc.".to_string());
         }
-        if session.pending_rematch_from != Some(session.local_side.opposite()) {
+        if !session.incoming_rematch_offer {
             return Err("Không có lời mời tái đấu nào từ đối thủ.".to_string());
         }
         let next_seq = session.seq.saturating_add(1);
+        let round = session.rematch_round;
         let wire_text = encode_for_queue(
             &session.match_id,
             next_seq,
             WirePayload::RematchAccept {
                 side: session.local_side,
+                round,
             },
         )?;
         session.seq = next_seq;
@@ -577,13 +745,78 @@ impl BoardGamePluginState {
             session.board.kind().side_label_vi(session.local_side)
         ));
         let target_thread = session.thread_id.clone();
+        let match_id = session.match_id.clone();
         let is_group = session.is_group;
-        self.outbound_queue.push(OutboundGamePacket {
-            thread_id: target_thread,
-            is_group,
-            wire_text,
-        });
+        self.enqueue_tracked_packet(&target_thread, &match_id, is_group, wire_text, snapshot);
         Ok(())
+    }
+
+    /// Marks the outbound transport action identified by `action_id` as acknowledged by the server.
+    pub fn confirm_outbound_sent(&mut self, thread_id: &str, action_id: u64) {
+        if self
+            .pending_actions
+            .get(thread_id)
+            .is_some_and(|pending| pending.action_id == action_id)
+        {
+            self.pending_actions.remove(thread_id);
+        }
+    }
+
+    /// Reverts or flags a failed outbound action so the player never stays silently desynchronized.
+    pub fn handle_outbound_failed(&mut self, thread_id: &str, action_id: u64, error: &str) {
+        let is_match = self
+            .pending_actions
+            .get(thread_id)
+            .is_some_and(|pending| pending.action_id == action_id);
+        if !is_match {
+            return;
+        }
+        let Some(pending) = self.pending_actions.remove(thread_id) else {
+            return;
+        };
+        if !pending.mutated_by_peer {
+            match pending.pre_session {
+                Some(prev) => {
+                    self.sessions.insert(thread_id.to_string(), prev);
+                }
+                None => {
+                    self.sessions.remove(thread_id);
+                }
+            }
+            match pending.pre_invite {
+                Some(prev) => {
+                    self.pending_invites.insert(thread_id.to_string(), prev);
+                }
+                None => {
+                    self.pending_invites.remove(thread_id);
+                }
+            }
+            self.open_window_thread = pending.pre_open_window;
+            if let Some(session) = self.sessions.get_mut(thread_id) {
+                session.status_notice = Some(format!(
+                    "Không gửi được {} ({error}). Đã hoàn tác để bạn thử lại.",
+                    pending.description_vi
+                ));
+            }
+            self.push_toast(
+                thread_id,
+                format!("Không gửi được {} — đã hoàn tác.", pending.description_vi),
+            );
+        } else {
+            if let Some(session) = self.sessions.get_mut(thread_id) {
+                session.status_notice = Some(format!(
+                    "Gửi {} thất bại khi có cập nhật từ đối thủ ({error}). Hãy tạo ván mới nếu trạng thái lệch.",
+                    pending.description_vi
+                ));
+            }
+            self.push_toast(
+                thread_id,
+                format!(
+                    "Gửi {} thất bại khi có cập nhật từ đối thủ.",
+                    pending.description_vi
+                ),
+            );
+        }
     }
 
     /// Applies extracted incoming protocol messages to local plugin state.
@@ -614,8 +847,8 @@ impl BoardGamePluginState {
         std::mem::take(&mut self.outbound_queue)
     }
 
-    /// Drains all user-facing Vietnamese toast notifications emitted by incoming events.
-    pub fn drain_toasts(&mut self) -> Vec<String> {
+    /// Drains all thread-scoped Vietnamese toast notifications emitted by game events.
+    pub fn drain_toasts(&mut self) -> Vec<GameToast> {
         std::mem::take(&mut self.toast_queue)
     }
 
@@ -656,6 +889,62 @@ impl BoardGamePluginState {
         *self = Self::default();
     }
 
+    fn ensure_no_pending_outbound(&self, thread_id: &str) -> Result<(), String> {
+        if self.pending_actions.contains_key(thread_id) {
+            return Err("Đang gửi thao tác trước tới máy chủ, vui lòng chờ giây lát.".to_string());
+        }
+        Ok(())
+    }
+
+    fn capture_pending_snapshot(
+        &mut self,
+        thread_id: &str,
+        description_vi: String,
+    ) -> PendingLocalAction {
+        let action_id = self.next_action_id;
+        self.next_action_id = self.next_action_id.saturating_add(1);
+        PendingLocalAction {
+            action_id,
+            pre_session: self.sessions.get(thread_id).cloned(),
+            pre_invite: self.pending_invites.get(thread_id).cloned(),
+            pre_open_window: self.open_window_thread.clone(),
+            description_vi,
+            mutated_by_peer: false,
+        }
+    }
+
+    fn enqueue_tracked_packet(
+        &mut self,
+        thread_id: &str,
+        match_id: &str,
+        is_group: bool,
+        wire_text: String,
+        snapshot: PendingLocalAction,
+    ) {
+        let action_id = snapshot.action_id;
+        self.pending_actions.insert(thread_id.to_string(), snapshot);
+        self.outbound_queue.push(OutboundGamePacket {
+            action_id,
+            match_id: match_id.to_string(),
+            thread_id: thread_id.to_string(),
+            is_group,
+            wire_text,
+        });
+    }
+
+    fn push_toast(&mut self, thread_id: &str, message: String) {
+        self.toast_queue.push(GameToast {
+            thread_id: thread_id.to_string(),
+            message,
+        });
+    }
+
+    fn mark_peer_mutation(&mut self, thread_id: &str) {
+        if let Some(pending) = self.pending_actions.get_mut(thread_id) {
+            pending.mutated_by_peer = true;
+        }
+    }
+
     fn record_seen_msg_id(&mut self, msg_id: &str) -> bool {
         if msg_id.is_empty() {
             return true;
@@ -684,12 +973,44 @@ impl BoardGamePluginState {
         let packet = msg.packet;
         match packet.payload {
             WirePayload::Invite { game, host_side } => {
-                let already_active_same = self.sessions.get(thread_id).is_some_and(|s| {
-                    s.match_id == packet.match_id && s.phase != SessionPhase::Finished
-                });
-                if already_active_same {
-                    return;
+                if let Some(existing) = self.sessions.get(thread_id) {
+                    if existing.match_id == packet.match_id
+                        && existing.phase != SessionPhase::Finished
+                    {
+                        return;
+                    }
+                    if existing.phase == SessionPhase::WaitingAccept {
+                        if existing.match_id < packet.match_id {
+                            return;
+                        }
+                        self.sessions.remove(thread_id);
+                        self.pending_actions.remove(thread_id);
+                        if self.open_window_thread.as_deref() == Some(thread_id) {
+                            self.open_window_thread = None;
+                        }
+                        self.pending_invites.insert(
+                            thread_id.to_string(),
+                            PendingInvite {
+                                match_id: packet.match_id,
+                                thread_id: thread_id.to_string(),
+                                peer_name: peer_name.to_string(),
+                                is_group,
+                                game,
+                                host_side,
+                                received_ts: msg.ts,
+                            },
+                        );
+                        self.push_toast(
+                            thread_id,
+                            format!(
+                                "Hai bên cùng gửi lời mời — đã giữ lời mời chơi {} của {peer_name}.",
+                                game.display_name_vi()
+                            ),
+                        );
+                        return;
+                    }
                 }
+                self.mark_peer_mutation(thread_id);
                 self.pending_invites.insert(
                     thread_id.to_string(),
                     PendingInvite {
@@ -702,43 +1023,52 @@ impl BoardGamePluginState {
                         received_ts: msg.ts,
                     },
                 );
-                self.toast_queue.push(format!(
-                    "{peer_name} mời bạn chơi {}.",
-                    game.display_name_vi()
-                ));
+                self.push_toast(
+                    thread_id,
+                    format!("{peer_name} mời bạn chơi {}.", game.display_name_vi()),
+                );
             }
             WirePayload::Accept { game } => {
-                let Some(session) = self.sessions.get_mut(thread_id) else {
-                    return;
+                let accepted = {
+                    let Some(session) = self.sessions.get_mut(thread_id) else {
+                        return;
+                    };
+                    if session.match_id != packet.match_id
+                        || session.phase != SessionPhase::WaitingAccept
+                        || session.board.kind() != game
+                    {
+                        return;
+                    }
+                    session.phase = SessionPhase::Playing;
+                    session.seq = session.seq.max(packet.seq);
+                    session.status_notice = Some(format!(
+                        "{peer_name} đã chấp nhận lời mời chơi {}.",
+                        game.display_name_vi()
+                    ));
+                    true
                 };
-                if session.match_id != packet.match_id
-                    || session.phase != SessionPhase::WaitingAccept
-                    || session.board.kind() != game
-                {
-                    return;
+                if accepted {
+                    self.pending_actions.remove(thread_id);
+                    self.push_toast(
+                        thread_id,
+                        format!("{peer_name} đã chấp nhận ván {}.", game.display_name_vi()),
+                    );
                 }
-                session.phase = SessionPhase::Playing;
-                session.seq = session.seq.max(packet.seq);
-                session.status_notice = Some(format!(
-                    "{peer_name} đã chấp nhận lời mời chơi {}.",
-                    game.display_name_vi()
-                ));
-                self.toast_queue.push(format!(
-                    "{peer_name} đã chấp nhận ván {}.",
-                    game.display_name_vi()
-                ));
             }
             WirePayload::Decline => {
                 let remove_waiting = self.sessions.get(thread_id).is_some_and(|s| {
                     s.match_id == packet.match_id && s.phase == SessionPhase::WaitingAccept
                 });
                 if remove_waiting {
+                    self.pending_actions.remove(thread_id);
                     self.sessions.remove(thread_id);
                     if self.open_window_thread.as_deref() == Some(thread_id) {
                         self.open_window_thread = None;
                     }
-                    self.toast_queue
-                        .push(format!("{peer_name} đã từ chối lời mời chơi cờ."));
+                    self.push_toast(
+                        thread_id,
+                        format!("{peer_name} đã từ chối lời mời chơi cờ."),
+                    );
                     return;
                 }
                 let remove_pending = self
@@ -746,169 +1076,250 @@ impl BoardGamePluginState {
                     .get(thread_id)
                     .is_some_and(|inv| inv.match_id == packet.match_id);
                 if remove_pending {
+                    self.mark_peer_mutation(thread_id);
                     self.pending_invites.remove(thread_id);
-                    self.toast_queue
-                        .push(format!("{peer_name} đã hủy lời mời chơi cờ."));
+                    self.push_toast(thread_id, format!("{peer_name} đã hủy lời mời chơi cờ."));
                 }
             }
             WirePayload::Move { side, mv } => {
-                let Some(session) = self.sessions.get_mut(thread_id) else {
-                    return;
-                };
-                if session.match_id != packet.match_id
-                    || session.phase != SessionPhase::Playing
-                    || side != session.local_side.opposite()
-                    || session.board.turn() != side
-                {
-                    return;
-                }
-                if session.board.apply_move(&mv).is_ok() {
-                    session.seq = session.seq.max(packet.seq);
-                    session.pending_draw_offer_from = None;
-                    let outcome = session.effective_outcome();
-                    if outcome.is_finished() {
-                        session.phase = SessionPhase::Finished;
-                        session.selected_cell = None;
-                        session.pending_promotion = None;
-                        let desc = outcome.describe_vi(session.board.kind(), session.local_side);
-                        session.status_notice = Some(desc.clone());
-                        self.toast_queue.push(format!(
-                            "{} — {desc}",
-                            session.board.kind().display_name_vi()
-                        ));
-                    } else if matches!(outcome, GameOutcome::InCheck(_)) {
-                        let desc = outcome.describe_vi(session.board.kind(), session.local_side);
-                        session.status_notice = Some(desc.clone());
-                        self.toast_queue.push(format!(
-                            "{} — {desc}",
-                            session.board.kind().display_name_vi()
-                        ));
-                    } else {
-                        session.status_notice = None;
+                let toast_text = {
+                    let Some(session) = self.sessions.get_mut(thread_id) else {
+                        return;
+                    };
+                    if session.match_id != packet.match_id
+                        || session.phase != SessionPhase::Playing
+                        || side != session.local_side.opposite()
+                        || session.board.turn() != side
+                    {
+                        return;
                     }
-                } else {
-                    session.status_notice =
-                        Some("Nhận được nước đi không hợp lệ từ đối thủ.".to_string());
+                    if session.board.apply_move(&mv).is_ok() {
+                        session.seq = session.seq.max(packet.seq);
+                        session.outgoing_draw_offer_ply = None;
+                        session.incoming_draw_offer_ply = None;
+                        let outcome = session.effective_outcome();
+                        if outcome.is_finished() {
+                            session.phase = SessionPhase::Finished;
+                            session.selected_cell = None;
+                            session.pending_promotion = None;
+                            let desc =
+                                outcome.describe_vi(session.board.kind(), session.local_side);
+                            session.status_notice = Some(desc.clone());
+                            Some(format!(
+                                "{} — {desc}",
+                                session.board.kind().display_name_vi()
+                            ))
+                        } else if matches!(outcome, GameOutcome::InCheck(_)) {
+                            let desc =
+                                outcome.describe_vi(session.board.kind(), session.local_side);
+                            session.status_notice = Some(desc.clone());
+                            Some(format!(
+                                "{} — {desc}",
+                                session.board.kind().display_name_vi()
+                            ))
+                        } else {
+                            session.status_notice = None;
+                            None
+                        }
+                    } else {
+                        session.status_notice =
+                            Some("Nhận được nước đi không hợp lệ từ đối thủ.".to_string());
+                        None
+                    }
+                };
+                self.mark_peer_mutation(thread_id);
+                if let Some(text) = toast_text {
+                    self.push_toast(thread_id, text);
                 }
             }
             WirePayload::Resign { side } => {
-                let Some(session) = self.sessions.get_mut(thread_id) else {
-                    return;
-                };
-                if session.match_id != packet.match_id
-                    || session.phase != SessionPhase::Playing
-                    || side != session.local_side.opposite()
-                {
-                    return;
-                }
-                session.seq = session.seq.max(packet.seq);
-                let outcome = GameOutcome::Won {
-                    winner: session.local_side,
-                    reason: WinReason::Resign,
-                };
-                session.forced_outcome = Some(outcome);
-                session.phase = SessionPhase::Finished;
-                session.pending_draw_offer_from = None;
-                session.selected_cell = None;
-                session.pending_promotion = None;
-                session.status_notice =
-                    Some(outcome.describe_vi(session.board.kind(), session.local_side));
-                self.toast_queue.push(format!(
-                    "{peer_name} đã đầu hàng ván {}.",
-                    session.board.kind().display_name_vi()
-                ));
-            }
-            WirePayload::DrawOffer { side } => {
-                let Some(session) = self.sessions.get_mut(thread_id) else {
-                    return;
-                };
-                if session.match_id != packet.match_id
-                    || session.phase != SessionPhase::Playing
-                    || side != session.local_side.opposite()
-                {
-                    return;
-                }
-                session.seq = session.seq.max(packet.seq);
-                session.pending_draw_offer_from = Some(side);
-                session.status_notice = Some(format!("{peer_name} đề nghị hòa ván đấu."));
-                self.toast_queue.push(format!(
-                    "{peer_name} đề nghị hòa ván {}.",
-                    session.board.kind().display_name_vi()
-                ));
-            }
-            WirePayload::DrawResponse { side, accept } => {
-                let Some(session) = self.sessions.get_mut(thread_id) else {
-                    return;
-                };
-                if session.match_id != packet.match_id
-                    || session.phase != SessionPhase::Playing
-                    || side != session.local_side.opposite()
-                    || session.pending_draw_offer_from != Some(session.local_side)
-                {
-                    return;
-                }
-                session.seq = session.seq.max(packet.seq);
-                session.pending_draw_offer_from = None;
-                if accept {
-                    let outcome = GameOutcome::Draw(DrawReason::Agreement);
+                let game_name = {
+                    let Some(session) = self.sessions.get_mut(thread_id) else {
+                        return;
+                    };
+                    if session.match_id != packet.match_id
+                        || session.phase != SessionPhase::Playing
+                        || side != session.local_side.opposite()
+                    {
+                        return;
+                    }
+                    session.seq = session.seq.max(packet.seq);
+                    let outcome = GameOutcome::Won {
+                        winner: session.local_side,
+                        reason: WinReason::Resign,
+                    };
                     session.forced_outcome = Some(outcome);
                     session.phase = SessionPhase::Finished;
+                    session.outgoing_draw_offer_ply = None;
+                    session.incoming_draw_offer_ply = None;
                     session.selected_cell = None;
                     session.pending_promotion = None;
                     session.status_notice =
                         Some(outcome.describe_vi(session.board.kind(), session.local_side));
-                    self.toast_queue.push(format!(
-                        "{peer_name} đã đồng ý hòa ván {}.",
+                    session.board.kind().display_name_vi()
+                };
+                self.mark_peer_mutation(thread_id);
+                self.push_toast(
+                    thread_id,
+                    format!("{peer_name} đã đầu hàng ván {game_name}."),
+                );
+            }
+            WirePayload::DrawOffer { side, board_ply } => {
+                let game_name = {
+                    let Some(session) = self.sessions.get_mut(thread_id) else {
+                        return;
+                    };
+                    let cur_ply = session.board.move_count();
+                    if session.match_id != packet.match_id
+                        || session.phase != SessionPhase::Playing
+                        || side != session.local_side.opposite()
+                        || board_ply.is_some_and(|p| p != cur_ply)
+                    {
+                        return;
+                    }
+                    session.seq = session.seq.max(packet.seq);
+                    session.incoming_draw_offer_ply = Some(cur_ply);
+                    session.status_notice = Some(format!("{peer_name} đề nghị hòa ván đấu."));
+                    session.board.kind().display_name_vi()
+                };
+                self.mark_peer_mutation(thread_id);
+                self.push_toast(
+                    thread_id,
+                    format!("{peer_name} đề nghị hòa ván {game_name}."),
+                );
+            }
+            WirePayload::DrawResponse {
+                side,
+                accept,
+                board_ply,
+            } => {
+                let toast_text = {
+                    let Some(session) = self.sessions.get_mut(thread_id) else {
+                        return;
+                    };
+                    let cur_ply = session.board.move_count();
+                    if session.match_id != packet.match_id
+                        || session.phase != SessionPhase::Playing
+                        || side != session.local_side.opposite()
+                        || board_ply.is_some_and(|p| p != cur_ply)
+                        || !session.has_outgoing_draw_offer()
+                    {
+                        return;
+                    }
+                    session.seq = session.seq.max(packet.seq);
+                    session.outgoing_draw_offer_ply = None;
+                    if accept {
+                        let outcome = GameOutcome::Draw(DrawReason::Agreement);
+                        session.incoming_draw_offer_ply = None;
+                        session.forced_outcome = Some(outcome);
+                        session.phase = SessionPhase::Finished;
+                        session.selected_cell = None;
+                        session.pending_promotion = None;
+                        session.status_notice =
+                            Some(outcome.describe_vi(session.board.kind(), session.local_side));
+                        format!(
+                            "{peer_name} đã đồng ý hòa ván {}.",
+                            session.board.kind().display_name_vi()
+                        )
+                    } else {
+                        session.status_notice =
+                            Some(format!("{peer_name} đã từ chối lời mời hòa."));
+                        format!("{peer_name} đã từ chối lời mời hòa.")
+                    }
+                };
+                self.mark_peer_mutation(thread_id);
+                self.push_toast(thread_id, toast_text);
+            }
+            WirePayload::DrawClaim {
+                side,
+                reason,
+                board_ply,
+            } => {
+                let toast_text = {
+                    let Some(session) = self.sessions.get_mut(thread_id) else {
+                        return;
+                    };
+                    if session.match_id != packet.match_id
+                        || session.phase != SessionPhase::Playing
+                        || side != session.local_side.opposite()
+                        || session.board.turn() != side
+                        || board_ply != session.board.move_count()
+                    {
+                        return;
+                    }
+                    let applied = match &mut session.board {
+                        GameBoard::Chess(game) => game.apply_draw_claim(reason).is_ok(),
+                        GameBoard::Caro(_) | GameBoard::Xiangqi(_) => false,
+                    };
+                    if !applied {
+                        return;
+                    }
+                    session.seq = session.seq.max(packet.seq);
+                    session.phase = SessionPhase::Finished;
+                    session.outgoing_draw_offer_ply = None;
+                    session.incoming_draw_offer_ply = None;
+                    session.selected_cell = None;
+                    session.pending_promotion = None;
+                    let outcome = session.effective_outcome();
+                    let desc = outcome.describe_vi(session.board.kind(), session.local_side);
+                    session.status_notice = Some(desc.clone());
+                    format!("{} — {desc}", session.board.kind().display_name_vi())
+                };
+                self.mark_peer_mutation(thread_id);
+                self.push_toast(thread_id, toast_text);
+            }
+            WirePayload::RematchOffer { side, round } => {
+                let game_name = {
+                    let Some(session) = self.sessions.get_mut(thread_id) else {
+                        return;
+                    };
+                    if session.match_id != packet.match_id
+                        || session.phase != SessionPhase::Finished
+                        || side != session.local_side.opposite()
+                        || round != session.rematch_round
+                    {
+                        return;
+                    }
+                    session.seq = session.seq.max(packet.seq);
+                    session.incoming_rematch_offer = true;
+                    session.status_notice = Some(format!(
+                        "{peer_name} mời tái đấu ván {}.",
                         session.board.kind().display_name_vi()
                     ));
-                } else {
-                    session.status_notice = Some(format!("{peer_name} đã từ chối lời mời hòa."));
-                    self.toast_queue
-                        .push(format!("{peer_name} đã từ chối lời mời hòa."));
-                }
-            }
-            WirePayload::RematchOffer { side } => {
-                let Some(session) = self.sessions.get_mut(thread_id) else {
-                    return;
+                    session.board.kind().display_name_vi()
                 };
-                if session.match_id != packet.match_id
-                    || session.phase != SessionPhase::Finished
-                    || side != session.local_side.opposite()
-                {
-                    return;
-                }
-                session.seq = session.seq.max(packet.seq);
-                session.pending_rematch_from = Some(side);
-                session.status_notice = Some(format!(
-                    "{peer_name} mời tái đấu ván {}.",
-                    session.board.kind().display_name_vi()
-                ));
-                self.toast_queue.push(format!(
-                    "{peer_name} mời tái đấu ván {}.",
-                    session.board.kind().display_name_vi()
-                ));
+                self.mark_peer_mutation(thread_id);
+                self.push_toast(
+                    thread_id,
+                    format!("{peer_name} mời tái đấu ván {game_name}."),
+                );
             }
-            WirePayload::RematchAccept { side } => {
-                let Some(session) = self.sessions.get_mut(thread_id) else {
-                    return;
-                };
-                if session.match_id != packet.match_id
-                    || session.phase != SessionPhase::Finished
-                    || side != session.local_side.opposite()
-                    || session.pending_rematch_from != Some(session.local_side)
-                {
-                    return;
-                }
-                session.seq = session.seq.max(packet.seq);
-                reset_session_for_rematch(session);
-                session.status_notice = Some(format!(
-                    "{peer_name} đã chấp nhận tái đấu — bạn cầm {}.",
-                    session.board.kind().side_label_vi(session.local_side)
-                ));
-                self.toast_queue.push(format!(
-                    "{peer_name} đã chấp nhận tái đấu ván {}.",
+            WirePayload::RematchAccept { side, round } => {
+                let game_name = {
+                    let Some(session) = self.sessions.get_mut(thread_id) else {
+                        return;
+                    };
+                    if session.match_id != packet.match_id
+                        || session.phase != SessionPhase::Finished
+                        || side != session.local_side.opposite()
+                        || round != session.rematch_round
+                        || !session.outgoing_rematch_offer
+                    {
+                        return;
+                    }
+                    session.seq = session.seq.max(packet.seq);
+                    reset_session_for_rematch(session);
+                    session.status_notice = Some(format!(
+                        "{peer_name} đã chấp nhận tái đấu — bạn cầm {}.",
+                        session.board.kind().side_label_vi(session.local_side)
+                    ));
                     session.board.kind().display_name_vi()
-                ));
+                };
+                self.mark_peer_mutation(thread_id);
+                self.push_toast(
+                    thread_id,
+                    format!("{peer_name} đã chấp nhận tái đấu ván {game_name}."),
+                );
             }
         }
     }
@@ -928,8 +1339,11 @@ fn reset_session_for_rematch(session: &mut GameSession) {
     session.local_side = session.local_side.opposite();
     session.board.reset();
     session.forced_outcome = None;
-    session.pending_draw_offer_from = None;
-    session.pending_rematch_from = None;
+    session.outgoing_draw_offer_ply = None;
+    session.incoming_draw_offer_ply = None;
+    session.outgoing_rematch_offer = false;
+    session.incoming_rematch_offer = false;
+    session.rematch_round = session.rematch_round.saturating_add(1);
     session.selected_cell = None;
     session.pending_promotion = None;
     session.phase = SessionPhase::Playing;

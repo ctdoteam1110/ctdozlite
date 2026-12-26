@@ -8676,6 +8676,9 @@ impl ZaloGuiApp {
                         .scheduled_items
                         .iter()
                         .any(|s| s.thread_id == thread_id);
+                    let has_game_invite_banner = !is_group
+                        && self.is_board_games_plugin_enabled()
+                        && self.board_games.pending_invite(&thread_id).is_some();
                     let picker_reserve = if posting_restricted {
                         0.0
                     } else {
@@ -8689,6 +8692,7 @@ impl ZaloGuiApp {
                                 92.0
                             })
                             + (if has_sched_banner { 36.0 } else { 0.0 })
+                            + (if has_game_invite_banner { 60.0 } else { 0.0 })
                     };
                     let mut pending_action: Option<(usize, BubbleAction)> = None;
                     let mut poll_actions: Vec<(String, PollCardAction)> = Vec::new();

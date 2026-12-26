@@ -142,8 +142,14 @@ pub enum DrawReason {
     Stalemate,
     /// Neither side has sufficient mating material (Chess).
     InsufficientMaterial,
-    /// Fifty consecutive half-moves without a pawn move or capture (Chess).
+    /// Fifty consecutive half-moves without a pawn move or capture (claimable in Chess).
     FiftyMoveRule,
+    /// Seventy-five consecutive half-moves without a pawn move or capture (automatic in Chess).
+    SeventyFiveMoveRule,
+    /// Same position occurred three times (claimable in Chess).
+    ThreefoldRepetition,
+    /// Same position occurred five times (automatic in Chess).
+    FivefoldRepetition,
     /// Both players agreed to a draw.
     Agreement,
 }
@@ -210,6 +216,9 @@ impl GameOutcome {
                     DrawReason::Stalemate => "hết nước đi hợp lệ",
                     DrawReason::InsufficientMaterial => "không đủ lực lượng chiếu bí",
                     DrawReason::FiftyMoveRule => "luật 50 nước",
+                    DrawReason::SeventyFiveMoveRule => "luật 75 nước",
+                    DrawReason::ThreefoldRepetition => "lặp lại thế cờ 3 lần",
+                    DrawReason::FivefoldRepetition => "lặp lại thế cờ 5 lần",
                     DrawReason::Agreement => "theo thỏa thuận",
                 };
                 format!("Hòa — {detail}.")

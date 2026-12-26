@@ -1,5 +1,7 @@
 //! Standard 8x8 FIDE chess game engine with full legal move generation and end-state detection.
 
+use std::collections::HashMap;
+
 use super::types::{
     BoardPos, DrawReason, GameMove, GameOutcome, PlayerSide, PromotionPiece, WinReason,
 };
@@ -91,7 +93,7 @@ impl ChessPiece {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct CastlingRights {
     white_kingside: bool,
     white_queenside: bool,
@@ -147,6 +149,14 @@ impl CastlingRights {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ChessPositionKey {
+    board: Board,
+    turn: PlayerSide,
+    castling: CastlingRights,
+    en_passant_file: Option<u8>,
+}
+
 /// Complete state of a standard FIDE chess match.
 #[derive(Debug, Clone)]
 pub struct ChessGame {
@@ -157,6 +167,7 @@ pub struct ChessGame {
     halfmove_clock: u32,
     castling: CastlingRights,
     en_passant_target: Option<BoardPos>,
+    position_counts: HashMap<ChessPositionKey, u8>,
     captured_by_first: Vec<ChessPiece>,
     captured_by_second: Vec<ChessPiece>,
     last_move: Option<(BoardPos, BoardPos)>,
@@ -212,7 +223,7 @@ impl ChessGame {
             );
         }
 
-        Self {
+        let mut game = Self {
             board,
             turn: PlayerSide::First,
             outcome: GameOutcome::Ongoing,
@@ -220,10 +231,14 @@ impl ChessGame {
             halfmove_clock: 0,
             castling: CastlingRights::all_available(),
             en_passant_target: None,
+            position_counts: HashMap::new(),
             captured_by_first: Vec::new(),
             captured_by_second: Vec::new(),
             last_move: None,
-        }
+        };
+        let initial_key = game.current_position_key();
+        game.position_counts.insert(initial_key, 1);
+        game
     }
 
     /// Return the piece occupying `pos`, or `None` if empty or out of bounds.
@@ -309,6 +324,44 @@ impl ChessGame {
     /// Return whether `side`'s king is currently attacked by the opponent.
     pub fn is_in_check(&self, side: PlayerSide) -> bool {
         is_board_in_check(&self.board, side)
+    }
+
+    /// Return whether the side to move may claim a draw under the fifty-move rule.
+    pub fn can_claim_fifty_move_draw(&self) -> bool {
+        !self.outcome.is_finished() && self.halfmove_clock >= 100
+    }
+
+    /// Return whether the side to move may claim a draw by threefold repetition.
+    pub fn can_claim_threefold_repetition(&self) -> bool {
+        !self.outcome.is_finished() && self.current_position_count() >= 3
+    }
+
+    /// Return the highest-priority claimable FIDE draw reason for the current position, if any.
+    pub fn claimable_draw_reason(&self) -> Option<DrawReason> {
+        if self.can_claim_threefold_repetition() {
+            Some(DrawReason::ThreefoldRepetition)
+        } else if self.can_claim_fifty_move_draw() {
+            Some(DrawReason::FiftyMoveRule)
+        } else {
+            None
+        }
+    }
+
+    /// Finalize the match as a draw for an eligible claimable FIDE draw reason.
+    pub fn apply_draw_claim(&mut self, reason: DrawReason) -> Result<(), String> {
+        if self.outcome.is_finished() {
+            return Err("Ván cờ đã kết thúc.".to_string());
+        }
+        let eligible = match reason {
+            DrawReason::FiftyMoveRule => self.halfmove_clock >= 100,
+            DrawReason::ThreefoldRepetition => self.current_position_count() >= 3,
+            _ => false,
+        };
+        if !eligible {
+            return Err("Chưa đủ điều kiện để yêu cầu hòa theo luật cờ vua.".to_string());
+        }
+        self.outcome = GameOutcome::Draw(reason);
+        Ok(())
     }
 
     /// Validate and apply `mv` to the current position, updating outcome and turn.
@@ -432,6 +485,7 @@ impl ChessGame {
 
         if piece.kind == ChessPieceKind::Pawn || captured_piece.is_some() {
             self.halfmove_clock = 0;
+            self.position_counts.clear();
         } else {
             self.halfmove_clock = self.halfmove_clock.saturating_add(1);
         }
@@ -440,8 +494,58 @@ impl ChessGame {
         self.move_count = self.move_count.saturating_add(1);
         let opponent = mover.opposite();
         self.turn = opponent;
+        let key = self.current_position_key();
+        let count = self.position_counts.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
         self.outcome = self.evaluate_outcome(mover, opponent);
         Ok(())
+    }
+
+    fn current_position_key(&self) -> ChessPositionKey {
+        ChessPositionKey {
+            board: self.board,
+            turn: self.turn,
+            castling: self.castling,
+            en_passant_file: self.legal_en_passant_file(),
+        }
+    }
+
+    fn current_position_count(&self) -> u8 {
+        let key = self.current_position_key();
+        self.position_counts.get(&key).copied().unwrap_or(0)
+    }
+
+    fn legal_en_passant_file(&self) -> Option<u8> {
+        let ep = self.en_passant_target?;
+        let side = self.turn;
+        let pawn_row = match side {
+            PlayerSide::First => ep.row.checked_add(1)?,
+            PlayerSide::Second => ep.row.checked_sub(1)?,
+        };
+        for col in [ep.col.checked_sub(1), ep.col.checked_add(1)]
+            .into_iter()
+            .flatten()
+        {
+            let from = BoardPos { row: pawn_row, col };
+            if !in_bounds(from) {
+                continue;
+            }
+            if !matches!(
+                self.piece_at(from),
+                Some(p) if p.side == side && p.kind == ChessPieceKind::Pawn
+            ) {
+                continue;
+            }
+            let mv = GameMove::Step {
+                from,
+                to: ep,
+                promotion: None,
+            };
+            if self.move_leaves_king_safe(side, &mv) {
+                return Some(ep.col);
+            }
+        }
+        None
     }
 
     fn evaluate_outcome(&self, mover: PlayerSide, opponent: PlayerSide) -> GameOutcome {
@@ -457,8 +561,10 @@ impl ChessGame {
             } else {
                 GameOutcome::Draw(DrawReason::Stalemate)
             }
-        } else if self.halfmove_clock >= 100 {
-            GameOutcome::Draw(DrawReason::FiftyMoveRule)
+        } else if self.current_position_count() >= 5 {
+            GameOutcome::Draw(DrawReason::FivefoldRepetition)
+        } else if self.halfmove_clock >= 150 {
+            GameOutcome::Draw(DrawReason::SeventyFiveMoveRule)
         } else if self.is_insufficient_material() {
             GameOutcome::Draw(DrawReason::InsufficientMaterial)
         } else if in_check {

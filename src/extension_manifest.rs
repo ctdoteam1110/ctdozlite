@@ -472,7 +472,7 @@ impl ExtensionRegistry {
             manifest: ExtensionManifest {
                 manifest_version: EXTENSION_MANIFEST_VERSION,
                 id: builtin_id.to_string(),
-                name: "Board Games P2P (Cờ Caro, Cờ Tướng, Cờ Vua)".to_string(),
+                name: "Trò chơi bàn cờ P2P (Cờ Caro, Cờ Tướng, Cờ Vua)".to_string(),
                 version: "1.0.0".to_string(),
                 author: "ctdozlite".to_string(),
                 description:

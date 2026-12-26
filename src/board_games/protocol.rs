@@ -4,7 +4,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-use super::types::{GameKind, GameMove, PlayerSide};
+use super::types::{DrawReason, GameKind, GameMove, PlayerSide};
 
 /// Leading marker identifying a hidden board game protocol message.
 pub const WIRE_PREFIX: &str = "[[CTDOZ_GAME_V1:";
@@ -68,6 +68,9 @@ pub enum WirePayload {
     DrawOffer {
         /// Side offering the draw.
         side: PlayerSide,
+        /// Board move count when the offer was created, preventing stale offers across moves.
+        #[serde(default)]
+        board_ply: Option<usize>,
     },
     /// Accept or decline a peer's draw offer.
     DrawResponse {
@@ -75,16 +78,34 @@ pub enum WirePayload {
         side: PlayerSide,
         /// Whether the draw offer is accepted.
         accept: bool,
+        /// Board move count associated with the offer being answered.
+        #[serde(default)]
+        board_ply: Option<usize>,
+    },
+    /// Claim a rule-based FIDE draw (fifty-move rule or threefold repetition).
+    DrawClaim {
+        /// Side claiming the draw.
+        side: PlayerSide,
+        /// Claimed FIDE draw reason.
+        reason: DrawReason,
+        /// Board move count at which the claim is valid.
+        board_ply: usize,
     },
     /// Offer a rematch after a finished match.
     RematchOffer {
         /// Side proposing the rematch.
         side: PlayerSide,
+        /// Rematch round counter scoping offers to the current finished game.
+        #[serde(default)]
+        round: u32,
     },
     /// Accept a peer's rematch offer.
     RematchAccept {
         /// Side accepting the rematch.
         side: PlayerSide,
+        /// Rematch round counter matching the offer being accepted.
+        #[serde(default)]
+        round: u32,
     },
 }
 
@@ -155,7 +176,7 @@ pub fn decode_packet(text: &str) -> Option<WirePacket> {
     Some(packet)
 }
 
-/// Removes hidden board game packets from `thread.messages` and sanitizes `thread.preview`.
+/// Removes hidden board game packets from `thread.messages` and sanitizes `thread.preview` and `thread.time`.
 ///
 /// Valid decoded packets are returned sorted by `(ts, seq)` so callers ingest them in order.
 pub fn strip_game_messages_from_thread(
@@ -180,15 +201,15 @@ pub fn strip_game_messages_from_thread(
     thread.messages = kept;
     extracted.sort_by_key(|item| (item.ts, item.packet.seq));
     if is_game_protocol_text(&thread.preview) {
-        thread.preview = thread
-            .messages
-            .iter()
-            .rev()
-            .find(|m| {
-                !crate::chat::is_hidden_deleted_or_empty_message(m) && !m.text.trim().is_empty()
-            })
-            .map(|m| m.text.clone())
-            .unwrap_or_default();
+        if let Some(last_visible) = thread.messages.iter().rev().find(|m| {
+            !crate::chat::is_hidden_deleted_or_empty_message(m) && !m.text.trim().is_empty()
+        }) {
+            thread.preview = last_visible.text.clone();
+            thread.time = last_visible.time.clone();
+        } else {
+            thread.preview.clear();
+            thread.time.clear();
+        }
     }
     extracted
 }
