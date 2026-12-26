@@ -1499,6 +1499,7 @@ pub enum GuiEvent {
         epoch: u64,
         thread_id: String,
         action_id: u64,
+        failure_kind: crate::board_games::OutboundFailureKind,
         error: String,
     },
     StyledMessageSent {
@@ -7184,15 +7185,19 @@ impl ZaloGuiApp {
         self.is_thread_hidden_locked(tid, presentation_hidden)
     }
 
-    /// Strip hidden board game wire packets from incoming threads, drop game-only blank threads,
-    /// and ingest live packets when the plugin is enabled.
+    /// Strip hidden board game wire packets from incoming threads, ingest live packets when
+    /// enabled, and drop game-only blank threads unless they hold a live pending invitation.
     fn intercept_board_game_threads(&mut self, threads: &mut Vec<Thread>, is_live: bool) {
         let plugin_enabled = self.is_board_games_plugin_enabled();
-        let mut pending_ingest = Vec::new();
-        threads.retain_mut(|thread| {
+        let mut stripped_ids = std::collections::HashSet::new();
+        for thread in threads.iter_mut() {
             let before_len = thread.messages.len();
-            let had_game_preview = crate::board_games::protocol::is_game_protocol_text(&thread.preview);
+            let had_game_preview =
+                crate::board_games::protocol::is_game_protocol_text(&thread.preview);
             let extracted = crate::board_games::protocol::strip_game_messages_from_thread(thread);
+            if thread.messages.len() < before_len || had_game_preview {
+                stripped_ids.insert(thread.id.clone());
+            }
             if !extracted.is_empty() && is_live && plugin_enabled {
                 let peer_name = if !thread.name.trim().is_empty() {
                     thread.name.clone()
@@ -7203,15 +7208,22 @@ impl ZaloGuiApp {
                         .map(|ex| ex.name.clone())
                         .unwrap_or_default()
                 };
-                pending_ingest.push((thread.id.clone(), peer_name, thread.is_group, extracted));
+                self.board_games.ingest_extracted(
+                    &thread.id,
+                    &peer_name,
+                    thread.is_group,
+                    extracted,
+                    true,
+                );
             }
-            let stripped_game = thread.messages.len() < before_len || had_game_preview;
-            !(stripped_game && thread.messages.is_empty() && thread.preview.is_empty())
-        });
-        for (thread_id, peer_name, is_group, extracted) in pending_ingest {
-            self.board_games
-                .ingest_extracted(&thread_id, &peer_name, is_group, extracted, true);
         }
+        threads.retain(|thread| {
+            crate::board_games::protocol::should_retain_thread_after_strip(
+                stripped_ids.contains(&thread.id),
+                thread,
+                plugin_enabled && self.board_games.pending_invite(&thread.id).is_some(),
+            )
+        });
     }
 
     /// Flush queued outbound game wire packets and user-facing Vietnamese toast notices.
@@ -7237,6 +7249,7 @@ impl ZaloGuiApp {
                     self.board_games.handle_outbound_failed(
                         &pkt.thread_id,
                         pkt.action_id,
+                        crate::board_games::OutboundFailureKind::NotDelivered,
                         "Chưa sẵn sàng kết nối tài khoản",
                     );
                 }
@@ -9242,11 +9255,16 @@ impl ZaloGuiApp {
                     epoch,
                     thread_id,
                     action_id,
+                    failure_kind,
                     error,
                 } => {
                     if account_uin == self.user_uin && epoch == self.active_account_epoch {
-                        self.board_games
-                            .handle_outbound_failed(&thread_id, action_id, &error);
+                        self.board_games.handle_outbound_failed(
+                            &thread_id,
+                            action_id,
+                            failure_kind,
+                            &error,
+                        );
                         self.flush_board_game_effects();
                     }
                 }

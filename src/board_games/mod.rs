@@ -20,6 +20,9 @@ const SEEN_MSG_CAP: usize = 2048;
 /// Monotonic counter used only if the OS CSPRNG fails during match ID generation.
 static FALLBACK_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Process-monotonic action ID counter preserved across `reset_on_logout()` calls.
+static GLOBAL_ACTION_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 /// Concrete game engine instance backing an active or finished session.
 #[derive(Debug, Clone)]
 pub enum GameBoard {
@@ -158,12 +161,23 @@ impl GameSession {
         self.incoming_draw_offer_ply == Some(self.board.move_count())
     }
 
-    /// Returns the claimable FIDE draw reason for the current board position, if applicable.
-    pub fn claimable_draw_reason(&self) -> Option<DrawReason> {
+    /// Returns the claimable FIDE draw reason and optional intended legal move, if applicable.
+    pub fn claimable_draw(&self) -> Option<(DrawReason, Option<GameMove>)> {
         match &self.board {
-            GameBoard::Chess(game) => game.claimable_draw_reason(),
+            GameBoard::Chess(game) => game
+                .claimable_draw_reason()
+                .map(|reason| (reason, None))
+                .or_else(|| {
+                    game.find_claimable_draw_move()
+                        .map(|(reason, mv)| (reason, Some(mv)))
+                }),
             GameBoard::Caro(_) | GameBoard::Xiangqi(_) => None,
         }
+    }
+
+    /// Returns the claimable FIDE draw reason for the current board position, if applicable.
+    pub fn claimable_draw_reason(&self) -> Option<DrawReason> {
+        self.claimable_draw().map(|(reason, _)| reason)
     }
 }
 
@@ -216,6 +230,7 @@ struct PendingLocalAction {
     pre_session: Option<GameSession>,
     pre_invite: Option<PendingInvite>,
     pre_open_window: Option<String>,
+    post_open_window: Option<String>,
     description_vi: String,
     mutated_by_peer: bool,
 }
@@ -228,7 +243,6 @@ pub struct BoardGamePluginState {
     open_window_thread: Option<String>,
     /// Default side preference selected when creating a new invite.
     pub preferred_side: PlayerSide,
-    next_action_id: u64,
     outbound_queue: Vec<OutboundGamePacket>,
     toast_queue: Vec<GameToast>,
     seen_msg_ids: VecDeque<String>,
@@ -243,7 +257,6 @@ impl Default for BoardGamePluginState {
             pending_actions: HashMap::new(),
             open_window_thread: None,
             preferred_side: PlayerSide::First,
-            next_action_id: 1,
             outbound_queue: Vec::new(),
             toast_queue: Vec::new(),
             seen_msg_ids: VecDeque::new(),
@@ -628,8 +641,22 @@ impl BoardGamePluginState {
         Ok(())
     }
 
-    /// Claims an eligible FIDE rule-based draw (fifty-move rule or threefold repetition) in Chess.
+    /// Claims an eligible FIDE rule-based draw for the current position or a legal intended move.
     pub fn claim_draw(&mut self, thread_id: &str) -> Result<(), String> {
+        let intended_move = self
+            .sessions
+            .get(thread_id)
+            .and_then(|s| s.claimable_draw())
+            .and_then(|(_, mv)| mv);
+        self.claim_draw_with_move(thread_id, intended_move)
+    }
+
+    /// Claims an eligible FIDE rule-based draw, optionally declaring `intended_move` without playing it.
+    pub fn claim_draw_with_move(
+        &mut self,
+        thread_id: &str,
+        intended_move: Option<GameMove>,
+    ) -> Result<(), String> {
         self.ensure_no_pending_outbound(thread_id)?;
         let snapshot =
             self.capture_pending_snapshot(thread_id, "yêu cầu hòa theo luật".to_string());
@@ -643,8 +670,13 @@ impl BoardGamePluginState {
         if session.board.turn() != session.local_side {
             return Err("Chỉ có thể yêu cầu hòa khi đến lượt của bạn.".to_string());
         }
-        let Some(reason) = session.claimable_draw_reason() else {
-            return Err("Chưa đủ điều kiện để yêu cầu hòa theo luật cờ vua.".to_string());
+        let reason = match &session.board {
+            GameBoard::Chess(game) => game
+                .claimable_draw_reason_with_move(intended_move.as_ref())
+                .ok_or_else(|| "Chưa đủ điều kiện yêu cầu hòa theo luật cờ vua.".to_string())?,
+            GameBoard::Caro(_) | GameBoard::Xiangqi(_) => {
+                return Err("Trò chơi này không hỗ trợ yêu cầu hòa tự động.".to_string());
+            }
         };
         let ply = session.board.move_count();
         let next_seq = session.seq.saturating_add(1);
@@ -655,10 +687,13 @@ impl BoardGamePluginState {
                 side: session.local_side,
                 reason,
                 board_ply: ply,
+                intended_move,
             },
         )?;
         match &mut session.board {
-            GameBoard::Chess(game) => game.apply_draw_claim(reason)?,
+            GameBoard::Chess(game) => {
+                game.apply_draw_claim_with_move(reason, intended_move.as_ref())?
+            }
             GameBoard::Caro(_) | GameBoard::Xiangqi(_) => {
                 return Err("Trò chơi này không hỗ trợ yêu cầu hòa tự động.".to_string());
             }
@@ -762,8 +797,14 @@ impl BoardGamePluginState {
         }
     }
 
-    /// Reverts or flags a failed outbound action so the player never stays silently desynchronized.
-    pub fn handle_outbound_failed(&mut self, thread_id: &str, action_id: u64, error: &str) {
+    /// Reverts definite non-delivery failures or flags uncertain/conflicted sends without losing sync.
+    pub fn handle_outbound_failed(
+        &mut self,
+        thread_id: &str,
+        action_id: u64,
+        failure_kind: OutboundFailureKind,
+        error: &str,
+    ) {
         let is_match = self
             .pending_actions
             .get(thread_id)
@@ -774,7 +815,21 @@ impl BoardGamePluginState {
         let Some(pending) = self.pending_actions.remove(thread_id) else {
             return;
         };
-        if !pending.mutated_by_peer {
+        if pending.mutated_by_peer {
+            if let Some(session) = self.sessions.get_mut(thread_id) {
+                session.status_notice = Some(format!(
+                    "Gửi {} thất bại khi có cập nhật từ đối thủ ({error}). Hãy tạo ván mới nếu trạng thái lệch.",
+                    pending.description_vi
+                ));
+            }
+            self.push_toast(
+                thread_id,
+                format!(
+                    "Gửi {} thất bại khi có cập nhật từ đối thủ.",
+                    pending.description_vi
+                ),
+            );
+        } else if failure_kind == OutboundFailureKind::NotDelivered {
             match pending.pre_session {
                 Some(prev) => {
                     self.sessions.insert(thread_id.to_string(), prev);
@@ -791,7 +846,16 @@ impl BoardGamePluginState {
                     self.pending_invites.remove(thread_id);
                 }
             }
-            self.open_window_thread = pending.pre_open_window;
+            if pending.post_open_window != pending.pre_open_window
+                && self.open_window_thread == pending.post_open_window
+            {
+                self.open_window_thread = pending.pre_open_window;
+            }
+            if self.open_window_thread.as_deref() == Some(thread_id)
+                && !self.sessions.contains_key(thread_id)
+            {
+                self.open_window_thread = None;
+            }
             if let Some(session) = self.sessions.get_mut(thread_id) {
                 session.status_notice = Some(format!(
                     "Không gửi được {} ({error}). Đã hoàn tác để bạn thử lại.",
@@ -805,14 +869,14 @@ impl BoardGamePluginState {
         } else {
             if let Some(session) = self.sessions.get_mut(thread_id) {
                 session.status_notice = Some(format!(
-                    "Gửi {} thất bại khi có cập nhật từ đối thủ ({error}). Hãy tạo ván mới nếu trạng thái lệch.",
+                    "Chưa xác nhận được việc gửi {} ({error}). Trạng thái cục bộ được giữ nguyên — hãy kiểm tra bàn cờ hoặc tạo ván mới nếu lệch với đối thủ.",
                     pending.description_vi
                 ));
             }
             self.push_toast(
                 thread_id,
                 format!(
-                    "Gửi {} thất bại khi có cập nhật từ đối thủ.",
+                    "Chưa xác nhận được việc gửi {} — hãy kiểm tra đồng bộ với đối thủ.",
                     pending.description_vi
                 ),
             );
@@ -901,13 +965,13 @@ impl BoardGamePluginState {
         thread_id: &str,
         description_vi: String,
     ) -> PendingLocalAction {
-        let action_id = self.next_action_id;
-        self.next_action_id = self.next_action_id.saturating_add(1);
+        let action_id = GLOBAL_ACTION_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
         PendingLocalAction {
             action_id,
             pre_session: self.sessions.get(thread_id).cloned(),
             pre_invite: self.pending_invites.get(thread_id).cloned(),
             pre_open_window: self.open_window_thread.clone(),
+            post_open_window: None,
             description_vi,
             mutated_by_peer: false,
         }
@@ -919,9 +983,10 @@ impl BoardGamePluginState {
         match_id: &str,
         is_group: bool,
         wire_text: String,
-        snapshot: PendingLocalAction,
+        mut snapshot: PendingLocalAction,
     ) {
         let action_id = snapshot.action_id;
+        snapshot.post_open_window = self.open_window_thread.clone();
         self.pending_actions.insert(thread_id.to_string(), snapshot);
         self.outbound_queue.push(OutboundGamePacket {
             action_id,
@@ -1234,6 +1299,7 @@ impl BoardGamePluginState {
                 side,
                 reason,
                 board_ply,
+                intended_move,
             } => {
                 let toast_text = {
                     let Some(session) = self.sessions.get_mut(thread_id) else {
@@ -1248,7 +1314,9 @@ impl BoardGamePluginState {
                         return;
                     }
                     let applied = match &mut session.board {
-                        GameBoard::Chess(game) => game.apply_draw_claim(reason).is_ok(),
+                        GameBoard::Chess(game) => game
+                            .apply_draw_claim_with_move(reason, intended_move.as_ref())
+                            .is_ok(),
                         GameBoard::Caro(_) | GameBoard::Xiangqi(_) => false,
                     };
                     if !applied {

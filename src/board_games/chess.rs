@@ -326,39 +326,115 @@ impl ChessGame {
         is_board_in_check(&self.board, side)
     }
 
+    fn evaluate_claim_on_board(&self, intended_move: Option<&GameMove>) -> Option<(u32, u8)> {
+        if self.outcome.is_finished() {
+            return None;
+        }
+        match intended_move {
+            None => Some((self.halfmove_clock, self.current_position_count())),
+            Some(mv) => {
+                let mut cloned = self.clone();
+                cloned.apply_move(mv).ok()?;
+                if matches!(cloned.outcome(), GameOutcome::Won { .. }) {
+                    return None;
+                }
+                Some((cloned.halfmove_clock, cloned.current_position_count()))
+            }
+        }
+    }
+
     /// Return whether the side to move may claim a draw under the fifty-move rule.
     pub fn can_claim_fifty_move_draw(&self) -> bool {
-        !self.outcome.is_finished() && self.halfmove_clock >= 100
+        self.can_claim_fifty_move_draw_with_move(None)
+    }
+
+    /// Return whether the side to move may claim a fifty-move draw, optionally after `intended_move`.
+    pub fn can_claim_fifty_move_draw_with_move(&self, intended_move: Option<&GameMove>) -> bool {
+        self.evaluate_claim_on_board(intended_move)
+            .is_some_and(|(halfmove, _)| halfmove >= 100)
     }
 
     /// Return whether the side to move may claim a draw by threefold repetition.
     pub fn can_claim_threefold_repetition(&self) -> bool {
-        !self.outcome.is_finished() && self.current_position_count() >= 3
+        self.can_claim_threefold_repetition_with_move(None)
+    }
+
+    /// Return whether the side to move may claim threefold repetition, optionally after `intended_move`.
+    pub fn can_claim_threefold_repetition_with_move(
+        &self,
+        intended_move: Option<&GameMove>,
+    ) -> bool {
+        self.evaluate_claim_on_board(intended_move)
+            .is_some_and(|(_, count)| count >= 3)
     }
 
     /// Return the highest-priority claimable FIDE draw reason for the current position, if any.
     pub fn claimable_draw_reason(&self) -> Option<DrawReason> {
-        if self.can_claim_threefold_repetition() {
+        self.claimable_draw_reason_with_move(None)
+    }
+
+    /// Return the highest-priority claimable FIDE draw reason, optionally after `intended_move`.
+    pub fn claimable_draw_reason_with_move(
+        &self,
+        intended_move: Option<&GameMove>,
+    ) -> Option<DrawReason> {
+        if self.can_claim_threefold_repetition_with_move(intended_move) {
             Some(DrawReason::ThreefoldRepetition)
-        } else if self.can_claim_fifty_move_draw() {
+        } else if self.can_claim_fifty_move_draw_with_move(intended_move) {
             Some(DrawReason::FiftyMoveRule)
         } else {
             None
         }
     }
 
-    /// Finalize the match as a draw for an eligible claimable FIDE draw reason.
+    /// Find an eligible legal intended move allowing a FIDE draw claim before playing it.
+    pub fn find_claimable_draw_move(&self) -> Option<(DrawReason, GameMove)> {
+        if self.outcome.is_finished()
+            || (self.halfmove_clock < 99 && !self.position_counts.values().any(|&c| c >= 2))
+        {
+            return None;
+        }
+        let mut fifty_candidate: Option<GameMove> = None;
+        for row in 0..8u8 {
+            for col in 0..8u8 {
+                for mv in self.legal_moves_from(BoardPos { row, col }) {
+                    match self.claimable_draw_reason_with_move(Some(&mv)) {
+                        Some(DrawReason::ThreefoldRepetition) => {
+                            return Some((DrawReason::ThreefoldRepetition, mv));
+                        }
+                        Some(DrawReason::FiftyMoveRule) if fifty_candidate.is_none() => {
+                            fifty_candidate = Some(mv);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        fifty_candidate.map(|mv| (DrawReason::FiftyMoveRule, mv))
+    }
+
+    /// Finalize the match as a draw for an eligible claimable FIDE draw reason on the current board.
     pub fn apply_draw_claim(&mut self, reason: DrawReason) -> Result<(), String> {
+        self.apply_draw_claim_with_move(reason, None)
+    }
+
+    /// Finalize the match as a draw for an eligible claimable FIDE draw reason, optionally via `intended_move`.
+    pub fn apply_draw_claim_with_move(
+        &mut self,
+        reason: DrawReason,
+        intended_move: Option<&GameMove>,
+    ) -> Result<(), String> {
         if self.outcome.is_finished() {
             return Err("Ván cờ đã kết thúc.".to_string());
         }
-        let eligible = match reason {
-            DrawReason::FiftyMoveRule => self.halfmove_clock >= 100,
-            DrawReason::ThreefoldRepetition => self.current_position_count() >= 3,
+        let evaluated = self.evaluate_claim_on_board(intended_move);
+        let eligible = match (reason, evaluated) {
+            (DrawReason::FiftyMoveRule, Some((halfmove, _))) => halfmove >= 100,
+            (DrawReason::ThreefoldRepetition, Some((_, count))) => count >= 3,
             _ => false,
         };
         if !eligible {
-            return Err("Chưa đủ điều kiện để yêu cầu hòa theo luật cờ vua.".to_string());
+            return Err("Chưa đủ điều kiện yêu cầu hòa theo luật cờ vua.".to_string());
         }
         self.outcome = GameOutcome::Draw(reason);
         Ok(())

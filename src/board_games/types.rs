@@ -226,3 +226,12 @@ impl GameOutcome {
         }
     }
 }
+
+/// Classifies whether a failed outbound send guarantees non-delivery to the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboundFailureKind {
+    /// Request was rejected locally, failed to connect, or was explicitly rejected by the server.
+    NotDelivered,
+    /// Request may have reached the server (for example, timeout or dropped response body).
+    DeliveryUncertain,
+}

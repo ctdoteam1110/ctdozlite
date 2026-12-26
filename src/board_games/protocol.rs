@@ -90,6 +90,9 @@ pub enum WirePayload {
         reason: DrawReason,
         /// Board move count at which the claim is valid.
         board_ply: usize,
+        /// Optional declared legal move reaching the claimable draw position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intended_move: Option<GameMove>,
     },
     /// Offer a rematch after a finished match.
     RematchOffer {
@@ -212,4 +215,17 @@ pub fn strip_game_messages_from_thread(
         }
     }
     extracted
+}
+
+/// Returns `true` when `thread` should be retained after stripping hidden game packets.
+///
+/// Threads that became empty after stripping are dropped unless they hold a live pending
+/// invitation so first-contact peers still appear with accept/decline controls.
+pub fn should_retain_thread_after_strip(
+    stripped_game: bool,
+    thread: &crate::chat::Thread,
+    has_pending_invite: bool,
+) -> bool {
+    has_pending_invite
+        || !(stripped_game && thread.messages.is_empty() && thread.preview.is_empty())
 }

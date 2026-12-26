@@ -40,7 +40,7 @@ struct SessionSnapshot {
     outgoing_rematch_offer: bool,
     incoming_rematch_offer: bool,
     has_pending_outbound: bool,
-    claimable_draw_reason: Option<DrawReason>,
+    claimable_draw: Option<(DrawReason, Option<GameMove>)>,
     status_notice: Option<String>,
     selected_cell: Option<BoardPos>,
     pending_promotion: Option<(BoardPos, BoardPos)>,
@@ -70,7 +70,7 @@ enum WindowAction {
     Resign,
     OfferDraw,
     RespondDraw(bool),
-    ClaimDraw,
+    ClaimDraw(Option<GameMove>),
     RequestRematch,
     AcceptRematch,
     Minimize,
@@ -677,7 +677,7 @@ fn snapshot_session(session: &GameSession, has_pending_outbound: bool) -> Sessio
         outgoing_rematch_offer: session.outgoing_rematch_offer,
         incoming_rematch_offer: session.incoming_rematch_offer,
         has_pending_outbound,
-        claimable_draw_reason: session.claimable_draw_reason(),
+        claimable_draw: session.claimable_draw(),
         status_notice: session.status_notice.clone(),
         selected_cell: session.selected_cell,
         pending_promotion: session.pending_promotion,
@@ -729,8 +729,8 @@ fn apply_window_action(plugin: &mut BoardGamePluginState, thread_id: &str, actio
                 }
             }
         }
-        WindowAction::ClaimDraw => {
-            if let Err(err) = plugin.claim_draw(thread_id) {
+        WindowAction::ClaimDraw(intended_move) => {
+            if let Err(err) = plugin.claim_draw_with_move(thread_id, intended_move) {
                 if let Some(session) = plugin.active_session_mut(thread_id) {
                     session.status_notice = Some(err);
                 }
@@ -1848,10 +1848,14 @@ fn render_window_footer(
                 ui.add_space(4.0);
             }
             if snap.turn == snap.local_side {
-                if let Some(reason) = snap.claimable_draw_reason {
-                    let claim_label = match reason {
-                        DrawReason::ThreefoldRepetition => "Yêu cầu hòa (lặp 3 lần)",
-                        DrawReason::FiftyMoveRule => "Yêu cầu hòa (50 nước)",
+                if let Some((reason, intended_move)) = snap.claimable_draw {
+                    let claim_label = match (reason, intended_move.is_some()) {
+                        (DrawReason::ThreefoldRepetition, false) => "Yêu cầu hòa (lặp 3 lần)",
+                        (DrawReason::FiftyMoveRule, false) => "Yêu cầu hòa (50 nước)",
+                        (DrawReason::ThreefoldRepetition, true) => {
+                            "Yêu cầu hòa theo nước đi (lặp 3 lần)"
+                        }
+                        (DrawReason::FiftyMoveRule, true) => "Yêu cầu hòa theo nước đi (50 nước)",
                         _ => "Yêu cầu hòa theo luật",
                     };
                     if ui
@@ -1863,7 +1867,7 @@ fn render_window_footer(
                         })
                         .clicked()
                     {
-                        action = Some(WindowAction::ClaimDraw);
+                        action = Some(WindowAction::ClaimDraw(intended_move));
                     }
                     ui.add_space(4.0);
                 }

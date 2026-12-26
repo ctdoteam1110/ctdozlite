@@ -32,6 +32,57 @@ struct SilentPluginSendJob {
     payload: String,
 }
 
+type SilentPluginQueueKey = (String, u64, String, String);
+
+struct SilentPluginQueueEntry {
+    pending: std::collections::VecDeque<SilentPluginSendJob>,
+}
+
+/// Classify a silent plugin send error into delivery certainty and a Vietnamese message.
+fn classify_silent_plugin_send_error(
+    err: &anyhow::Error,
+) -> (crate::board_games::OutboundFailureKind, String) {
+    if let Some(se) = err.downcast_ref::<crate::session::SessionError>() {
+        let msg = if se.is_auth() {
+            format!("Phiên đăng nhập đã hết hạn (mã {})", se.code)
+        } else {
+            format!("Máy chủ từ chối gói trò chơi (mã {})", se.code)
+        };
+        return (crate::board_games::OutboundFailureKind::NotDelivered, msg);
+    }
+    if err.to_string().contains("chưa đăng nhập") {
+        return (
+            crate::board_games::OutboundFailureKind::NotDelivered,
+            "Chưa đăng nhập tài khoản".to_string(),
+        );
+    }
+    if let Some(re) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+    {
+        if re.is_connect() || re.is_builder() {
+            return (
+                crate::board_games::OutboundFailureKind::NotDelivered,
+                "Không kết nối được tới máy chủ".to_string(),
+            );
+        }
+        if re.is_timeout() {
+            return (
+                crate::board_games::OutboundFailureKind::DeliveryUncertain,
+                "Hết thời gian chờ phản hồi từ máy chủ".to_string(),
+            );
+        }
+        return (
+            crate::board_games::OutboundFailureKind::DeliveryUncertain,
+            "Mất kết nối khi chờ phản hồi từ máy chủ".to_string(),
+        );
+    }
+    (
+        crate::board_games::OutboundFailureKind::DeliveryUncertain,
+        "Lỗi truyền tải khi chờ phản hồi từ máy chủ".to_string(),
+    )
+}
+
 /// Download, decrypt, and import a single Sync V2 message batch (`batchType == 1`),
 /// releasing `inflight` before emitting UI updates.
 async fn process_sync_v2_msg_batch(
@@ -3739,10 +3790,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 let mut current_qr_task: Option<tokio::task::JoinHandle<()>> = None;
                 let mut current_password_task: Option<tokio::task::JoinHandle<()>> = None;
                 let mut backup_operation: Option<std::sync::Arc<BackupOperation>> = None;
-                let mut silent_plugin_queues: std::collections::HashMap<
-                    (String, u64, String, String),
-                    tokio::sync::mpsc::UnboundedSender<SilentPluginSendJob>,
-                > = std::collections::HashMap::new();
+                let silent_plugin_queues: std::sync::Arc<
+                    std::sync::Mutex<
+                        std::collections::HashMap<SilentPluginQueueKey, SilentPluginQueueEntry>,
+                    >,
+                > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
                 let media_decode_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(
                     crate::media_resources::ACTIVE_JOBS,
@@ -4202,7 +4254,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::Logout => {
-                            silent_plugin_queues.clear();
+                            silent_plugin_queues.lock().unwrap_or_else(|err| err.into_inner()).clear();
                             if let Some(operation) = backup_operation.take() {
                                 operation.cancel();
                             }
@@ -4229,7 +4281,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             egui_ctx.request_repaint();
                         }
                         WorkerCmd::ForgetLockAndSignOutAll => {
-                            silent_plugin_queues.clear();
+                            silent_plugin_queues.lock().unwrap_or_else(|err| err.into_inner()).clear();
                             if let Some(operation) = backup_operation.take() {
                                 operation.cancel();
                             }
@@ -4246,7 +4298,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             .await;
                         }
                         WorkerCmd::SwitchAccount { target_uin } => {
-                            silent_plugin_queues.clear();
+                            silent_plugin_queues.lock().unwrap_or_else(|err| err.into_inner()).clear();
                             if let Some(operation) = backup_operation.take() {
                                 operation.cancel();
                             }
@@ -4952,7 +5004,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         }
                         WorkerCmd::BeginAddAccount | WorkerCmd::RequestQr => {
                             if matches!(cmd, WorkerCmd::BeginAddAccount) {
-                                silent_plugin_queues.clear();
+                                silent_plugin_queues.lock().unwrap_or_else(|err| err.into_inner()).clear();
                                 if let Err(err) = flush_storage_writer(&persist_tx).await {
                                     crate::logger::log_error("storage::add_account_flush", err);
                                 }
@@ -7164,15 +7216,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     epoch,
                                     thread_id: to_id,
                                     action_id,
+                                    failure_kind:
+                                        crate::board_games::OutboundFailureKind::NotDelivered,
                                     error: "Phiên tài khoản đã thay đổi.".to_string(),
                                 });
                                 egui_ctx.request_repaint();
                                 continue;
                             }
-                            if silent_plugin_queues.len() > 64 {
-                                silent_plugin_queues.retain(|_, tx| !tx.is_closed());
-                            }
-                            let key = (account_uin.clone(), epoch, to_id.clone(), match_id);
+                            let key: SilentPluginQueueKey =
+                                (account_uin.clone(), epoch, to_id.clone(), match_id);
                             let job = SilentPluginSendJob {
                                 account_uin,
                                 epoch,
@@ -7181,170 +7233,189 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 is_group,
                                 payload,
                             };
-                            let failed_job = match silent_plugin_queues.get(&key) {
-                                Some(tx) if !tx.is_closed() => tx.send(job).err().map(|err| err.0),
-                                _ => {
-                                    let (tx, mut rx) =
-                                        tokio::sync::mpsc::unbounded_channel::<SilentPluginSendJob>();
-                                    let session_clone = session.clone();
-                                    let gui_tx_clone = gui_tx.clone();
-                                    let ctx_clone = egui_ctx.clone();
-                                    tokio::spawn(async move {
-                                        while let Some(job) = rx.recv().await {
-                                            let s = {
-                                                let guard = session_clone.lock().await;
-                                                if !session_matches_activation(
-                                                    &guard,
-                                                    &job.account_uin,
-                                                    job.epoch,
-                                                ) {
-                                                    drop(guard);
+                            let should_spawn = {
+                                let mut map = silent_plugin_queues
+                                    .lock()
+                                    .unwrap_or_else(|err| err.into_inner());
+                                if let Some(entry) = map.get_mut(&key) {
+                                    entry.pending.push_back(job);
+                                    false
+                                } else {
+                                    let mut pending = std::collections::VecDeque::new();
+                                    pending.push_back(job);
+                                    map.insert(key.clone(), SilentPluginQueueEntry { pending });
+                                    true
+                                }
+                            };
+                            if should_spawn {
+                                let queues_clone = silent_plugin_queues.clone();
+                                let session_clone = session.clone();
+                                let gui_tx_clone = gui_tx.clone();
+                                let ctx_clone = egui_ctx.clone();
+                                tokio::spawn(async move {
+                                    loop {
+                                        let next_job = {
+                                            let mut map = queues_clone
+                                                .lock()
+                                                .unwrap_or_else(|err| err.into_inner());
+                                            match map.get_mut(&key) {
+                                                Some(entry) => {
+                                                    if let Some(job) = entry.pending.pop_front() {
+                                                        Some(job)
+                                                    } else {
+                                                        map.remove(&key);
+                                                        None
+                                                    }
+                                                }
+                                                None => None,
+                                            }
+                                        };
+                                        let Some(job) = next_job else {
+                                            break;
+                                        };
+                                        let s = {
+                                            let guard = session_clone.lock().await;
+                                            if !session_matches_activation(
+                                                &guard,
+                                                &job.account_uin,
+                                                job.epoch,
+                                            ) {
+                                                drop(guard);
+                                                let _ = gui_tx_clone.send(
+                                                    GuiEvent::SilentPluginSendFailed {
+                                                        account_uin: job.account_uin,
+                                                        epoch: job.epoch,
+                                                        thread_id: job.to_id,
+                                                        action_id: job.action_id,
+                                                        failure_kind:
+                                                            crate::board_games::OutboundFailureKind::NotDelivered,
+                                                        error: "Phiên tài khoản đã thay đổi."
+                                                            .to_string(),
+                                                    },
+                                                );
+                                                ctx_clone.request_repaint();
+                                                continue;
+                                            }
+                                            guard.clone()
+                                        };
+                                        let client_id = crate::chat::next_client_message_id();
+                                        let res = if job.is_group {
+                                            crate::chat::send_group_message_with_mentions_and_client_id(
+                                                &s,
+                                                &job.to_id,
+                                                &job.payload,
+                                                &[],
+                                                client_id,
+                                            )
+                                            .await
+                                        } else {
+                                            crate::chat::send_message_with_client_id(
+                                                &s,
+                                                &job.to_id,
+                                                &job.payload,
+                                                client_id,
+                                            )
+                                            .await
+                                        };
+                                        match res {
+                                            Ok(resp) => {
+                                                if let Some(code) = resp_error_code(&resp) {
+                                                    let err_s = format!(
+                                                        "Máy chủ từ chối gói trò chơi (mã {code})"
+                                                    );
+                                                    crate::logger::log_error(
+                                                        "gui::send_silent_plugin",
+                                                        &format!(
+                                                            "server rejected game packet (code {code})"
+                                                        ),
+                                                    );
                                                     let _ = gui_tx_clone.send(
                                                         GuiEvent::SilentPluginSendFailed {
                                                             account_uin: job.account_uin,
                                                             epoch: job.epoch,
                                                             thread_id: job.to_id,
                                                             action_id: job.action_id,
-                                                            error: "Phiên tài khoản đã thay đổi."
-                                                                .to_string(),
-                                                        },
-                                                    );
-                                                    ctx_clone.request_repaint();
-                                                    continue;
-                                                }
-                                                guard.clone()
-                                            };
-                                            let client_id = crate::chat::next_client_message_id();
-                                            let res = if job.is_group {
-                                                crate::chat::send_group_message_with_mentions_and_client_id(
-                                                    &s,
-                                                    &job.to_id,
-                                                    &job.payload,
-                                                    &[],
-                                                    client_id,
-                                                )
-                                                .await
-                                            } else {
-                                                crate::chat::send_message_with_client_id(
-                                                    &s,
-                                                    &job.to_id,
-                                                    &job.payload,
-                                                    client_id,
-                                                )
-                                                .await
-                                            };
-                                            match res {
-                                                Ok(resp) => {
-                                                    if let Some(code) = resp_error_code(&resp) {
-                                                        let err_s = format!(
-                                                            "Máy chủ từ chối gói trò chơi (mã {code})"
-                                                        );
-                                                        crate::logger::log_error(
-                                                            "gui::send_silent_plugin",
-                                                            &format!(
-                                                                "server rejected game packet (code {code})"
-                                                            ),
-                                                        );
-                                                        let _ = gui_tx_clone.send(
-                                                            GuiEvent::SilentPluginSendFailed {
-                                                                account_uin: job.account_uin,
-                                                                epoch: job.epoch,
-                                                                thread_id: job.to_id,
-                                                                action_id: job.action_id,
-                                                                error: err_s,
-                                                            },
-                                                        );
-                                                    } else {
-                                                        let _ = gui_tx_clone.send(
-                                                            GuiEvent::SilentPluginSendSucceeded {
-                                                                account_uin: job.account_uin,
-                                                                epoch: job.epoch,
-                                                                thread_id: job.to_id,
-                                                                action_id: job.action_id,
-                                                            },
-                                                        );
-                                                    }
-                                                    ctx_clone.request_repaint();
-                                                }
-                                                Err(e) => {
-                                                    let err_s = e.to_string();
-                                                    crate::logger::log_error(
-                                                        "gui::send_silent_plugin",
-                                                        &err_s,
-                                                    );
-                                                    let _ = gui_tx_clone.send(
-                                                        GuiEvent::SilentPluginSendFailed {
-                                                            account_uin: job.account_uin.clone(),
-                                                            epoch: job.epoch,
-                                                            thread_id: job.to_id,
-                                                            action_id: job.action_id,
+                                                            failure_kind:
+                                                                crate::board_games::OutboundFailureKind::NotDelivered,
                                                             error: err_s,
                                                         },
                                                     );
-                                                    if crate::session::SessionStatus::from_error(&e)
-                                                        == crate::session::SessionStatus::Expired
-                                                    {
-                                                        let had_login = {
-                                                            let mut sl = session_clone.lock().await;
-                                                            if sl.login.is_none()
-                                                                || QR_LOGIN_ACTIVE.load(
-                                                                    std::sync::atomic::Ordering::SeqCst,
-                                                                )
-                                                                || !session_matches_activation(
-                                                                    &sl,
-                                                                    &job.account_uin,
-                                                                    job.epoch,
-                                                                )
-                                                            {
-                                                                false
-                                                            } else {
-                                                                sl.mark_expired();
-                                                                let _ = sl
-                                                                    .save_to_file("session.json");
-                                                                sl.logout();
-                                                                true
-                                                            }
-                                                        };
-                                                        if had_login
-                                                            && !QR_LOGIN_ACTIVE.swap(
-                                                                true,
+                                                } else {
+                                                    let _ = gui_tx_clone.send(
+                                                        GuiEvent::SilentPluginSendSucceeded {
+                                                            account_uin: job.account_uin,
+                                                            epoch: job.epoch,
+                                                            thread_id: job.to_id,
+                                                            action_id: job.action_id,
+                                                        },
+                                                    );
+                                                }
+                                                ctx_clone.request_repaint();
+                                            }
+                                            Err(e) => {
+                                                let err_s = e.to_string();
+                                                crate::logger::log_error(
+                                                    "gui::send_silent_plugin",
+                                                    &err_s,
+                                                );
+                                                let (failure_kind, user_err) =
+                                                    classify_silent_plugin_send_error(&e);
+                                                let _ = gui_tx_clone.send(
+                                                    GuiEvent::SilentPluginSendFailed {
+                                                        account_uin: job.account_uin.clone(),
+                                                        epoch: job.epoch,
+                                                        thread_id: job.to_id,
+                                                        action_id: job.action_id,
+                                                        failure_kind,
+                                                        error: user_err,
+                                                    },
+                                                );
+                                                if crate::session::SessionStatus::from_error(&e)
+                                                    == crate::session::SessionStatus::Expired
+                                                {
+                                                    let had_login = {
+                                                        let mut sl = session_clone.lock().await;
+                                                        if sl.login.is_none()
+                                                            || QR_LOGIN_ACTIVE.load(
                                                                 std::sync::atomic::Ordering::SeqCst,
                                                             )
+                                                            || !session_matches_activation(
+                                                                &sl,
+                                                                &job.account_uin,
+                                                                job.epoch,
+                                                            )
                                                         {
-                                                            let _ = gui_tx_clone.send(
-                                                                GuiEvent::SessionExpired(
-                                                                    "Không thể gửi vì phiên zpw_sek đã hết hạn"
-                                                                        .into(),
-                                                                ),
-                                                            );
-                                                            if let Some(tx) = WORKER_TX.get() {
-                                                                let _ =
-                                                                    tx.send(WorkerCmd::RequestQr);
-                                                            }
+                                                            false
+                                                        } else {
+                                                            sl.mark_expired();
+                                                            let _ =
+                                                                sl.save_to_file("session.json");
+                                                            sl.logout();
+                                                            true
+                                                        }
+                                                    };
+                                                    if had_login
+                                                        && !QR_LOGIN_ACTIVE.swap(
+                                                            true,
+                                                            std::sync::atomic::Ordering::SeqCst,
+                                                        )
+                                                    {
+                                                        let _ = gui_tx_clone.send(
+                                                            GuiEvent::SessionExpired(
+                                                                "Không thể gửi vì phiên zpw_sek đã hết hạn"
+                                                                    .into(),
+                                                            ),
+                                                        );
+                                                        if let Some(tx) = WORKER_TX.get() {
+                                                            let _ = tx.send(WorkerCmd::RequestQr);
                                                         }
                                                     }
-                                                    ctx_clone.request_repaint();
                                                 }
+                                                ctx_clone.request_repaint();
                                             }
                                         }
-                                    });
-                                    let send_err = tx.send(job).err().map(|err| err.0);
-                                    if send_err.is_none() {
-                                        silent_plugin_queues.insert(key.clone(), tx);
                                     }
-                                    send_err
-                                }
-                            };
-                            if let Some(failed) = failed_job {
-                                silent_plugin_queues.remove(&key);
-                                let _ = gui_tx.send(GuiEvent::SilentPluginSendFailed {
-                                    account_uin: failed.account_uin,
-                                    epoch: failed.epoch,
-                                    thread_id: failed.to_id,
-                                    action_id: failed.action_id,
-                                    error: "Hàng đợi gửi gói trò chơi đã đóng.".to_string(),
                                 });
-                                egui_ctx.request_repaint();
                             }
                         }
                         WorkerCmd::SendQuote {

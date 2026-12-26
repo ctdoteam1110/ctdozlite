@@ -3,15 +3,17 @@ use zalo_rust::board_games::chess::{
     ChessGame, ChessPiece, ChessPieceKind, BOARD_SIZE as CHESS_SIZE,
 };
 use zalo_rust::board_games::protocol::{
-    decode_packet, encode_packet, is_game_protocol_text, strip_game_messages_from_thread,
-    WirePacket, WirePayload, MAX_WIRE_BYTES, WIRE_PREFIX, WIRE_SUFFIX, WIRE_VERSION,
+    decode_packet, encode_packet, is_game_protocol_text, should_retain_thread_after_strip,
+    strip_game_messages_from_thread, WirePacket, WirePayload, MAX_WIRE_BYTES, WIRE_PREFIX,
+    WIRE_SUFFIX, WIRE_VERSION,
 };
 use zalo_rust::board_games::xiangqi::{
     XiangqiGame, XiangqiPiece, XiangqiPieceKind, COLS as XIANGQI_COLS, ROWS as XIANGQI_ROWS,
 };
 use zalo_rust::board_games::{
-    BoardGamePluginState, BoardPos, DrawReason, GameKind, GameMove, GameOutcome, PlayerSide,
-    PromotionPiece, SessionPhase, WinReason, BUILTIN_BOARD_GAMES_PLUGIN_ID,
+    BoardGamePluginState, BoardPos, DrawReason, GameKind, GameMove, GameOutcome,
+    OutboundFailureKind, PlayerSide, PromotionPiece, SessionPhase, WinReason,
+    BUILTIN_BOARD_GAMES_PLUGIN_ID,
 };
 use zalo_rust::chat::{ChatMessage, Thread};
 use zalo_rust::extension_manifest::{ExtensionRegistry, ExtensionStateStore};
@@ -1436,6 +1438,13 @@ fn wire_protocol_roundtrip_all_variants() {
             side: PlayerSide::First,
             reason: DrawReason::ThreefoldRepetition,
             board_ply: 16,
+            intended_move: None,
+        },
+        WirePayload::DrawClaim {
+            side: PlayerSide::Second,
+            reason: DrawReason::FiftyMoveRule,
+            board_ply: 101,
+            intended_move: Some(step(sq("g5"), sq("d8"))),
         },
         WirePayload::RematchOffer {
             side: PlayerSide::First,
@@ -2621,7 +2630,12 @@ fn p2p_outbound_failure_rollback_single_inflight_and_peer_mutation() {
         "second concurrent action while invite pending",
     );
     let inv_fail = alice.drain_outbound()[0].clone();
-    alice.handle_outbound_failed(tid, inv_fail.action_id, "mạng lỗi");
+    alice.handle_outbound_failed(
+        tid,
+        inv_fail.action_id,
+        OutboundFailureKind::NotDelivered,
+        "mạng lỗi",
+    );
     assert!(!alice.has_pending_outbound(tid));
     assert!(alice.active_session(tid).is_none());
     assert_eq!(alice.open_window_thread(), None);
@@ -2632,12 +2646,22 @@ fn p2p_outbound_failure_rollback_single_inflight_and_peer_mutation() {
     relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
     assert!(bob.decline_invite(tid).is_ok());
     let dec_fail = bob.drain_outbound()[0].clone();
-    bob.handle_outbound_failed(tid, dec_fail.action_id, "mạng lỗi");
+    bob.handle_outbound_failed(
+        tid,
+        dec_fail.action_id,
+        OutboundFailureKind::NotDelivered,
+        "mạng lỗi",
+    );
     assert!(bob.pending_invite(tid).is_some());
 
     assert!(bob.accept_invite(tid).is_ok());
     let acc_fail = bob.drain_outbound()[0].clone();
-    bob.handle_outbound_failed(tid, acc_fail.action_id, "mạng lỗi");
+    bob.handle_outbound_failed(
+        tid,
+        acc_fail.action_id,
+        OutboundFailureKind::NotDelivered,
+        "mạng lỗi",
+    );
     assert!(bob.pending_invite(tid).is_some());
     assert!(bob.active_session(tid).is_none());
     assert_eq!(bob.open_window_thread(), None);
@@ -2651,7 +2675,12 @@ fn p2p_outbound_failure_rollback_single_inflight_and_peer_mutation() {
         "offer_draw while move packet is still in flight",
     );
     let mv_fail = alice.drain_outbound()[0].clone();
-    alice.handle_outbound_failed(tid, mv_fail.action_id, "mạng lỗi");
+    alice.handle_outbound_failed(
+        tid,
+        mv_fail.action_id,
+        OutboundFailureKind::NotDelivered,
+        "mạng lỗi",
+    );
     assert_eq!(
         alice.active_session(tid).map(|s| s.board.move_count()),
         Some(0)
@@ -2663,7 +2692,12 @@ fn p2p_outbound_failure_rollback_single_inflight_and_peer_mutation() {
 
     assert!(alice.offer_draw(tid).is_ok());
     let do_fail = alice.drain_outbound()[0].clone();
-    alice.handle_outbound_failed(tid, do_fail.action_id, "mạng lỗi");
+    alice.handle_outbound_failed(
+        tid,
+        do_fail.action_id,
+        OutboundFailureKind::NotDelivered,
+        "mạng lỗi",
+    );
     assert!(!alice
         .active_session(tid)
         .is_some_and(|s| s.has_outgoing_draw_offer()));
@@ -2672,7 +2706,12 @@ fn p2p_outbound_failure_rollback_single_inflight_and_peer_mutation() {
     relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
     assert!(bob.respond_draw(tid, true).is_ok());
     let dr_fail = bob.drain_outbound()[0].clone();
-    bob.handle_outbound_failed(tid, dr_fail.action_id, "mạng lỗi");
+    bob.handle_outbound_failed(
+        tid,
+        dr_fail.action_id,
+        OutboundFailureKind::NotDelivered,
+        "mạng lỗi",
+    );
     assert_eq!(
         bob.active_session(tid).map(|s| s.phase),
         Some(SessionPhase::Playing)
@@ -2683,7 +2722,12 @@ fn p2p_outbound_failure_rollback_single_inflight_and_peer_mutation() {
 
     assert!(alice.resign(tid).is_ok());
     let res_fail = alice.drain_outbound()[0].clone();
-    alice.handle_outbound_failed(tid, res_fail.action_id, "mạng lỗi");
+    alice.handle_outbound_failed(
+        tid,
+        res_fail.action_id,
+        OutboundFailureKind::NotDelivered,
+        "mạng lỗi",
+    );
     assert_eq!(
         alice.active_session(tid).map(|s| s.phase),
         Some(SessionPhase::Playing)
@@ -2693,7 +2737,12 @@ fn p2p_outbound_failure_rollback_single_inflight_and_peer_mutation() {
     relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
     assert!(alice.request_rematch(tid).is_ok());
     let ro_fail = alice.drain_outbound()[0].clone();
-    alice.handle_outbound_failed(tid, ro_fail.action_id, "mạng lỗi");
+    alice.handle_outbound_failed(
+        tid,
+        ro_fail.action_id,
+        OutboundFailureKind::NotDelivered,
+        "mạng lỗi",
+    );
     assert!(!alice
         .active_session(tid)
         .is_some_and(|s| s.outgoing_rematch_offer));
@@ -2702,7 +2751,12 @@ fn p2p_outbound_failure_rollback_single_inflight_and_peer_mutation() {
     relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
     assert!(bob.accept_rematch(tid).is_ok());
     let ra_fail = bob.drain_outbound()[0].clone();
-    bob.handle_outbound_failed(tid, ra_fail.action_id, "mạng lỗi");
+    bob.handle_outbound_failed(
+        tid,
+        ra_fail.action_id,
+        OutboundFailureKind::NotDelivered,
+        "mạng lỗi",
+    );
     let b_post = match bob.active_session(tid) {
         Some(s) => s,
         None => panic!("expected restored finished session"),
@@ -2739,7 +2793,12 @@ fn p2p_outbound_failure_rollback_single_inflight_and_peer_mutation() {
     }
     assert!(ca.claim_draw(ctid).is_ok());
     let claim_fail = ca.drain_outbound()[0].clone();
-    ca.handle_outbound_failed(ctid, claim_fail.action_id, "mạng lỗi");
+    ca.handle_outbound_failed(
+        ctid,
+        claim_fail.action_id,
+        OutboundFailureKind::NotDelivered,
+        "mạng lỗi",
+    );
     assert_eq!(
         ca.active_session(ctid).map(|s| s.phase),
         Some(SessionPhase::Playing)
@@ -2763,7 +2822,12 @@ fn p2p_outbound_failure_rollback_single_inflight_and_peer_mutation() {
     assert!(ma.make_local_move(mtid, place(5, 5)).is_ok());
     relay_outbound(&mut ma, &mut mb, mtid, "Alice", false, &mut ts, &mut mid);
     let _ = mb.drain_toasts();
-    mb.handle_outbound_failed(mtid, pending_offer.action_id, "timeout");
+    mb.handle_outbound_failed(
+        mtid,
+        pending_offer.action_id,
+        OutboundFailureKind::DeliveryUncertain,
+        "Hết thời gian chờ",
+    );
     let mb_session = match mb.active_session(mtid) {
         Some(s) => s,
         None => panic!("expected bob session preserved after peer mutation"),
@@ -2961,4 +3025,298 @@ fn sqlite_hydrate_thread_summaries_edge_cases() {
         .find(|t| t.id == t_empty)
         .map(|t| t.preview.as_str());
     assert!(empty_preview.is_some_and(|p| !p.contains(WIRE_PREFIX)));
+}
+
+#[test]
+fn chess_intended_move_draw_claims_fifty_move_and_threefold() {
+    let white_cycle = [
+        "d1e2", "e2f3", "f3f4", "f4e4", "e4d4", "d4c4", "c4h4", "h4g4", "g4d1",
+    ];
+    let black_cycle = [
+        "d8e7", "e7f6", "f6f5", "f5e5", "e5d5", "d5c5", "c5b5", "b5h5", "h5g5", "g5d8",
+    ];
+    let mut game = ChessGame::new();
+    play_chess_moves(&mut game, &["e2e3", "e7e6"]);
+    for round in 0..49 {
+        play_chess_moves(
+            &mut game,
+            &[
+                white_cycle[round % white_cycle.len()],
+                black_cycle[round % black_cycle.len()],
+            ],
+        );
+    }
+    play_chess_moves(&mut game, &[white_cycle[49 % white_cycle.len()]]);
+    assert_eq!(game.move_count(), 101);
+    assert_eq!(game.turn(), PlayerSide::Second);
+    assert!(!game.can_claim_fifty_move_draw());
+
+    let g5d8 = step(sq("g5"), sq("d8"));
+    let illegal = step(sq("g5"), sq("a1"));
+    let pawn_push = step(sq("a7"), sq("a6"));
+    assert!(game.can_claim_fifty_move_draw_with_move(Some(&g5d8)));
+    assert!(!game.can_claim_fifty_move_draw_with_move(Some(&illegal)));
+    assert!(!game.can_claim_fifty_move_draw_with_move(Some(&pawn_push)));
+    assert_eq!(
+        game.find_claimable_draw_move().map(|(r, _)| r),
+        Some(DrawReason::FiftyMoveRule)
+    );
+    assert_vi_err(
+        game.apply_draw_claim_with_move(DrawReason::FiftyMoveRule, Some(&pawn_push)),
+        "pawn push resets halfmove clock",
+    );
+    assert!(game
+        .apply_draw_claim_with_move(DrawReason::FiftyMoveRule, Some(&g5d8))
+        .is_ok());
+    assert_eq!(game.outcome(), GameOutcome::Draw(DrawReason::FiftyMoveRule));
+    assert_eq!(game.move_count(), 101);
+    assert_eq!(game.turn(), PlayerSide::Second);
+
+    let tid = "peer-chess-intended-claim";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 10_000;
+    let mut mid = 1000;
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Chess, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+
+    for (is_alice, uci) in [
+        (true, "g1f3"),
+        (false, "g8f6"),
+        (true, "f3g1"),
+        (false, "f6g8"),
+        (true, "g1f3"),
+        (false, "g8f6"),
+        (true, "f3g1"),
+    ] {
+        let mv = step(sq(&uci[0..2]), sq(&uci[2..4]));
+        if is_alice {
+            assert!(alice.make_local_move(tid, mv).is_ok());
+            relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+        } else {
+            assert!(bob.make_local_move(tid, mv).is_ok());
+            relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+        }
+    }
+
+    let f6g8 = step(sq("f6"), sq("g8"));
+    let bob_session = match bob.active_session(tid) {
+        Some(s) => s,
+        None => panic!("expected bob chess session"),
+    };
+    assert_eq!(
+        bob_session.claimable_draw(),
+        Some((DrawReason::ThreefoldRepetition, Some(f6g8)))
+    );
+    assert!(bob.claim_draw_with_move(tid, Some(f6g8)).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    for peer in [&alice, &bob] {
+        let s = match peer.active_session(tid) {
+            Some(s) => s,
+            None => panic!("expected finished session after intended-move claim"),
+        };
+        assert_eq!(s.phase, SessionPhase::Finished);
+        assert_eq!(
+            s.effective_outcome(),
+            GameOutcome::Draw(DrawReason::ThreefoldRepetition)
+        );
+        assert_eq!(s.board.move_count(), 7);
+    }
+}
+
+#[test]
+fn p2p_delivery_uncertain_failure_preserves_local_state_and_accepts_peer_reply() {
+    let tid = "peer-uncertain-1";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 11_000;
+    let mut mid = 1100;
+
+    assert!(alice
+        .create_invite(tid, "Bob", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(&mut alice, &mut bob, tid, "Alice", false, &mut ts, &mut mid);
+    assert!(bob.accept_invite(tid).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+
+    assert!(alice.make_local_move(tid, place(7, 7)).is_ok());
+    let mv_pkt = alice.drain_outbound()[0].clone();
+    alice.handle_outbound_failed(
+        tid,
+        mv_pkt.action_id,
+        OutboundFailureKind::DeliveryUncertain,
+        "Hết thời gian chờ phản hồi từ máy chủ",
+    );
+    assert!(!alice.has_pending_outbound(tid));
+    let a_session = match alice.active_session(tid) {
+        Some(s) => s,
+        None => panic!("expected alice session kept on uncertain delivery"),
+    };
+    assert_eq!(a_session.board.move_count(), 1);
+    assert_eq!(a_session.board.turn(), PlayerSide::Second);
+    assert!(a_session
+        .status_notice
+        .as_deref()
+        .is_some_and(|n| n.contains("Chưa xác nhận") && !n.contains("Đã hoàn tác")));
+
+    bob.ingest_extracted(
+        tid,
+        "Alice",
+        false,
+        make_wire_delivery(tid, "uncertain-mv-1", ts + 1, &mv_pkt.wire_text, false),
+        true,
+    );
+    assert!(bob.make_local_move(tid, place(7, 8)).is_ok());
+    relay_outbound(&mut bob, &mut alice, tid, "Bob", false, &mut ts, &mut mid);
+    assert_eq!(
+        alice.active_session(tid).map(|s| s.board.move_count()),
+        Some(2)
+    );
+}
+
+#[test]
+fn p2p_rollback_preserves_later_window_choice_and_reset_preserves_action_ids() {
+    let tid_a = "peer-win-a";
+    let tid_b = "peer-win-b";
+    let mut alice = BoardGamePluginState::new();
+    let mut bob = BoardGamePluginState::new();
+    let mut ts = 12_000;
+    let mut mid = 1200;
+
+    assert!(alice
+        .create_invite(tid_a, "BobA", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(
+        &mut alice, &mut bob, tid_a, "Alice", false, &mut ts, &mut mid,
+    );
+    assert!(bob.accept_invite(tid_a).is_ok());
+    relay_outbound(
+        &mut bob, &mut alice, tid_a, "BobA", false, &mut ts, &mut mid,
+    );
+
+    alice.open_session_window(tid_a);
+    assert!(alice.make_local_move(tid_a, place(7, 7)).is_ok());
+    let mv_close = alice.drain_outbound()[0].clone();
+    alice.close_session_window();
+    alice.handle_outbound_failed(
+        tid_a,
+        mv_close.action_id,
+        OutboundFailureKind::NotDelivered,
+        "Không kết nối được tới máy chủ",
+    );
+    assert_eq!(
+        alice.active_session(tid_a).map(|s| s.board.move_count()),
+        Some(0)
+    );
+    assert_eq!(alice.open_window_thread(), None);
+
+    assert!(alice
+        .create_invite(tid_b, "BobB", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(
+        &mut alice, &mut bob, tid_b, "Alice", false, &mut ts, &mut mid,
+    );
+    assert!(bob.accept_invite(tid_b).is_ok());
+    relay_outbound(
+        &mut bob, &mut alice, tid_b, "BobB", false, &mut ts, &mut mid,
+    );
+
+    alice.open_session_window(tid_a);
+    assert!(alice.make_local_move(tid_a, place(7, 7)).is_ok());
+    let mv_switch = alice.drain_outbound()[0].clone();
+    alice.open_session_window(tid_b);
+    alice.handle_outbound_failed(
+        tid_a,
+        mv_switch.action_id,
+        OutboundFailureKind::NotDelivered,
+        "Không kết nối được tới máy chủ",
+    );
+    assert_eq!(
+        alice.active_session(tid_a).map(|s| s.board.move_count()),
+        Some(0)
+    );
+    assert_eq!(alice.open_window_thread(), Some(tid_b));
+
+    let tid_c = "peer-win-c";
+    assert!(alice
+        .create_invite(tid_c, "BobC", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    let inv_c = alice.drain_outbound()[0].clone();
+    alice.open_session_window(tid_b);
+    alice.handle_outbound_failed(
+        tid_c,
+        inv_c.action_id,
+        OutboundFailureKind::NotDelivered,
+        "Không kết nối được tới máy chủ",
+    );
+    assert!(alice.active_session(tid_c).is_none());
+    assert_eq!(alice.open_window_thread(), Some(tid_b));
+
+    let tid_r = "peer-reset-id";
+    let mut host = BoardGamePluginState::new();
+    let mut guest = BoardGamePluginState::new();
+    assert!(host
+        .create_invite(tid_r, "Guest", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    relay_outbound(
+        &mut host, &mut guest, tid_r, "Host", false, &mut ts, &mut mid,
+    );
+    assert!(guest.decline_invite(tid_r).is_ok());
+    let old_action_id = guest.drain_outbound()[0].action_id;
+
+    guest.reset_on_logout();
+    assert!(guest
+        .create_invite(tid_r, "Host", false, GameKind::Caro, PlayerSide::First)
+        .is_ok());
+    let new_action_id = guest.drain_outbound()[0].action_id;
+    assert!(new_action_id > old_action_id);
+
+    guest.confirm_outbound_sent(tid_r, old_action_id);
+    assert!(guest.has_pending_outbound(tid_r));
+    guest.handle_outbound_failed(
+        tid_r,
+        old_action_id,
+        OutboundFailureKind::NotDelivered,
+        "stale error",
+    );
+    assert!(guest.has_pending_outbound(tid_r));
+    assert!(guest.active_session(tid_r).is_some());
+}
+
+#[test]
+fn protocol_should_retain_game_only_thread_only_with_pending_invite() {
+    let blank_thread = Thread {
+        id: "new-peer-1".to_string(),
+        ..Default::default()
+    };
+    let visible_thread = Thread {
+        id: "existing-peer-1".to_string(),
+        messages: vec![ChatMessage {
+            id: "vis-1".to_string(),
+            text: "Xin chào".to_string(),
+            ts: 100,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(should_retain_thread_after_strip(true, &blank_thread, true));
+    assert!(!should_retain_thread_after_strip(
+        true,
+        &blank_thread,
+        false
+    ));
+    assert!(should_retain_thread_after_strip(
+        true,
+        &visible_thread,
+        false
+    ));
+    assert!(should_retain_thread_after_strip(
+        false,
+        &blank_thread,
+        false
+    ));
 }
