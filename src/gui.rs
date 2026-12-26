@@ -46,9 +46,10 @@ pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
 pub use workspace::{
     compute_chat_folder_entry_layout, extract_active_mention_query,
     insert_newline_replacing_selection, is_active_mention_already_committed,
-    is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, render_chat_stream_frame,
+    is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, merge_sidebar_search_hits,
+    message_matches_raw_query, message_matches_search_query, render_chat_stream_frame,
     render_clamped_centered_banner, replace_active_mention_in_text, sanitize_sidebar_preview_text,
-    ChatFolderEntryLayout, ChatStreamFrameOpts,
+    ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit,
 };
 pub use messages::{
     classify_oa_banner_state, compute_oa_banner_size, compute_oa_card_width,
@@ -3036,6 +3037,15 @@ struct QuoteJump {
 }
 
 impl QuoteJump {
+    pub(super) fn new(thread_id: String, reference: String, duration: Duration) -> Self {
+        Self {
+            thread_id,
+            reference,
+            highlight_until: std::time::Instant::now() + duration,
+            scroll_pending: true,
+        }
+    }
+
     fn target_index(&self, thread_id: &str, messages: &[ChatMessage]) -> Option<usize> {
         if self.thread_id != thread_id || std::time::Instant::now() >= self.highlight_until {
             return None;
@@ -3280,8 +3290,8 @@ impl IncomingPopupState {
     }
 }
 
-/// Message search hits for the sidebar: (thread_idx, msg_id, sender, text, is_outgoing).
-pub(crate) type MsgHits = Vec<(usize, String, String, String, bool)>;
+/// Message search hits for the sidebar.
+pub(crate) type MsgHits = Vec<SidebarSearchHit>;
 
 /// Active passcode management workflow inside the Settings -> Security panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -6502,12 +6512,11 @@ impl ZaloGuiApp {
             self.filter_starred_only = false;
             self.in_chat_search_open = false;
             self.in_chat_search_query.clear();
-            self.quote_jump = Some(QuoteJump {
-                thread_id: thread_id.to_string(),
+            self.quote_jump = Some(QuoteJump::new(
+                thread_id.to_string(),
                 reference,
-                highlight_until: std::time::Instant::now() + std::time::Duration::from_secs(5),
-                scroll_pending: true,
-            });
+                Duration::from_secs(5),
+            ));
         } else {
             self.show_toast("Chưa tải tin nhắn gốc — hãy tải thêm lịch sử rồi thử lại.");
         }
