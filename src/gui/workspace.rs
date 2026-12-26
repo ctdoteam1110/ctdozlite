@@ -10226,7 +10226,12 @@ impl ZaloGuiApp {
                             }
                         }
                     }
-                    if self.voice_recorder.is_some() {
+                    let recording_here = self.voice_recorder.is_some()
+                        && self
+                            .voice_record_thread
+                            .as_deref()
+                            .is_none_or(|owner| owner == thread_id);
+                    if recording_here {
                         let mut voice_cancel = false;
                         let mut voice_send = false;
                         let (elapsed_s, rec_levels, rec_err) = self
@@ -10238,6 +10243,8 @@ impl ZaloGuiApp {
                             if let Some(rec) = self.voice_recorder.take() {
                                 rec.cancel();
                             }
+                            self.voice_record_thread = None;
+                            self.pending_voice_switch = None;
                             self.show_toast(err);
                         } else {
                             if ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -10369,6 +10376,8 @@ impl ZaloGuiApp {
                                 if let Some(rec) = self.voice_recorder.take() {
                                     rec.cancel();
                                 }
+                                self.voice_record_thread = None;
+                                self.pending_voice_switch = None;
                                 self.show_toast("Đã hủy ghi âm");
                             }
                             if voice_send {
@@ -10878,7 +10887,10 @@ impl ZaloGuiApp {
                                         self.show_toast("Đang tải lên và gửi nhanh…");
                                     }
                                 } else if let Some(tx) = WORKER_TX.get() {
-                                    let _ = tx.send(WorkerCmd::PrepareAttachments { paths: dropped });
+                                    let _ = tx.send(WorkerCmd::PrepareAttachments {
+                                        paths: dropped,
+                                        thread_id: thread_id.clone(),
+                                    });
                                 }
                             }
 
@@ -10893,6 +10905,7 @@ impl ZaloGuiApp {
                                 self.begin_screenshot_capture(ui.ctx());
                                 #[cfg(not(target_os = "windows"))]
                                 if let Some(tx) = WORKER_TX.get() {
+                                    self.remember_screenshot_attach_thread();
                                     let _ = tx.send(WorkerCmd::TriggerScreenshot);
                                     self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");
                                 }
@@ -11607,6 +11620,7 @@ impl ZaloGuiApp {
                                     if let Some(tx) = WORKER_TX.get() {
                                         let _ = tx.send(WorkerCmd::PickAttachments {
                                             mode: super::attachments::PickMode::Images,
+                                            thread_id: thread_id.clone(),
                                         });
                                     }
                                 }
@@ -11782,7 +11796,10 @@ impl ZaloGuiApp {
                                 );
                                 if let Some(mode) = pick_mode {
                                     if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::PickAttachments { mode });
+                                        let _ = tx.send(WorkerCmd::PickAttachments {
+                                            mode,
+                                            thread_id: thread_id.clone(),
+                                        });
                                     }
                                 }
 
@@ -11821,6 +11838,7 @@ impl ZaloGuiApp {
                                     self.begin_screenshot_capture(ui.ctx());
                                     #[cfg(not(target_os = "windows"))]
                                     if let Some(tx) = WORKER_TX.get() {
+                                        self.remember_screenshot_attach_thread();
                                         let _ = tx.send(WorkerCmd::TriggerScreenshot);
                                         self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");
                                     }
@@ -11842,7 +11860,11 @@ impl ZaloGuiApp {
                                     Vec2::new(30.0, 28.0),
                                     Sense::click(),
                                 );
-                                let mic_active = self.voice_recorder.is_some();
+                                let mic_active = self.voice_recorder.is_some()
+                                    && self
+                                        .voice_record_thread
+                                        .as_deref()
+                                        .is_none_or(|owner| owner == thread_id);
                                 if mic_resp.hovered() || mic_active {
                                     ui.painter().rect_filled(
                                         mic_rect,
@@ -13172,6 +13194,89 @@ impl ZaloGuiApp {
         self.render_hidden_pin_modal(ctx, pal);
         self.render_poll_detail_modal(ctx, pal);
         self.render_create_poll_modal(ctx, pal);
+
+        if self.pending_voice_switch.is_some() && self.voice_recorder.is_some() {
+            let mut stay = false;
+            let mut cancel_and_switch = false;
+            let max_mw = (ctx.content_rect().width() - 32.0).clamp(260.0, 400.0);
+            egui::Window::new("Đang ghi âm")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(max_mw, 0.0))
+                .frame(
+                    egui::Frame::NONE
+                        .fill(pal.bg_elevated)
+                        .corner_radius(CornerRadius::same(12))
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .inner_margin(Margin::same(18)),
+                )
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("Bạn đang ghi âm ở hội thoại này.")
+                            .size(14.0)
+                            .color(pal.text_primary)
+                            .strong(),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Tiếp tục ghi âm tại đây, hoặc hủy bản ghi trước khi chuyển sang hội thoại khác.",
+                        )
+                        .size(12.5)
+                        .color(pal.text_secondary),
+                    );
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Tiếp tục ghi âm").color(pal.text_primary),
+                                )
+                                .fill(pal.bg_input)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(120.0, 32.0)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            stay = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Hủy ghi âm và chuyển")
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(pal.danger)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(150.0, 32.0)),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                cancel_and_switch = true;
+                            }
+                        });
+                    });
+                });
+            if stay || ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.pending_voice_switch = None;
+            } else if cancel_and_switch {
+                if let Some(next) = self.pending_voice_switch.take() {
+                    if let Some(rec) = self.voice_recorder.take() {
+                        rec.cancel();
+                    }
+                    self.voice_record_thread = None;
+                    self.switch_thread_with_draft(next);
+                }
+            }
+        } else if self.pending_voice_switch.is_some() {
+            self.pending_voice_switch = None;
+        }
 
         if let Some((del_idx, del_tid, del_name, del_is_group, del_last_id)) =
             self.pending_delete_thread.clone()
@@ -14599,9 +14704,17 @@ impl ZaloGuiApp {
         if self.voice_recorder.is_some() {
             return;
         }
+        let Some(thread) = self.threads.get(self.selected_thread_index) else {
+            self.show_toast("Chọn một hội thoại trước khi ghi âm");
+            return;
+        };
+        let thread_id = thread.id.clone();
+        let is_group = thread.is_group;
         match crate::audio::VoiceRecorder::start() {
             Ok(rec) => {
                 self.voice_recorder = Some(rec);
+                self.voice_record_thread = Some(thread_id);
+                self.voice_record_is_group = is_group;
                 self.show_toast("Đang thu âm — bấm Gửi hoặc nhấn Esc để hủy");
             }
             Err(e) => {
@@ -14615,6 +14728,14 @@ impl ZaloGuiApp {
         let Some(rec) = self.voice_recorder.take() else {
             return;
         };
+        let to_id = voice_send_thread(self.voice_record_thread.as_deref(), thread_id).to_string();
+        let send_group = if self.voice_record_thread.is_some() {
+            self.voice_record_is_group
+        } else {
+            is_group
+        };
+        self.voice_record_thread = None;
+        self.pending_voice_switch = None;
         match rec.stop_for_encoding() {
             Ok((samples, duration_secs)) => {
                 let mm = duration_secs / 60;
@@ -14623,8 +14744,8 @@ impl ZaloGuiApp {
                 if let Some(tx) = WORKER_TX.get() {
                     if tx
                         .send(WorkerCmd::SendVoicePcm {
-                            to_id: thread_id.to_string(),
-                            is_group,
+                            to_id,
+                            is_group: send_group,
                             samples,
                             duration_secs,
                         })

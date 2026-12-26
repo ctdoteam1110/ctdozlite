@@ -852,10 +852,14 @@ pub enum WorkerCmd {
     /// Open a native picker and queue the chosen files in the composer.
     PickAttachments {
         mode: super::attachments::PickMode,
+        /// Conversation that should receive the files, captured when the picker opened.
+        thread_id: String,
     },
     /// Decode previews for already-known paths (clipboard file list, drag-and-drop).
     PrepareAttachments {
         paths: Vec<std::path::PathBuf>,
+        /// Conversation that should receive the files, captured when the prepare started.
+        thread_id: String,
     },
     /// Upload and send queued files one after another. Still photos are moved together to
     /// the first photo's position (see `attachments::album_send_order`) so they form one
@@ -8318,7 +8322,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::PickAttachments { mode } => {
+                        WorkerCmd::PickAttachments { mode, thread_id } => {
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
@@ -8326,16 +8330,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     return;
                                 };
                                 let batch = super::attachments::prepare_batch(paths);
-                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared(batch));
+                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared {
+                                    thread_id,
+                                    batch,
+                                });
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::PrepareAttachments { paths } => {
+                        WorkerCmd::PrepareAttachments { paths, thread_id } => {
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
                                 let batch = super::attachments::prepare_batch(paths);
-                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared(batch));
+                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared {
+                                    thread_id,
+                                    batch,
+                                });
                                 ctx_clone.request_repaint();
                             });
                         }
