@@ -429,6 +429,74 @@ pub fn replace_active_mention_in_text(
 pub(crate) type ThreadListCache =
     Option<(String, String, usize, u64, usize, Vec<usize>, crate::gui::MsgHits)>;
 
+/// Returns whether the current input frame should trigger screenshot capture.
+///
+/// `Ctrl/Cmd+Shift+X` is intentionally excluded because it toggles the rich-text
+/// formatting bar in the composer.
+pub fn is_screenshot_hotkey_pressed(input: &egui::InputState) -> bool {
+    (input.modifiers.alt && input.key_pressed(Key::A))
+        || ((input.modifiers.command || input.modifiers.ctrl)
+            && input.modifiers.shift
+            && input.key_pressed(Key::A))
+}
+
+/// Returns whether the current input frame toggles the composer rich-text bar (`Ctrl/Cmd+Shift+X`).
+pub fn is_rtf_toggle_hotkey_pressed(input: &egui::InputState) -> bool {
+    (input.modifiers.command || input.modifiers.ctrl)
+        && input.modifiers.shift
+        && input.key_pressed(Key::X)
+}
+
+/// Inserts `'\n'` into `text`, replacing the selected character range `[start, end)`.
+///
+/// Handles collapsed cursors, forward and backward selections, `None` (append at end),
+/// and out-of-bounds indices safely. Returns the new cursor character index immediately
+/// after the inserted newline.
+pub fn insert_newline_replacing_selection(
+    text: &mut String,
+    selection: Option<(usize, usize)>,
+) -> usize {
+    let char_len = text.chars().count();
+    let (start_char, end_char) = match selection {
+        Some((a, b)) => (a.min(b).min(char_len), a.max(b).min(char_len)),
+        None => (char_len, char_len),
+    };
+    let start_byte = text
+        .char_indices()
+        .nth(start_char)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let end_byte = text
+        .char_indices()
+        .nth(end_char)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    text.replace_range(start_byte..end_byte, "\n");
+    start_char + 1
+}
+
+/// Layout decision for the sidebar Chat Folder entry points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatFolderEntryLayout {
+    /// Whether the second-row folder tab strip (including its `⚙` button) is shown.
+    pub show_folder_tab_row: bool,
+    /// Whether the compact inline folder-manage button is shown on the filter row.
+    pub show_inline_manage_button: bool,
+    /// Whether the user has at least one direct sidebar entry point to open Chat Folders.
+    pub has_sidebar_manage_entry: bool,
+}
+
+/// Computes which Chat Folder entry points should appear in the sidebar for `folder_count`.
+pub fn compute_chat_folder_entry_layout(folder_count: usize) -> ChatFolderEntryLayout {
+    let show_folder_tab_row = folder_count > 0;
+    let show_inline_manage_button = folder_count == 0;
+    ChatFolderEntryLayout {
+        show_folder_tab_row,
+        show_inline_manage_button,
+        has_sidebar_manage_entry: show_folder_tab_row || show_inline_manage_button,
+    }
+}
+
 impl ZaloGuiApp {
     /// Start loading the full-resolution texture the image viewer shows. Message bubbles and
     /// the media grid keep a 480 px copy; the `hd_` key keeps this one (and its disk cache) apart.
@@ -1428,6 +1496,9 @@ impl ZaloGuiApp {
                                 }
                             }
                             ui.add_space(10.0);
+                            let folder_entry = compute_chat_folder_entry_layout(
+                                self.settings.chat_folders.len(),
+                            );
 
                             ui.horizontal(|ui| {
                                 let split_enabled = self.settings.split_priority_inbox;
@@ -1540,10 +1611,19 @@ impl ZaloGuiApp {
                                             )
                                     })
                                     .count();
+                                let right_reserve = match (
+                                    pinned_cnt > 0,
+                                    folder_entry.show_inline_manage_button,
+                                ) {
+                                    (true, true) => 92.0,
+                                    (true, false) => 64.0,
+                                    (false, true) => 28.0,
+                                    (false, false) => 0.0,
+                                };
                                 egui::ScrollArea::horizontal()
                                     .id_salt("sidebar_filter_tabs_scroll")
-                                    .max_width(if pinned_cnt > 0 {
-                                        (avail_tab_w - 64.0).max(120.0)
+                                    .max_width(if right_reserve > 0.0 {
+                                        (avail_tab_w - right_reserve).max(120.0)
                                     } else {
                                         avail_tab_w
                                     })
@@ -1707,38 +1787,51 @@ impl ZaloGuiApp {
                                             }
                                         });
                                     });
-                                if pinned_cnt > 0 {
-                                    let full_lbl = format!("Đã ghim ({pinned_cnt})");
-                                    let short_lbl = format!("Ghim ({pinned_cnt})");
-                                    let (full_w, short_w) = ui.fonts_mut(|f| {
-                                        (
-                                            f.layout_no_wrap(full_lbl.clone(), FontId::proportional(11.0), pal.text_muted).size().x,
-                                            f.layout_no_wrap(short_lbl.clone(), FontId::proportional(11.0), pal.text_muted).size().x,
-                                        )
-                                    });
+                                if pinned_cnt > 0 || folder_entry.show_inline_manage_button {
                                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                        let avail = ui.available_width();
-                                        if avail >= full_w + 4.0 {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(full_lbl).size(11.0).color(pal.text_muted),
+                                        if folder_entry.show_inline_manage_button
+                                            && ui
+                                                .small_button(lucide::FOLDER_OPEN)
+                                                .on_hover_text(lang.pick(
+                                                    "Quản lý Chat Folders",
+                                                    "Manage Chat Folders",
+                                                ))
+                                                .clicked()
+                                        {
+                                            self.folder_modal_open = true;
+                                        }
+                                        if pinned_cnt > 0 {
+                                            let full_lbl = format!("Đã ghim ({pinned_cnt})");
+                                            let short_lbl = format!("Ghim ({pinned_cnt})");
+                                            let (full_w, short_w) = ui.fonts_mut(|f| {
+                                                (
+                                                    f.layout_no_wrap(full_lbl.clone(), FontId::proportional(11.0), pal.text_muted).size().x,
+                                                    f.layout_no_wrap(short_lbl.clone(), FontId::proportional(11.0), pal.text_muted).size().x,
                                                 )
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                            );
-                                        } else if avail >= short_w + 4.0 {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(short_lbl).size(11.0).color(pal.text_muted),
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                            );
+                                            });
+                                            let avail = ui.available_width();
+                                            if avail >= full_w + 4.0 {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(full_lbl).size(11.0).color(pal.text_muted),
+                                                    )
+                                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                                );
+                                            } else if avail >= short_w + 4.0 {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(short_lbl).size(11.0).color(pal.text_muted),
+                                                    )
+                                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                                );
+                                            }
                                         }
                                     });
                                 }
                             });
                             // Chat Folders (WaveA3): hàng tab thứ 2, scroll ngang.
                             // "" = Tất cả; mỗi folder hiện badge unread riêng.
-                            if !self.settings.chat_folders.is_empty() {
+                            if folder_entry.show_folder_tab_row {
                                 ui.add_space(2.0);
                                 egui::ScrollArea::horizontal()
                                     .id_salt("chat_folder_tabs")
@@ -2174,6 +2267,8 @@ impl ZaloGuiApp {
                     ReportConv(String),
                     /// Gán/bỏ thread vào Chat Folder (WaveA3).
                     AssignFolder(String, String, bool),
+                    /// Mở hộp thoại quản lý Chat Folders.
+                    OpenFolderModal,
                 }
                 let mut pending_ctx_action: Option<ThreadCtxAction> = None;
                 let now_unix = crate::login::unix_now() as i64;
@@ -2824,7 +2919,24 @@ impl ZaloGuiApp {
                                     },
                                 );
 
-                                if !self.settings.chat_folders.is_empty() {
+                                if self.settings.chat_folders.is_empty() {
+                                    if context_menu_item(
+                                        ui,
+                                        Some(lucide::FOLDER_OPEN),
+                                        lang.pick(
+                                            "Tạo / Quản lý Chat Folders…",
+                                            "Create / Manage Chat Folders…",
+                                        ),
+                                        pal,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        pending_ctx_action =
+                                            Some(ThreadCtxAction::OpenFolderModal);
+                                        ui.close();
+                                    }
+                                } else {
                                     ui.menu_button(
                                         RichText::new(format!(
                                             "{}  Thêm vào folder",
@@ -2868,6 +2980,23 @@ impl ZaloGuiApp {
                                                     );
                                                     ui.close();
                                                 }
+                                            }
+                                            context_menu_divider(ui, pal);
+                                            if context_menu_item(
+                                                ui,
+                                                Some(lucide::SETTINGS),
+                                                lang.pick(
+                                                    "Quản lý Chat Folders…",
+                                                    "Manage Chat Folders…",
+                                                ),
+                                                pal,
+                                                false,
+                                            )
+                                            .clicked()
+                                            {
+                                                pending_ctx_action =
+                                                    Some(ThreadCtxAction::OpenFolderModal);
+                                                ui.close();
                                             }
                                         },
                                     );
@@ -3312,6 +3441,9 @@ impl ZaloGuiApp {
                                 }
                             }
                             self.settings.save();
+                        }
+                        ThreadCtxAction::OpenFolderModal => {
+                            self.folder_modal_open = true;
                         }
                         ThreadCtxAction::ToggleUnread(tid, is_group, unread) => {
                             if unread {
@@ -4468,6 +4600,7 @@ impl ZaloGuiApp {
                                         {
                                             self.refresh_saved_items();
                                             self.toast_due_saved();
+                                            self.saved_modal_open = true;
                                         }
                                     });
                                     ui.add_space(12.0);
@@ -9636,7 +9769,9 @@ impl ZaloGuiApp {
                                     let items = crate::store::MessageStore::open_no_migrate(&db)
                                         .map(|s| s.list_message_edits(&m.id))
                                         .unwrap_or_default();
-                                    self.edit_history_cache.insert(m.id.clone(), items);
+                                    if !items.is_empty() || !self.edit_history_cache.contains_key(&m.id) {
+                                        self.edit_history_cache.insert(m.id.clone(), items);
+                                    }
                                     self.edit_history_open = Some((m.id.clone(), m.text.clone()));
                                 }
                                 BubbleAction::RemindMessage => {
@@ -10883,11 +11018,7 @@ impl ZaloGuiApp {
                             }
 
                             let is_ime_busy = self.ime_is_cjk && (self.ime_active || self.ime_just_committed);
-                            let trigger_screenshot_hotkey = ui.input(|i| {
-                                (i.modifiers.alt && i.key_pressed(Key::A))
-                                    || ((i.modifiers.command || i.modifiers.ctrl) && i.modifiers.shift && i.key_pressed(Key::A))
-                                    || ((i.modifiers.command || i.modifiers.ctrl) && i.modifiers.shift && i.key_pressed(Key::X))
-                            });
+                            let trigger_screenshot_hotkey = ui.input(is_screenshot_hotkey_pressed);
                             if trigger_screenshot_hotkey {
                                 #[cfg(target_os = "windows")]
                                 self.begin_screenshot_capture(ui.ctx());
@@ -10933,11 +11064,7 @@ impl ZaloGuiApp {
                             let textfx_bar_id = Id::new("composer_textfx_bar_open");
                             let mut textfx_bar_open: bool =
                                 ui.ctx().data(|d| d.get_temp(textfx_bar_id)).unwrap_or(false);
-                            let toggle_rtf_hotkey = ui.input(|i| {
-                                (i.modifiers.command || i.modifiers.ctrl)
-                                    && i.modifiers.shift
-                                    && i.key_pressed(Key::X)
-                            });
+                            let toggle_rtf_hotkey = ui.input(is_rtf_toggle_hotkey_pressed);
                             if toggle_rtf_hotkey {
                                 textfx_bar_open = !textfx_bar_open;
                                 ui.ctx()
@@ -12563,28 +12690,26 @@ impl ZaloGuiApp {
                                         if let Some(mut st) =
                                             egui::TextEdit::load_state(ui.ctx(), composer_id)
                                         {
-                                            let char_idx = st
-                                                .cursor
-                                                .char_range()
-                                                .map(|r| r.primary.index.0)
-                                                .unwrap_or_else(|| {
-                                                    self.input_message.chars().count()
-                                                });
-                                            let byte_idx = self
-                                                .input_message
-                                                .char_indices()
-                                                .nth(char_idx)
-                                                .map(|(i, _)| i)
-                                                .unwrap_or(self.input_message.len());
-                                            self.input_message.insert(byte_idx, '\n');
-                                            let next_c = egui::text::CCursor::new(char_idx + 1);
+                                            let selection = st.cursor.char_range().map(|cr| {
+                                                let [lo, hi] = cr.sorted_cursors();
+                                                (usize::from(lo.index), usize::from(hi.index))
+                                            });
+                                            let next_char = insert_newline_replacing_selection(
+                                                &mut self.input_message,
+                                                selection,
+                                            );
+                                            let next_c = egui::text::CCursor::new(next_char);
                                             st.cursor.set_char_range(Some(
                                                 egui::text::CCursorRange::one(next_c),
                                             ));
                                             st.store(ui.ctx(), composer_id);
                                         } else {
-                                            self.input_message.push('\n');
+                                            insert_newline_replacing_selection(
+                                                &mut self.input_message,
+                                                None,
+                                            );
                                         }
+                                        self.composer_last_selection = None;
                                         response.request_focus();
                                     }
                                     if response.changed() {
