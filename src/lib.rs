@@ -7,6 +7,8 @@ pub mod background_accounts;
 pub mod backup;
 /// Temporary local recovery of an authorized Desktop backup key.
 pub mod backup_recovery;
+/// Built-in P2P board games plugin (Caro, Xiangqi, Chess) over hidden chat transport.
+pub mod board_games;
 pub mod call;
 pub mod chat;
 pub mod clock;

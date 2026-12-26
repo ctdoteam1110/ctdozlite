@@ -4170,14 +4170,17 @@ impl MessageStore {
         use rusqlite::OptionalExtension;
 
         self.merge_stored_thread_metadata(threads)?;
+        let wire_like = format!("{}%", crate::board_games::protocol::WIRE_PREFIX);
         let mut latest = self.conn.prepare(
             "SELECT msg_id, COALESCE(sender_id, ''), COALESCE(sender_name, ''),
                     COALESCE(substr(text, 1, 512), ''), ts, COALESCE(is_outgoing, 0)
-             FROM messages WHERE thread_id = ?1 ORDER BY ts DESC LIMIT 1",
+             FROM messages
+             WHERE thread_id = ?1 AND TRIM(COALESCE(text, '')) NOT LIKE ?2
+             ORDER BY ts DESC LIMIT 1",
         )?;
         for thread in threads {
             let row = latest
-                .query_row([&thread.id], |row| {
+                .query_row(rusqlite::params![&thread.id, &wire_like], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -4189,6 +4192,9 @@ impl MessageStore {
                 })
                 .optional()?;
             if let Some((id, sender_id, sender, text, ts, outgoing)) = row {
+                if crate::board_games::protocol::is_game_protocol_text(&text) {
+                    continue;
+                }
                 let meta = &mut thread.presentation;
                 if thread.preview.is_empty() || ts > meta.last_message_ts {
                     if !text.is_empty() {

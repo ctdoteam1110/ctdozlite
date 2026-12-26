@@ -466,6 +466,31 @@ impl ExtensionRegistry {
         let mut reg = Self::default();
         let mut seen_ids: BTreeSet<String> = BTreeSet::new();
 
+        let builtin_id = crate::board_games::BUILTIN_BOARD_GAMES_PLUGIN_ID;
+        seen_ids.insert(builtin_id.to_string());
+        reg.extensions.push(RegisteredExtension {
+            manifest: ExtensionManifest {
+                manifest_version: EXTENSION_MANIFEST_VERSION,
+                id: builtin_id.to_string(),
+                name: "Board Games P2P (Cờ Caro, Cờ Tướng, Cờ Vua)".to_string(),
+                version: "1.0.0".to_string(),
+                author: "ctdozlite".to_string(),
+                description:
+                    "Chơi Cờ Caro, Cờ Tướng và Cờ Vua P2P trực tiếp trong cửa sổ chat qua kênh tin nhắn ẩn."
+                        .to_string(),
+                tier: ExtensionTier::Declarative,
+                permissions: Vec::new(),
+                contributes: ExtensionContributes::default(),
+                runtime: None,
+            },
+            root_dir: None,
+            builtin: true,
+            enabled: state.entries.get(builtin_id).is_none_or(|st| st.enabled),
+            needs_reconsent: false,
+            resolved_runtime: None,
+            quick_replies: Vec::new(),
+        });
+
         if let Ok(entries) = std::fs::read_dir(extensions_dir) {
             let mut dirs: Vec<PathBuf> = Vec::new();
             for entry in entries.flatten() {
@@ -611,6 +636,13 @@ impl ExtensionRegistry {
             });
         }
         reg
+    }
+
+    /// Return whether an extension or built-in plugin with `id` is currently enabled.
+    pub fn is_plugin_enabled(&self, id: &str) -> bool {
+        self.extensions
+            .iter()
+            .any(|e| e.manifest.id == id && e.enabled)
     }
 
     /// Collect all enabled declarative quick-reply items across active extensions.

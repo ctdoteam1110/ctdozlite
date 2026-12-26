@@ -2492,20 +2492,37 @@ impl ZaloGuiApp {
                                         .map(|(w, _)| w.as_str())
                                         .unwrap_or("Đang");
                                     (None, format!("✍ {who} đang soạn thảo…"))
-                                } else if t.preview.is_empty() {
-                                    (
-                                        None,
-                                        if t.is_group {
-                                            "Nhóm trò chuyện".to_string()
-                                        } else {
-                                            "Chưa có tin nhắn".to_string()
-                                        },
-                                    )
                                 } else {
-                                    let resolved_prev = crate::chat::resolve_thread_preview_source(
-                                        &t.preview,
-                                        t.messages.last(),
-                                    );
+                                    let latest_visible_msg = t.messages.iter().rev().find(|m| {
+                                        !crate::board_games::protocol::is_game_protocol_text(
+                                            &m.text,
+                                        ) && !crate::chat::is_hidden_deleted_or_empty_message(m)
+                                    });
+                                    let fallback_preview =
+                                        if crate::board_games::protocol::is_game_protocol_text(
+                                            &t.preview,
+                                        ) {
+                                            latest_visible_msg
+                                                .map(|m| m.text.as_str())
+                                                .unwrap_or("")
+                                        } else {
+                                            t.preview.as_str()
+                                        };
+                                    if fallback_preview.is_empty() {
+                                        (
+                                            None,
+                                            if t.is_group {
+                                                "Nhóm trò chuyện".to_string()
+                                            } else {
+                                                "Chưa có tin nhắn".to_string()
+                                            },
+                                        )
+                                    } else {
+                                        let resolved_prev =
+                                            crate::chat::resolve_thread_preview_source(
+                                                fallback_preview,
+                                                latest_visible_msg,
+                                            );
                                     let base_prev = if last_outgoing
                                         && (resolved_prev.trim() == "[Tin nhắn đã thu hồi]"
                                             || resolved_prev.trim().starts_with("[Đã thu hồi]"))
@@ -2529,7 +2546,8 @@ impl ZaloGuiApp {
                                         } else {
                                             clean_prev
                                         };
-                                    (call_ic, formatted)
+                                        (call_ic, formatted)
+                                    }
                                 };
                                 let unread_n = self.unread_counts.get(&t.id).copied().unwrap_or(0);
                                 let has_unread_mention =
@@ -8911,6 +8929,7 @@ impl ZaloGuiApp {
                                                 .enumerate()
                                                 .filter(|(_, m)| {
                                                     !crate::chat::is_hidden_deleted_or_empty_message(m)
+                                                        && !crate::board_games::protocol::is_game_protocol_text(&m.text)
                                                         && (!only_starred || m.is_starred)
                                                         && (in_chat_q.is_empty()
                                                             || matches_vn_query(
@@ -10032,6 +10051,20 @@ impl ZaloGuiApp {
                                 });
                             });
                     } else {
+                    if !is_group && self.is_board_games_plugin_enabled() {
+                        let game_ctx = board_games_ui::GameChatContext {
+                            thread_id: &thread_id,
+                            peer_name: &thread_name,
+                            is_group,
+                            pal,
+                        };
+                        board_games_ui::render_incoming_invite_banner(
+                            ui,
+                            &mut self.board_games,
+                            &game_ctx,
+                        );
+                        self.flush_board_game_effects();
+                    }
                     // 3b. Reply banner (quoted message preview above the composer)
                     if self.replying_to.is_some() {
                         let mut cancel = false;
@@ -11909,6 +11942,23 @@ impl ZaloGuiApp {
                                     .clicked()
                                 {
                                     self.schedule_modal_open = !self.schedule_modal_open;
+                                }
+                                if !is_group
+                                    && !posting_restricted
+                                    && self.is_board_games_plugin_enabled()
+                                {
+                                    let game_ctx = board_games_ui::GameChatContext {
+                                        thread_id: &thread_id,
+                                        peer_name: &thread_name,
+                                        is_group,
+                                        pal,
+                                    };
+                                    board_games_ui::render_chat_game_button(
+                                        ui,
+                                        &mut self.board_games,
+                                        &game_ctx,
+                                    );
+                                    self.flush_board_game_effects();
                                 }
                                 if self.settings.suggest_mentions {
                                     let mention_active = !mention_candidates.is_empty();

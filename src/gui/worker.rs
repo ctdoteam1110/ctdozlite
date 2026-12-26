@@ -723,7 +723,14 @@ async fn flush_storage_writer(
     }
 }
 
-fn enqueue_worker_message_delta(uin: &str, epoch: u64, wipe_gen: u64, threads: Vec<Thread>) {
+fn enqueue_worker_message_delta(uin: &str, epoch: u64, wipe_gen: u64, mut threads: Vec<Thread>) {
+    threads.retain_mut(|t| {
+        let before_len = t.messages.len();
+        let had_game_preview = crate::board_games::protocol::is_game_protocol_text(&t.preview);
+        let _ = crate::board_games::protocol::strip_game_messages_from_thread(t);
+        let stripped_game = t.messages.len() < before_len || had_game_preview;
+        !(stripped_game && t.messages.is_empty() && t.preview.is_empty())
+    });
     if threads.is_empty() || !crate::account_manager::is_safe_uin(uin) {
         return;
     }
@@ -796,6 +803,12 @@ pub enum WorkerCmd {
         text: String,
         is_group: bool,
         mentions: Vec<crate::chat::OutgoingMention>,
+    },
+    /// Send a silent plugin payload through the normal chat transport without emitting UI chat bubbles.
+    SendSilentPluginMessage {
+        to_id: String,
+        is_group: bool,
+        payload: String,
     },
     /// Send a text message with rich [`crate::chat::TextEffect`] (`Aa` font/color/size).
     SendStyledMessage {
@@ -5816,7 +5829,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 if rules.iter().any(|r| r.enabled) {
                                                     for t in &temp_threads {
                                                         for m in &t.messages {
-                                                            if !m.is_outgoing {
+                                                            if !m.is_outgoing
+                                                                && !crate::board_games::protocol::is_game_protocol_text(&m.text)
+                                                            {
                                                                 if let Some(matched) = crate::api_mcp::match_autoreply_rule(&rules, &m.text, t.is_group) {
                                                                     let reply_text = matched.reply_text;
                                                                     let client_id = crate::chat::next_client_message_id();
@@ -7100,6 +7115,101 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     if let Some(tx) = WORKER_TX.get() {
                                                         let _ = tx.send(WorkerCmd::RequestQr);
                                                     }
+                                                }
+                                            }
+                                        }
+                                        ctx_clone.request_repaint();
+                                    }
+                                }
+                            });
+                        }
+                        WorkerCmd::SendSilentPluginMessage {
+                            to_id,
+                            is_group,
+                            payload,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let client_id = crate::chat::next_client_message_id();
+                                let res = if is_group {
+                                    crate::chat::send_group_message_with_mentions_and_client_id(
+                                        &s,
+                                        &to_id,
+                                        &payload,
+                                        &[],
+                                        client_id,
+                                    )
+                                    .await
+                                } else {
+                                    crate::chat::send_message_with_client_id(
+                                        &s, &to_id, &payload, client_id,
+                                    )
+                                    .await
+                                };
+                                match res {
+                                    Ok(resp) => {
+                                        if let Some(code) = resp_error_code(&resp) {
+                                            let err_s =
+                                                format!("Máy chủ từ chối gói trò chơi (mã {code})");
+                                            crate::logger::log_error(
+                                                "gui::send_silent_plugin",
+                                                &format!("server rejected game packet (code {code})"),
+                                            );
+                                            let _ = gui_tx_clone.send(
+                                                GuiEvent::SilentPluginSendFailed {
+                                                    thread_id: to_id,
+                                                    error: err_s,
+                                                },
+                                            );
+                                            ctx_clone.request_repaint();
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let err_s = e.to_string();
+                                        crate::logger::log_error(
+                                            "gui::send_silent_plugin",
+                                            &err_s,
+                                        );
+                                        let _ = gui_tx_clone.send(
+                                            GuiEvent::SilentPluginSendFailed {
+                                                thread_id: to_id,
+                                                error: err_s,
+                                            },
+                                        );
+                                        if crate::session::SessionStatus::from_error(&e)
+                                            == crate::session::SessionStatus::Expired
+                                            && !QR_LOGIN_ACTIVE
+                                                .load(std::sync::atomic::Ordering::SeqCst)
+                                            && session_matches_active(&s)
+                                        {
+                                            let had_login = {
+                                                let mut sl = session_clone.lock().await;
+                                                if sl.login.is_none() {
+                                                    false
+                                                } else {
+                                                    sl.mark_expired();
+                                                    let _ = sl.save_to_file("session.json");
+                                                    sl.logout();
+                                                    true
+                                                }
+                                            };
+                                            if had_login
+                                                && !QR_LOGIN_ACTIVE.swap(
+                                                    true,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                )
+                                            {
+                                                let _ = gui_tx_clone.send(
+                                                    GuiEvent::SessionExpired(
+                                                        "Không thể gửi vì phiên zpw_sek đã hết hạn"
+                                                            .into(),
+                                                    ),
+                                                );
+                                                if let Some(tx) = WORKER_TX.get() {
+                                                    let _ = tx.send(WorkerCmd::RequestQr);
                                                 }
                                             }
                                         }

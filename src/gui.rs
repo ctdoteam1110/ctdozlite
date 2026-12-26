@@ -23,6 +23,7 @@ use crate::session::Session;
 
 mod app_lock_ui;
 pub(crate) mod attachments;
+mod board_games_ui;
 mod color_emoji;
 mod extension_ui;
 pub mod i18n;
@@ -1484,6 +1485,11 @@ pub enum GuiEvent {
         text: String,
         msg_id: String,
         mentions: Vec<crate::chat::OutgoingMention>,
+    },
+    /// Emitted when a silent plugin message fails to send through the chat transport.
+    SilentPluginSendFailed {
+        thread_id: String,
+        error: String,
     },
     StyledMessageSent {
         client_message_id: String,
@@ -3565,6 +3571,7 @@ pub struct ZaloGuiApp {
     theme_registry: crate::theme_plugin::ThemeRegistry,
     extension_state: crate::extension_manifest::ExtensionStateStore,
     extension_registry: crate::extension_manifest::ExtensionRegistry,
+    board_games: crate::board_games::BoardGamePluginState,
     extension_host: Option<crate::extension_host::ExtensionHostManager>,
     extension_events_rx: Receiver<crate::extension_host::HostInboundEvent>,
     extension_statuses: HashMap<String, crate::extension_host::ExtensionRuntimeStatus>,
@@ -4262,6 +4269,7 @@ impl ZaloGuiApp {
             theme_registry,
             extension_state,
             extension_registry,
+            board_games: crate::board_games::BoardGamePluginState::new(),
             extension_host,
             extension_events_rx,
             extension_statuses: HashMap::new(),
@@ -7147,10 +7155,66 @@ impl ZaloGuiApp {
         self.backup_status.clear();
     }
 
+    /// Return whether the built-in Board Games P2P plugin is currently enabled.
+    fn is_board_games_plugin_enabled(&self) -> bool {
+        self.extension_registry
+            .is_plugin_enabled(crate::board_games::BUILTIN_BOARD_GAMES_PLUGIN_ID)
+    }
+
+    /// Strip hidden board game wire packets from incoming threads, drop game-only blank threads,
+    /// and ingest live packets when the plugin is enabled.
+    fn intercept_board_game_threads(&mut self, threads: &mut Vec<Thread>, is_live: bool) {
+        let plugin_enabled = self.is_board_games_plugin_enabled();
+        let mut pending_ingest = Vec::new();
+        threads.retain_mut(|thread| {
+            let before_len = thread.messages.len();
+            let had_game_preview = crate::board_games::protocol::is_game_protocol_text(&thread.preview);
+            let extracted = crate::board_games::protocol::strip_game_messages_from_thread(thread);
+            if !extracted.is_empty() && is_live && plugin_enabled {
+                let peer_name = if !thread.name.trim().is_empty() {
+                    thread.name.clone()
+                } else {
+                    self.threads
+                        .iter()
+                        .find(|ex| ex.id == thread.id)
+                        .map(|ex| ex.name.clone())
+                        .unwrap_or_default()
+                };
+                pending_ingest.push((thread.id.clone(), peer_name, thread.is_group, extracted));
+            }
+            let stripped_game = thread.messages.len() < before_len || had_game_preview;
+            !(stripped_game && thread.messages.is_empty() && thread.preview.is_empty())
+        });
+        for (thread_id, peer_name, is_group, extracted) in pending_ingest {
+            self.board_games
+                .ingest_extracted(&thread_id, &peer_name, is_group, extracted, true);
+        }
+    }
+
+    /// Flush queued outbound game wire packets and user-facing Vietnamese toast notices.
+    fn flush_board_game_effects(&mut self) {
+        let outbound = self.board_games.drain_outbound();
+        if !outbound.is_empty() {
+            if let Some(tx) = WORKER_TX.get() {
+                for pkt in outbound {
+                    let _ = tx.send(WorkerCmd::SendSilentPluginMessage {
+                        to_id: pkt.thread_id,
+                        is_group: pkt.is_group,
+                        payload: pkt.wire_text,
+                    });
+                }
+            }
+        }
+        for toast in self.board_games.drain_toasts() {
+            self.show_toast(toast);
+        }
+    }
+
     /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
     fn reset_session_ui_after_logout(&mut self) {
         let prev_uin = self.user_uin.clone();
         self.invalidate_screenshot_capture();
+        self.board_games.reset_on_logout();
         self.pending_attachments.clear();
         self.reset_backup_ui();
         self.phone_sync_progress = 0.0;
@@ -7867,7 +7931,8 @@ impl ZaloGuiApp {
                     }
                     self.backup_operation = None;
                     self.backup_status = match result {
-                        Ok((report, updates, refreshed)) => {
+                        Ok((report, mut updates, refreshed)) => {
+                            self.intercept_board_game_threads(&mut updates, false);
                             for incoming in updates {
                                 if let Some(existing) =
                                     self.threads.iter_mut().find(|t| t.id == incoming.id)
@@ -8074,15 +8139,19 @@ impl ZaloGuiApp {
                         continue;
                     }
                     if let Some(page) = thread {
-                        ensure_cjk_font(ctx, thread_texts(std::slice::from_ref(&page)));
-                        if let Some(selected) = self
-                            .threads
-                            .iter_mut()
-                            .find(|selected| selected.id == selected_id)
-                        {
-                            crate::chat::merge_thread_into(selected, page, true);
+                        let mut pages = vec![page];
+                        self.intercept_board_game_threads(&mut pages, false);
+                        if let Some(page) = pages.pop() {
+                            ensure_cjk_font(ctx, thread_texts(std::slice::from_ref(&page)));
+                            if let Some(selected) = self
+                                .threads
+                                .iter_mut()
+                                .find(|selected| selected.id == selected_id)
+                            {
+                                crate::chat::merge_thread_into(selected, page, true);
+                            }
+                            self.reconcile_draft_reply_quotes();
                         }
-                        self.reconcile_draft_reply_quotes();
                     } else {
                         self.local_history_failed = true;
                         self.show_toast(
@@ -8091,14 +8160,16 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::ThreadsUpdated {
-                    threads: updates, ..
+                    threads: mut updates, ..
                 }
                 | GuiEvent::LiveThreadsUpdated {
-                    threads: updates, ..
+                    threads: mut updates, ..
                 }
                 | GuiEvent::HistoryThreadsLoaded {
-                    threads: updates, ..
+                    threads: mut updates, ..
                 } => {
+                    self.intercept_board_game_threads(&mut updates, live_delivery);
+                    self.flush_board_game_effects();
                     let parked = self.is_parked_in_windows_tray();
                     let parked_live = parked && live_delivery;
                     if !parked {
@@ -8831,6 +8902,7 @@ impl ZaloGuiApp {
                     self.status_msg = format!("Trực tuyến · Cập nhật {}", crate::ui::clock());
                 }
                 GuiEvent::SessionExpired(reason) => {
+                    self.board_games.reset_on_logout();
                     self.reset_backup_ui();
                     self.phone_sync_progress = 0.0;
                     self.phone_sync_status.clear();
@@ -8853,6 +8925,7 @@ impl ZaloGuiApp {
                     self.status_msg = format!("⚠️ {reason} — đang thử lại…");
                 }
                 GuiEvent::LocalDataWiped { wipe_gen } => {
+                    self.board_games.reset_on_logout();
                     self.local_wipe_gen = wipe_gen;
                     self.clear_map_cache_and_viewer();
                     self.reset_backup_ui();
@@ -8941,6 +9014,7 @@ impl ZaloGuiApp {
                         continue;
                     }
                     self.invalidate_screenshot_capture();
+                    self.board_games.reset_on_logout();
                     self.pending_attachments.clear();
                     let prev_uin = self.user_uin.clone();
                     self.flush_group_note_pending();
@@ -9111,6 +9185,12 @@ impl ZaloGuiApp {
                     }
                     self.status_msg = format!("Đã gửi tin nhắn lúc {}", crate::ui::clock());
                 }
+                GuiEvent::SilentPluginSendFailed {
+                    thread_id: _,
+                    error,
+                } => {
+                    self.show_toast(format!("Không gửi được trạng thái ván cờ: {error}"));
+                }
                 GuiEvent::MessageSent {
                     client_message_id,
                     thread_id,
@@ -9118,6 +9198,9 @@ impl ZaloGuiApp {
                     msg_id,
                     mentions,
                 } => {
+                    if crate::board_games::protocol::is_game_protocol_text(&text) {
+                        continue;
+                    }
                     let sent_matches_draft = self.draft_matches_sent(&thread_id, &text, None);
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         t.preview = text.clone();
@@ -11134,7 +11217,7 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::PhoneSyncFinished {
                     uin,
-                    threads,
+                    mut threads,
                     protocol,
                     added,
                     phone_added,
@@ -11150,6 +11233,7 @@ impl ZaloGuiApp {
                     if !uin.is_empty() && self.user_uin != uin {
                         continue;
                     }
+                    self.intercept_board_game_threads(&mut threads, false);
                     self.phone_sync_progress = 0.0;
                     if added > 0 || phone_added > 0 || cloud_added > 0 || !threads.is_empty() {
                         self.history_reached_start.clear();
@@ -12627,6 +12711,10 @@ impl ZaloGuiApp {
             self.mark_active_thread_read_if_focused(ctx);
             self.render_app_lock_setup_modal(ctx, &pal);
             self.render_chat_workspace(ui, &pal);
+            if !self.app_locked && self.is_board_games_plugin_enabled() {
+                board_games_ui::render_game_window(ctx, &mut self.board_games, &pal);
+            }
+            self.flush_board_game_effects();
         }
 
         // Auto-notification modal for new GitHub Releases (works on both Login & Chat screens)
