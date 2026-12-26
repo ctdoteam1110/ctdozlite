@@ -26,3 +26,28 @@ fn atlascloud_starter_models_are_listed() {
         disp == "atlascloud/deepseek-ai/deepseek-v4-flash" && id == "deepseek-ai/deepseek-v4-flash"
     }));
 }
+
+#[test]
+fn martllm_vendor_is_registered() {
+    let v = vendor_def("martllm").expect("martllm must be in VENDOR_REGISTRY");
+    assert_eq!(v.base_url, "https://api.martllm.com/v1");
+    assert_eq!(v.env_key, "MARTLLM_API_KEY");
+    assert!(v.models.contains(&"deepseek/deepseek-v4-flash"));
+}
+
+#[test]
+fn martllm_lookup_is_case_insensitive_and_has_env_key() {
+    assert!(vendor_def("  MartLLM ").is_some());
+    assert_eq!(
+        env_key_for_provider("martllm").as_deref(),
+        Some("MARTLLM_API_KEY")
+    );
+}
+
+#[test]
+fn martllm_starter_models_are_listed() {
+    let all = list_models();
+    assert!(all.iter().any(|(disp, _url, id)| {
+        disp == "martllm/deepseek/deepseek-v4-flash" && id == "deepseek/deepseek-v4-flash"
+    }));
+}
