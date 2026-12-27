@@ -40,7 +40,7 @@ fn issue395_parse_saved_due_edit_clears_accepts_valid_and_rejects_invalid() {
 fn issue395_saved_button_opens_modal_and_invalid_due_does_not_fallback() {
     let workspace_src = include_str!("../src/gui/workspace.rs");
     let btn_idx = workspace_src
-        .find("Xem danh sách tin đã lưu")
+        .find("drawer_pill_saved_tooltip()")
         .expect("saved items button must exist in workspace.rs");
     let btn_block = &workspace_src[btn_idx..workspace_src.len().min(btn_idx + 400)];
     assert!(
