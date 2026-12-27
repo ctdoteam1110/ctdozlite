@@ -9887,6 +9887,17 @@ impl ZaloGuiApp {
                                                                 .as_ref()
                                                                 .map_or(100, crate::audio::VoicePlaybackHandle::speed_x100),
                                                         };
+                                                    if !self.doc_preview_thumbs.contains_key(&msg.id)
+                                                        && self.doc_preview_blobs.contains_key(&msg.id)
+                                                    {
+                                                        crate::gui::rebuild_doc_preview_thumb(
+                                                            ui.ctx(),
+                                                            &msg.id,
+                                                            &mut self.doc_preview_thumbs,
+                                                            &mut self.doc_preview_blobs,
+                                                            &mut self.doc_previews,
+                                                        );
+                                                    }
                                                     if let Some(action) = render_chat_bubble(
                                                         ui,
                                                         msg,
@@ -10519,6 +10530,7 @@ impl ZaloGuiApp {
                                 }
                                 BubbleAction::RetryMediaFetch { key, url } => {
                                     self.failed_stickers.remove(&key);
+                                    self.failed_sticker_deadlines.remove(&key);
                                     self.loading_stickers.remove(&key);
                                     crate::gui::queue_sticker_fetch(
                                         &self.sticker_textures,

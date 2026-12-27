@@ -160,12 +160,18 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
     /// Insert or replace `key`, evicting oldest entries until entry and byte budgets hold.
     /// Returns the number of evicted entries.
     pub fn insert(&mut self, key: K, value: V, bytes: usize) -> usize {
+        self.insert_returning_evicted(key, value, bytes).len()
+    }
+
+    /// Insert or replace `key`, evicting oldest entries until entry and byte budgets hold,
+    /// and return the evicted keys so callers can invalidate dependent caches.
+    pub fn insert_returning_evicted(&mut self, key: K, value: V, bytes: usize) -> Vec<K> {
         self.remove(&key);
         self.used_bytes = self.used_bytes.saturating_add(bytes);
         self.entries.insert(key.clone(), (value, bytes));
         self.order.push_back(key);
 
-        let mut evicted = 0usize;
+        let mut evicted = Vec::new();
         while self.entries.len() > self.max_entries
             || (self.used_bytes > self.max_bytes && self.entries.len() > 1)
         {
@@ -174,7 +180,7 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
             };
             if let Some((_, sz)) = self.entries.remove(&oldest) {
                 self.used_bytes = self.used_bytes.saturating_sub(sz);
-                evicted += 1;
+                evicted.push(oldest);
             }
         }
         self.maybe_shrink();
@@ -183,6 +189,10 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
 
     pub fn get(&self, key: &K) -> Option<&V> {
         self.entries.get(key).map(|(v, _)| v)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.entries.keys()
     }
 
     pub fn contains_key(&self, key: &K) -> bool {

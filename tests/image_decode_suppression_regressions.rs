@@ -1,22 +1,67 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zalo_rust::gui::{
-    decode_image_with_fallback, decode_preview_with_suppression,
-    fetch_and_decode_image_preview_with_client, is_failed_decode_suppressed,
+    decode_image_with_fallback, decode_preview_with_suppression, expire_sticker_fetch_deadlines,
+    failed_decode_suppression_deadline, fetch_and_decode_image_preview_with_client,
+    handle_sticker_fetch_failure_with_deadline, is_failed_decode_suppressed, is_svg_payload,
     FailedImageDecodeCache, ImageBytesSource, ImagePreviewFetchOutcome, ImagePreviewFetchParams,
     PreviewDecodeOutcome, PreviewDecodeRequest,
 };
 
 fn sample_png_bytes() -> Vec<u8> {
-    let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([0x12, 0x34, 0x56, 0xff]));
+    sample_png_bytes_sized(2, 2)
+}
+
+fn sample_png_bytes_sized(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba([0x12, 0x34, 0x56, 0xff]));
     let mut cursor = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(img)
         .write_to(&mut cursor, image::ImageFormat::Png)
         .unwrap();
     cursor.into_inner()
+}
+
+/// Inserts a valid PNG `tEXt` chunk before `IEND` containing arbitrary metadata (e.g. inline `<svg `).
+fn png_with_text_chunk(keyword: &str, text: &str) -> Vec<u8> {
+    let base = sample_png_bytes();
+    // Standard PNG ends with 12-byte IEND chunk (length=0, "IEND", crc=AE426082).
+    assert!(base.len() > 12 && &base[base.len() - 8..base.len() - 4] == b"IEND");
+    let mut data = Vec::new();
+    data.extend_from_slice(keyword.as_bytes());
+    data.push(0);
+    data.extend_from_slice(text.as_bytes());
+
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(b"tEXt");
+    crc_input.extend_from_slice(&data);
+    let crc = png_crc32(&crc_input);
+
+    let mut out = Vec::with_capacity(base.len() + 12 + data.len());
+    out.extend_from_slice(&base[..base.len() - 12]);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&crc_input);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&base[base.len() - 12..]);
+    out
+}
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
 }
 
 fn test_fetch_params(
@@ -54,12 +99,14 @@ fn decode_preview_suppresses_repeated_corrupt_decodes_and_logs_once() {
             None
         },
     );
+    let expected_deadline = t0 + Duration::from_secs(1800);
     assert!(matches!(
         first,
         PreviewDecodeOutcome::Failed {
             permanent: true,
             should_log: true,
-        }
+            retry_after: Some(d),
+        } if d == expected_deadline
     ));
     assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
 
@@ -77,7 +124,12 @@ fn decode_preview_suppresses_repeated_corrupt_decodes_and_logs_once() {
             None
         },
     );
-    assert!(matches!(second, PreviewDecodeOutcome::Suppressed));
+    assert!(matches!(
+        second,
+        PreviewDecodeOutcome::Suppressed {
+            retry_after: Some(d),
+        } if d == expected_deadline
+    ));
     assert_eq!(
         decode_calls.load(Ordering::SeqCst),
         1,
@@ -157,13 +209,13 @@ fn cooldown_expiry_allows_retry_and_valid_decode_clears_entry() {
         PreviewDecodeOutcome::Failed {
             permanent: true,
             should_log: true,
-        }
+            retry_after: Some(d),
+        } if d == t0 + Duration::from_secs(60)
     ));
-    assert!(is_failed_decode_suppressed(
-        &cache,
-        "thumb_recover",
-        t0 + Duration::from_secs(59)
-    ));
+    assert_eq!(
+        failed_decode_suppression_deadline(&cache, "thumb_recover", t0 + Duration::from_secs(59)),
+        Some(t0 + Duration::from_secs(60))
+    );
     assert!(!is_failed_decode_suppressed(
         &cache,
         "thumb_recover",
@@ -183,6 +235,129 @@ fn cooldown_expiry_allows_retry_and_valid_decode_clears_entry() {
         decode_image_with_fallback,
     );
     assert!(matches!(recovered, PreviewDecodeOutcome::Ready { .. }));
+    assert!(cache.lock().unwrap().is_empty());
+}
+
+#[test]
+fn ui_suppression_deadline_blocks_until_expiry_then_clears_both_markers() {
+    let cache = Mutex::new(FailedImageDecodeCache::new(8, Duration::from_secs(1800)));
+    let t0 = Instant::now();
+    let fail = decode_preview_with_suppression(
+        &cache,
+        PreviewDecodeRequest {
+            key: "thumb_timed",
+            bytes: b"corrupt-bytes",
+            decode_hint: "https://example.invalid/x.jpg",
+            source: ImageBytesSource::Network,
+        },
+        t0,
+        |_, _| None,
+    );
+    let retry_after = match fail {
+        PreviewDecodeOutcome::Failed {
+            permanent: true,
+            retry_after,
+            ..
+        } => retry_after,
+        _ => panic!("expected timed permanent decode failure"),
+    };
+    assert_eq!(retry_after, Some(t0 + Duration::from_secs(1800)));
+
+    let mut loading = HashSet::from(["thumb_timed".to_string(), "thumb_404".to_string()]);
+    let mut failures = HashMap::new();
+    let mut deadlines = HashMap::new();
+
+    handle_sticker_fetch_failure_with_deadline(
+        &mut loading,
+        &mut failures,
+        &mut deadlines,
+        "thumb_timed",
+        t0,
+        true,
+        retry_after,
+    );
+    handle_sticker_fetch_failure_with_deadline(
+        &mut loading,
+        &mut failures,
+        &mut deadlines,
+        "thumb_404",
+        t0,
+        true,
+        None,
+    );
+
+    // Before the 30-minute cooldown expires, both keys remain blocked.
+    assert_eq!(
+        expire_sticker_fetch_deadlines(
+            &mut loading,
+            &mut failures,
+            &mut deadlines,
+            t0 + Duration::from_secs(1799),
+        ),
+        0
+    );
+    assert!(loading.contains("thumb_timed"));
+    assert!(failures.contains_key("thumb_timed"));
+    assert!(loading.contains("thumb_404"));
+    assert!(failures.contains_key("thumb_404"));
+
+    // At cooldown expiry, both the failure count and loading marker expire for thumb_timed,
+    // while the true permanent 404 stays blocked.
+    assert_eq!(
+        expire_sticker_fetch_deadlines(
+            &mut loading,
+            &mut failures,
+            &mut deadlines,
+            t0 + Duration::from_secs(1800),
+        ),
+        1
+    );
+    assert!(!loading.contains("thumb_timed"));
+    assert!(!failures.contains_key("thumb_timed"));
+    assert!(!deadlines.contains_key("thumb_timed"));
+    assert!(loading.contains("thumb_404"));
+    assert!(failures.contains_key("thumb_404"));
+}
+
+#[test]
+fn svg_detection_ignores_raster_metadata_and_handles_opening_markup() {
+    let png_with_svg = png_with_text_chunk(
+        "Description",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>",
+    );
+    assert!(
+        !is_svg_payload(&png_with_svg),
+        "valid PNG carrying inline <svg > in metadata must not be classified as SVG"
+    );
+    assert!(
+        !is_svg_payload(b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00<svg xmlns=\"http://www.w3.org/2000/svg\">"),
+        "JPEG metadata containing <svg > must not be classified as SVG"
+    );
+    assert!(
+        !is_svg_payload(b"<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code></Error>"),
+        "non-SVG XML error body must not be silently classified as SVG"
+    );
+
+    assert!(is_svg_payload(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"));
+    assert!(is_svg_payload(b"\xEF\xBB\xBF  \r\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- icon -->\n<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n<svg viewBox=\"0 0 10 10\"/>"));
+    assert!(is_svg_payload(b"  \t<SVG></SVG>"));
+
+    let cache = Mutex::new(FailedImageDecodeCache::new(8, Duration::from_secs(1800)));
+    let outcome = decode_preview_with_suppression(
+        &cache,
+        PreviewDecodeRequest {
+            key: "thumb_png_meta_svg",
+            bytes: &png_with_svg,
+            decode_hint: "https://example.invalid/meta.png",
+            source: ImageBytesSource::Network,
+        },
+        Instant::now(),
+        decode_image_with_fallback,
+    );
+    assert!(
+        matches!(outcome, PreviewDecodeOutcome::Ready { .. }),
+        "valid PNG with <svg > metadata must reach the raster decoder and succeed"
+    );
     assert!(cache.lock().unwrap().is_empty());
 }
 
@@ -230,10 +405,13 @@ async fn corrupt_network_preview_suppresses_redownload_preserves_cache_and_logs_
         },
     )
     .await;
-    assert!(matches!(
-        out1,
-        ImagePreviewFetchOutcome::Failed { permanent: true }
-    ));
+    let d1 = match out1 {
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(d),
+        } => d,
+        _ => panic!("corrupt decode must return timed permanent failure with retry_after"),
+    };
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(log_count.load(Ordering::SeqCst), 1);
 
@@ -250,7 +428,10 @@ async fn corrupt_network_preview_suppresses_redownload_preserves_cache_and_logs_
     .await;
     assert!(matches!(
         out2,
-        ImagePreviewFetchOutcome::Failed { permanent: true }
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(d2),
+        } if d2 == d1
     ));
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -317,7 +498,10 @@ async fn svg_network_preview_is_permanently_suppressed_without_decode_error_log(
     .await;
     assert!(matches!(
         out1,
-        ImagePreviewFetchOutcome::Failed { permanent: true }
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(_),
+        }
     ));
     assert_eq!(log_count.load(Ordering::SeqCst), 0);
 
@@ -331,7 +515,10 @@ async fn svg_network_preview_is_permanently_suppressed_without_decode_error_log(
     .await;
     assert!(matches!(
         out2,
-        ImagePreviewFetchOutcome::Failed { permanent: true }
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(_),
+        }
     ));
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(log_count.load(Ordering::SeqCst), 0);
@@ -396,7 +583,10 @@ async fn valid_png_decodes_caches_and_transient_errors_are_not_blacklisted() {
     .await;
     assert!(matches!(
         r1,
-        ImagePreviewFetchOutcome::Failed { permanent: false }
+        ImagePreviewFetchOutcome::Failed {
+            permanent: false,
+            retry_after: None,
+        }
     ));
     assert!(failed_cache.lock().unwrap().is_empty());
 
@@ -412,7 +602,10 @@ async fn valid_png_decodes_caches_and_transient_errors_are_not_blacklisted() {
     .await;
     assert!(matches!(
         r2,
-        ImagePreviewFetchOutcome::Failed { permanent: false }
+        ImagePreviewFetchOutcome::Failed {
+            permanent: false,
+            retry_after: None,
+        }
     ));
     assert!(failed_cache.lock().unwrap().is_empty());
 
@@ -526,7 +719,10 @@ async fn corrupt_disk_cache_heals_from_valid_network_or_suppresses_if_network_co
     .await;
     assert!(matches!(
         out1,
-        ImagePreviewFetchOutcome::Failed { permanent: true }
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(_),
+        }
     ));
     assert_eq!(logs.load(Ordering::SeqCst), 1);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
@@ -541,9 +737,176 @@ async fn corrupt_disk_cache_heals_from_valid_network_or_suppresses_if_network_co
     .await;
     assert!(matches!(
         out2,
-        ImagePreviewFetchOutcome::Failed { permanent: true }
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(_),
+        }
     ));
     assert_eq!(logs.load(Ordering::SeqCst), 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn small_avatar_below_32px_decodes_without_crop_underflow() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tiny_png = sample_png_bytes_sized(16, 10);
+    let png_srv = tiny_png.clone();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 1024];
+        let _ = sock.read(&mut req_buf).await;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            png_srv.len()
+        );
+        sock.write_all(header.as_bytes()).await.unwrap();
+        sock.write_all(&png_srv).await.unwrap();
+        let _ = sock.shutdown().await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("ava_tiny.png");
+    let failed_cache = Arc::new(Mutex::new(FailedImageDecodeCache::new(
+        16,
+        Duration::from_secs(1800),
+    )));
+    let url = format!("http://{addr}/tiny.png");
+
+    let out = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(url, "ava_tiny", cache_path, failed_cache.clone()),
+        || {},
+    )
+    .await;
+    match out {
+        ImagePreviewFetchOutcome::Ready(img) => assert_eq!(img.resolution(), [10, 10]),
+        ImagePreviewFetchOutcome::Failed { .. } => {
+            panic!("small ava_ image must crop to smaller dimension without underflow")
+        }
+    }
+    assert!(failed_cache.lock().unwrap().is_empty());
+
+    server.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn corrupt_disk_cache_still_recovers_via_http_when_cache_delete_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let png = sample_png_bytes();
+    let png_srv = png.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        hits_srv.fetch_add(1, Ordering::SeqCst);
+        let mut req_buf = [0u8; 1024];
+        let _ = sock.read(&mut req_buf).await;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            png_srv.len()
+        );
+        sock.write_all(header.as_bytes()).await.unwrap();
+        sock.write_all(&png_srv).await.unwrap();
+        let _ = sock.shutdown().await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let locked_dir = dir.path().join("readonly_cache");
+    std::fs::create_dir(&locked_dir).unwrap();
+    let cache_path = locked_dir.join("thumb_locked.png");
+    std::fs::write(&cache_path, b"corrupt-locked-cache").unwrap();
+    // Make parent directory read+execute only so reading succeeds while remove_file fails.
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let failed_cache = Arc::new(Mutex::new(FailedImageDecodeCache::new(
+        16,
+        Duration::from_secs(1800),
+    )));
+    let url = format!("http://{addr}/recover.png");
+
+    let out = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(url, "thumb_locked", cache_path, failed_cache.clone()),
+        || {},
+    )
+    .await;
+
+    // Restore permissions before asserting so TempDir cleanup always succeeds.
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    match out {
+        ImagePreviewFetchOutcome::Ready(img) => assert_eq!(img.resolution(), [2, 2]),
+        ImagePreviewFetchOutcome::Failed { .. } => {
+            panic!("HTTP recovery must succeed even when corrupt cache deletion fails")
+        }
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(failed_cache.lock().unwrap().is_empty());
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn jxl_fallback_404_after_transient_jpg_503_is_marked_permanent() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+
+    let server = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0u8; 1024];
+            let n = sock.read(&mut req_buf).await.unwrap_or(0);
+            let req_line = String::from_utf8_lossy(&req_buf[..n]);
+            let resp = if attempt == 0 {
+                // First request tries converted .jpg URL -> transient 503.
+                assert!(
+                    req_line.starts_with("GET /jpg/photo.jpg "),
+                    "expected converted jpg request first, got {req_line}"
+                );
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                // Fallback request tries original .jxl URL -> permanent 404.
+                assert!(
+                    req_line.starts_with("GET /jxl/photo.jxl "),
+                    "expected original jxl fallback request second, got {req_line}"
+                );
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("thumb_jxl_404.png");
+    let failed_cache = Arc::new(Mutex::new(FailedImageDecodeCache::new(
+        16,
+        Duration::from_secs(1800),
+    )));
+    let url = format!("http://{addr}/jxl/photo.jxl");
+
+    let out = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(url, "thumb_jxl_404", cache_path, failed_cache),
+        || {},
+    )
+    .await;
+    assert!(matches!(
+        out,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: None,
+        }
+    ));
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
     server.await.unwrap();

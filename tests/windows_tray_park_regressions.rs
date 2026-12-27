@@ -1,15 +1,18 @@
 //! Regression tests for Windows system-tray OpenGL render suppression and parked/idle texture release.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontId, Pos2, TextureHandle, TextureOptions};
 use zalo_rust::gui::{
-    decide_hidden_ui_pass, release_parked_texture_stores, should_request_paint_while_parked,
-    shrink_idle_texture_stores, HiddenUiPassAction, IdleTextureStores, ParkedTextureStores,
+    apply_doc_preview_ready, decide_hidden_ui_pass, image_viewer_should_request_hd,
+    invalidate_missing_hd_tex_key, parked_logic_wakeup_interval, rebuild_doc_preview_thumb,
+    release_parked_texture_stores, should_request_paint_while_parked, shrink_idle_texture_stores,
+    DocPreviewStores, HiddenUiPassAction, IdleTextureStores, ParkedTextureStores,
     VideoFrameMailbox,
 };
 use zalo_rust::media_resources::ResourceLru;
-use zalo_rust::mem_compact::BoundedCache;
+use zalo_rust::mem_compact::{BoundedCache, CompressedTextCache};
 
 #[allow(dead_code)]
 #[path = "../src/gui/color_emoji.rs"]
@@ -22,8 +25,17 @@ fn dummy_texture(ctx: &egui::Context, name: &str) -> TextureHandle {
     ctx.load_texture(name, img, TextureOptions::LINEAR)
 }
 
+fn sample_png_bytes() -> Box<[u8]> {
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0x33, 0x66, 0x99, 0xff]));
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .unwrap();
+    cursor.into_inner().into_boxed_slice()
+}
+
 #[test]
-fn hidden_ui_pass_suppresses_repeated_paint_when_parked_in_windows_tray() {
+fn hidden_ui_pass_suppresses_repeated_paint_and_rearms_logic_wakeup_when_parked() {
     let mut flush_pending = false;
     let mut hidden_pass_asked = true;
 
@@ -40,16 +52,20 @@ fn hidden_ui_pass_suppresses_repeated_paint_when_parked_in_windows_tray() {
         );
         assert_eq!(
             action,
-            HiddenUiPassAction::Skip,
-            "parked tray must not request RequestPaintWhileHidden or heartbeat on tick {tick}"
+            HiddenUiPassAction::ScheduleParkedLogicWakeup,
+            "parked tray must arm logic-only wakeup without RequestPaintWhileHidden on tick {tick}"
         );
         assert!(!hidden_pass_asked);
         assert!(!flush_pending);
     }
+
+    assert_eq!(parked_logic_wakeup_interval(30), Duration::from_secs(30));
+    assert_eq!(parked_logic_wakeup_interval(5), Duration::from_secs(5));
+    assert_eq!(parked_logic_wakeup_interval(0), Duration::from_secs(1));
 }
 
 #[test]
-fn hidden_ui_pass_flushes_parked_textures_once_then_skips() {
+fn hidden_ui_pass_flushes_parked_textures_once_then_schedules_logic_wakeup() {
     let mut flush_pending = true;
     let mut hidden_pass_asked = false;
 
@@ -75,7 +91,7 @@ fn hidden_ui_pass_flushes_parked_textures_once_then_skips() {
         false,
         &mut hidden_pass_asked,
     );
-    assert_eq!(second, HiddenUiPassAction::Skip);
+    assert_eq!(second, HiddenUiPassAction::ScheduleParkedLogicWakeup);
     assert!(!should_request_paint_while_parked(
         &mut flush_pending,
         &mut hidden_pass_asked
@@ -249,6 +265,9 @@ fn release_parked_texture_stores_clears_all_temporary_caches_and_queues_gl_frees
     let mut doc_viewer_textures = Some(("doc_9".to_string(), vec![dummy_texture(&ctx, "doc_p0")]));
     let mut doc_preview_thumbs = BoundedCache::new(6, 3 * 1024 * 1024);
     doc_preview_thumbs.insert("doc_9".into(), (dummy_texture(&ctx, "thumb_9"), 1), 16);
+    let mut doc_previews = CompressedTextCache::new(32, 1024 * 1024);
+    doc_previews.insert("doc_9".into(), "Preview text without blob");
+    let doc_preview_blobs = BoundedCache::new(4, 4 * 1024 * 1024);
 
     let mut qr_texture = Some(dummy_texture(&ctx, "qr"));
     let video_frames = VideoFrameMailbox::default();
@@ -269,6 +288,8 @@ fn release_parked_texture_stores_clears_all_temporary_caches_and_queues_gl_frees
         map_textures: &mut map_textures,
         doc_viewer_textures: &mut doc_viewer_textures,
         doc_preview_thumbs: &mut doc_preview_thumbs,
+        doc_previews: &mut doc_previews,
+        doc_preview_blobs: &doc_preview_blobs,
         qr_texture: &mut qr_texture,
         video_frames: &video_frames,
         is_logged_in: true,
@@ -283,6 +304,10 @@ fn release_parked_texture_stores_clears_all_temporary_caches_and_queues_gl_frees
     assert!(map_textures.is_empty());
     assert!(doc_viewer_textures.is_none());
     assert!(doc_preview_thumbs.is_empty());
+    assert!(
+        !doc_previews.contains_key("doc_9"),
+        "doc preview without retained blobs must be invalidated when its thumbnail is cleared"
+    );
     assert!(qr_texture.is_none());
     assert_eq!(video_frames.frame_count(), 0);
 
@@ -302,12 +327,302 @@ fn release_parked_texture_stores_clears_all_temporary_caches_and_queues_gl_frees
         map_textures: &mut map_textures,
         doc_viewer_textures: &mut doc_viewer_textures,
         doc_preview_thumbs: &mut doc_preview_thumbs,
+        doc_previews: &mut doc_previews,
+        doc_preview_blobs: &doc_preview_blobs,
         qr_texture: &mut qr_texture,
         video_frames: &video_frames,
         is_logged_in: true,
         active_call: false,
     });
     assert!(!dropped_second);
+}
+
+#[test]
+fn release_parked_texture_stores_protects_active_call_textures_while_evicting_non_call_textures() {
+    let ctx = egui::Context::default();
+    let mut sticker_textures = HashMap::new();
+    let mut texture_lru = ResourceLru::new(1024 * 1024);
+    let mut last_frame_textures = HashSet::new();
+    let mut loading_stickers = HashSet::new();
+    let mut pending_texture_uploads: VecDeque<(String, egui::ColorImage)> = VecDeque::new();
+    let mut map_textures = HashMap::new();
+    let mut doc_viewer_textures = None;
+    let mut doc_preview_thumbs = BoundedCache::new(6, 3 * 1024 * 1024);
+    let mut doc_previews = CompressedTextCache::new(32, 1024 * 1024);
+    let doc_preview_blobs = BoundedCache::new(4, 4 * 1024 * 1024);
+    let mut qr_texture = None;
+    let video_frames = VideoFrameMailbox::default();
+
+    sticker_textures.insert(
+        "call_remote_video".into(),
+        dummy_texture(&ctx, "call_remote_video"),
+    );
+    texture_lru.insert_until_painted("call_remote_video".into(), 4096, &mut last_frame_textures);
+    sticker_textures.insert(
+        "call_local_video".into(),
+        dummy_texture(&ctx, "call_local_video"),
+    );
+    texture_lru.insert_until_painted("call_local_video".into(), 2048, &mut last_frame_textures);
+    sticker_textures.insert("thumb_chat_1".into(), dummy_texture(&ctx, "thumb_chat_1"));
+    texture_lru.insert_until_painted("thumb_chat_1".into(), 8192, &mut last_frame_textures);
+
+    let dropped_first = release_parked_texture_stores(ParkedTextureStores {
+        sticker_textures: &mut sticker_textures,
+        texture_lru: &mut texture_lru,
+        last_frame_textures: &mut last_frame_textures,
+        loading_stickers: &mut loading_stickers,
+        pending_texture_uploads: &mut pending_texture_uploads,
+        map_textures: &mut map_textures,
+        doc_viewer_textures: &mut doc_viewer_textures,
+        doc_preview_thumbs: &mut doc_preview_thumbs,
+        doc_previews: &mut doc_previews,
+        doc_preview_blobs: &doc_preview_blobs,
+        qr_texture: &mut qr_texture,
+        video_frames: &video_frames,
+        is_logged_in: true,
+        active_call: true,
+    });
+    assert!(dropped_first, "non-call chat thumbnail must be dropped");
+    assert!(
+        sticker_textures.contains_key("call_remote_video"),
+        "active call remote video texture must stay protected"
+    );
+    assert!(
+        sticker_textures.contains_key("call_local_video"),
+        "active call local preview texture must stay protected"
+    );
+    assert!(
+        !sticker_textures.contains_key("thumb_chat_1"),
+        "non-call texture must be evicted"
+    );
+    assert_eq!(texture_lru.used(), 4096 + 2048);
+
+    // Repeating park cleanup while only protected call textures remain must not report a drop.
+    let dropped_second = release_parked_texture_stores(ParkedTextureStores {
+        sticker_textures: &mut sticker_textures,
+        texture_lru: &mut texture_lru,
+        last_frame_textures: &mut last_frame_textures,
+        loading_stickers: &mut loading_stickers,
+        pending_texture_uploads: &mut pending_texture_uploads,
+        map_textures: &mut map_textures,
+        doc_viewer_textures: &mut doc_viewer_textures,
+        doc_preview_thumbs: &mut doc_preview_thumbs,
+        doc_previews: &mut doc_previews,
+        doc_preview_blobs: &doc_preview_blobs,
+        qr_texture: &mut qr_texture,
+        video_frames: &video_frames,
+        is_logged_in: true,
+        active_call: true,
+    });
+    assert!(!dropped_second);
+    assert_eq!(sticker_textures.len(), 2);
+}
+
+#[test]
+fn doc_preview_thumbs_recover_from_blobs_or_invalidate_previews_across_park() {
+    let ctx = egui::Context::default();
+    let mut doc_previews = CompressedTextCache::new(32, 1024 * 1024);
+    let mut doc_preview_blobs: BoundedCache<String, Vec<Box<[u8]>>> =
+        BoundedCache::new(2, 4 * 1024 * 1024);
+    let mut doc_preview_thumbs = BoundedCache::new(6, 3 * 1024 * 1024);
+    let mut doc_preview_loading = HashSet::new();
+    let mut doc_preview_errors = HashMap::new();
+    let png = sample_png_bytes();
+
+    // Doc A has retained page blobs; Doc B has thumbnail only (blob already evicted); Doc C is text-only.
+    doc_previews.insert("doc_a".into(), "PDF A text");
+    doc_preview_blobs.insert("doc_a".into(), vec![png.clone(), png.clone()], png.len() * 2);
+    doc_preview_thumbs.insert("doc_a".into(), (dummy_texture(&ctx, "thumb_a"), 2), 16);
+
+    doc_previews.insert("doc_b".into(), "PDF B text");
+    doc_preview_thumbs.insert("doc_b".into(), (dummy_texture(&ctx, "thumb_b"), 1), 16);
+
+    doc_previews.insert("doc_c".into(), "Plain text file");
+
+    let mut sticker_textures = HashMap::new();
+    let mut texture_lru = ResourceLru::new(1024 * 1024);
+    let mut last_frame_textures = HashSet::new();
+    let mut loading_stickers = HashSet::new();
+    let mut pending_texture_uploads: VecDeque<(String, egui::ColorImage)> = VecDeque::new();
+    let mut map_textures = HashMap::new();
+    let mut doc_viewer_textures = None;
+    let mut qr_texture = None;
+    let video_frames = VideoFrameMailbox::default();
+
+    let dropped = release_parked_texture_stores(ParkedTextureStores {
+        sticker_textures: &mut sticker_textures,
+        texture_lru: &mut texture_lru,
+        last_frame_textures: &mut last_frame_textures,
+        loading_stickers: &mut loading_stickers,
+        pending_texture_uploads: &mut pending_texture_uploads,
+        map_textures: &mut map_textures,
+        doc_viewer_textures: &mut doc_viewer_textures,
+        doc_preview_thumbs: &mut doc_preview_thumbs,
+        doc_previews: &mut doc_previews,
+        doc_preview_blobs: &doc_preview_blobs,
+        qr_texture: &mut qr_texture,
+        video_frames: &video_frames,
+        is_logged_in: true,
+        active_call: false,
+    });
+    assert!(dropped);
+    assert!(doc_preview_thumbs.is_empty());
+    assert!(
+        doc_previews.contains_key("doc_a"),
+        "doc with retained blobs stays cached so its thumbnail rebuilds on restore"
+    );
+    assert!(
+        !doc_previews.contains_key("doc_b"),
+        "doc without retained blobs must be invalidated so render_doc_card can refetch"
+    );
+    assert!(
+        doc_previews.contains_key("doc_c"),
+        "text-only doc without thumbnail stays cached"
+    );
+
+    // On restore, doc_a rebuilds its thumbnail directly from doc_preview_blobs.
+    assert!(rebuild_doc_preview_thumb(
+        &ctx,
+        "doc_a",
+        &mut doc_preview_thumbs,
+        &mut doc_preview_blobs,
+        &mut doc_previews,
+    ));
+    assert_eq!(doc_preview_thumbs.get(&"doc_a".to_string()).unwrap().1, 2);
+
+    // Parked DocPreviewReady with retained blobs defers GPU upload without stranding the card.
+    apply_doc_preview_ready(
+        &ctx,
+        DocPreviewStores {
+            doc_previews: &mut doc_previews,
+            doc_preview_blobs: &mut doc_preview_blobs,
+            doc_preview_thumbs: &mut doc_preview_thumbs,
+            doc_preview_loading: &mut doc_preview_loading,
+            doc_preview_errors: &mut doc_preview_errors,
+        },
+        "doc_parked_with_blob",
+        "Parked PDF",
+        Some(egui::ColorImage::filled([4, 4], Color32::WHITE)),
+        vec![png.clone()],
+        true,
+    );
+    assert!(!doc_preview_thumbs.contains_key(&"doc_parked_with_blob".to_string()));
+    assert!(doc_previews.contains_key("doc_parked_with_blob"));
+    assert!(rebuild_doc_preview_thumb(
+        &ctx,
+        "doc_parked_with_blob",
+        &mut doc_preview_thumbs,
+        &mut doc_preview_blobs,
+        &mut doc_previews,
+    ));
+
+    // Parked DocPreviewReady with a thumbnail but no retained page blobs must not cache text-only state.
+    apply_doc_preview_ready(
+        &ctx,
+        DocPreviewStores {
+            doc_previews: &mut doc_previews,
+            doc_preview_blobs: &mut doc_preview_blobs,
+            doc_preview_thumbs: &mut doc_preview_thumbs,
+            doc_preview_loading: &mut doc_preview_loading,
+            doc_preview_errors: &mut doc_preview_errors,
+        },
+        "doc_parked_no_blob",
+        "Parked without blobs",
+        Some(egui::ColorImage::filled([4, 4], Color32::WHITE)),
+        Vec::new(),
+        true,
+    );
+    assert!(
+        !doc_previews.contains_key("doc_parked_no_blob"),
+        "discarded parked thumbnail without blobs must leave doc_previews empty so card can refetch"
+    );
+
+    // If a parked DocPreviewReady evicts an older blob whose thumbnail is missing, invalidate its preview too.
+    doc_preview_thumbs.clear();
+    apply_doc_preview_ready(
+        &ctx,
+        DocPreviewStores {
+            doc_previews: &mut doc_previews,
+            doc_preview_blobs: &mut doc_preview_blobs,
+            doc_preview_thumbs: &mut doc_preview_thumbs,
+            doc_preview_loading: &mut doc_preview_loading,
+            doc_preview_errors: &mut doc_preview_errors,
+        },
+        "doc_evictor",
+        "Evicts doc_a blob",
+        Some(egui::ColorImage::filled([4, 4], Color32::WHITE)),
+        vec![png],
+        true,
+    );
+    assert!(
+        !doc_preview_blobs.contains_key(&"doc_a".to_string()),
+        "bounded 2-entry blob cache should have evicted doc_a"
+    );
+    assert!(
+        !doc_previews.contains_key("doc_a"),
+        "evicting doc_a's blob while its thumbnail is absent must invalidate doc_previews"
+    );
+}
+
+#[test]
+fn image_viewer_hd_key_invalidates_on_park_and_reloads_independently_of_thumbnail() {
+    let ctx = egui::Context::default();
+    let mut sticker_textures = HashMap::new();
+    let mut loading_stickers = HashSet::new();
+    let failed_stickers = HashMap::new();
+    let now = Instant::now();
+
+    let hd_key = "hd_photo_1".to_string();
+    let thumb_key = "thumb_photo_1".to_string();
+    sticker_textures.insert(hd_key.clone(), dummy_texture(&ctx, &hd_key));
+    sticker_textures.insert(thumb_key.clone(), dummy_texture(&ctx, &thumb_key));
+
+    let mut viewer_hd_key = Some(hd_key.clone());
+    assert!(!invalidate_missing_hd_tex_key(
+        &mut viewer_hd_key,
+        &sticker_textures
+    ));
+    assert!(!image_viewer_should_request_hd(
+        viewer_hd_key.as_deref(),
+        "https://cdn.example.invalid/photo.jpg",
+        &sticker_textures,
+        &loading_stickers,
+        &failed_stickers,
+        now,
+    ));
+
+    // Park releases textures -> HD key must be invalidated.
+    sticker_textures.clear();
+    assert!(invalidate_missing_hd_tex_key(
+        &mut viewer_hd_key,
+        &sticker_textures
+    ));
+    assert!(viewer_hd_key.is_none());
+
+    // After restore, even if the thumbnail is already loaded or currently loading,
+    // the viewer must still request the missing HD texture independently.
+    sticker_textures.insert(thumb_key.clone(), dummy_texture(&ctx, &thumb_key));
+    loading_stickers.insert(thumb_key);
+    assert!(image_viewer_should_request_hd(
+        viewer_hd_key.as_deref(),
+        "https://cdn.example.invalid/photo.jpg",
+        &sticker_textures,
+        &loading_stickers,
+        &failed_stickers,
+        now,
+    ));
+
+    // Once HD request is in-flight, do not re-request it every frame.
+    viewer_hd_key = Some(hd_key.clone());
+    loading_stickers.insert(hd_key);
+    assert!(!image_viewer_should_request_hd(
+        viewer_hd_key.as_deref(),
+        "https://cdn.example.invalid/photo.jpg",
+        &sticker_textures,
+        &loading_stickers,
+        &failed_stickers,
+        now,
+    ));
 }
 
 #[test]
@@ -399,10 +714,16 @@ fn windows_tray_park_wires_logic_only_processing_and_memory_monitor() {
     assert!(tick_fn.contains("self.drain_windows_toast_actions(ctx);"));
     assert!(tick_fn.contains("self.check_events(ctx);"));
     assert!(tick_fn.contains("self.parked_memory_monitor.check_while_parked()"));
+    assert!(tick_fn.contains("ctx.request_repaint_after(self.parked_logic_wakeup_delay());"));
+
+    let hidden_fn = fn_body("    fn request_hidden_ui_pass(");
+    assert!(hidden_fn.contains("should_request_paint_while_parked("));
+    assert!(hidden_fn.contains("ctx.request_repaint_after(self.parked_logic_wakeup_delay());"));
 
     let on_park_fn = fn_body("    fn on_park_windows_tray(");
     assert!(on_park_fn.contains("self.release_parked_textures()"));
     assert!(on_park_fn.contains("self.parked_memory_monitor.on_park();"));
+    assert!(on_park_fn.contains("ctx.request_repaint_after(self.parked_logic_wakeup_delay());"));
 
     let restore_fn = fn_body("    fn restore_windows_tray(");
     assert!(restore_fn.contains("self.parked_memory_monitor.on_unpark();"));

@@ -7822,6 +7822,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key: format!("zinst_{msg_id}"),
                                         permanent: false,
+                                        retry_after: None,
                                     });
                                 }
                                 ctx_clone.request_repaint();
@@ -7886,7 +7887,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                 }
                             }
-                            if is_failed_decode_suppressed(
+                            if let Some(retry_after) = failed_decode_suppression_deadline(
                                 &failed_decode_cache,
                                 &key,
                                 crate::clock::monotonic_now(),
@@ -7894,6 +7895,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                     key,
                                     permanent: true,
+                                    retry_after: Some(retry_after),
                                 });
                                 ctx_clone.request_repaint();
                                 continue;
@@ -7926,9 +7928,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let _ = gui_tx_clone
                                             .send(GuiEvent::StickerImageReady { key, image });
                                     }
-                                    ImagePreviewFetchOutcome::Failed { permanent } => {
-                                        let _ = gui_tx_clone
-                                            .send(GuiEvent::StickerImageFailed { key, permanent });
+                                    ImagePreviewFetchOutcome::Failed {
+                                        permanent,
+                                        retry_after,
+                                    } => {
+                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                            key,
+                                            permanent,
+                                            retry_after,
+                                        });
                                     }
                                 }
                                 ctx_clone.request_repaint();
@@ -9904,23 +9912,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     crate::doc_preview::MAX_PREVIEW_PAGES,
                                                 )
                                             };
-                                            let thumb = page_pngs.first().and_then(|png| {
-                                                let dyn_img = image::load_from_memory(png).ok()?;
-                                                let small = if dyn_img.width() > 360 || dyn_img.height() > 480 {
-                                                    dyn_img.thumbnail(360, 480)
-                                                } else {
-                                                    dyn_img
-                                                };
-                                                let rgba = small.to_rgba8();
-                                                let size = [
-                                                    rgba.width() as usize,
-                                                    rgba.height() as usize,
-                                                ];
-                                                Some(egui::ColorImage::from_rgba_unmultiplied(
-                                                    size,
-                                                    rgba.as_flat_samples().as_slice(),
-                                                ))
-                                            });
+                                            let thumb = page_pngs
+                                                .first()
+                                                .and_then(|png| {
+                                                    super::decode_doc_preview_thumb_from_png(png)
+                                                });
                                             let pages_png: Vec<Box<[u8]>> = page_pngs
                                                 .into_iter()
                                                 .map(Vec::into_boxed_slice)
@@ -10006,6 +10002,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
                                         permanent: false,
+                                        retry_after: None,
                                     });
                                     ctx_clone.request_repaint();
                                     return;
@@ -10014,6 +10011,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
                                         permanent: false,
+                                        retry_after: None,
                                     });
                                     ctx_clone.request_repaint();
                                     return;
@@ -10095,6 +10093,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
                                         permanent: permanent_fail,
+                                        retry_after: None,
                                     });
                                     ctx_clone.request_repaint();
                                     return;
@@ -10104,6 +10103,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
                                         permanent: false,
+                                        retry_after: None,
                                     });
                                     ctx_clone.request_repaint();
                                     return;
@@ -10125,6 +10125,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
                                         permanent: false,
+                                        retry_after: None,
                                     });
                                     ctx_clone.request_repaint();
                                     return;
@@ -11032,15 +11033,17 @@ impl FailedImageDecodeCache {
         }
     }
 
-    /// Returns `true` while `key` is within its failed-decode suppression window,
+    /// Returns the expiry deadline while `key` is within its failed-decode suppression window,
     /// refreshing its LRU recency so hot failing keys remain suppressed.
-    pub fn is_suppressed(&mut self, key: &str, now: std::time::Instant) -> bool {
-        let Some(&entry) = self.entries.get(key) else {
-            return false;
-        };
+    pub fn suppression_deadline(
+        &mut self,
+        key: &str,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        let &entry = self.entries.get(key)?;
         if now.saturating_duration_since(entry.failed_at) >= self.cooldown {
             self.entries.remove(key);
-            return false;
+            return None;
         }
         let seq = self.bump_seq();
         if let Some(slot) = self.entries.get_mut(key) {
@@ -11048,15 +11051,26 @@ impl FailedImageDecodeCache {
         }
         self.order.push_back((key.to_owned(), seq));
         self.compact_order_if_needed();
-        true
+        entry.failed_at.checked_add(self.cooldown)
+    }
+
+    /// Returns `true` while `key` is within its failed-decode suppression window,
+    /// refreshing its LRU recency so hot failing keys remain suppressed.
+    pub fn is_suppressed(&mut self, key: &str, now: std::time::Instant) -> bool {
+        self.suppression_deadline(key, now).is_some()
     }
 
     /// Records a decode failure for `key`, evicting the least-recently-used entry if at capacity.
     ///
-    /// Returns `true` when the failure should be logged (at most once per suppression window).
-    pub fn record_failure(&mut self, key: &str, now: std::time::Instant) -> bool {
-        if self.max_entries == 0 {
-            return true;
+    /// Returns `(should_log, retry_after)` where `should_log` is true at most once per suppression
+    /// window and `retry_after` is the deadline when this suppression window expires.
+    pub fn record_failure_with_deadline(
+        &mut self,
+        key: &str,
+        now: std::time::Instant,
+    ) -> (bool, Option<std::time::Instant>) {
+        if self.max_entries == 0 || self.cooldown.is_zero() {
+            return (true, None);
         }
         let seq = self.bump_seq();
         if let Some(existing) = self.entries.get_mut(key) {
@@ -11065,11 +11079,12 @@ impl FailedImageDecodeCache {
             if !within_cooldown {
                 existing.failed_at = now;
             }
+            let deadline = existing.failed_at.checked_add(self.cooldown);
             existing.logged = true;
             existing.touch_seq = seq;
             self.order.push_back((key.to_owned(), seq));
             self.compact_order_if_needed();
-            return should_log;
+            return (should_log, deadline);
         }
 
         while self.entries.len() >= self.max_entries {
@@ -11098,7 +11113,14 @@ impl FailedImageDecodeCache {
         );
         self.order.push_back((key.to_owned(), seq));
         self.compact_order_if_needed();
-        true
+        (true, now.checked_add(self.cooldown))
+    }
+
+    /// Records a decode failure for `key`, evicting the least-recently-used entry if at capacity.
+    ///
+    /// Returns `true` when the failure should be logged (at most once per suppression window).
+    pub fn record_failure(&mut self, key: &str, now: std::time::Instant) -> bool {
+        self.record_failure_with_deadline(key, now).0
     }
 
     pub fn clear_key(&mut self, key: &str) {
@@ -11144,18 +11166,92 @@ pub enum PreviewDecodeOutcome {
         image: image::DynamicImage,
         transcoded_png: Option<Vec<u8>>,
     },
-    Suppressed,
+    Suppressed {
+        retry_after: Option<std::time::Instant>,
+    },
     Failed {
         permanent: bool,
         should_log: bool,
+        retry_after: Option<std::time::Instant>,
     },
 }
 
-fn is_svg_payload(bytes: &[u8]) -> bool {
-    bytes.len() >= 5
-        && (bytes.starts_with(b"<svg")
-            || bytes.starts_with(b"<?xml")
-            || bytes.windows(5).any(|w| w == b"<svg "))
+/// Returns `true` only when the payload's opening markup is an SVG document (allowing an optional
+/// UTF-8 BOM, leading ASCII whitespace, XML declaration/processing instructions, comments, and
+/// `<!DOCTYPE ...>` prolog before the root `<svg` element). Binary raster formats containing
+/// `<svg ` inside EXIF/XMP/PNG text metadata fail immediately on byte 0.
+#[doc(hidden)]
+pub fn is_svg_payload(bytes: &[u8]) -> bool {
+    let mut s = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if s.len() > 4096 {
+        s = &s[..4096];
+    }
+    loop {
+        while let Some((&b, rest)) = s.split_first() {
+            if b.is_ascii_whitespace() {
+                s = rest;
+            } else {
+                break;
+            }
+        }
+        if s.len() < 4 || s[0] != b'<' {
+            return false;
+        }
+        if s[..4].eq_ignore_ascii_case(b"<svg") {
+            return s
+                .get(4)
+                .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/');
+        }
+        if s.starts_with(b"<?") {
+            let Some(end) = s[2..].windows(2).position(|w| w == b"?>") else {
+                return false;
+            };
+            s = &s[2 + end + 2..];
+            continue;
+        }
+        if s.starts_with(b"<!--") {
+            let Some(end) = s[4..].windows(3).position(|w| w == b"-->") else {
+                return false;
+            };
+            s = &s[4 + end + 3..];
+            continue;
+        }
+        if s.len() >= 9 && s[..9].eq_ignore_ascii_case(b"<!doctype") {
+            let mut i = 9;
+            let mut in_brackets = false;
+            let mut found_end = false;
+            while i < s.len() {
+                match s[i] {
+                    b'[' => in_brackets = true,
+                    b']' => in_brackets = false,
+                    b'>' if !in_brackets => {
+                        s = &s[i + 1..];
+                        found_end = true;
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if found_end {
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+}
+
+#[doc(hidden)]
+pub fn failed_decode_suppression_deadline(
+    failed_cache: &std::sync::Mutex<FailedImageDecodeCache>,
+    key: &str,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    failed_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .suppression_deadline(key, now)
 }
 
 #[doc(hidden)]
@@ -11164,10 +11260,7 @@ pub fn is_failed_decode_suppressed(
     key: &str,
     now: std::time::Instant,
 ) -> bool {
-    failed_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_suppressed(key, now)
+    failed_decode_suppression_deadline(failed_cache, key, now).is_some()
 }
 
 #[doc(hidden)]
@@ -11180,15 +11273,18 @@ pub fn decode_preview_with_suppression<F>(
 where
     F: FnOnce(&[u8], &str) -> Option<(image::DynamicImage, Option<Vec<u8>>)>,
 {
-    if is_failed_decode_suppressed(failed_cache, req.key, now) {
-        return PreviewDecodeOutcome::Suppressed;
+    if let Some(deadline) = failed_decode_suppression_deadline(failed_cache, req.key, now) {
+        return PreviewDecodeOutcome::Suppressed {
+            retry_after: Some(deadline),
+        };
     }
     if is_svg_payload(req.bytes) {
         let mut guard = failed_cache.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = guard.record_failure(req.key, now);
+        let (_, retry_after) = guard.record_failure_with_deadline(req.key, now);
         return PreviewDecodeOutcome::Failed {
             permanent: true,
             should_log: false,
+            retry_after,
         };
     }
     if let Some((image, transcoded_png)) = decode_fn(req.bytes, req.decode_hint) {
@@ -11203,18 +11299,20 @@ where
     }
     match req.source {
         ImageBytesSource::Network | ImageBytesSource::LocalFile => {
-            let should_log = failed_cache
+            let (should_log, retry_after) = failed_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record_failure(req.key, now);
+                .record_failure_with_deadline(req.key, now);
             PreviewDecodeOutcome::Failed {
                 permanent: true,
                 should_log,
+                retry_after,
             }
         }
         ImageBytesSource::DiskCache => PreviewDecodeOutcome::Failed {
             permanent: false,
             should_log: false,
+            retry_after: None,
         },
     }
 }
@@ -11226,29 +11324,32 @@ fn finalize_preview_color_image(key: &str, mut dyn_img: image::DynamicImage) -> 
     }
     let mut rgba = dyn_img.to_rgba8();
     if key.starts_with("ava_") {
-        let side = rgba.width().min(rgba.height()).clamp(32, 160);
-        let x0 = (rgba.width() - side) / 2;
-        let y0 = (rgba.height() - side) / 2;
-        let cropped = image::imageops::crop_imm(&rgba, x0, y0, side, side).to_image();
-        rgba = if side > 128 {
-            image::imageops::resize(&cropped, 128, 128, image::imageops::FilterType::Triangle)
-        } else {
-            cropped
-        };
-        let w = rgba.width() as f32;
-        let h = rgba.height() as f32;
-        let cx = (w - 1.0) * 0.5;
-        let cy = (h - 1.0) * 0.5;
-        let r = w.min(h) * 0.5;
-        for (x, y, px) in rgba.enumerate_pixels_mut() {
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist > r {
-                px[3] = 0;
-            } else if dist > r - 1.4 {
-                let cov = ((r - dist) / 1.4).clamp(0.0, 1.0);
-                px[3] = (px[3] as f32 * cov) as u8;
+        let min_dim = rgba.width().min(rgba.height());
+        let side = min_dim.min(160);
+        if side > 0 {
+            let x0 = (rgba.width() - side) / 2;
+            let y0 = (rgba.height() - side) / 2;
+            let cropped = image::imageops::crop_imm(&rgba, x0, y0, side, side).to_image();
+            rgba = if side > 128 {
+                image::imageops::resize(&cropped, 128, 128, image::imageops::FilterType::Triangle)
+            } else {
+                cropped
+            };
+            let w = rgba.width() as f32;
+            let h = rgba.height() as f32;
+            let cx = (w - 1.0) * 0.5;
+            let cy = (h - 1.0) * 0.5;
+            let r = w.min(h) * 0.5;
+            for (x, y, px) in rgba.enumerate_pixels_mut() {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist > r {
+                    px[3] = 0;
+                } else if dist > r - 1.4 {
+                    let cov = ((r - dist) / 1.4).clamp(0.0, 1.0);
+                    px[3] = (px[3] as f32 * cov) as u8;
+                }
             }
         }
     }
@@ -11293,7 +11394,10 @@ pub struct ImagePreviewFetchParams {
 #[doc(hidden)]
 pub enum ImagePreviewFetchOutcome {
     Ready(egui::ColorImage),
-    Failed { permanent: bool },
+    Failed {
+        permanent: bool,
+        retry_after: Option<std::time::Instant>,
+    },
 }
 
 #[doc(hidden)]
@@ -11325,12 +11429,15 @@ async fn fetch_and_decode_image_preview(
     ctx: ImagePreviewFetchContext,
     mut on_decode_failed: impl FnMut(),
 ) -> ImagePreviewFetchOutcome {
-    if is_failed_decode_suppressed(
+    if let Some(deadline) = failed_decode_suppression_deadline(
         &ctx.failed_decode_cache,
         &ctx.key,
         crate::clock::monotonic_now(),
     ) {
-        return ImagePreviewFetchOutcome::Failed { permanent: true };
+        return ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(deadline),
+        };
     }
 
     let is_http = ctx.url.starts_with("http://") || ctx.url.starts_with("https://");
@@ -11342,7 +11449,10 @@ async fn fetch_and_decode_image_preview(
 
     if let Some(disk_bytes) = cached_disk {
         let Ok(decode_permit) = ctx.decode_sem.clone().acquire_owned().await else {
-            return ImagePreviewFetchOutcome::Failed { permanent: false };
+            return ImagePreviewFetchOutcome::Failed {
+                permanent: false,
+                retry_after: None,
+            };
         };
         let failed_cache = ctx.failed_decode_cache.clone();
         let key = ctx.key.clone();
@@ -11366,29 +11476,42 @@ async fn fetch_and_decode_image_preview(
                     ImagePreviewFetchOutcome::Ready(finalize_preview_color_image(&key, image)),
                     false,
                 ),
-                PreviewDecodeOutcome::Suppressed => DiskCacheDecodeStep::Done(
-                    ImagePreviewFetchOutcome::Failed { permanent: true },
+                PreviewDecodeOutcome::Suppressed { retry_after } => DiskCacheDecodeStep::Done(
+                    ImagePreviewFetchOutcome::Failed {
+                        permanent: true,
+                        retry_after,
+                    },
                     false,
                 ),
                 PreviewDecodeOutcome::Failed {
                     permanent: true,
                     should_log,
+                    retry_after,
                 } => DiskCacheDecodeStep::Done(
-                    ImagePreviewFetchOutcome::Failed { permanent: true },
+                    ImagePreviewFetchOutcome::Failed {
+                        permanent: true,
+                        retry_after,
+                    },
                     should_log,
                 ),
                 PreviewDecodeOutcome::Failed {
                     permanent: false, ..
                 } => {
-                    if is_http && std::fs::remove_file(&cache_path).is_ok() {
+                    if is_http {
+                        // Best-effort cleanup: a file lock, permission error, or concurrent
+                        // removal must not block HTTP recovery.
+                        let _ = std::fs::remove_file(&cache_path);
                         DiskCacheDecodeStep::RefetchFromNetwork
                     } else {
-                        let should_log = failed_cache
+                        let (should_log, retry_after) = failed_cache
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .record_failure(&key, now);
+                            .record_failure_with_deadline(&key, now);
                         DiskCacheDecodeStep::Done(
-                            ImagePreviewFetchOutcome::Failed { permanent: true },
+                            ImagePreviewFetchOutcome::Failed {
+                                permanent: true,
+                                retry_after,
+                            },
                             should_log,
                         )
                     }
@@ -11406,7 +11529,10 @@ async fn fetch_and_decode_image_preview(
             }
             Ok(DiskCacheDecodeStep::RefetchFromNetwork) => {}
             Err(_) => {
-                return ImagePreviewFetchOutcome::Failed { permanent: false };
+                return ImagePreviewFetchOutcome::Failed {
+                    permanent: false,
+                    retry_after: None,
+                };
             }
         }
     }
@@ -11429,7 +11555,10 @@ async fn fetch_and_decode_image_preview(
         )
     } else {
         let Ok(_fetch_permit) = ctx.fetch_sem.clone().acquire_owned().await else {
-            return ImagePreviewFetchOutcome::Failed { permanent: false };
+            return ImagePreviewFetchOutcome::Failed {
+                permanent: false,
+                retry_after: None,
+            };
         };
         let client = ctx.http_client.client().await;
         let fetch_url = crate::store::jxl_to_jpg_url(&ctx.url);
@@ -11493,9 +11622,7 @@ async fn fetch_and_decode_image_preview(
                 }
                 Ok(resp) => {
                     log_response(resp.status());
-                    if !matches!(resp.status().as_u16(), 403 | 404 | 410) {
-                        permanent = false;
-                    }
+                    permanent = matches!(resp.status().as_u16(), 403 | 404 | 410);
                     None
                 }
                 Err(_) => {
@@ -11515,11 +11642,15 @@ async fn fetch_and_decode_image_preview(
     let Some(bytes) = bytes_opt else {
         return ImagePreviewFetchOutcome::Failed {
             permanent: permanent_fail,
+            retry_after: None,
         };
     };
 
     let Ok(decode_permit) = ctx.decode_sem.acquire_owned().await else {
-        return ImagePreviewFetchOutcome::Failed { permanent: false };
+        return ImagePreviewFetchOutcome::Failed {
+            permanent: false,
+            retry_after: None,
+        };
     };
     let failed_cache = ctx.failed_decode_cache;
     let key = ctx.key;
@@ -11538,13 +11669,24 @@ async fn fetch_and_decode_image_preview(
             crate::clock::monotonic_now(),
             decode_image_with_fallback,
         ) {
-            PreviewDecodeOutcome::Suppressed => {
-                (ImagePreviewFetchOutcome::Failed { permanent: true }, false)
-            }
+            PreviewDecodeOutcome::Suppressed { retry_after } => (
+                ImagePreviewFetchOutcome::Failed {
+                    permanent: true,
+                    retry_after,
+                },
+                false,
+            ),
             PreviewDecodeOutcome::Failed {
                 permanent,
                 should_log,
-            } => (ImagePreviewFetchOutcome::Failed { permanent }, should_log),
+                retry_after,
+            } => (
+                ImagePreviewFetchOutcome::Failed {
+                    permanent,
+                    retry_after,
+                },
+                should_log,
+            ),
             PreviewDecodeOutcome::Ready {
                 image,
                 transcoded_png,
@@ -11569,7 +11711,10 @@ async fn fetch_and_decode_image_preview(
             }
             outcome
         }
-        Err(_) => ImagePreviewFetchOutcome::Failed { permanent: false },
+        Err(_) => ImagePreviewFetchOutcome::Failed {
+            permanent: false,
+            retry_after: None,
+        },
     }
 }
 

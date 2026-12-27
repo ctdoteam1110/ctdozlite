@@ -69,9 +69,9 @@ pub use messages::{
 #[doc(hidden)]
 pub use worker::{
     decode_image_with_fallback, decode_preview_with_suppression,
-    fetch_and_decode_image_preview_with_client, is_failed_decode_suppressed,
-    FailedImageDecodeCache, ImageBytesSource, ImagePreviewFetchOutcome, ImagePreviewFetchParams,
-    PreviewDecodeOutcome, PreviewDecodeRequest,
+    failed_decode_suppression_deadline, fetch_and_decode_image_preview_with_client,
+    is_failed_decode_suppressed, is_svg_payload, FailedImageDecodeCache, ImageBytesSource,
+    ImagePreviewFetchOutcome, ImagePreviewFetchParams, PreviewDecodeOutcome, PreviewDecodeRequest,
 };
 use messages::*;
 use poll_card::*;
@@ -81,8 +81,9 @@ pub use crate::media::run_bounded_pipe_command;
 pub use modals::{
     call_bottom_panel_height, clamp_progress_fraction, compute_call_incoming_columns,
     compute_call_top_bar_layout, image_viewer_display_size, image_viewer_fetch_exhausted,
-    image_viewer_fit_base_size, image_viewer_wheel_zoom, parse_saved_due_edit,
-    resolve_schedule_modal_target, toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
+    image_viewer_fit_base_size, image_viewer_should_request_hd, image_viewer_wheel_zoom,
+    parse_saved_due_edit, resolve_schedule_modal_target, toast_has_leading_icon,
+    IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
 pub use i18n::UiLang;
 pub use theme::{
@@ -1547,6 +1548,7 @@ pub enum GuiEvent {
     StickerImageFailed {
         key: String,
         permanent: bool,
+        retry_after: Option<std::time::Instant>,
     },
     /// A restored image and the permit covering its decoded pixels until the UI consumes them.
     BackupImageFetched {
@@ -3772,6 +3774,8 @@ pub struct ZaloGuiApp {
     loading_stickers: HashSet<String>,
     /// Tracks sticker/avatar/thumb URLs that failed to download: `(attempts, last_failed_at)`.
     failed_stickers: HashMap<String, (u8, std::time::Instant)>,
+    /// Tracks worker decode-suppression expiry deadlines for timed failures in `failed_stickers`.
+    failed_sticker_deadlines: HashMap<String, std::time::Instant>,
     map_textures: HashMap<String, TextureHandle>,
     loading_maps: HashSet<String>,
     failed_maps: HashMap<String, String>,
@@ -4572,6 +4576,7 @@ impl ZaloGuiApp {
             last_frame_textures: HashSet::new(),
             loading_stickers: HashSet::new(),
             failed_stickers: HashMap::new(),
+            failed_sticker_deadlines: HashMap::new(),
             map_textures: HashMap::new(),
             loading_maps: HashSet::new(),
             failed_maps: HashMap::new(),
@@ -5141,22 +5146,40 @@ pub(crate) fn is_call_texture_key(key: &str) -> bool {
     key.starts_with("call_")
 }
 
-/// Handles a failed download, marking `permanent` failures exhausted immediately.
-pub(crate) fn handle_sticker_fetch_failure_ex(
+/// Handles a failed download, marking `permanent` failures exhausted immediately and tracking an
+/// optional suppression `retry_after` deadline so both failure and loading markers expire when the
+/// worker cooldown elapses.
+#[doc(hidden)]
+pub fn handle_sticker_fetch_failure_with_deadline(
     loading: &mut HashSet<String>,
     failures: &mut HashMap<String, (u8, std::time::Instant)>,
+    deadlines: &mut HashMap<String, std::time::Instant>,
     key: &str,
     now: std::time::Instant,
     permanent: bool,
+    retry_after: Option<std::time::Instant>,
 ) -> bool {
     if is_call_texture_key(key) {
         loading.remove(key);
+        deadlines.remove(key);
         return key.starts_with("call_remote_video");
     }
     if permanent {
+        if let Some(deadline) = retry_after {
+            if now >= deadline {
+                failures.remove(key);
+                deadlines.remove(key);
+                loading.remove(key);
+                return false;
+            }
+            deadlines.insert(key.to_string(), deadline);
+        } else {
+            deadlines.remove(key);
+        }
         failures.insert(key.to_string(), (MAX_STICKER_FETCH_ATTEMPTS, now));
         return false;
     }
+    deadlines.remove(key);
     record_sticker_fetch_failure(failures, key, now);
     false
 }
@@ -5175,6 +5198,32 @@ pub(crate) fn handle_sticker_fetch_failure(
     }
     record_sticker_fetch_failure(failures, key, now);
     false
+}
+
+/// Expires suppressed failure entries whose `retry_after` deadline has passed, clearing both the
+/// maximum-attempt marker in `failures` and the in-flight marker in `loading` so ordinary
+/// thumbnail and avatar fetches can retry after the worker cooldown.
+#[doc(hidden)]
+pub fn expire_sticker_fetch_deadlines(
+    loading: &mut HashSet<String>,
+    failures: &mut HashMap<String, (u8, std::time::Instant)>,
+    deadlines: &mut HashMap<String, std::time::Instant>,
+    now: std::time::Instant,
+) -> usize {
+    let mut expired = Vec::new();
+    deadlines.retain(|key, deadline| {
+        if now >= *deadline {
+            expired.push(key.clone());
+            false
+        } else {
+            true
+        }
+    });
+    for key in &expired {
+        failures.remove(key);
+        loading.remove(key);
+    }
+    expired.len()
 }
 
 /// Releases cooled non-call failed keys from `loading` when retries remain, leaving exhausted keys blocked.
@@ -5357,9 +5406,24 @@ pub struct IdleTextureStores<'a> {
 /// and call video frame buffers.
 #[doc(hidden)]
 pub fn shrink_idle_texture_stores(stores: IdleTextureStores<'_>, target_budget: u64) {
-    let evicted = stores
-        .texture_lru
-        .shrink_to_budget(target_budget, stores.last_frame_textures);
+    let evicted = if stores.active_call
+        && stores
+            .sticker_textures
+            .keys()
+            .any(|k| is_call_texture_key(k) && !stores.last_frame_textures.contains(k))
+    {
+        let mut protected = stores.last_frame_textures.clone();
+        for key in stores.sticker_textures.keys() {
+            if is_call_texture_key(key) {
+                protected.insert(key.clone());
+            }
+        }
+        stores.texture_lru.shrink_to_budget(target_budget, &protected)
+    } else {
+        stores
+            .texture_lru
+            .shrink_to_budget(target_budget, stores.last_frame_textures)
+    };
     for key in evicted {
         stores.sticker_textures.remove(&key);
     }
@@ -5397,6 +5461,8 @@ pub struct ParkedTextureStores<'a, P> {
     pub map_textures: &'a mut HashMap<String, TextureHandle>,
     pub doc_viewer_textures: &'a mut Option<(String, Vec<TextureHandle>)>,
     pub doc_preview_thumbs: &'a mut crate::mem_compact::BoundedCache<String, (TextureHandle, usize)>,
+    pub doc_previews: &'a mut crate::mem_compact::CompressedTextCache,
+    pub doc_preview_blobs: &'a crate::mem_compact::BoundedCache<String, Vec<Box<[u8]>>>,
     pub qr_texture: &'a mut Option<TextureHandle>,
     pub video_frames: &'a VideoFrameMailbox,
     pub is_logged_in: bool,
@@ -5408,12 +5474,21 @@ pub struct ParkedTextureStores<'a, P> {
 /// `gl.delete_texture`.
 #[doc(hidden)]
 pub fn release_parked_texture_stores<P>(stores: ParkedTextureStores<'_, P>) -> bool {
-    let mut dropped_gpu_texture = !stores.sticker_textures.is_empty()
-        || !stores.map_textures.is_empty()
+    let sticker_len_before = stores.sticker_textures.len();
+    let mut dropped_gpu_texture = !stores.map_textures.is_empty()
         || stores.doc_viewer_textures.is_some()
         || !stores.doc_preview_thumbs.is_empty();
 
-    stores.last_frame_textures.clear();
+    if stores.active_call {
+        stores.last_frame_textures.retain(|k| is_call_texture_key(k));
+        for key in stores.sticker_textures.keys() {
+            if is_call_texture_key(key) {
+                stores.last_frame_textures.insert(key.clone());
+            }
+        }
+    } else {
+        stores.last_frame_textures.clear();
+    }
     stores.last_frame_textures.shrink_to_fit();
     while let Some((key, _)) = stores.pending_texture_uploads.pop_front() {
         stores.loading_stickers.remove(&key);
@@ -5435,19 +5510,162 @@ pub fn release_parked_texture_stores<P>(stores: ParkedTextureStores<'_, P>) -> b
         0,
     );
 
-    if !stores.active_call && !stores.sticker_textures.is_empty() {
+    if stores.active_call {
+        stores.sticker_textures.retain(|k, _| is_call_texture_key(k));
+        stores.sticker_textures.shrink_to_fit();
+    } else if !stores.sticker_textures.is_empty() {
         stores.sticker_textures.clear();
         stores.sticker_textures.shrink_to_fit();
+    }
+    if stores.sticker_textures.len() < sticker_len_before {
+        dropped_gpu_texture = true;
     }
     stores.map_textures.clear();
     stores.map_textures.shrink_to_fit();
     *stores.doc_viewer_textures = None;
+    let cleared_thumb_ids: Vec<String> = stores.doc_preview_thumbs.keys().cloned().collect();
     stores.doc_preview_thumbs.clear();
+    for msg_id in cleared_thumb_ids {
+        if !stores.doc_preview_blobs.contains_key(&msg_id) {
+            stores.doc_previews.remove(&msg_id);
+        }
+    }
     if stores.is_logged_in && stores.qr_texture.take().is_some() {
         dropped_gpu_texture = true;
     }
     stores.video_frames.clear_idle_frames(stores.active_call);
     dropped_gpu_texture
+}
+
+/// Clears `hd_tex_key` when its corresponding texture handle is no longer present in
+/// `sticker_textures`, so the image viewer reloads HD quality on restore.
+#[doc(hidden)]
+pub fn invalidate_missing_hd_tex_key(
+    hd_tex_key: &mut Option<String>,
+    sticker_textures: &HashMap<String, TextureHandle>,
+) -> bool {
+    if hd_tex_key
+        .as_ref()
+        .is_some_and(|hk| !sticker_textures.contains_key(hk))
+    {
+        *hd_tex_key = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Decodes a first-page PNG into a bounded document card thumbnail `ColorImage`.
+pub(crate) fn decode_doc_preview_thumb_from_png(png: &[u8]) -> Option<egui::ColorImage> {
+    let dyn_img = image::load_from_memory(png).ok()?;
+    let small = if dyn_img.width() > 360 || dyn_img.height() > 480 {
+        dyn_img.thumbnail(360, 480)
+    } else {
+        dyn_img
+    };
+    let rgba = small.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_flat_samples().as_slice(),
+    ))
+}
+
+/// Mutable references to document preview caches updated by `GuiEvent::DocPreviewReady`.
+#[doc(hidden)]
+pub struct DocPreviewStores<'a> {
+    pub doc_previews: &'a mut crate::mem_compact::CompressedTextCache,
+    pub doc_preview_blobs: &'a mut crate::mem_compact::BoundedCache<String, Vec<Box<[u8]>>>,
+    pub doc_preview_thumbs: &'a mut crate::mem_compact::BoundedCache<String, (TextureHandle, usize)>,
+    pub doc_preview_loading: &'a mut HashSet<String>,
+    pub doc_preview_errors: &'a mut HashMap<String, String>,
+}
+
+/// Applies a completed document preview payload while keeping `doc_previews`, `doc_preview_blobs`,
+/// and `doc_preview_thumbs` consistent across parked completions and cache evictions.
+#[doc(hidden)]
+pub fn apply_doc_preview_ready(
+    ctx: &egui::Context,
+    stores: DocPreviewStores<'_>,
+    msg_id: &str,
+    text: &str,
+    thumb: Option<egui::ColorImage>,
+    pages_png: Vec<Box<[u8]>>,
+    parked_in_windows_tray: bool,
+) {
+    stores.doc_preview_loading.remove(msg_id);
+    stores.doc_preview_errors.remove(msg_id);
+    let page_count = pages_png.len();
+    if !pages_png.is_empty() {
+        let total_png_bytes: usize = pages_png.iter().map(|b| b.len()).sum();
+        let evicted = stores.doc_preview_blobs.insert_returning_evicted(
+            msg_id.to_owned(),
+            pages_png,
+            total_png_bytes,
+        );
+        for evicted_id in evicted {
+            if !stores.doc_preview_thumbs.contains_key(&evicted_id) {
+                stores.doc_previews.remove(&evicted_id);
+            }
+        }
+    }
+    let mut discarded_thumb_without_blob = false;
+    if let Some(img) = thumb {
+        if !parked_in_windows_tray {
+            let thumb_bytes = img.resolution()[0]
+                .saturating_mul(img.resolution()[1])
+                .saturating_mul(4);
+            let handle = ctx.load_texture(format!("docthumb_{msg_id}"), img, TextureOptions::LINEAR);
+            stores.doc_preview_thumbs.insert(
+                msg_id.to_owned(),
+                (handle, page_count.max(1)),
+                thumb_bytes,
+            );
+        } else if !stores.doc_preview_blobs.contains_key(&msg_id.to_owned()) {
+            discarded_thumb_without_blob = true;
+        }
+    }
+    if discarded_thumb_without_blob {
+        stores.doc_previews.remove(msg_id);
+    } else {
+        stores.doc_previews.insert(msg_id.to_owned(), text);
+    }
+}
+
+/// Rebuilds a cleared/deferred document card thumbnail from retained `doc_preview_blobs`.
+/// If the retained first page cannot be decoded, invalidates the preview entry so the card can
+/// re-request it cleanly.
+#[doc(hidden)]
+pub fn rebuild_doc_preview_thumb(
+    ctx: &egui::Context,
+    msg_id: &str,
+    doc_preview_thumbs: &mut crate::mem_compact::BoundedCache<String, (TextureHandle, usize)>,
+    doc_preview_blobs: &mut crate::mem_compact::BoundedCache<String, Vec<Box<[u8]>>>,
+    doc_previews: &mut crate::mem_compact::CompressedTextCache,
+) -> bool {
+    let key = msg_id.to_owned();
+    if doc_preview_thumbs.contains_key(&key) {
+        return false;
+    }
+    let Some(blobs) = doc_preview_blobs.get(&key) else {
+        return false;
+    };
+    let page_count = blobs.len().max(1);
+    let decoded = blobs
+        .first()
+        .and_then(|png| decode_doc_preview_thumb_from_png(png));
+    if let Some(img) = decoded {
+        let thumb_bytes = img.resolution()[0]
+            .saturating_mul(img.resolution()[1])
+            .saturating_mul(4);
+        let handle = ctx.load_texture(format!("docthumb_{msg_id}"), img, TextureOptions::LINEAR);
+        doc_preview_thumbs.insert(key, (handle, page_count), thumb_bytes);
+        true
+    } else {
+        doc_preview_blobs.remove(&key);
+        doc_previews.remove(msg_id);
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6643,6 +6861,8 @@ impl ZaloGuiApp {
         crate::mem_compact::cap_hash_map(&mut self.group_stats_cache, 24, active_tid.as_ref());
         crate::mem_compact::cap_hash_map(&mut self.edit_history_cache, 48, None);
         crate::mem_compact::cap_hash_map(&mut self.failed_stickers, 384, None);
+        self.failed_sticker_deadlines
+            .retain(|k, _| self.failed_stickers.contains_key(k));
         crate::mem_compact::cap_hash_map(&mut self.map_textures, 16, None);
         crate::mem_compact::cap_hash_map(&mut self.failed_maps, 96, None);
         crate::mem_compact::cap_hash_map(&mut self.polls, 96, None);
@@ -6673,6 +6893,13 @@ impl ZaloGuiApp {
             },
             target_budget,
         );
+        if let Some(viewer) = self.image_viewer.as_mut() {
+            if viewer.hd_tex_key.as_ref().is_some_and(|hk| {
+                !self.sticker_textures.contains_key(hk) && !self.loading_stickers.contains(hk)
+            }) {
+                viewer.hd_tex_key = None;
+            }
+        }
     }
 
     /// Release all temporary and cached GPU textures not displayed while parked in the tray.
@@ -6687,11 +6914,16 @@ impl ZaloGuiApp {
             map_textures: &mut self.map_textures,
             doc_viewer_textures: &mut self.doc_viewer_textures,
             doc_preview_thumbs: &mut self.doc_preview_thumbs,
+            doc_previews: &mut self.doc_previews,
+            doc_preview_blobs: &self.doc_preview_blobs,
             qr_texture: &mut self.qr_texture,
             video_frames: &self.video_frames,
             is_logged_in: self.is_logged_in,
             active_call: self.active_call.is_some(),
         });
+        if let Some(viewer) = self.image_viewer.as_mut() {
+            invalidate_missing_hd_tex_key(&mut viewer.hd_tex_key, &self.sticker_textures);
+        }
         if self.color_emoji.clear() {
             dropped_gpu_texture = true;
         }
@@ -7947,6 +8179,12 @@ impl ZaloGuiApp {
         if self.windows_quit_ready {
             return;
         }
+        expire_sticker_fetch_deadlines(
+            &mut self.loading_stickers,
+            &mut self.failed_stickers,
+            &mut self.failed_sticker_deadlines,
+            crate::clock::monotonic_now(),
+        );
         release_cooled_failed_stickers_with_elapsed(
             &mut self.loading_stickers,
             &self.failed_stickers,
@@ -10527,6 +10765,7 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::StickerImageReady { key, image } => {
                     self.failed_stickers.remove(&key);
+                    self.failed_sticker_deadlines.remove(&key);
                     if is_call_texture_key(&key) {
                         self.upload_decoded_texture(ctx, key, image);
                     } else if self.is_parked_in_windows_tray() {
@@ -10606,13 +10845,20 @@ impl ZaloGuiApp {
                     }
                     self.show_toast(error);
                 }
-                GuiEvent::StickerImageFailed { key, permanent } => {
-                    let remove_tex = handle_sticker_fetch_failure_ex(
+                GuiEvent::StickerImageFailed {
+                    key,
+                    permanent,
+                    retry_after,
+                } => {
+                    let now = crate::clock::monotonic_now();
+                    let remove_tex = handle_sticker_fetch_failure_with_deadline(
                         &mut self.loading_stickers,
                         &mut self.failed_stickers,
+                        &mut self.failed_sticker_deadlines,
                         &key,
-                        std::time::Instant::now(),
+                        now,
                         permanent,
+                        retry_after,
                     );
                     if remove_tex {
                         remove_cached_texture(
@@ -10626,6 +10872,10 @@ impl ZaloGuiApp {
                         ctx.request_repaint();
                         if !permanent && !is_sticker_fetch_exhausted(&self.failed_stickers, &key) {
                             ctx.request_repaint_after(STICKER_RETRY_COOLDOWN);
+                        } else if let Some(deadline) = retry_after {
+                            if deadline > now {
+                                ctx.request_repaint_after(deadline.saturating_duration_since(now));
+                            }
                         }
                     }
                 }
@@ -10641,6 +10891,7 @@ impl ZaloGuiApp {
                     match result {
                         Ok((image, permit)) => {
                             self.failed_stickers.remove(&key);
+                            self.failed_sticker_deadlines.remove(&key);
                             if self.is_parked_in_windows_tray() {
                                 self.loading_stickers.remove(&key);
                             } else if let Some(evicted) = push_pending_texture_upload(
@@ -10655,10 +10906,11 @@ impl ZaloGuiApp {
                             self.loading_stickers.remove(&key);
                         }
                         Err(BackupImageError::Transient) => {
+                            self.failed_sticker_deadlines.remove(&key);
                             record_sticker_fetch_failure(
                                 &mut self.failed_stickers,
                                 &key,
-                                std::time::Instant::now(),
+                                crate::clock::monotonic_now(),
                             );
                             if !self.is_parked_in_windows_tray()
                                 && !is_sticker_fetch_exhausted(&self.failed_stickers, &key)
@@ -10667,12 +10919,14 @@ impl ZaloGuiApp {
                             }
                         }
                         Err(BackupImageError::Permanent) => {
-                            handle_sticker_fetch_failure_ex(
+                            handle_sticker_fetch_failure_with_deadline(
                                 &mut self.loading_stickers,
                                 &mut self.failed_stickers,
+                                &mut self.failed_sticker_deadlines,
                                 &key,
-                                std::time::Instant::now(),
+                                crate::clock::monotonic_now(),
                                 true,
+                                None,
                             );
                         }
                     }
@@ -10681,6 +10935,7 @@ impl ZaloGuiApp {
                     let key = format!("zinst_{msg_id}");
                     self.loading_stickers.remove(&key);
                     self.failed_stickers.remove(&key);
+                    self.failed_sticker_deadlines.remove(&key);
                     let card_richness = card.richness();
                     let target_zurl = card
                         .zinstant_html_url
@@ -10704,8 +10959,10 @@ impl ZaloGuiApp {
                             if (id_matches && card_richness >= cur_richness) || same_zurl_upgradable
                             {
                                 m.oa_card = Some(card.clone());
-                                self.loading_stickers.remove(&format!("zinst_{}", m.id));
-                                self.failed_stickers.remove(&format!("zinst_{}", m.id));
+                                let zkey = format!("zinst_{}", m.id);
+                                self.loading_stickers.remove(&zkey);
+                                self.failed_stickers.remove(&zkey);
+                                self.failed_sticker_deadlines.remove(&zkey);
                             }
                         }
                     }
@@ -12207,33 +12464,22 @@ impl ZaloGuiApp {
                     thumb,
                     pages_png,
                 } => {
-                    self.doc_preview_loading.remove(&msg_id);
-                    self.doc_preview_errors.remove(&msg_id);
-                    let page_count = pages_png.len();
-                    if !pages_png.is_empty() {
-                        let total_png_bytes: usize =
-                            pages_png.iter().map(|b| b.len()).sum();
-                        self.doc_preview_blobs
-                            .insert(msg_id.clone(), pages_png, total_png_bytes);
-                    }
-                    if let Some(img) = thumb {
-                        if !self.is_parked_in_windows_tray() {
-                            let thumb_bytes = img.resolution()[0]
-                                .saturating_mul(img.resolution()[1])
-                                .saturating_mul(4);
-                            let handle = ctx.load_texture(
-                                format!("docthumb_{msg_id}"),
-                                img,
-                                TextureOptions::LINEAR,
-                            );
-                            self.doc_preview_thumbs.insert(
-                                msg_id.clone(),
-                                (handle, page_count.max(1)),
-                                thumb_bytes,
-                            );
-                        }
-                    }
-                    self.doc_previews.insert(msg_id.clone(), &text);
+                    let parked = self.is_parked_in_windows_tray();
+                    apply_doc_preview_ready(
+                        ctx,
+                        DocPreviewStores {
+                            doc_previews: &mut self.doc_previews,
+                            doc_preview_blobs: &mut self.doc_preview_blobs,
+                            doc_preview_thumbs: &mut self.doc_preview_thumbs,
+                            doc_preview_loading: &mut self.doc_preview_loading,
+                            doc_preview_errors: &mut self.doc_preview_errors,
+                        },
+                        &msg_id,
+                        &text,
+                        thumb,
+                        pages_png,
+                        parked,
+                    );
                     if let Some((pending_id, pending_name)) = self.doc_preview_auto_open.as_ref() {
                         if pending_id == &msg_id {
                             let fname = pending_name.clone();
@@ -12619,8 +12865,18 @@ pub enum HiddenUiPassAction {
     Skip,
     /// Schedule the next `HIDDEN_HEARTBEAT` wakeup (non-parked hidden/minimized windows).
     ScheduleHeartbeat,
+    /// Schedule a low-frequency logic-only wakeup (`request_repaint_after`, no
+    /// `RequestPaintWhileHidden`) while parked in the Windows tray so memory sampling and
+    /// periodic compaction still run on idle accounts without triggering OpenGL paints.
+    ScheduleParkedLogicWakeup,
     /// Send `egui::ViewportCommand::RequestPaintWhileHidden` for a single hidden UI pass.
     RequestPaintWhileHidden,
+}
+
+/// Computes the logic-only wakeup interval while parked in the Windows system tray,
+/// bounded by the parked memory monitor's sampling interval (at least 1 second).
+pub fn parked_logic_wakeup_interval(sample_interval_secs: u64) -> Duration {
+    Duration::from_secs(sample_interval_secs.max(1))
 }
 
 /// Returns `true` at most once while parked in the Windows tray if queued texture deletions
@@ -12637,7 +12893,9 @@ pub fn should_request_paint_while_parked(
 ///
 /// While parked in the Windows system tray, `App::logic` handles `GuiEvent`s and notifications
 /// directly without OpenGL rendering, so periodic `RequestPaintWhileHidden` passes (and their
-/// `SwapBuffers` calls) are suppressed unless a one-shot texture-deletion flush is pending.
+/// `SwapBuffers` calls) are suppressed unless a one-shot texture-deletion flush is pending;
+/// otherwise a low-frequency logic-only wakeup is armed so idle parked accounts still run
+/// memory sampling and compaction.
 pub fn decide_hidden_ui_pass(
     hidden: bool,
     time: f64,
@@ -12657,7 +12915,7 @@ pub fn decide_hidden_ui_pass(
         ) {
             HiddenUiPassAction::RequestPaintWhileHidden
         } else {
-            HiddenUiPassAction::Skip
+            HiddenUiPassAction::ScheduleParkedLogicWakeup
         };
     }
     if urgent_wakeup {
@@ -12718,6 +12976,7 @@ impl eframe::App for ZaloGuiApp {
         #[cfg(windows)]
         if self.is_parked_in_windows_tray() && self.screenshot_overlay.is_none() {
             self.parked_texture_flush_pending = false;
+            ui.ctx().request_repaint_after(self.parked_logic_wakeup_delay());
             return;
         }
         self.update_frame(ui, frame);
@@ -12850,6 +13109,11 @@ impl ZaloGuiApp {
             }
             crate::mem_compact::trim_process_memory(true);
         }
+        ctx.request_repaint_after(self.parked_logic_wakeup_delay());
+    }
+
+    fn parked_logic_wakeup_delay(&self) -> Duration {
+        parked_logic_wakeup_interval(self.parked_memory_monitor.config().sample_interval_secs)
     }
 
     /// Ask for a UI pass while the window is hidden or minimized: eframe skips it there, but
@@ -12860,7 +13124,9 @@ impl ZaloGuiApp {
     /// so the next request waits for `HIDDEN_HEARTBEAT` or for other work.
     ///
     /// When parked in the Windows system tray, `tick_parked_windows_tray` already runs in
-    /// `App::logic`, so periodic `RequestPaintWhileHidden` passes are suppressed completely.
+    /// `App::logic`, so periodic `RequestPaintWhileHidden` passes are suppressed completely and
+    /// replaced by a low-frequency `request_repaint_after` logic wakeup matching the parked memory
+    /// monitor's sampling interval.
     fn request_hidden_ui_pass(&mut self, ctx: &egui::Context) {
         let (hidden, time) = ctx.input(|i| {
             (
@@ -12884,6 +13150,7 @@ impl ZaloGuiApp {
                 should_request_paint_while_parked(&mut flush, &mut self.hidden_pass_asked)
             };
             if !needs_flush {
+                ctx.request_repaint_after(self.parked_logic_wakeup_delay());
                 return;
             }
         } else {
@@ -16202,6 +16469,7 @@ impl ZaloGuiApp {
         self.compact_session_memory();
         crate::mem_compact::trim_process_memory(true);
         self.parked_memory_monitor.on_park();
+        ctx.request_repaint_after(self.parked_logic_wakeup_delay());
     }
 
     #[cfg(windows)]
