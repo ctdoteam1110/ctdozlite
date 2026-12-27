@@ -45,7 +45,8 @@ pub(crate) mod workspace;
 pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
 pub use workspace::{
     compute_chat_folder_entry_layout, extract_active_mention_query,
-    insert_newline_replacing_selection, is_active_mention_already_committed,
+    insert_newline_replacing_selection, insert_text_replacing_selection,
+    is_active_mention_already_committed,
     is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, merge_sidebar_search_hits,
     message_matches_raw_query, message_matches_search_query, render_chat_stream_frame,
     render_clamped_centered_banner, replace_active_mention_in_text, sanitize_sidebar_preview_text,
@@ -56,8 +57,9 @@ pub use messages::{
     compute_video_thumb_size, cover_uv_for, extract_oa_card_view, image_file_preview_size,
     is_displayable_sender_name, media_source_size, normalize_oa_card_copy, oa_card_has_banner,
     parse_inline_md_runs, parse_inline_md_runs_for_message, photo_display_size,
-    render_oa_card_for_test, resolve_oa_card_header, resolve_oa_card_primary_url,
-    voice_duration_secs, InlineMdRun, OaBannerState,
+    render_oa_card_for_test, resolve_excel_paste_action, resolve_oa_card_header,
+    resolve_oa_card_primary_url, voice_duration_secs, ExcelPasteAction, InlineMdRun,
+    OaBannerState,
 };
 use messages::*;
 use poll_card::*;
@@ -3766,6 +3768,8 @@ pub struct ZaloGuiApp {
     /// Composer attachment queue (paste, drop, pickers, screenshots), capped at
     /// [`attachments::MAX_PENDING_ATTACHMENTS`].
     pending_attachments: Vec<attachments::PendingAttachment>,
+    /// Dual-format clipboard payload waiting for user choice when `excel_paste_mode == "ask"` (#401).
+    pending_excel_paste: Option<PendingExcelPaste>,
     unread_counts: HashMap<String, usize>,
     reaction_unread_counts: HashMap<String, usize>,
     /// Message IDs that have already triggered an unread bump/notification in this session (#146).
@@ -4561,6 +4565,7 @@ impl ZaloGuiApp {
             dismissed_emoji_suggest_for: String::new(),
             composer_focus_pending: false,
             pending_attachments: Vec::new(),
+            pending_excel_paste: None,
             unread_counts: HashMap::new(),
             reaction_unread_counts: HashMap::new(),
             notified_msg_ids: HashSet::new(),
@@ -7024,6 +7029,7 @@ impl ZaloGuiApp {
         self.app_locked = true;
         self.invalidate_screenshot_capture();
         self.pending_attachments.clear();
+        self.pending_excel_paste = None;
         crate::os_notify::set_app_lock_state(
             true,
             self.app_lock_config.hide_notifications_when_locked,
@@ -7349,6 +7355,7 @@ impl ZaloGuiApp {
         let prev_uin = self.user_uin.clone();
         self.invalidate_screenshot_capture();
         self.pending_attachments.clear();
+        self.pending_excel_paste = None;
         self.reset_backup_ui();
         self.phone_sync_progress = 0.0;
         self.phone_sync_status.clear();
@@ -15163,8 +15170,12 @@ impl ZaloGuiApp {
     }
 
     /// Queue whatever the clipboard holds: copied files first (decoded on the worker),
-    /// otherwise a raw bitmap. Returns `false` when there is nothing attachable.
+    /// otherwise a raw bitmap respecting `settings.excel_paste_mode` when text is also present.
+    /// Returns `true` when the paste was handled (and any `egui::Event::Paste` should be swallowed).
     fn paste_clipboard_attachments(&mut self, ctx: &egui::Context) -> bool {
+        if self.pending_excel_paste.is_some() {
+            return false;
+        }
         let files = attachments::read_clipboard_file_list();
         if !files.is_empty() {
             if let Some(tx) = WORKER_TX.get() {
@@ -15172,12 +15183,41 @@ impl ZaloGuiApp {
             }
             return true;
         }
-        match read_clipboard_image_to_png() {
-            Some((path, w, h, image)) => {
+        let clipboard_text = extract_egui_paste_text(ctx).or_else(read_clipboard_text);
+        let has_text = clipboard_text.is_some();
+        if has_text
+            && resolve_excel_paste_action(&self.settings.excel_paste_mode, true, true)
+                == ExcelPasteAction::PasteText
+        {
+            return false;
+        }
+        let Some((path, w, h, image)) = read_clipboard_image_to_png() else {
+            return false;
+        };
+        match resolve_excel_paste_action(&self.settings.excel_paste_mode, has_text, true) {
+            ExcelPasteAction::AttachImage => {
                 self.queue_decoded_image(ctx, path, w, h, image);
                 true
             }
-            None => false,
+            ExcelPasteAction::PasteText => {
+                let _ = std::fs::remove_file(&path);
+                false
+            }
+            ExcelPasteAction::AskUser => {
+                let thread_id = self
+                    .threads
+                    .get(self.selected_thread_index)
+                    .map(|t| t.id.clone());
+                self.pending_excel_paste = Some(PendingExcelPaste {
+                    text: clipboard_text.unwrap_or_default(),
+                    image_path: path,
+                    image_width: w,
+                    image_height: h,
+                    image_preview: image,
+                    thread_id,
+                });
+                true
+            }
         }
     }
 

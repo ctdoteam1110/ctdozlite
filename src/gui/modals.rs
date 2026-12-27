@@ -9981,6 +9981,289 @@ impl ZaloGuiApp {
         }
     }
 
+    pub(super) fn render_excel_paste_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        #[derive(Clone, Copy)]
+        enum ExcelPasteChoice {
+            Text,
+            Image,
+            Cancel,
+        }
+
+        let card_rect_id = Id::new("excel_paste_modal_card_rect");
+        let opened_frame_id = Id::new("excel_paste_modal_opened_frame");
+        if self.pending_excel_paste.is_none() {
+            ctx.data_mut(|d| {
+                d.remove::<Rect>(card_rect_id);
+                d.remove::<u64>(opened_frame_id);
+            });
+            return;
+        }
+
+        let current_frame = ctx.cumulative_frame_nr();
+        let opened_frame = ctx.data_mut(|d| {
+            if let Some(f) = d.get_temp::<u64>(opened_frame_id) {
+                f
+            } else {
+                d.insert_temp(opened_frame_id, current_frame);
+                current_frame
+            }
+        });
+
+        let mut choice: Option<ExcelPasteChoice> = None;
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            choice = Some(ExcelPasteChoice::Cancel);
+        }
+
+        let Some(ref pending) = self.pending_excel_paste else {
+            return;
+        };
+        let line_count = pending.text.lines().count().max(1);
+        let first_line_preview =
+            truncate_chars(pending.text.lines().next().unwrap_or(""), 44).into_owned();
+        let img_w = pending.image_width;
+        let img_h = pending.image_height;
+
+        let screen = ctx.content_rect();
+        let card_w = (screen.width() - 32.0).max(280.0).min(420.0);
+        let last_card_rect: Option<Rect> = ctx.data(|d| d.get_temp(card_rect_id));
+
+        egui::Area::new(Id::new("excel_paste_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(145),
+                );
+                if current_frame > opened_frame && resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        if last_card_rect.is_some_and(|r| !r.contains(pos)) {
+                            choice = Some(ExcelPasteChoice::Cancel);
+                        }
+                    }
+                }
+            });
+
+        let card_resp = egui::Area::new(Id::new("excel_paste_modal_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(14))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(95),
+                    })
+                    .inner_margin(egui::Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_width((card_w - 36.0).max(220.0));
+                        let inner_w = ui.available_width();
+
+                        ui.horizontal(|ui| {
+                            let (badge_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                badge_rect,
+                                CornerRadius::same(8),
+                                Color32::from_rgba_unmultiplied(
+                                    pal.primary.r(),
+                                    pal.primary.g(),
+                                    pal.primary.b(),
+                                    32,
+                                ),
+                            );
+                            draw_lucide_icon(
+                                ui.painter(),
+                                badge_rect.center(),
+                                lucide::COPY,
+                                15.0,
+                                pal.primary,
+                            );
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    egui::RichText::new("Dán nội dung Excel")
+                                        .size(15.0)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Chọn định dạng muốn dán vào ô soạn tin",
+                                    )
+                                    .size(11.5)
+                                    .color(pal.text_secondary),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let (x_rect, x_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                    if x_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            x_rect,
+                                            CornerRadius::same(8),
+                                            pal.bg_hover,
+                                        );
+                                    }
+                                    draw_lucide_icon(
+                                        ui.painter(),
+                                        x_rect.center(),
+                                        lucide::X,
+                                        15.0,
+                                        pal.text_secondary,
+                                    );
+                                    if x_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        choice = Some(ExcelPasteChoice::Cancel);
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(12.0);
+                        egui::Frame::NONE
+                            .fill(pal.bg_sidebar)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 24.0).max(160.0));
+                                let text_summary = if first_line_preview.is_empty() {
+                                    format!("{} Văn bản: {} dòng", lucide::FILE_TEXT, line_count)
+                                } else {
+                                    format!(
+                                        "{} Văn bản: {} dòng ({})",
+                                        lucide::FILE_TEXT,
+                                        line_count,
+                                        first_line_preview
+                                    )
+                                };
+                                ui.label(
+                                    egui::RichText::new(text_summary)
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} Hình ảnh: {} × {} px",
+                                        lucide::IMAGE,
+                                        img_w,
+                                        img_h
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.text_secondary),
+                                );
+                            });
+
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            if settings_btn_secondary(
+                                ui,
+                                format!("{} Dán dạng văn bản", lucide::FILE_TEXT),
+                                pal,
+                            )
+                            .clicked()
+                            {
+                                choice = Some(ExcelPasteChoice::Text);
+                            }
+                            if settings_btn_primary(
+                                ui,
+                                format!("{} Dán dạng ảnh", lucide::IMAGE),
+                                pal,
+                            )
+                            .clicked()
+                            {
+                                choice = Some(ExcelPasteChoice::Image);
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if settings_btn_secondary(ui, "Hủy", pal).clicked() {
+                                        choice = Some(ExcelPasteChoice::Cancel);
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+        ctx.data_mut(|d| d.insert_temp(card_rect_id, card_resp.response.rect));
+
+        if let Some(selected) = choice {
+            if let Some(pending) = self.pending_excel_paste.take() {
+                match selected {
+                    ExcelPasteChoice::Text => {
+                        let _ = std::fs::remove_file(&pending.image_path);
+                        if let Some(ref tid) = pending.thread_id {
+                            let composer_id = Id::new(("chat_composer_input", tid));
+                            if let Some(mut st) = egui::TextEdit::load_state(ctx, composer_id) {
+                                let selection = st.cursor.char_range().map(|cr| {
+                                    let [lo, hi] = cr.sorted_cursors();
+                                    (usize::from(lo.index), usize::from(hi.index))
+                                });
+                                let next_char = insert_text_replacing_selection(
+                                    &mut self.input_message,
+                                    selection,
+                                    &pending.text,
+                                );
+                                let next_c = egui::text::CCursor::new(next_char);
+                                st.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::one(next_c),
+                                ));
+                                st.store(ctx, composer_id);
+                            } else {
+                                insert_text_replacing_selection(
+                                    &mut self.input_message,
+                                    None,
+                                    &pending.text,
+                                );
+                            }
+                        } else {
+                            insert_text_replacing_selection(
+                                &mut self.input_message,
+                                None,
+                                &pending.text,
+                            );
+                        }
+                        self.composer_last_selection = None;
+                        self.composer_focus_pending = true;
+                        ensure_cjk_font(ctx, std::iter::once(self.input_message.as_str()));
+                    }
+                    ExcelPasteChoice::Image => {
+                        self.queue_decoded_image(
+                            ctx,
+                            pending.image_path,
+                            pending.image_width,
+                            pending.image_height,
+                            pending.image_preview,
+                        );
+                        self.composer_focus_pending = true;
+                    }
+                    ExcelPasteChoice::Cancel => {
+                        let _ = std::fs::remove_file(&pending.image_path);
+                    }
+                }
+            }
+            ctx.data_mut(|d| {
+                d.remove::<Rect>(card_rect_id);
+                d.remove::<u64>(opened_frame_id);
+            });
+        }
+    }
+
     pub(super) fn render_saved_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.saved_modal_open {
             return;

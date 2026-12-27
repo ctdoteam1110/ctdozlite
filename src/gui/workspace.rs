@@ -703,6 +703,37 @@ pub fn insert_newline_replacing_selection(
     start_char + 1
 }
 
+/// Inserts `pasted` (with `\r\n` / `\r` normalized to `\n`) into `text`, replacing the selected
+/// character range `[start, end)`.
+///
+/// Handles collapsed cursors, forward and backward selections, `None` (append at end),
+/// and out-of-bounds indices safely. Returns the new cursor character index immediately
+/// after the inserted text.
+pub fn insert_text_replacing_selection(
+    text: &mut String,
+    selection: Option<(usize, usize)>,
+    pasted: &str,
+) -> usize {
+    let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
+    let char_len = text.chars().count();
+    let (start_char, end_char) = match selection {
+        Some((a, b)) => (a.min(b).min(char_len), a.max(b).min(char_len)),
+        None => (char_len, char_len),
+    };
+    let start_byte = text
+        .char_indices()
+        .nth(start_char)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let end_byte = text
+        .char_indices()
+        .nth(end_char)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    text.replace_range(start_byte..end_byte, &normalized);
+    start_char + normalized.chars().count()
+}
+
 /// Layout decision for the sidebar Chat Folder entry points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChatFolderEntryLayout {
@@ -9027,7 +9058,8 @@ impl ZaloGuiApp {
                         || self.doc_viewer.is_some()
                         || self.edit_history_open.is_some()
                         || self.pending_delete_thread.is_some()
-                        || self.pending_leave_group.is_some();
+                        || self.pending_leave_group.is_some()
+                        || self.pending_excel_paste.is_some();
                     if !mention_candidates.is_empty()
                         && composer_focused
                         && !chat_modal_open
@@ -9504,7 +9536,8 @@ impl ZaloGuiApp {
                                                 || self.doc_viewer.is_some()
                                                 || self.edit_history_open.is_some()
                                                 || self.poll_detail_modal.is_some()
-                                                || self.create_poll_modal.is_some();
+                                                || self.create_poll_modal.is_some()
+                                                || self.pending_excel_paste.is_some();
                                             ctx.data_mut(|d| {
                                                 d.insert_temp(
                                                     Id::new("pref_double_click_to_reply"),
@@ -10836,6 +10869,7 @@ impl ZaloGuiApp {
                     }
                     if !self.pending_attachments.is_empty()
                         && self.image_viewer.is_none()
+                        && self.pending_excel_paste.is_none()
                         && ui.input(|i| i.key_pressed(Key::Escape))
                     {
                         self.pending_attachments.clear();
@@ -13604,6 +13638,7 @@ impl ZaloGuiApp {
         self.render_reminder_ui(ctx, pal);
         self.render_edit_history_modal(ctx, pal);
         self.render_folder_modal(ctx, pal);
+        self.render_excel_paste_modal(ctx, pal);
         self.render_settings_modal(ctx, pal);
         self.render_hidden_pin_modal(ctx, pal);
         self.render_poll_detail_modal(ctx, pal);
