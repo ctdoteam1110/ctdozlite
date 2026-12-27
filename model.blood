@@ -1,0 +1,1409 @@
+/// State model & message actions for ctdozlite-blood.
+/// Mirrors full Zalo PC workspace parity: QR login, 4-tab filter, pinned banner,
+/// rich cards (text / file / contact / photo), reactions, inline chat search,
+/// right info drawer, composer quick-attach menu, Privacy Guard & Logout modals.
+namespace ctdozlite_blood
+
+@derive(Copy, Eq, Show)
+pub enum WinId {
+    BuddyList
+    Chat
+}
+
+@derive(Copy, Eq, Show)
+pub enum YmTheme {
+    VistaBlue
+    SilverSlate
+    SakuraPastel
+    ClassicXp
+}
+
+@derive(Copy, Eq, Show)
+pub enum BuddyTab {
+    Contacts
+    Updates
+}
+
+@derive(Copy, Eq, Show)
+pub enum AppScreen {
+    QrLogin
+    Authenticated
+}
+
+@derive(Copy, Eq, Show)
+pub enum QrPhase {
+    Idle
+    Loading
+    Ready
+    Scanned
+    Syncing
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavSection {
+    Messages
+    Files
+    Contacts
+    Tools
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterTab {
+    Priority
+    Other
+    Unread
+    Direct
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeliveryStatus {
+    None
+    Sending
+    Sent
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum MessageKind {
+    Text
+    Buzz
+    File
+    Contact
+    Photo
+}
+
+@derive(Copy, Eq, Show)
+pub enum PresenceStatus {
+    Available
+    Busy
+    Brb
+    Invisible
+}
+
+pub struct Message {
+    pub msg_id: str = ""
+    pub ts_ms: i64 = 0
+    pub kind: MessageKind = .Text
+    pub sender: str = ""
+    pub sender_initials: str = "ZL"
+    pub sender_hex: u32 = 0x10B981u32
+    pub body: str = ""
+    pub time: str = "Vừa xong"
+    pub from_me: bool = false
+    pub status: DeliveryStatus = .None
+
+    pub file_ext: str = "PDF"
+    pub file_size: str = "470.8 KB"
+    pub file_badge_hex: u32 = 0xE5534Bu32
+    pub downloaded: bool = false
+
+    pub contact_name: str = ""
+    pub contact_initials: str = "FC"
+    pub contact_phone: str = ""
+    pub contact_hex: u32 = 0x10B981u32
+
+    pub photo_failed: bool = false
+    pub reaction_count: u64 = 0u64
+    pub my_reacted: bool = false
+}
+
+pub struct PinnedNote {
+    pub author: str
+    pub text: str
+}
+
+pub struct Conversation {
+    pub peer_id: str
+    pub name: str
+    pub initials: str
+    pub avatar_hex: u32
+    pub online: bool
+    pub is_cloud: bool = false
+    pub is_group: bool = false
+    pub unread_count: u64 = 0u64
+    pub label_hex: Option<u32> = .None
+    pub last_time: str = ""
+    pub last_ts_ms: i64 = 0
+    pub subtitle: str = ""
+    pub messages: Vec<Message> = []
+    pub pins: Vec<PinnedNote> = []
+}
+
+pub fn conv_last_preview(conv: Conversation) -> str {
+    if conv.messages.len() > 0u64 {
+        let last = conv.messages[conv.messages.len() - 1u64]
+        return match last.kind {
+            .Text => last.body.clone()
+            .Buzz => "BUZZ!!!"
+            .File => "[Tệp đính kèm]"
+            .Contact => "[Danh thiếp]"
+            .Photo => "[Hình ảnh]"
+        }
+    }
+    if !conv.subtitle.is_empty() {
+        conv.subtitle.clone()
+    } else {
+        "Bấm để nhắn tin qua Zalo"
+    }
+}
+
+/// Commands pushed from UI thread to background worker channel.
+pub enum BackendCmd {
+    RequestQr { pub generation: u64, pub imei: str, pub computer_name: str }
+    PollScan { pub generation: u64, pub url: str }
+    PollConfirm { pub generation: u64, pub url: str }
+    BootstrapFromSek { pub imei: str, pub computer_name: str, pub zpw_sek: str, pub fallback_name: str }
+    BootstrapExisting { pub session: ZaloSession }
+    SyncThread { pub session: ZaloSession, pub peer_id: str, pub is_group: bool, pub is_cloud: bool }
+    PollLive { pub session: ZaloSession }
+    SendMessage { pub session: ZaloSession, pub conv_idx: u64, pub msg_idx: u64, pub to_id: str, pub is_group: bool, pub text: str }
+    SaveCache { pub cache: CachedThreadsFile }
+    DeleteSession
+}
+
+/// Events pushed from background worker back to UI thread channel.
+pub enum BackendEvent {
+    QrReady { pub generation: u64, pub ticket: QrTicket }
+    QrFailed { pub generation: u64, pub err_msg: str }
+    ScanResult { pub generation: u64, pub res: ScanPollResult }
+    ConfirmResult { pub generation: u64, pub res: ConfirmPollResult }
+    BootstrapDone {
+        pub session: Option<ZaloSession>
+        pub friends: Vec<FriendEntry>
+        pub groups: Vec<GroupEntry>
+        pub messages: Vec<SyncedMessage>
+        pub err_msg: Option<str>
+    }
+    MessagesSynced { pub messages: Vec<SyncedMessage>, pub is_live: bool }
+    SendDone { pub conv_idx: u64, pub msg_idx: u64, pub ok: bool, pub err_msg: Option<str>, pub frame_len: u64, pub frame_hex: str, pub latency_us: u64 }
+}
+
+/// UI interaction messages dispatched by `pkg/ui`.
+pub enum Msg {
+    PollBackend
+    ToggleTheme
+    ToggleInspector
+    ToggleInfoPanel
+    ToggleChatSearch
+    ToggleAttachMenu
+    TogglePins
+    ToggleMute
+    ToggleLabelFilter
+    OpenSettings
+    CloseSettings
+    NavMessages
+    NavFiles
+    NavContacts
+    RequestLogout
+    CancelLogout
+    ConfirmLogout
+    RefreshQr
+    RefreshFriends
+    SelectFilter { pub tab: FilterTab }
+    SelectConv { pub idx: u64 }
+    SearchChanged { pub text: str }
+    ChatSearchChanged { pub text: str }
+    ComposerChanged { pub text: str }
+    SendMessage
+    InsertSampleFile
+    InsertSampleContact
+    InsertSamplePhoto
+    PinLastMessage
+    ToggleReaction { pub msg_idx: u64 }
+    DownloadFile { pub msg_idx: u64 }
+    RetryPhoto { pub msg_idx: u64 }
+    CopyContactPhone { pub phone: str }
+    VoiceCall
+    VideoCall
+    ClearToast
+    ToggleTyping
+    ToggleDelivered
+    ToggleSeen
+    EscapePressed
+    CyclePresence
+    StatusMsgChanged { pub text: str }
+    ToggleOnlineGroup
+    ToggleGroupsGroup
+    ToggleOfflineGroup
+    ToggleCloudGroup
+    PollLiveTick
+    ToggleSmileyBar
+    InsertSmiley { pub code: str }
+    SendBuzz
+    ToggleBoldFmt
+    ToggleItalicFmt
+    CycleFontSize
+    CloseTab { pub conv_idx: u64 }
+    EnterDemoPreview
+    CycleTheme
+    SelectBuddyTab { pub tab: BuddyTab }
+    ToggleAvatarRail
+    LoadRecentMessages
+    CloseChatWindow
+    QuitApp
+    WinMinimize { pub win: WinId }
+    WinToggleMaximize { pub win: WinId }
+}
+
+priv const AVATAR_PALETTE: [u32; 8] = [
+    0x0068FFu32, 0x0EA5E9u32, 0x10B981u32, 0x8B5CF6u32,
+    0xEC4899u32, 0xF59E0Bu32, 0x14B8A6u32, 0x6366F1u32,
+]
+
+pub struct PendingQrUpload {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+}
+
+pub struct AppState {
+    pub privacy: PrivacyConfig = PrivacyConfig {}
+    pub screen: AppScreen = .QrLogin
+    pub nav: NavSection = .Messages
+    pub qr_phase: QrPhase = .Idle
+    pub auto_poll_scan: bool = true
+    pub qr_generation: u64 = 0u64
+    pub qr_ticket: Option<QrTicket> = .None
+    pub qr_image_id: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub pending_qr_upload: Option<PendingQrUpload> = .None
+    pub release_qr_texture: bool = false
+    pub qr_status_text: str = "Đang khởi tạo kết nối đăng nhập Zalo..."
+    pub qr_error_text: str = ""
+    pub scanned_name: str = ""
+
+    pub imei: str = ""
+    pub session: Option<ZaloSession> = .None
+    pub friends_loading: bool = false
+
+    pub is_dark: bool = false
+    pub muted_notifications: bool = false
+    pub label_filter_only: bool = false
+    pub show_inspector: bool = false
+    pub show_info_panel: bool = false
+    pub show_chat_search: bool = false
+    pub show_attach_menu: bool = false
+    pub show_smiley_bar: bool = false
+    pub pins_expanded: bool = false
+    pub show_settings_modal: bool = false
+    pub show_logout_modal: bool = false
+    pub filter: FilterTab = .Priority
+    pub active_conv_idx: u64 = 0u64
+    pub conversations: Vec<Conversation> = []
+
+    // Classic retro messenger multi-window & theme state
+    pub ym_theme: YmTheme = .VistaBlue
+    pub buddy_tab: BuddyTab = .Contacts
+    pub chat_win_open: bool = false
+    pub show_avatar_rail: bool = true
+    pub show_recent_loaded: bool = false
+    pub quit_requested: bool = false
+    pub pending_minimize: Option<WinId> = .None
+    pub pending_maximize: Option<WinId> = .None
+    pub presence: PresenceStatus = .Available
+    pub my_status_msg: str = ""
+    pub grp_cloud_open: bool = true
+    pub grp_groups_open: bool = true
+    pub grp_online_open: bool = true
+    pub grp_offline_open: bool = true
+    pub live_poll_inflight: bool = false
+    pub open_tabs: Vec<u64> = []
+    pub fmt_bold: bool = false
+    pub fmt_italic: bool = false
+    pub chat_font_pt: f32 = 13.0
+    pub buzz_flash_count: u64 = 0u64
+
+    pub search_text: str = ""
+    pub chat_search_text: str = ""
+    pub composer_text: str = ""
+
+    pub last_frame_len: u64 = 0u64
+    pub last_frame_hex: str = ""
+    pub last_worker_us: u64 = 0u64
+    pub status_banner: str = ""
+    pub friends_error: str = ""
+    pub toast_text: str = ""
+    pub pending_jobs: u64 = 0u64
+
+    /// Outgoing command queue drained by the runner loop into the background channel.
+    pub out_cmds: Vec<BackendCmd> = []
+}
+
+pub fn new_app_state(imei: str) -> AppState {
+    AppState { imei: imei.clone() }
+}
+
+pub fn start_qr_login(mut s: AppState) {
+    s.qr_generation += 1u64
+    let gen = s.qr_generation
+    s.qr_ticket = .None
+    s.pending_qr_upload = .None
+    if s.qr_image_id.raw != 0u32 {
+        s.release_qr_texture = true
+    }
+    s.qr_error_text = ""
+    s.qr_phase = .Loading
+    s.qr_status_text = "Đang kết nối wpa.zaloapp.com để lấy mã QR..."
+    s.pending_jobs += 1u64
+    s.out_cmds.push(.RequestQr {
+        generation: gen,
+        imei: s.imei.clone(),
+        computer_name: "ctdozlite-blood",
+    })
+}
+
+pub fn start_or_restore(mut s: AppState) needs { std.sys.Fs } {
+    if load_session() is .Some(saved) {
+        let uid = saved.uid.clone()
+        s.session = .Some(saved.clone())
+        s.screen = .Authenticated
+        s.friends_loading = true
+        s.status_banner = "Đang đồng bộ dữ liệu Zalo..."
+        if load_threads_cache(uid) is .Some(cache) {
+            apply_cached_threads(mut s, cache)
+            s.status_banner = "Đã tải bộ nhớ đệm · đang đồng bộ máy chủ Zalo..."
+        }
+        s.pending_jobs += 1u64
+        s.out_cmds.push(.BootstrapExisting { session: saved })
+        return
+    }
+    start_qr_login(mut s)
+}
+
+priv fn find_conv_by_peer(s: AppState, raw_peer_id: str, is_group: bool) -> Option<u64> {
+    let target = clean_thread_id(raw_peer_id)
+    if target.is_empty() { return .None }
+    for i in 0..s.conversations.len() {
+        let c = s.conversations[i]
+        if clean_thread_id(c.peer_id) == target {
+            if c.is_group == is_group || c.is_cloud {
+                return .Some(i)
+            }
+        }
+    }
+    for i in 0..s.conversations.len() {
+        if clean_thread_id(s.conversations[i].peer_id) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn synced_msg_to_ui(sm: SyncedMessage) -> Message {
+    let kind = if sm.text == "BUZZ!!!" {
+        MessageKind.Buzz
+    } else if sm.msg_type.contains("photo") || sm.msg_type == "2" {
+        MessageKind.Photo
+    } else if sm.msg_type.contains("file") || sm.msg_type == "19" {
+        MessageKind.File
+    } else {
+        MessageKind.Text
+    }
+    Message {
+        msg_id: sm.msg_id.clone(),
+        ts_ms: sm.ts_ms,
+        kind,
+        sender: if sm.from_me { "Bạn" } else if !sm.sender.is_empty() { sm.sender.clone() } else { "Zalo" },
+        sender_initials: compute_initials(if sm.from_me { "Bạn" } else { sm.sender }),
+        body: sm.text.clone(),
+        time: if sm.time_str.is_empty() { "Vừa xong" } else { sm.time_str.clone() },
+        from_me: sm.from_me,
+        status: if sm.from_me { .Sent } else { .None },
+    }
+}
+
+priv fn insert_sorted_message(mut msgs: Vec<Message>, move m: Message) -> bool {
+    let n = msgs.len()
+    for i in 0..n {
+        if !m.msg_id.is_empty() && !msgs[i].msg_id.is_empty() && msgs[i].msg_id == m.msg_id {
+            return false
+        }
+        if msgs[i].from_me == m.from_me && msgs[i].body == m.body {
+            if msgs[i].ts_ms == m.ts_ms {
+                return false
+            }
+            if msgs[i].ts_ms == 0 && m.ts_ms > 0 {
+                msgs[i].msg_id = m.msg_id.clone()
+                msgs[i].ts_ms = m.ts_ms
+                msgs[i].time = m.time.clone()
+                msgs[i].status = .Sent
+                return true
+            }
+        }
+    }
+
+    if m.ts_ms <= 0 || n == 0u64 {
+        msgs.push(move m)
+        return true
+    }
+
+    let pos = n
+    let idx = n
+    while idx > 0u64 {
+        let prev = idx - 1u64
+        if msgs[prev].ts_ms > 0 && msgs[prev].ts_ms > m.ts_ms {
+            pos = prev
+        } else if msgs[prev].ts_ms > 0 {
+            break
+        }
+        idx -= 1u64
+    }
+
+    if pos >= n {
+        msgs.push(move m)
+    } else {
+        let next: Vec<Message> = []
+        for i in 0..pos {
+            next.push(msgs[i].clone())
+        }
+        next.push(move m)
+        for i in pos..n {
+            next.push(msgs[i].clone())
+        }
+        msgs = next
+    }
+    true
+}
+
+/// Merge a batch of synced Zalo messages into `AppState.conversations`, deduplicating and sorting chronologically.
+pub fn merge_synced_messages(mut s: AppState, messages: [SyncedMessage], is_live: bool) -> u64 {
+    let added: u64 = 0u64
+    let send2me = if s.session is .Some(sess) { clean_thread_id(sess.send2me_id) } else { "" }
+    let self_uid = if s.session is .Some(sess) { clean_thread_id(sess.uid) } else { "" }
+
+    for i in 0..messages.len {
+        let sm = messages[i]
+        let tid = clean_thread_id(sm.thread_id)
+        if tid.is_empty() { continue }
+
+        let is_cloud_tid = (!send2me.is_empty() && tid == send2me) || (!self_uid.is_empty() && tid == self_uid)
+        let conv_idx_opt = if is_cloud_tid {
+            let found: Option<u64> = .None
+            for ci in 0..s.conversations.len() {
+                if s.conversations[ci].is_cloud {
+                    found = .Some(ci)
+                    break
+                }
+            }
+            found
+        } else {
+            find_conv_by_peer(s, tid, sm.is_group)
+        }
+
+        let conv_idx = if conv_idx_opt is .Some(ci) {
+            ci
+        } else {
+            let new_idx = s.conversations.len()
+            let fallback_name = if sm.is_group {
+                "Nhóm ${tid}"
+            } else if !sm.from_me && !sm.sender.is_empty() && sm.sender != tid {
+                sm.sender.clone()
+            } else {
+                "Zalo ${tid}"
+            }
+            let color_hex = AVATAR_PALETTE[(new_idx + 1u64) % 8u64]
+            s.conversations.push(Conversation {
+                peer_id: tid.clone(),
+                name: fallback_name.clone(),
+                initials: compute_initials(fallback_name),
+                avatar_hex: color_hex,
+                online: false,
+                is_cloud: is_cloud_tid,
+                is_group: sm.is_group && !is_cloud_tid,
+                subtitle: if sm.is_group { "Nhóm Zalo" } else { "Hội thoại gần đây" },
+            })
+            new_idx
+        }
+
+        let ui_msg = synced_msg_to_ui(sm)
+        if insert_sorted_message(mut s.conversations[conv_idx].messages, move ui_msg) {
+            added += 1u64
+            if sm.ts_ms >= s.conversations[conv_idx].last_ts_ms {
+                s.conversations[conv_idx].last_ts_ms = sm.ts_ms
+                if !sm.time_str.is_empty() {
+                    s.conversations[conv_idx].last_time = sm.time_str.clone()
+                }
+            }
+            if is_live && !sm.from_me && !(s.chat_win_open && conv_idx == s.active_conv_idx) {
+                s.conversations[conv_idx].unread_count += 1u64
+            }
+        }
+    }
+    added
+}
+
+pub fn apply_cached_threads(mut s: AppState, cache: CachedThreadsFile) {
+    if cache.threads.is_empty() { return }
+    s.conversations.clear()
+    s.open_tabs.clear()
+    s.active_conv_idx = 0u64
+
+    for i in 0..cache.threads.len() {
+        let ct = cache.threads[i]
+        let msgs: Vec<Message> = []
+        let max_ts: i64 = 0
+        for mi in 0..ct.messages.len() {
+            let sm = ct.messages[mi]
+            if sm.ts_ms > max_ts { max_ts = sm.ts_ms }
+            let _ = insert_sorted_message(mut msgs, synced_msg_to_ui(sm))
+        }
+        let color_hex = if ct.is_cloud { 0x0068FFu32 } else { AVATAR_PALETTE[(i + 1u64) % 8u64] }
+        s.conversations.push(Conversation {
+            peer_id: ct.peer_id.clone(),
+            name: ct.name.clone(),
+            initials: if ct.is_cloud { "CL" } else { compute_initials(ct.name) },
+            avatar_hex: color_hex,
+            online: ct.online,
+            is_cloud: ct.is_cloud,
+            is_group: ct.is_group,
+            label_hex: if ct.is_cloud { .Some(0xEF4444u32) } else { .None },
+            last_time: ct.last_time.clone(),
+            last_ts_ms: max_ts,
+            subtitle: ct.subtitle.clone(),
+            messages: msgs,
+        })
+    }
+    if s.conversations.len() > 0u64 {
+        s.open_tabs.push(0u64)
+    }
+}
+
+pub fn export_threads_cache(s: AppState) -> Option<CachedThreadsFile> {
+    let .Some(sess) = s.session else { return .None }
+    let threads: Vec<CachedThread> = []
+    for i in 0..s.conversations.len() {
+        let c = s.conversations[i]
+        let msgs: Vec<SyncedMessage> = []
+        let total = c.messages.len()
+        let start = if total > 60u64 { total - 60u64 } else { 0u64 }
+        for mi in start..total {
+            let m = c.messages[mi]
+            let mt = match m.kind {
+                .Photo => "chat.photo"
+                .File => "share.file"
+                _ => "webchat"
+            }
+            msgs.push(SyncedMessage {
+                msg_id: m.msg_id.clone(),
+                thread_id: c.peer_id.clone(),
+                is_group: c.is_group,
+                uid_from: if m.from_me { sess.uid.clone() } else { c.peer_id.clone() },
+                sender: m.sender.clone(),
+                text: m.body.clone(),
+                ts_ms: m.ts_ms,
+                time_str: m.time.clone(),
+                from_me: m.from_me,
+                msg_type: mt,
+            })
+        }
+        threads.push(CachedThread {
+            peer_id: c.peer_id.clone(),
+            name: c.name.clone(),
+            is_cloud: c.is_cloud,
+            is_group: c.is_group,
+            online: c.online,
+            subtitle: c.subtitle.clone(),
+            last_time: c.last_time.clone(),
+            messages: msgs,
+        })
+    }
+    .Some(CachedThreadsFile {
+        uid: sess.uid.clone(),
+        threads,
+    })
+}
+
+priv fn queue_save_cache(mut s: AppState) {
+    if export_threads_cache(s) is .Some(cache) {
+        s.out_cmds.push(.SaveCache { cache })
+    }
+}
+
+pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
+    match move ev {
+        .QrReady { generation, ticket } => {
+            if s.pending_jobs > 0u64 { s.pending_jobs -= 1u64 }
+            if generation != s.qr_generation { return }
+            let chk_scan = ticket.chk_wait_scan.clone()
+            s.pending_qr_upload = .Some(PendingQrUpload {
+                w: ticket.qr_w,
+                h: ticket.qr_h,
+                rgba: ticket.qr_rgba.clone(),
+            })
+            s.qr_ticket = .Some(ticket)
+            s.qr_phase = .Ready
+            s.qr_error_text = ""
+            s.qr_status_text = "Đang chờ quét mã QR bằng Zalo trên điện thoại..."
+            if s.auto_poll_scan && !chk_scan.is_empty() {
+                s.out_cmds.push(.PollScan { generation, url: chk_scan })
+            }
+        }
+        .QrFailed { generation, err_msg } => {
+            if s.pending_jobs > 0u64 { s.pending_jobs -= 1u64 }
+            if generation != s.qr_generation { return }
+            s.qr_phase = .Failed
+            s.qr_error_text = err_msg
+            s.qr_status_text = "Lấy mã QR thất bại"
+        }
+        .ScanResult { generation, res } => {
+            if generation != s.qr_generation || !(s.screen is .QrLogin) { return }
+            match move res {
+                .Waiting => {
+                    if s.qr_ticket is .Some(t) {
+                        s.out_cmds.push(.PollScan { generation, url: t.chk_wait_scan.clone() })
+                    }
+                }
+                .Scanned { display_name } => {
+                    s.qr_phase = .Scanned
+                    s.scanned_name = display_name.clone()
+                    s.qr_status_text = "Đã quét (${display_name}) — Bấm 'Đăng nhập' trên điện thoại!"
+                    if s.qr_ticket is .Some(t) {
+                        if !t.chk_wait_cfirm.is_empty() {
+                            s.out_cmds.push(.PollConfirm { generation, url: t.chk_wait_cfirm.clone() })
+                        }
+                    }
+                }
+                .Failed { msg } => {
+                    s.qr_phase = .Failed
+                    s.qr_error_text = msg
+                    s.qr_status_text = "Mã QR hết hạn — bấm Tạo mã QR mới"
+                }
+            }
+        }
+        .ConfirmResult { generation, res } => {
+            if generation != s.qr_generation || !(s.screen is .QrLogin) { return }
+            match move res {
+                .Waiting => {
+                    if s.qr_ticket is .Some(t) {
+                        s.out_cmds.push(.PollConfirm { generation, url: t.chk_wait_cfirm.clone() })
+                    }
+                }
+                .Confirmed { zpw_sek, display_name } => {
+                    s.qr_phase = .Syncing
+                    s.qr_status_text = "Đăng nhập thành công! Đang đồng bộ khóa phiên & danh bạ Zalo..."
+                    let fallback = if !s.scanned_name.is_empty() { s.scanned_name.clone() } else { display_name }
+                    s.pending_jobs += 1u64
+                    s.friends_loading = true
+                    s.out_cmds.push(.BootstrapFromSek {
+                        imei: s.imei.clone(),
+                        computer_name: "ctdozlite-blood",
+                        zpw_sek,
+                        fallback_name: fallback,
+                    })
+                }
+                .Failed { msg } => {
+                    s.qr_phase = .Failed
+                    s.qr_error_text = msg
+                    s.qr_status_text = "Xác nhận thất bại — bấm Tạo mã QR mới"
+                }
+            }
+        }
+        .BootstrapDone { session, friends, groups, messages, err_msg } => {
+            if s.pending_jobs > 0u64 { s.pending_jobs -= 1u64 }
+            s.friends_loading = false
+            if move session is .Some(sess) {
+                let disp = sess.display_name.clone()
+                let send2me = sess.send2me_id.clone()
+                let uid = sess.uid.clone()
+                s.session = .Some(sess)
+                s.screen = .Authenticated
+                s.qr_ticket = .None
+                s.pending_qr_upload = .None
+                if s.qr_image_id.raw != 0u32 {
+                    s.release_qr_texture = true
+                }
+
+                // Preserve any previously synced/cached messages keyed by peer_id
+                let prev_convs = std.mem.take(mut s.conversations)
+                let prev_active_peer = if s.active_conv_idx < prev_convs.len() {
+                    clean_thread_id(prev_convs[s.active_conv_idx].peer_id)
+                } else {
+                    ""
+                }
+                s.conversations.clear()
+                s.open_tabs.clear()
+                s.active_conv_idx = 0u64
+
+                let cloud_peer = if !send2me.is_empty() { send2me.clone() } else { uid.clone() }
+                if !cloud_peer.is_empty() {
+                    let cloud_pins: Vec<PinnedNote> = [
+                        PinnedNote {
+                            author: "Cloud của tôi",
+                            text: "Nhấn ... ở khung chat để đính kèm tệp, chia sẻ danh thiếp, ảnh hoặc ghim tin nhắn",
+                        }
+                    ]
+                    s.conversations.push(Conversation {
+                        peer_id: cloud_peer,
+                        name: "Cloud của tôi",
+                        initials: "CL",
+                        avatar_hex: 0x0068FFu32,
+                        online: true,
+                        is_cloud: true,
+                        label_hex: .Some(0xEF4444u32),
+                        subtitle: "Lưu trữ cá nhân trên Zalo",
+                        pins: cloud_pins,
+                    })
+                }
+
+                let group_count = groups.len()
+                for gi in 0..group_count {
+                    let g = groups[gi]
+                    let gsub = if g.total_members > 0u64 {
+                        "Nhóm · ${g.total_members} thành viên"
+                    } else {
+                        "Nhóm Zalo"
+                    }
+                    let color_hex = AVATAR_PALETTE[(gi + 3u64) % 8u64]
+                    s.conversations.push(Conversation {
+                        peer_id: clean_thread_id(g.group_id),
+                        name: g.name.clone(),
+                        initials: compute_initials(g.name),
+                        avatar_hex: color_hex,
+                        online: true,
+                        is_group: true,
+                        subtitle: gsub,
+                    })
+                }
+
+                let friend_count = friends.len()
+                for i in 0..friend_count {
+                    let f = friends[i]
+                    let sub = if !f.status_text.is_empty() {
+                        f.status_text.clone()
+                    } else if f.is_online {
+                        "Đang hoạt động"
+                    } else {
+                        "Bạn bè Zalo"
+                    }
+                    let color_hex = AVATAR_PALETTE[(i + 1u64) % 8u64]
+                    s.conversations.push(Conversation {
+                        peer_id: clean_thread_id(f.user_id),
+                        name: f.display_name.clone(),
+                        initials: compute_initials(f.display_name),
+                        avatar_hex: color_hex,
+                        online: f.is_online,
+                        subtitle: sub,
+                    })
+                }
+
+                // Restore previously loaded messages into matching threads
+                for pi in 0..prev_convs.len() {
+                    let pc = prev_convs[pi]
+                    if pc.messages.is_empty() { continue }
+                    let target_opt: Option<u64> = if pc.is_cloud {
+                        if s.conversations.len() > 0u64 && s.conversations[0].is_cloud { .Some(0u64) } else { .None }
+                    } else {
+                        find_conv_by_peer(s, pc.peer_id, pc.is_group)
+                    }
+                    if target_opt is .Some(ti) {
+                        for mi in 0..pc.messages.len() {
+                            let _ = insert_sorted_message(mut s.conversations[ti].messages, pc.messages[mi].clone())
+                        }
+                        if pc.last_ts_ms > s.conversations[ti].last_ts_ms {
+                            s.conversations[ti].last_ts_ms = pc.last_ts_ms
+                            s.conversations[ti].last_time = pc.last_time.clone()
+                        }
+                    }
+                }
+
+                let synced_cnt = merge_synced_messages(mut s, messages.view_of(), false)
+
+                if !prev_active_peer.is_empty() {
+                    if find_conv_by_peer(s, prev_active_peer, false) is .Some(ai) {
+                        s.active_conv_idx = ai
+                    }
+                }
+                if s.conversations.len() > 0u64 {
+                    s.open_tabs.push(s.active_conv_idx)
+                }
+
+                queue_save_cache(mut s)
+
+                if err_msg.is_some() {
+                    s.friends_error = "Một phần dữ liệu đồng bộ gặp lỗi. Bấm Contacts để thử lại."
+                    s.status_banner = "Đã đồng bộ ${friend_count} bạn · ${group_count} nhóm · ${synced_cnt} tin (${disp})"
+                } else {
+                    s.friends_error = ""
+                    s.status_banner = "Đã đồng bộ ${friend_count} bạn · ${group_count} nhóm · ${synced_cnt} tin (${disp})"
+                }
+            } else {
+                s.screen = .QrLogin
+                s.qr_phase = .Failed
+                s.qr_error_text = err_msg ?? "Phiên đăng nhập không hợp lệ — vui lòng quét QR lại."
+                s.qr_status_text = "Cần đăng nhập lại bằng mã QR"
+            }
+        }
+        .MessagesSynced { messages, is_live } => {
+            if is_live {
+                s.live_poll_inflight = false
+            } else if s.pending_jobs > 0u64 {
+                s.pending_jobs -= 1u64
+            }
+            let added = merge_synced_messages(mut s, messages.view_of(), is_live)
+            if added > 0u64 {
+                queue_save_cache(mut s)
+                if is_live {
+                    s.status_banner = "Nhận ${added} tin nhắn mới từ Zalo"
+                } else {
+                    s.status_banner = "Đã đồng bộ ${added} tin nhắn lịch sử"
+                }
+            }
+        }
+        .SendDone { conv_idx, msg_idx, ok, err_msg, frame_len, frame_hex, latency_us } => {
+            if s.pending_jobs > 0u64 { s.pending_jobs -= 1u64 }
+            if conv_idx < s.conversations.len() {
+                if msg_idx < s.conversations[conv_idx].messages.len() {
+                    s.conversations[conv_idx].messages[msg_idx].status = if ok { .Sent } else { .Failed }
+                }
+            }
+            if !frame_hex.is_empty() {
+                s.last_frame_hex = frame_hex
+            }
+            s.last_frame_len = frame_len
+            s.last_worker_us = latency_us
+            if ok {
+                let ms = if latency_us / 1000u64 > 0u64 { latency_us / 1000u64 } else { 1u64 }
+                s.status_banner = "Đã gửi tin nhắn thật tới Zalo (${ms}ms)"
+            } else {
+                s.status_banner = err_msg ?? "Gửi tin nhắn thất bại"
+            }
+        }
+    }
+}
+
+pub fn update_state(mut s: AppState, move msg: Msg) {
+    match move msg {
+        .PollBackend => ()
+        .ToggleTheme => s.is_dark = !s.is_dark
+        .ToggleInspector => {
+            s.show_inspector = !s.show_inspector
+            s.show_attach_menu = false
+        }
+        .ToggleInfoPanel => s.show_info_panel = !s.show_info_panel
+        .ToggleChatSearch => {
+            s.show_chat_search = !s.show_chat_search
+            if !s.show_chat_search { s.chat_search_text = "" }
+        }
+        .ToggleAttachMenu => s.show_attach_menu = !s.show_attach_menu
+        .TogglePins => s.pins_expanded = !s.pins_expanded
+        .ToggleMute => {
+            s.muted_notifications = !s.muted_notifications
+            s.toast_text = if s.muted_notifications { "Đã tắt âm thông báo" } else { "Đã bật thông báo" }
+        }
+        .ToggleLabelFilter => s.label_filter_only = !s.label_filter_only
+        .OpenSettings => {
+            s.show_logout_modal = false
+            s.show_settings_modal = !s.show_settings_modal
+        }
+        .CloseSettings => s.show_settings_modal = false
+        .NavMessages => {
+            s.nav = .Messages
+            s.show_settings_modal = false
+        }
+        .NavFiles => {
+            s.nav = .Files
+            s.show_info_panel = true
+        }
+        .NavContacts => {
+            s.nav = .Contacts
+            refresh_friends(mut s)
+        }
+        .RequestLogout => {
+            s.show_settings_modal = false
+            s.show_logout_modal = true
+        }
+        .CancelLogout => s.show_logout_modal = false
+        .ConfirmLogout => {
+            s.show_logout_modal = false
+            s.out_cmds.push(.DeleteSession)
+            s.session = .None
+            s.conversations.clear()
+            s.open_tabs.clear()
+            s.chat_win_open = false
+            s.active_conv_idx = 0u64
+            s.screen = .QrLogin
+            start_qr_login(mut s)
+        }
+        .RefreshQr => start_qr_login(mut s)
+        .RefreshFriends => refresh_friends(mut s)
+        .SelectFilter { tab } => s.filter = tab
+        .SelectConv { idx } => {
+            if idx < s.conversations.len() {
+                s.active_conv_idx = idx
+                s.conversations[idx].unread_count = 0u64
+                s.pins_expanded = false
+                s.chat_win_open = true
+                if !s.open_tabs.contains(idx) {
+                    s.open_tabs.push(idx)
+                }
+                if s.session is .Some(sess) {
+                    let peer_id = s.conversations[idx].peer_id.clone()
+                    let is_group = s.conversations[idx].is_group
+                    let is_cloud = s.conversations[idx].is_cloud
+                    s.pending_jobs += 1u64
+                    s.out_cmds.push(.SyncThread {
+                        session: sess.clone(),
+                        peer_id,
+                        is_group,
+                        is_cloud,
+                    })
+                }
+            }
+        }
+        .SearchChanged { text } => s.search_text = text
+        .ChatSearchChanged { text } => s.chat_search_text = text
+        .ComposerChanged { text } => s.composer_text = text
+        .SendMessage => {
+            let trimmed = s.composer_text.trim()
+            if trimmed.is_empty() {
+                enqueue_send(mut s, "👍")
+            } else {
+                enqueue_send(mut s, trimmed)
+                s.composer_text = ""
+            }
+        }
+        .InsertSampleFile => insert_sample_file(mut s)
+        .InsertSampleContact => insert_sample_contact(mut s)
+        .InsertSamplePhoto => insert_sample_photo(mut s)
+        .PinLastMessage => pin_last_message(mut s)
+        .ToggleReaction { msg_idx } => toggle_reaction(mut s, msg_idx)
+        .DownloadFile { msg_idx } => mark_file_downloaded(mut s, msg_idx)
+        .RetryPhoto { msg_idx } => retry_photo(mut s, msg_idx)
+        .CopyContactPhone { phone } => s.toast_text = "Số điện thoại danh thiếp: ${phone}"
+        .VoiceCall => s.toast_text = "Gọi thoại Zalo (đang chờ kết nối WebRTC signaling)"
+        .VideoCall => s.toast_text = "Gọi video Zalo (đang chờ kết nối WebRTC signaling)"
+        .ClearToast => s.toast_text = ""
+        .ToggleTyping => s.privacy.block_typing = !s.privacy.block_typing
+        .ToggleDelivered => s.privacy.block_delivered = !s.privacy.block_delivered
+        .ToggleSeen => s.privacy.block_seen = !s.privacy.block_seen
+        .EscapePressed => {
+            s.show_settings_modal = false
+            s.show_logout_modal = false
+            s.show_attach_menu = false
+            s.show_smiley_bar = false
+            s.show_chat_search = false
+        }
+        .CyclePresence => {
+            s.presence = match s.presence {
+                .Available => .Busy
+                .Busy => .Brb
+                .Brb => .Invisible
+                .Invisible => .Available
+            }
+        }
+        .StatusMsgChanged { text } => s.my_status_msg = text
+        .ToggleOnlineGroup => s.grp_online_open = !s.grp_online_open
+        .ToggleGroupsGroup => s.grp_groups_open = !s.grp_groups_open
+        .ToggleOfflineGroup => s.grp_offline_open = !s.grp_offline_open
+        .ToggleCloudGroup => s.grp_cloud_open = !s.grp_cloud_open
+        .PollLiveTick => {
+            if s.screen is .Authenticated && !s.live_poll_inflight && !s.friends_loading {
+                if s.session is .Some(sess) {
+                    s.live_poll_inflight = true
+                    s.out_cmds.push(.PollLive { session: sess.clone() })
+                }
+            }
+        }
+        .ToggleSmileyBar => {
+            s.show_smiley_bar = !s.show_smiley_bar
+            if s.show_smiley_bar { s.show_attach_menu = false }
+        }
+        .InsertSmiley { code } => {
+            if !s.composer_text.is_empty() && !s.composer_text.ends_with(" ") {
+                s.composer_text.push(" ")
+            }
+            s.composer_text.push(code)
+            s.composer_text.push(" ")
+        }
+        .SendBuzz => enqueue_buzz(mut s)
+        .ToggleBoldFmt => s.fmt_bold = !s.fmt_bold
+        .ToggleItalicFmt => s.fmt_italic = !s.fmt_italic
+        .CycleFontSize => {
+            if s.chat_font_pt < 13.5 {
+                s.chat_font_pt = 15.0
+            } else if s.chat_font_pt < 15.5 {
+                s.chat_font_pt = 17.0
+            } else {
+                s.chat_font_pt = 13.0
+            }
+        }
+        .CloseTab { conv_idx } => {
+            let next_tabs: Vec<u64> = []
+            for ti in 0..s.open_tabs.len() {
+                let tid = s.open_tabs[ti]
+                if tid != conv_idx {
+                    next_tabs.push(tid)
+                }
+            }
+            s.open_tabs = next_tabs
+            if s.active_conv_idx == conv_idx && s.open_tabs.len() > 0u64 {
+                s.active_conv_idx = s.open_tabs[s.open_tabs.len() - 1u64]
+            }
+        }
+        .EnterDemoPreview => load_ym_demo_preview(mut s)
+        .CycleTheme => {
+            s.ym_theme = match s.ym_theme {
+                .VistaBlue => .SilverSlate
+                .SilverSlate => .SakuraPastel
+                .SakuraPastel => .ClassicXp
+                .ClassicXp => .VistaBlue
+            }
+        }
+        .SelectBuddyTab { tab } => s.buddy_tab = tab
+        .ToggleAvatarRail => s.show_avatar_rail = !s.show_avatar_rail
+        .LoadRecentMessages => {
+            s.show_recent_loaded = true
+            if s.session is .Some(sess) && s.active_conv_idx < s.conversations.len() {
+                let c = s.conversations[s.active_conv_idx]
+                s.pending_jobs += 1u64
+                s.out_cmds.push(.SyncThread {
+                    session: sess.clone(),
+                    peer_id: c.peer_id.clone(),
+                    is_group: c.is_group,
+                    is_cloud: c.is_cloud,
+                })
+                s.toast_text = "Đang tải tin nhắn gần đây từ Zalo (F3)..."
+            } else {
+                s.toast_text = "Đã hiển thị các tin nhắn gần đây (F3)"
+            }
+        }
+        .CloseChatWindow => s.chat_win_open = false
+        .QuitApp => s.quit_requested = true
+        .WinMinimize { win } => s.pending_minimize = .Some(win)
+        .WinToggleMaximize { win } => s.pending_maximize = .Some(win)
+    }
+}
+
+priv fn load_ym_demo_preview(mut s: AppState) {
+    s.qr_generation += 1u64
+    s.screen = .Authenticated
+    s.friends_loading = false
+    s.friends_error = ""
+    s.conversations.clear()
+    s.open_tabs.clear()
+    s.active_conv_idx = 0u64
+
+    s.conversations.push(Conversation {
+        peer_id: "demo-cloud",
+        name: "Cloud của tôi",
+        initials: "CL",
+        avatar_hex: 0x7B0099u32,
+        online: true,
+        is_cloud: true,
+        subtitle: "Lưu trữ cá nhân & ghi chú nhanh",
+        pins: [PinnedNote { author: "Cloud của tôi", text: "Bấm Sign Out trên thanh menu bất cứ lúc nào để quay lại đăng nhập QR Zalo thật" }],
+        messages: [
+            Message { kind: .Text, sender: "Cloud của tôi", body: "Chào mừng đến với ctdozlite messenger :))", time: "09:10", from_me: false },
+        ],
+    })
+    s.conversations.push(Conversation {
+        peer_id: "demo-1",
+        name: "minhanh_9x",
+        initials: "MA",
+        avatar_hex: 0x2563EBu32,
+        online: true,
+        unread_count: 0u64,
+        subtitle: "Đang nghe Bảo Thy - Công chúa bong bóng ♪",
+        pins: [PinnedNote { author: "minhanh_9x", text: "Tối nay 8h ra quán net bắn Audition nhé!" }],
+        messages: [
+            Message { kind: .Text, sender: "minhanh_9x", body: "Ê online chưa thế :D", time: "09:12", from_me: false },
+            Message { kind: .Buzz, sender: "minhanh_9x", body: "BUZZ!!!", time: "09:13", from_me: false },
+            Message { kind: .Text, sender: "Bạn", body: "Đây đây mới bật máy xong =))", time: "09:14", from_me: true, status: .Sent },
+            Message { kind: .File, sender: "minhanh_9x", body: "de-cuong-on-thi.pdf", file_ext: "PDF", file_size: "470.8 KB", time: "09:15", from_me: false, reaction_count: 1u64 },
+        ],
+    })
+    s.conversations.push(Conversation {
+        peer_id: "demo-2",
+        name: "tuankiet_pro88",
+        initials: "TK",
+        avatar_hex: 0x10B981u32,
+        online: true,
+        unread_count: 2u64,
+        subtitle: "Invisible là nghệ thuật ;)",
+        messages: [
+            Message { kind: .Text, sender: "tuankiet_pro88", body: "Gửi tớ link blog 360 với ;;)", time: "08:55", from_me: false },
+        ],
+    })
+    s.conversations.push(Conversation {
+        peer_id: "demo-3",
+        name: "linhnhi_cute",
+        initials: "LN",
+        avatar_hex: 0xEC4899u32,
+        online: false,
+        subtitle: "Offline · Hôm qua 22:40",
+    })
+    s.conversations.push(Conversation {
+        peer_id: "demo-4",
+        name: "hoangnam_it",
+        initials: "HN",
+        avatar_hex: 0xF59E0Bu32,
+        online: false,
+        subtitle: "Đang học bài, đừng BUZZ :@",
+    })
+
+    s.active_conv_idx = 1u64
+    s.chat_win_open = true
+    s.open_tabs.push(0u64)
+    s.open_tabs.push(1u64)
+    s.open_tabs.push(2u64)
+    s.toast_text = ""
+}
+
+priv fn enqueue_buzz(mut s: AppState) {
+    if s.conversations.is_empty() { return }
+    let conv_idx = s.active_conv_idx
+    let msg_idx = s.conversations[conv_idx].messages.len()
+    let to_id = s.conversations[conv_idx].peer_id.clone()
+    let my_name = if s.session is .Some(sess) { sess.display_name.clone() } else { "Bạn" }
+    s.conversations[conv_idx].messages.push(Message {
+        kind: .Buzz,
+        sender: my_name,
+        body: "BUZZ!!!",
+        time: "Vừa xong",
+        from_me: true,
+        status: if s.session.is_some() { .Sending } else { .Sent },
+    })
+    s.buzz_flash_count += 1u64
+    s.toast_text = "⚡ Đã gửi BUZZ!!! tới ${s.conversations[conv_idx].name}"
+    if s.session is .Some(sess) {
+        s.pending_jobs += 1u64
+        s.out_cmds.push(.SendMessage {
+            session: sess.clone(),
+            conv_idx,
+            msg_idx,
+            to_id,
+            is_group: s.conversations[conv_idx].is_group,
+            text: "BUZZ!!!",
+        })
+    }
+}
+
+priv fn refresh_friends(mut s: AppState) {
+    if s.session is .Some(sess) {
+        s.friends_loading = true
+        s.status_banner = "Đang tải lại danh bạ Zalo..."
+        s.pending_jobs += 1u64
+        s.out_cmds.push(.BootstrapExisting { session: sess.clone() })
+    }
+}
+
+priv fn enqueue_send(mut s: AppState, raw_text: str) {
+    let trimmed = raw_text.trim()
+    if trimmed.is_empty() || s.conversations.is_empty() { return }
+
+    let conv_idx = s.active_conv_idx
+    let msg_idx = s.conversations[conv_idx].messages.len()
+    let to_id = s.conversations[conv_idx].peer_id.clone()
+    let has_session = s.session.is_some()
+    s.conversations[conv_idx].messages.push(Message {
+        kind: .Text,
+        sender: "Bạn",
+        body: trimmed.clone(),
+        time: "Vừa xong",
+        from_me: true,
+        status: if has_session { .Sending } else { .Sent },
+    })
+
+    if s.session is .Some(sess) {
+        s.pending_jobs += 1u64
+        s.out_cmds.push(.SendMessage {
+            session: sess.clone(),
+            conv_idx,
+            msg_idx,
+            to_id,
+            is_group: s.conversations[conv_idx].is_group,
+            text: trimmed,
+        })
+    }
+}
+
+priv fn insert_sample_file(mut s: AppState) {
+    if s.conversations.is_empty() { return }
+    let idx = s.active_conv_idx
+    let cname = s.conversations[idx].name.clone()
+    let cinit = s.conversations[idx].initials.clone()
+    let chex = s.conversations[idx].avatar_hex
+    s.conversations[idx].messages.push(Message {
+        kind: .File,
+        sender: cname,
+        sender_initials: cinit,
+        sender_hex: chex,
+        body: "bao-cao-quy-3.pdf",
+        file_ext: "PDF",
+        file_size: "470.8 KB",
+        file_badge_hex: 0xE5534Bu32,
+        time: "08:40",
+        from_me: false,
+        reaction_count: 2u64,
+    })
+    s.show_attach_menu = false
+    s.toast_text = "Đã chèn thẻ tệp PDF (bấm tải hoặc reaction để tương tác)"
+}
+
+priv fn insert_sample_contact(mut s: AppState) {
+    if s.conversations.is_empty() { return }
+    let idx = s.active_conv_idx
+    let cname = s.conversations[idx].name.clone()
+    let cinit = s.conversations[idx].initials.clone()
+    let chex = s.conversations[idx].avatar_hex
+    s.conversations[idx].messages.push(Message {
+        kind: .Contact,
+        sender: cname.clone(),
+        sender_initials: cinit.clone(),
+        sender_hex: chex,
+        body: "Danh thiếp",
+        contact_name: cname,
+        contact_initials: cinit,
+        contact_phone: "0900000000",
+        contact_hex: 0x10B981u32,
+        time: "08:42",
+        from_me: false,
+    })
+    s.show_attach_menu = false
+    s.toast_text = "Đã chèn danh thiếp"
+}
+
+priv fn insert_sample_photo(mut s: AppState) {
+    if s.conversations.is_empty() { return }
+    let idx = s.active_conv_idx
+    let cname = s.conversations[idx].name.clone()
+    let cinit = s.conversations[idx].initials.clone()
+    let chex = s.conversations[idx].avatar_hex
+    s.conversations[idx].messages.push(Message {
+        kind: .Photo,
+        sender: cname,
+        sender_initials: cinit,
+        sender_hex: chex,
+        body: "Ảnh chụp buổi họp",
+        photo_failed: true,
+        time: "09:36",
+        from_me: false,
+    })
+    s.show_attach_menu = false
+    s.toast_text = "Đã chèn thẻ ảnh (bấm 'Bấm để thử lại' để khôi phục ảnh)"
+}
+
+priv fn pin_last_message(mut s: AppState) {
+    if s.conversations.is_empty() { return }
+    let idx = s.active_conv_idx
+    if s.conversations[idx].messages.is_empty() {
+        s.toast_text = "Chưa có tin nhắn nào để ghim"
+        return
+    }
+    let last_idx = s.conversations[idx].messages.len() - 1u64
+    let author = s.conversations[idx].messages[last_idx].sender.clone()
+    let text = s.conversations[idx].messages[last_idx].body.clone()
+    s.conversations[idx].pins.push(PinnedNote { author, text })
+    s.show_attach_menu = false
+    s.toast_text = "Đã ghim tin nhắn lên đầu khung chat"
+}
+
+priv fn toggle_reaction(mut s: AppState, msg_idx: u64) {
+    if s.conversations.is_empty() { return }
+    let idx = s.active_conv_idx
+    if msg_idx >= s.conversations[idx].messages.len() { return }
+    if s.conversations[idx].messages[msg_idx].my_reacted {
+        s.conversations[idx].messages[msg_idx].my_reacted = false
+        if s.conversations[idx].messages[msg_idx].reaction_count > 0u64 {
+            s.conversations[idx].messages[msg_idx].reaction_count -= 1u64
+        }
+    } else {
+        s.conversations[idx].messages[msg_idx].my_reacted = true
+        s.conversations[idx].messages[msg_idx].reaction_count += 1u64
+    }
+}
+
+priv fn mark_file_downloaded(mut s: AppState, msg_idx: u64) {
+    if s.conversations.is_empty() { return }
+    let idx = s.active_conv_idx
+    if msg_idx >= s.conversations[idx].messages.len() { return }
+    s.conversations[idx].messages[msg_idx].downloaded = true
+    s.toast_text = "Đã lưu tệp đính kèm"
+}
+
+priv fn retry_photo(mut s: AppState, msg_idx: u64) {
+    if s.conversations.is_empty() { return }
+    let idx = s.active_conv_idx
+    if msg_idx >= s.conversations[idx].messages.len() { return }
+    let cur = s.conversations[idx].messages[msg_idx].photo_failed
+    s.conversations[idx].messages[msg_idx].photo_failed = !cur
+    s.toast_text = if !cur { "Không tải được ảnh" } else { "Đã tải lại xem trước ảnh" }
+}
+
+pub fn conv_matches_filter(s: AppState, conv: Conversation) -> bool {
+    match s.filter {
+        .Priority => ()
+        .Other => if !conv.is_group && !conv.is_cloud { return false }
+        .Unread => if conv.unread_count == 0u64 { return false }
+        .Direct => if conv.is_group { return false }
+    }
+    if s.label_filter_only && conv.label_hex.is_none() {
+        return false
+    }
+    let query = s.search_text.trim()
+    if query.is_empty() {
+        return true
+    }
+    contains_ignore_case_ascii(conv.name, query) || contains_ignore_case_ascii(conv_last_preview(conv), query)
+}
+
+pub fn msg_matches_chat_search(s: AppState, msg: Message) -> bool {
+    if !s.show_chat_search {
+        return true
+    }
+    let q = s.chat_search_text.trim()
+    if q.is_empty() {
+        return true
+    }
+    contains_ignore_case_ascii(msg.body, q) || contains_ignore_case_ascii(msg.contact_name, q)
+}
+
+pub fn compute_initials(name: str) -> str {
+    let words = name.split(" ")
+    let out = ""
+    let count: u64 = 0u64
+    for w in words {
+        if w.len() > 0u64 {
+            let b = w.byte(0u64)
+            let is_alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            if is_alnum {
+                let up = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+                let bs: [u8; 1] = [up]
+                let ch = try { std.text.from_utf8_slice(bs)? } catch { _ => "Z" }
+                out.push(ch)
+                count += 1u64
+                if count == 2u64 { break }
+            }
+        }
+    }
+    if count == 0u64 {
+        "ZL"
+    } else if count == 1u64 {
+        "${out}${out}"
+    } else {
+        out
+    }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn contains_ignore_case_ascii(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > haystack.len() { return false }
+    let limit = haystack.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let matched = true
+        for j in 0..needle.len() {
+            if ascii_lower(haystack.byte(i + j)) != ascii_lower(needle.byte(j)) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+        i += 1u64
+    }
+    false
+}

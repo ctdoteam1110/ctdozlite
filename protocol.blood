@@ -1,0 +1,289 @@
+/// Zalo PC protocol & crypto core ported to pure Blood 0.0.25.
+/// Uses `std.crypto.md5`, `std.enc`, and `aes_cbc.blood` with zero external C crypto deps.
+namespace ctdozlite_blood
+
+pub const ZPW_VER: str = "697"
+pub const ZPW_TYPE: str = "30"
+
+/// `zsecureSecrets().getParamCipherKey()` — 32 ASCII bytes used as AES-256 key.
+pub const PARAM_CIPHER_KEY: str = "3FC4F0D2AB50057BCE0D90D9187A22B1"
+
+@derive(Copy, Eq, Show)
+pub enum ProtocolError {
+    ZcidTooShort
+    CryptoFailed
+    InvalidBase64
+    InvalidUtf8
+}
+
+/// Decoded Zalo WebSocket binary frame: `u8 version | u16 LE cmd | u8 sub_cmd | body`.
+pub struct WsFrame {
+    pub version: u8
+    pub cmd: u16
+    pub sub_cmd: u8
+    pub body: Vec<u8>
+}
+
+/// Client-side Privacy Guard switches matching `ctdozlite`.
+@derive(Copy, Eq)
+pub struct PrivacyConfig {
+    pub block_typing: bool = true
+    pub block_delivered: bool = false
+    pub block_seen: bool = true
+}
+
+pub fn PrivacyConfig.is_url_blocked(cfg: PrivacyConfig, url: str) -> bool {
+    if cfg.block_typing && (url.contains("/api/message/typing") || url.contains("/api/group/typing")) {
+        return true
+    }
+    if cfg.block_delivered && (url.contains("/api/message/delivered") || url.contains("/api/group/delivered") || url.contains("/api/e2ee/pc/t/message/delivered")) {
+        return true
+    }
+    if cfg.block_seen && (url.contains("/api/message/seen") || url.contains("/api/group/seen") || url.contains("/api/e2ee/pc/t/message/seen") || url.contains("/api/e2ee/pc/t/group/seen")) {
+        return true
+    }
+    false
+}
+
+pub fn PrivacyConfig.active_count(cfg: PrivacyConfig) -> u64 {
+    let c: u64 = 0u64
+    if cfg.block_typing { c += 1u64 }
+    if cfg.block_delivered { c += 1u64 }
+    if cfg.block_seen { c += 1u64 }
+    c
+}
+
+/// Encode one Zalo WebSocket binary frame (`u8 version | u16 LE cmd | u8 sub_cmd | body`).
+pub fn encode_frame(cmd: u16, sub_cmd: u8, version: u8, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64 + body.len)
+    b.push_byte(version)
+    b.push_u16_le(cmd)
+    b.push_byte(sub_cmd)
+    if body.len > 0u64 {
+        b.push_bytes(body)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decode one Zalo WebSocket binary frame.
+pub fn decode_frame(buf: [u8]) -> Option<WsFrame> {
+    if buf.len < 4u64 {
+        return .None
+    }
+    let version = buf[0]
+    let lo = buf[1].to_u64()
+    let hi = buf[2].to_u64()
+    let cmd = (lo | (hi << 8u64)).to_u16()
+    let sub_cmd = buf[3]
+    let body: Vec<u8> = Vec.with_capacity(buf.len - 4u64)
+    for i in 4..buf.len {
+        body.push(buf[i])
+    }
+    .Some(WsFrame { version, cmd, sub_cmd, body })
+}
+
+/// RFC-3986 percent-encoding for URL query values.
+pub fn url_encode(input: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, input, .Component)
+    out
+}
+
+/// Tolerant `decodeURIComponent` preserving invalid `%XX` sequences verbatim.
+pub fn percent_decode(input: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, input)
+    out
+}
+
+/// Compute MD5 hex uppercase (32 ASCII chars).
+pub fn md5_hex_upper(input: str) -> str {
+    let raw = std.bytes.of_str(input)
+    let digest = std.crypto.md5(raw.view_of())
+    std.enc.hex_str_in(digest, .Upper)
+}
+
+/// Compute MD5 hex lowercase (32 ASCII chars).
+pub fn md5_hex_lower(input: str) -> str {
+    let raw = std.bytes.of_str(input)
+    let digest = std.crypto.md5(raw.view_of())
+    std.enc.hex_str_in(digest, .Lower)
+}
+
+/// Key-value pair for Zalo `getSignKey(tag, params)`.
+pub struct SignParam {
+    pub key: str
+    pub val: str
+}
+
+/// `getSignKey(tag, params)` = `md5("zsecure" + tag + sorted_values_concat)`.
+pub fn sign_key(tag: str, params: [SignParam]) -> str {
+    let sorted: Vec<SignParam> = Vec.with_capacity(params.len)
+    for p in params {
+        sorted.push(SignParam { key: p.key.clone(), val: p.val.clone() })
+    }
+    // Insertion sort by ASCII key order (params slice is small, <= 12 items)
+    let n = sorted.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && sorted[j].key < sorted[j - 1u64].key {
+            let tmp_k = sorted[j].key.clone()
+            let tmp_v = sorted[j].val.clone()
+            sorted[j] = SignParam { key: sorted[j - 1u64].key.clone(), val: sorted[j - 1u64].val.clone() }
+            sorted[j - 1u64] = SignParam { key: tmp_k, val: tmp_v }
+            j -= 1u64
+        }
+        i += 1u64
+    }
+
+    let joined = "zsecure"
+    joined.push(tag)
+    for p in sorted {
+        joined.push(p.val)
+    }
+    md5_hex_lower(joined)
+}
+
+/// Derive the 32-byte `ParamCipher` v2 AES key.
+pub fn derive_encrypt_key(zcid: str, zcid_ext: str) -> [u8; 32] fails { ProtocolError } {
+    if zcid.len() < 24u64 {
+        fail .ZcidTooShort
+    }
+    let md5_upper = md5_hex_upper(zcid_ext)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..8u64 {
+        out[i] = md5_upper.byte(i * 2u64)
+    }
+    for i in 0..12u64 {
+        out[8u64 + i] = zcid.byte(i * 2u64)
+    }
+    let odd_count = zcid.len() / 2u64
+    if odd_count < 12u64 {
+        fail .ZcidTooShort
+    }
+    for i in 0..12u64 {
+        let odd_idx = (odd_count - 1u64 - i) * 2u64 + 1u64
+        out[20u64 + i] = zcid.byte(odd_idx)
+    }
+    out
+}
+
+/// Base64-encoded AES-CBC (128/256, zero IV, PKCS#7).
+pub fn encode_aes_b64(key: [u8], text: str) -> str fails { ProtocolError } {
+    let plain = std.bytes.of_str(text)
+    let raw = try {
+        aes_cbc_encrypt_zero_iv(key, plain.view_of())?
+    } catch {
+        _ => fail .CryptoFailed
+    }
+    std.enc.base64_str(raw.view_of(), .Standard)
+}
+
+/// Inverse of `encode_aes_b64`.
+pub fn decode_aes_b64(key: [u8], b64: str) -> str fails { ProtocolError } {
+    let trimmed = b64.trim()
+    let raw_in = std.bytes.of_str(trimmed)
+    let raw = try {
+        std.enc.base64_decode_vec(raw_in.view_of(), .Standard)?
+    } catch {
+        _ => fail .InvalidBase64
+    }
+    let plain = try {
+        aes_cbc_decrypt_zero_iv(key, raw.view_of())?
+    } catch {
+        _ => fail .CryptoFailed
+    }
+    try {
+        std.text.from_utf8(plain)?
+    } catch {
+        _ => fail .InvalidUtf8
+    }
+}
+
+/// Parse secret key (raw 16/32B or Base64-encoded 16/32B).
+pub fn parse_secret_key(zpw_enk: str) -> Vec<u8> {
+    let trimmed = zpw_enk.trim()
+    let raw = std.bytes.of_str(trimmed)
+    if raw.len() == 16u64 || raw.len() == 32u64 {
+        return raw
+    }
+    let dec = try {
+        std.enc.base64_decode_vec(raw.view_of(), .Standard)?
+    } catch {
+        _ => return raw
+    }
+    if dec.len() == 16u64 || dec.len() == 32u64 {
+        return dec
+    }
+    raw
+}
+
+/// Format first `max_bytes` of a byte slice into uppercase spaced hex (for Wire Inspector).
+pub fn format_hex_preview(bytes: [u8], max_bytes: u64) -> str {
+    let n = if bytes.len < max_bytes { bytes.len } else { max_bytes }
+    let out = ""
+    for i in 0..n {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        let one: [u8; 1] = [bytes[i]]
+        out.push(std.enc.hex_str_in(one, .Upper))
+    }
+    if bytes.len > max_bytes {
+        out.push(" ...")
+    }
+    out
+}
+
+/// ParamCipher v2 request builder matching Zalo PC `getLoginInfo`.
+pub struct ParamCipher {
+    pub zcid: str
+    pub zcid_ext: str
+    pub encrypt_key: [u8; 32]
+}
+
+pub fn ParamCipher.new(
+    api_type: str,
+    imei: str,
+    first_launch_ts: i64,
+    zcid_ext: str,
+) -> ParamCipher fails { ProtocolError } {
+    let plain = "${api_type},${imei},${first_launch_ts}"
+    let key_bytes = std.bytes.of_str(PARAM_CIPHER_KEY)
+    let plain_bytes = std.bytes.of_str(plain)
+    let raw = try {
+        aes_cbc_encrypt_zero_iv(key_bytes.view_of(), plain_bytes.view_of())?
+    } catch {
+        _ => fail .CryptoFailed
+    }
+    let zcid = std.enc.hex_str_in(raw.view_of(), .Upper)
+    let enc_key = derive_encrypt_key(zcid, zcid_ext)?
+    ParamCipher {
+        zcid,
+        zcid_ext: zcid_ext.clone(),
+        encrypt_key: enc_key,
+    }
+}
+
+pub fn ParamCipher.encrypt_payload_b64(pc: ParamCipher, json_payload: str) -> str fails { ProtocolError } {
+    encode_aes_b64(pc.encrypt_key, json_payload)?
+}
+
+pub fn ParamCipher.compute_sign_key(
+    pc: ParamCipher,
+    tag: str,
+    api_type: str,
+    api_version: str,
+    encrypted_params: str,
+) -> str {
+    let params: [SignParam; 6] = [
+        SignParam { key: "client_version", val: api_version.clone() },
+        SignParam { key: "enc_ver", val: "v2" },
+        SignParam { key: "params", val: encrypted_params.clone() },
+        SignParam { key: "type", val: api_type.clone() },
+        SignParam { key: "zcid", val: pc.zcid.clone() },
+        SignParam { key: "zcid_ext", val: pc.zcid_ext.clone() },
+    ]
+    sign_key(tag, params)
+}

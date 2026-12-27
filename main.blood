@@ -1,0 +1,325 @@
+/// ctdozlite-blood — Multi-Window ctdozlite messenger Native Client powered by Blood 0.0.25.
+/// Window 1 (`WinId.BuddyList`): narrow vertical Buddy List / QR Login window.
+/// Window 2 (`WinId.Chat`): independent IM Conversation window.
+namespace ctdozlite_blood
+
+priv fn flush_out_cmds(mut s: AppState, cmd_tx: std.sync.Sink<BackendCmd>) {
+    if s.out_cmds.is_empty() { return }
+    s.out_cmds.reverse()
+    while (try s.out_cmds.pop()).ok() is .Some(cmd) {
+        let _ = cmd_tx.try_send(move cmd)
+    }
+}
+
+priv fn drain_backend_events(mut s: AppState, evt_rx: std.sync.Channel<BackendEvent>) -> bool {
+    let any = false
+    loop {
+        match evt_rx.try_recv() {
+            .Ok(ev) => {
+                apply_backend_event(mut s, move ev)
+                any = true
+            }
+            .Err(_) => break
+        }
+    }
+    any
+}
+
+priv fn ensure_window_icons(
+    mut r: ui.app.Runner<WinId, Msg>,
+    win_id: WinId,
+    mut ids: YmIconIds,
+    pack: YmIconPack,
+) needs { ui.WindowHost } {
+    if !r.is_open(win_id) {
+        ids.ready = false
+        return
+    }
+    if ids.ready { return }
+    let .Some(slot) = r.find_slot(win_id) else { return }
+    let leased = r.take_slot(slot)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(slot, move lw)
+        ids = upload_ym_icons(mut lw.sh, pack)
+    }
+}
+
+priv fn sync_qr_gpu_texture(mut r: ui.app.Runner<WinId, Msg>, mut s: AppState) needs { ui.WindowHost } {
+    if !s.release_qr_texture && s.pending_qr_upload.is_none() {
+        return
+    }
+    let .Some(slot) = r.find_slot(.BuddyList) else { return }
+    let leased = r.take_slot(slot)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(slot, move lw)
+        if s.release_qr_texture {
+            if s.qr_image_id.raw != 0u32 {
+                lw.sh.release_image(s.qr_image_id)
+                s.qr_image_id = ui.ImageId { raw: 0u32 }
+            }
+            s.release_qr_texture = false
+        }
+        let upload = std.mem.take(mut s.pending_qr_upload)
+        if move upload is .Some(up) {
+            if s.qr_image_id.raw != 0u32 {
+                lw.sh.release_image(s.qr_image_id)
+            }
+            s.qr_image_id = lw.sh.upload_image(up.rgba.view_of(), up.w.to_u64(), up.h.to_u64())
+        }
+    }
+}
+
+priv fn run_smoke_test() -> u8 needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let imei = generate_imei()
+    let res = try request_qr(imei, "ctdozlite-blood")
+    match move res {
+        .Ok(ticket) => {
+            let line = "CTDOZLITE_BLOOD_QR_SMOKE: phase=Ready qr=${ticket.qr_w}x${ticket.qr_h} timeout=${ticket.qr_timeout}s\n"
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+            0u8
+        }
+        .Err(err) => {
+            let line = "CTDOZLITE_BLOOD_QR_SMOKE: phase=Failed err=${std.text.show(err)}\n"
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+            1u8
+        }
+    }
+}
+
+priv fn run_sync_test() -> u8 needs { WinHttpSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(saved) = load_session() else {
+        let line = "CTDOZLITE_BLOOD_SYNC_TEST: no blood_session.json found\n"
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+        return 1u8
+    }
+    let ps = PollState {}
+    let synced = run_full_sync(saved, mut ps)
+    let st = new_app_state(synced.session.imei.clone())
+    apply_backend_event(mut st, .BootstrapDone {
+        session: .Some(synced.session.clone()),
+        friends: synced.friends.clone(),
+        groups: synced.groups.clone(),
+        messages: synced.messages.clone(),
+        err_msg: synced.err_msg.clone(),
+    })
+    if export_threads_cache(st) is .Some(cache) {
+        save_threads_cache(cache)
+    }
+
+    let threads_with_msgs: u64 = 0u64
+    let total_msgs: u64 = 0u64
+    for i in 0..st.conversations.len() {
+        let mc = st.conversations[i].messages.len()
+        if mc > 0u64 {
+            threads_with_msgs += 1u64
+            total_msgs += mc
+        }
+    }
+    let summary = "CTDOZLITE_BLOOD_SYNC_TEST: uid=${synced.session.uid} name=${synced.session.display_name} contacts=${synced.friends.len()} groups=${synced.groups.len()} total_threads=${st.conversations.len()} raw_msgs=${synced.messages.len()} (lp=${synced.lp_count} last=${synced.last_msgs_count} cloud=${synced.cloud_count} grp=${synced.group_hist_count}) threads_with_msgs=${threads_with_msgs} stored_msgs=${total_msgs}\n"
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(summary).view_of())
+    let hosts = "HOSTS: profile=${synced.session.profile_host} convers=${synced.session.convers_host} cloud=${synced.session.cloud_msg_host} lp=${synced.session.lp_chat_host}\n"
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(hosts).view_of())
+
+    let shown: u64 = 0u64
+    for i in 0..st.conversations.len() {
+        let c = st.conversations[i]
+        if c.messages.len() > 0u64 && shown < 12u64 {
+            let last = c.messages[c.messages.len() - 1u64]
+            let tag = if c.is_cloud { "CLOUD" } else if c.is_group { "GROUP" } else { "DM" }
+            let row = "  [${tag}] ${c.name} (${c.messages.len()} msgs) -> (${last.time}) ${last.sender}: ${last.body}\n"
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(row).view_of())
+            shown += 1u64
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, http.Client.Host, WinChromeSys, WinHttpSys } {
+        let args = std.os.args()
+        let start_demo = false
+        for arg in args {
+            if arg == "--smoke-test" {
+                return run_smoke_test()
+            }
+            if arg == "--sync-test" {
+                return run_sync_test()
+            }
+            if arg == "--demo" {
+                start_demo = true
+            }
+        }
+
+        let cmd_ch = std.sync.Channel.new<BackendCmd>(64u64)
+        let cmd_tx = cmd_ch.sink()
+        let evt_ch = std.sync.Channel.new<BackendEvent>(64u64)
+        let evt_tx = evt_ch.sink()
+
+        let imei = generate_imei()
+        let state = new_app_state(imei)
+        if start_demo {
+            update_state(mut state, .EnterDemoPreview)
+        } else {
+            start_or_restore(mut state)
+            flush_out_cmds(mut state, cmd_tx)
+        }
+
+        // Pre-rasterize procedural glossy ctdozlite messenger RGBA icon pack once in RAM
+        let icon_pack = build_ym_icon_pack()
+        let buddy_icons = YmIconIds {}
+        let chat_icons = YmIconIds {}
+        let buddy_frameless = false
+        let chat_frameless = false
+
+        let exit_code: u8 = 0u8
+        scope {
+            let worker = fork {
+                backend_worker(cmd_ch, evt_tx)
+            }
+
+            let r = ui.app.Runner.open<WinId, Msg>()
+            defer r.close()
+            r.set_quit_policy(.Explicit)
+            let opened = false
+            let clean = true
+            defer { if !clean { r.abort_turn() } }
+
+            while !r.should_exit() && !state.quit_requested {
+                clean = false
+                let changed = drain_backend_events(mut state, evt_ch)
+                flush_out_cmds(mut state, cmd_tx)
+
+                r.sh.clear()
+                let buddy_spec = ui.app.WindowSpec {
+                    kind: .Standard {
+                        initial_size: ui.app.Size { w: 320.0, h: 680.0 },
+                        initial_origin: .Some(ui.app.Point { x: 860.0, y: 70.0 }),
+                        close: .Ask,
+                    },
+                    theme: .Light,
+                    capacity: 512u64,
+                }
+                r.sh.window_with(.BuddyList, "ctdozlite messenger", buddy_spec)
+                r.sh.on_close(.QuitApp)
+
+                if state.chat_win_open && state.screen is .Authenticated {
+                    let peer_title = if state.conversations.len() > 0u64 && state.active_conv_idx < state.conversations.len() {
+                        "${state.conversations[state.active_conv_idx].name} - Instant Message"
+                    } else {
+                        "Instant Message"
+                    }
+                    let chat_spec = ui.app.WindowSpec {
+                        kind: .Standard {
+                            initial_size: ui.app.Size { w: 670.0, h: 550.0 },
+                            initial_origin: .Some(ui.app.Point { x: 160.0, y: 120.0 }),
+                            close: .Ask,
+                        },
+                        theme: .Light,
+                        capacity: 1024u64,
+                    }
+                    r.sh.window_with(.Chat, peer_title, chat_spec)
+                    r.sh.on_close(.CloseChatWindow)
+                }
+
+                r.sh.every("poll_backend", std.time.millis(50), .PollBackend)
+                if state.screen is .Authenticated && state.session.is_some() {
+                    r.sh.every("poll_live", std.time.millis(6000), .PollLiveTick)
+                }
+                r.reconcile_windows()
+
+                if !opened {
+                    if !r.is_open(.BuddyList) {
+                        clean = true
+                        exit_code = 2u8
+                        break
+                    }
+                    opened = true
+                }
+
+                ensure_window_icons(mut r, .BuddyList, mut buddy_icons, icon_pack)
+                ensure_window_icons(mut r, .Chat, mut chat_icons, icon_pack)
+                if r.is_open(.BuddyList) && !buddy_frameless {
+                    if WinChromeSys.make_frameless(0, 34, 152) != 0 {
+                        buddy_frameless = true
+                    }
+                }
+                if r.is_open(.Chat) {
+                    if !chat_frameless {
+                        if WinChromeSys.make_frameless(1, 32, 92) != 0 {
+                            chat_frameless = true
+                        }
+                    }
+                } else {
+                    chat_frameless = false
+                }
+                if state.pending_minimize is .Some(mw) {
+                    state.pending_minimize = .None
+                    WinChromeSys.minimize(win_kind_code(mw))
+                }
+                if state.pending_maximize is .Some(xw) {
+                    state.pending_maximize = .None
+                    WinChromeSys.toggle_maximize(win_kind_code(xw))
+                }
+                sync_qr_gpu_texture(mut r, mut state)
+                if changed {
+                    r.invalidate_all()
+                }
+
+                let pump = r.begin_pre_shell()
+                loop {
+                    match move pump {
+                        .Done => {
+                            if r.is_post_route() { break }
+                            if r.check_quit_after_step() || state.quit_requested {
+                                clean = true
+                                break
+                            }
+                            let qp = r.maybe_queue_quit()
+                            if !(qp is .Done) {
+                                pump = move qp
+                                continue
+                            }
+                            r.reconcile_wakes()
+                            r.begin_post_route()
+                            pump = r.poll_and_begin_route()
+                        }
+                        .Draw { slot } => {
+                            let leased = r.take_slot(slot)
+                            if move leased is .Some(lw) {
+                                defer r.restore_slot(slot, move lw)
+                                let cur_icons = if lw.id is .BuddyList { buddy_icons } else { chat_icons }
+                                draw_window(lw.id, state, cur_icons, mut lw.session.scene.draft)
+                            }
+                            pump = r.after_draw()
+                        }
+                        .On { slot, msg } => {
+                            let sink = r.begin_on_any(slot)
+                            update_state(mut state, move msg)
+                            let _ = drain_backend_events(mut state, evt_ch)
+                            flush_out_cmds(mut state, cmd_tx)
+                            if state.quit_requested {
+                                sink.quit()
+                            }
+                            pump = r.end_on_any(slot, move sink)
+                        }
+                        .ShellChange { .. } => {
+                            pump = .Done
+                        }
+                    }
+                }
+                clean = true
+                if r.check_quit_after_step() || state.quit_requested {
+                    break
+                }
+            }
+
+            std.sync.Sink.close(cmd_tx)
+            std.sync.Sink.release(move cmd_tx)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move evt_tx)
+            std.sync.Channel.release(move cmd_ch)
+            std.sync.Channel.release(move evt_ch)
+        }
+        exit_code
+    }
+}

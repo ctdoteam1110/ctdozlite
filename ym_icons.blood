@@ -1,0 +1,758 @@
+/// Procedural glossy ctdozlite messenger RGBA raster icon set (pure Blood, zero external assets).
+/// Uploaded per native D3D12 window via `ui.Window.upload_image` so zero unicode emoji stand in for icons.
+namespace ctdozlite_blood
+
+pub struct IconBitmap {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+}
+
+pub struct YmIconPack {
+    pub y_logo: IconBitmap
+    pub smiley_online: IconBitmap
+    pub smiley_offline: IconBitmap
+    pub badge_busy: IconBitmap
+    pub badge_idle: IconBitmap
+    pub avatar_self: IconBitmap
+    pub avatar_peer: IconBitmap
+    pub ic_video: IconBitmap
+    pub ic_voice: IconBitmap
+    pub ic_imv: IconBitmap
+    pub ic_activities: IconBitmap
+    pub ic_photos: IconBitmap
+    pub ic_add_user: IconBitmap
+    pub ic_search: IconBitmap
+    pub ic_audible: IconBitmap
+    pub ic_font_t: IconBitmap
+    pub ic_buzz: IconBitmap
+    pub ic_clip: IconBitmap
+    pub ic_avatar_toggle: IconBitmap
+    pub ic_shield: IconBitmap
+    pub ic_win_min: IconBitmap
+    pub ic_win_max: IconBitmap
+    pub ic_win_close: IconBitmap
+}
+
+@derive(Copy, Eq)
+pub struct YmIconIds {
+    pub ready: bool = false
+    pub y_logo: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub smiley_online: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub smiley_offline: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub badge_busy: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub badge_idle: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub avatar_self: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub avatar_peer: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_video: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_voice: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_imv: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_activities: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_photos: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_add_user: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_search: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_audible: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_font_t: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_buzz: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_clip: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_avatar_toggle: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_shield: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_win_min: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_win_max: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub ic_win_close: ui.ImageId = ui.ImageId { raw: 0u32 }
+}
+
+pub fn upload_ym_icons(mut win: ui.Window, pack: YmIconPack) -> YmIconIds needs { ui.WindowHost } {
+    YmIconIds {
+        ready: true,
+        y_logo: win.upload_image(pack.y_logo.rgba.view_of(), pack.y_logo.w.to_u64(), pack.y_logo.h.to_u64()),
+        smiley_online: win.upload_image(pack.smiley_online.rgba.view_of(), pack.smiley_online.w.to_u64(), pack.smiley_online.h.to_u64()),
+        smiley_offline: win.upload_image(pack.smiley_offline.rgba.view_of(), pack.smiley_offline.w.to_u64(), pack.smiley_offline.h.to_u64()),
+        badge_busy: win.upload_image(pack.badge_busy.rgba.view_of(), pack.badge_busy.w.to_u64(), pack.badge_busy.h.to_u64()),
+        badge_idle: win.upload_image(pack.badge_idle.rgba.view_of(), pack.badge_idle.w.to_u64(), pack.badge_idle.h.to_u64()),
+        avatar_self: win.upload_image(pack.avatar_self.rgba.view_of(), pack.avatar_self.w.to_u64(), pack.avatar_self.h.to_u64()),
+        avatar_peer: win.upload_image(pack.avatar_peer.rgba.view_of(), pack.avatar_peer.w.to_u64(), pack.avatar_peer.h.to_u64()),
+        ic_video: win.upload_image(pack.ic_video.rgba.view_of(), pack.ic_video.w.to_u64(), pack.ic_video.h.to_u64()),
+        ic_voice: win.upload_image(pack.ic_voice.rgba.view_of(), pack.ic_voice.w.to_u64(), pack.ic_voice.h.to_u64()),
+        ic_imv: win.upload_image(pack.ic_imv.rgba.view_of(), pack.ic_imv.w.to_u64(), pack.ic_imv.h.to_u64()),
+        ic_activities: win.upload_image(pack.ic_activities.rgba.view_of(), pack.ic_activities.w.to_u64(), pack.ic_activities.h.to_u64()),
+        ic_photos: win.upload_image(pack.ic_photos.rgba.view_of(), pack.ic_photos.w.to_u64(), pack.ic_photos.h.to_u64()),
+        ic_add_user: win.upload_image(pack.ic_add_user.rgba.view_of(), pack.ic_add_user.w.to_u64(), pack.ic_add_user.h.to_u64()),
+        ic_search: win.upload_image(pack.ic_search.rgba.view_of(), pack.ic_search.w.to_u64(), pack.ic_search.h.to_u64()),
+        ic_audible: win.upload_image(pack.ic_audible.rgba.view_of(), pack.ic_audible.w.to_u64(), pack.ic_audible.h.to_u64()),
+        ic_font_t: win.upload_image(pack.ic_font_t.rgba.view_of(), pack.ic_font_t.w.to_u64(), pack.ic_font_t.h.to_u64()),
+        ic_buzz: win.upload_image(pack.ic_buzz.rgba.view_of(), pack.ic_buzz.w.to_u64(), pack.ic_buzz.h.to_u64()),
+        ic_clip: win.upload_image(pack.ic_clip.rgba.view_of(), pack.ic_clip.w.to_u64(), pack.ic_clip.h.to_u64()),
+        ic_avatar_toggle: win.upload_image(pack.ic_avatar_toggle.rgba.view_of(), pack.ic_avatar_toggle.w.to_u64(), pack.ic_avatar_toggle.h.to_u64()),
+        ic_shield: win.upload_image(pack.ic_shield.rgba.view_of(), pack.ic_shield.w.to_u64(), pack.ic_shield.h.to_u64()),
+        ic_win_min: win.upload_image(pack.ic_win_min.rgba.view_of(), pack.ic_win_min.w.to_u64(), pack.ic_win_min.h.to_u64()),
+        ic_win_max: win.upload_image(pack.ic_win_max.rgba.view_of(), pack.ic_win_max.w.to_u64(), pack.ic_win_max.h.to_u64()),
+        ic_win_close: win.upload_image(pack.ic_win_close.rgba.view_of(), pack.ic_win_close.w.to_u64(), pack.ic_win_close.h.to_u64()),
+    }
+}
+
+pub fn build_ym_icon_pack() -> YmIconPack {
+    YmIconPack {
+        y_logo: gen_y_logo(32u32),
+        smiley_online: gen_smiley(32u32, true),
+        smiley_offline: gen_smiley(32u32, false),
+        badge_busy: gen_busy_badge(24u32),
+        badge_idle: gen_idle_badge(24u32),
+        avatar_self: gen_avatar_bust(64u32, 0xDCE7F4u32, 0xAFC4DCu32, 0x697D96u32),
+        avatar_peer: gen_avatar_bust(64u32, 0xEAE4F7u32, 0xC4B5E3u32, 0x6E5699u32),
+        ic_video: gen_webcam_icon(32u32),
+        ic_voice: gen_mic_icon(32u32),
+        ic_imv: gen_imv_icon(32u32),
+        ic_activities: gen_activities_icon(32u32),
+        ic_photos: gen_photos_icon(32u32),
+        ic_add_user: gen_add_user_icon(28u32),
+        ic_search: gen_search_icon(24u32),
+        ic_audible: gen_audible_icon(24u32),
+        ic_font_t: gen_font_t_icon(24u32),
+        ic_buzz: gen_buzz_icon(24u32),
+        ic_clip: gen_clip_icon(24u32),
+        ic_avatar_toggle: gen_avatar_toggle_icon(24u32),
+        ic_shield: gen_shield_icon(24u32),
+        ic_win_min: gen_win_min_icon(20u32),
+        ic_win_max: gen_win_max_icon(20u32),
+        ic_win_close: gen_win_close_icon(20u32),
+    }
+}
+
+// =============================================================================
+// 2D SDF & PIXEL BLENDING PRIMITIVES
+// =============================================================================
+
+@derive(Copy)
+priv struct Pix {
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+}
+
+priv fn pix_hex(hex: u32, a: f32) -> Pix {
+    Pix {
+        r: ((hex >> 16u32) & 0xffu32).to_f32() / 255.0,
+        g: ((hex >> 8u32) & 0xffu32).to_f32() / 255.0,
+        b: (hex & 0xffu32).to_f32() / 255.0,
+        a,
+    }
+}
+
+priv fn clamp01(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn mix_f(a: f32, b: f32, t: f32) -> f32 {
+    let k = clamp01(t)
+    a + (b - a) * k
+}
+
+priv fn mix_pix(a: Pix, b: Pix, t: f32) -> Pix {
+    let k = clamp01(t)
+    Pix {
+        r: mix_f(a.r, b.r, k),
+        g: mix_f(a.g, b.g, k),
+        b: mix_f(a.b, b.b, k),
+        a: mix_f(a.a, b.a, k),
+    }
+}
+
+priv fn over_pix(dst: Pix, src: Pix, cov: f32) -> Pix {
+    let sa = clamp01(src.a * clamp01(cov))
+    if sa <= 0.0001 { return dst }
+    let out_a = sa + dst.a * (1.0 - sa)
+    if out_a <= 0.0001 { return Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+    Pix {
+        r: (src.r * sa + dst.r * dst.a * (1.0 - sa)) / out_a,
+        g: (src.g * sa + dst.g * dst.a * (1.0 - sa)) / out_a,
+        b: (src.b * sa + dst.b * dst.a * (1.0 - sa)) / out_a,
+        a: out_a,
+    }
+}
+
+priv fn sqrt_f(v: f32) -> f32 {
+    if v <= 0.0 { return 0.0 }
+    let g = if v > 1.0 { v * 0.5 } else { 0.5 }
+    for _ in 0..8u64 {
+        g = 0.5 * (g + v / g)
+    }
+    g
+}
+
+priv fn abs_f(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn max_f(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn min_f(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn sd_circle(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    sqrt_f((x - cx) * (x - cx) + (y - cy) * (y - cy)) - r
+}
+
+priv fn sd_box(x: f32, y: f32, cx: f32, cy: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let qx = abs_f(x - cx) - bx + r
+    let qy = abs_f(y - cy) - by + r
+    let ox = max_f(qx, 0.0)
+    let oy = max_f(qy, 0.0)
+    sqrt_f(ox * ox + oy * oy) + min_f(max_f(qx, qy), 0.0) - r
+}
+
+priv fn sd_seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let pax = px - ax
+    let pay = py - ay
+    let bax = bx - ax
+    let bay = by - ay
+    let denom = bax * bax + bay * bay
+    let h = if denom > 0.00001 { clamp01((pax * bax + pay * bay) / denom) } else { 0.0 }
+    let dx = pax - bax * h
+    let dy = pay - bay * h
+    sqrt_f(dx * dx + dy * dy) - r
+}
+
+priv fn cov_from_sd(d: f32, aa: f32) -> f32 {
+    clamp01(0.5 - d / aa)
+}
+
+priv fn push_pix(mut buf: Vec<u8>, p: Pix) {
+    buf.push((clamp01(p.r) * 255.0 + 0.5).to_u8())
+    buf.push((clamp01(p.g) * 255.0 + 0.5).to_u8())
+    buf.push((clamp01(p.b) * 255.0 + 0.5).to_u8())
+    buf.push((clamp01(p.a) * 255.0 + 0.5).to_u8())
+}
+
+// =============================================================================
+// GLOSSY CTDOZLITE MESSENGER ICON GENERATORS
+// =============================================================================
+
+priv fn gen_smiley(sz: u32, online: bool) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+
+    let top_col = if online { pix_hex(0xFFF6A3u32, 1.0) } else { pix_hex(0xF1F4F8u32, 1.0) }
+    let bot_col = if online { pix_hex(0xF59E0Bu32, 1.0) } else { pix_hex(0x9AA5B4u32, 1.0) }
+    let rim_col = if online { pix_hex(0xB45309u32, 1.0) } else { pix_hex(0x64748Bu32, 1.0) }
+    let feat_col = if online { pix_hex(0x2D1A00u32, 1.0) } else { pix_hex(0x475569u32, 1.0) }
+
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+            let d_ball = sd_circle(x, y, 0.0, 0.0, 0.84)
+            let d_inner = sd_circle(x, y, 0.0, 0.0, 0.75)
+            c = over_pix(c, rim_col, cov_from_sd(d_ball, aa))
+
+            let grad_t = clamp01((y + 0.78) / 1.56)
+            let body_col = mix_pix(top_col, bot_col, grad_t)
+            c = over_pix(c, body_col, cov_from_sd(d_inner, aa))
+
+            // Glossy Vista top-left specular crescent
+            let d_shine = sd_circle(x * 0.82, y + 0.36, -0.05, 0.0, 0.38)
+            c = over_pix(c, pix_hex(0xFFFFFFu32, if online { 0.55 } else { 0.42 }), cov_from_sd(max_f(d_shine, d_inner), aa))
+
+            // Eyes
+            let e_l = sd_circle(x * 1.15, y, -0.32, -0.18, 0.11)
+            let e_r = sd_circle(x * 1.15, y, 0.32, -0.18, 0.11)
+            c = over_pix(c, feat_col, cov_from_sd(min_f(e_l, e_r), aa))
+
+            // Grin (online) or calm neutral line (offline)
+            let mouth = if online {
+                let ring = abs_f(sd_circle(x, y, 0.0, -0.04, 0.46)) - 0.075
+                max_f(ring, -y + 0.12)
+            } else {
+                sd_seg(x, y, -0.26, 0.30, 0.26, 0.30, 0.065)
+            }
+            c = over_pix(c, feat_col, cov_from_sd(mouth, aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_y_logo(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let d_bg = sd_box(x, y, 0.0, 0.0, 0.86, 0.86, 0.26)
+            let bg = mix_pix(pix_hex(0x9A2BBFu32, 1.0), pix_hex(0x5B007Au32, 1.0), (y + 0.86) / 1.72)
+            c = over_pix(c, bg, cov_from_sd(d_bg, aa))
+
+            // White 'C' arc for ctdozlite messenger emblem
+            let c_ring = abs_f(sd_circle(x, y, -0.14, 0.02, 0.42)) - 0.11
+            let c_cut = sd_box(x, y, 0.24, 0.02, 0.28, 0.24, 0.0)
+            let c_d = max_f(c_ring, -c_cut)
+            c = over_pix(c, pix_hex(0xFFFFFFu32, 1.0), cov_from_sd(c_d, aa))
+
+            // Exclamation '!' in bright gold
+            let ex1 = sd_seg(x, y, 0.46, -0.44, 0.40, 0.16, 0.095)
+            let ex2 = sd_circle(x, y, 0.38, 0.46, 0.11)
+            c = over_pix(c, pix_hex(0xFACC15u32, 1.0), cov_from_sd(min_f(ex1, ex2), aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_busy_badge(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let d = sd_circle(x, y, 0.0, 0.0, 0.78)
+            let col = mix_pix(pix_hex(0xF87171u32, 1.0), pix_hex(0xB91C1Cu32, 1.0), (y + 0.78) / 1.56)
+            c = over_pix(c, col, cov_from_sd(d, aa))
+            let bar = sd_box(x, y, 0.0, 0.0, 0.44, 0.14, 0.05)
+            c = over_pix(c, pix_hex(0xFFFFFFu32, 1.0), cov_from_sd(bar, aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_idle_badge(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let d = sd_circle(x, y, 0.0, 0.0, 0.78)
+            c = over_pix(c, pix_hex(0xD97706u32, 1.0), cov_from_sd(d, aa))
+            c = over_pix(c, pix_hex(0xFEF3C7u32, 1.0), cov_from_sd(sd_circle(x, y, 0.0, 0.0, 0.62), aa))
+            let h1 = sd_seg(x, y, 0.0, 0.0, 0.0, -0.38, 0.08)
+            let h2 = sd_seg(x, y, 0.0, 0.0, 0.30, 0.14, 0.08)
+            c = over_pix(c, pix_hex(0x92400Eu32, 1.0), cov_from_sd(min_f(h1, h2), aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+/// Classic YM10/11 glossy square display image silhouette bust (matches Screenshots 3 & 5).
+priv fn gen_avatar_bust(sz: u32, top_hex: u32, bot_hex: u32, bust_hex: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    let top_c = pix_hex(top_hex, 1.0)
+    let bot_c = pix_hex(bot_hex, 1.0)
+    let bust_top = mix_pix(pix_hex(bust_hex, 1.0), pix_hex(0xFFFFFFu32, 1.0), 0.35)
+    let bust_bot = pix_hex(bust_hex, 1.0)
+
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = mix_pix(top_c, bot_c, (y + 1.0) * 0.5)
+
+            // Glossy top sheen across avatar tile
+            if y < -0.1 {
+                let sheen = clamp01((-0.1 - y) * 0.35)
+                c = over_pix(c, pix_hex(0xFFFFFFu32, sheen), 1.0)
+            }
+
+            let head = sd_circle(x, y, 0.0, -0.24, 0.30)
+            let shoulders = sd_circle(x * 0.85, y, 0.0, 0.72, 0.64)
+            let fig = min_f(head, shoulders)
+            let fig_col = mix_pix(bust_top, bust_bot, clamp01((y + 0.55) / 1.35))
+            c = over_pix(c, fig_col, cov_from_sd(fig, aa))
+            // Soft inner specular on head
+            let h_gloss = sd_circle(x + 0.06, y + 0.32, 0.0, 0.0, 0.14)
+            c = over_pix(c, pix_hex(0xFFFFFFu32, 0.38), cov_from_sd(max_f(h_gloss, head), aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_webcam_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            // Base stand
+            let base = sd_box(x, y, 0.0, 0.68, 0.50, 0.14, 0.08)
+            let neck = sd_box(x, y, 0.0, 0.42, 0.16, 0.18, 0.04)
+            c = over_pix(c, pix_hex(0x64748Bu32, 1.0), cov_from_sd(min_f(base, neck), aa))
+            // Glossy sphere head
+            let head = sd_circle(x, y, 0.0, -0.14, 0.56)
+            let hcol = mix_pix(pix_hex(0xF8FAFCu32, 1.0), pix_hex(0x94A3B8u32, 1.0), (y + 0.70) / 1.12)
+            c = over_pix(c, pix_hex(0x475569u32, 1.0), cov_from_sd(head - 0.05, aa))
+            c = over_pix(c, hcol, cov_from_sd(head, aa))
+            // Blue glass lens
+            let lens = sd_circle(x, y, 0.0, -0.14, 0.28)
+            let lcol = mix_pix(pix_hex(0x60A5FAu32, 1.0), pix_hex(0x1E3A8Au32, 1.0), (y + 0.42) / 0.56)
+            c = over_pix(c, lcol, cov_from_sd(lens, aa))
+            c = over_pix(c, pix_hex(0xFFFFFFu32, 0.8), cov_from_sd(sd_circle(x, y, -0.09, -0.23, 0.08), aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_mic_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let stem = sd_seg(x, y, 0.0, 0.30, 0.0, 0.70, 0.08)
+            let foot = sd_seg(x, y, -0.38, 0.72, 0.38, 0.72, 0.08)
+            let cradle = max_f(abs_f(sd_circle(x, y, 0.0, 0.04, 0.44)) - 0.07, -y - 0.02)
+            c = over_pix(c, pix_hex(0x475569u32, 1.0), cov_from_sd(min_f(cradle, min_f(stem, foot)), aa))
+            // Metallic capsule
+            let cap = sd_box(x, y, 0.0, -0.22, 0.28, 0.44, 0.24)
+            let mcol = mix_pix(pix_hex(0xE2E8F0u32, 1.0), pix_hex(0x64748Bu32, 1.0), (x + 0.28) / 0.56)
+            c = over_pix(c, pix_hex(0x334155u32, 1.0), cov_from_sd(cap - 0.04, aa))
+            c = over_pix(c, mcol, cov_from_sd(cap, aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_imv_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let frame = sd_box(x, y, 0.0, 0.0, 0.76, 0.62, 0.12)
+            let inner = sd_box(x, y, 0.0, 0.0, 0.64, 0.50, 0.06)
+            c = over_pix(c, pix_hex(0x475569u32, 1.0), cov_from_sd(frame, aa))
+            let sky = mix_pix(pix_hex(0x60A5FAu32, 1.0), pix_hex(0xDBEAFEu32, 1.0), (y + 0.5) / 1.0)
+            c = over_pix(c, sky, cov_from_sd(inner, aa))
+            // Green hill
+            let hill = max_f(sd_circle(x, y, 0.15, 0.85, 0.90), inner)
+            c = over_pix(c, pix_hex(0x22C55Eu32, 1.0), cov_from_sd(hill, aa))
+            // Sun
+            let sun = sd_circle(x, y, -0.32, -0.22, 0.16)
+            c = over_pix(c, pix_hex(0xFACC15u32, 1.0), cov_from_sd(sun, aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_activities_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let pal = sd_circle(x * 0.9, y, 0.0, 0.05, 0.72)
+            let col = mix_pix(pix_hex(0xFDE68Au32, 1.0), pix_hex(0xD97706u32, 1.0), (y + 0.7) / 1.4)
+            c = over_pix(c, pix_hex(0x92400Eu32, 1.0), cov_from_sd(pal - 0.04, aa))
+            c = over_pix(c, col, cov_from_sd(pal, aa))
+            // Paint dots
+            c = over_pix(c, pix_hex(0xEF4444u32, 1.0), cov_from_sd(sd_circle(x, y, -0.34, -0.18, 0.14), aa))
+            c = over_pix(c, pix_hex(0x3B82F6u32, 1.0), cov_from_sd(sd_circle(x, y, 0.02, -0.32, 0.14), aa))
+            c = over_pix(c, pix_hex(0x10B981u32, 1.0), cov_from_sd(sd_circle(x, y, 0.36, -0.12, 0.14), aa))
+            c = over_pix(c, pix_hex(0x8B5CF6u32, 1.0), cov_from_sd(sd_circle(x, y, 0.24, 0.28, 0.14), aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_photos_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let back = sd_box(x, y, -0.14, -0.12, 0.56, 0.48, 0.08)
+            c = over_pix(c, pix_hex(0x94A3B8u32, 1.0), cov_from_sd(back - 0.04, aa))
+            c = over_pix(c, pix_hex(0xFFFFFFu32, 1.0), cov_from_sd(back, aa))
+            let front = sd_box(x, y, 0.12, 0.14, 0.60, 0.50, 0.08)
+            let inner = sd_box(x, y, 0.12, 0.12, 0.48, 0.36, 0.03)
+            c = over_pix(c, pix_hex(0x475569u32, 1.0), cov_from_sd(front - 0.04, aa))
+            c = over_pix(c, pix_hex(0xFFFFFFu32, 1.0), cov_from_sd(front, aa))
+            let pic = mix_pix(pix_hex(0x38BDF8u32, 1.0), pix_hex(0x0284C7u32, 1.0), (y + 0.3) / 0.8)
+            c = over_pix(c, pic, cov_from_sd(inner, aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_add_user_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let hd = sd_circle(x, y, -0.18, -0.32, 0.28)
+            let bd = max_f(sd_circle(x, y, -0.18, 0.56, 0.52), y - 0.58)
+            c = over_pix(c, pix_hex(0x3B82F6u32, 1.0), cov_from_sd(min_f(hd, bd), aa))
+            // Green '+' badge
+            let p1 = sd_seg(x, y, 0.22, 0.32, 0.72, 0.32, 0.11)
+            let p2 = sd_seg(x, y, 0.47, 0.07, 0.47, 0.57, 0.11)
+            c = over_pix(c, pix_hex(0x16A34Au32, 1.0), cov_from_sd(min_f(p1, p2), aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_search_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let glass = sd_circle(x, y, -0.16, -0.16, 0.46)
+            let ring = abs_f(glass) - 0.10
+            let handle = sd_seg(x, y, 0.18, 0.18, 0.68, 0.68, 0.11)
+            c = over_pix(c, pix_hex(0xBAE6FDu32, 0.6), cov_from_sd(glass, aa))
+            c = over_pix(c, pix_hex(0x2563A8u32, 1.0), cov_from_sd(min_f(ring, handle), aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_audible_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let bub = sd_box(x, y, 0.0, -0.08, 0.68, 0.50, 0.24)
+            let tail = sd_seg(x, y, -0.28, 0.40, -0.50, 0.70, 0.10)
+            let col = mix_pix(pix_hex(0xFEF08Au32, 1.0), pix_hex(0xF59E0Bu32, 1.0), (y + 0.6) / 1.2)
+            c = over_pix(c, pix_hex(0xB45309u32, 1.0), cov_from_sd(min_f(bub, tail) - 0.05, aa))
+            c = over_pix(c, col, cov_from_sd(min_f(bub, tail), aa))
+            let l1 = sd_seg(x, y, -0.32, -0.16, 0.32, -0.16, 0.065)
+            let l2 = sd_seg(x, y, -0.32, 0.08, 0.16, 0.08, 0.065)
+            c = over_pix(c, pix_hex(0x78350Fu32, 1.0), cov_from_sd(min_f(l1, l2), aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_font_t_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let top = sd_seg(x, y, -0.56, -0.54, 0.56, -0.54, 0.11)
+            let stem = sd_seg(x, y, 0.0, -0.54, 0.0, 0.58, 0.12)
+            let base = sd_seg(x, y, -0.26, 0.58, 0.26, 0.58, 0.09)
+            let serif_l = sd_seg(x, y, -0.56, -0.54, -0.56, -0.34, 0.07)
+            let serif_r = sd_seg(x, y, 0.56, -0.54, 0.56, -0.34, 0.07)
+            let d = min_f(min_f(top, stem), min_f(base, min_f(serif_l, serif_r)))
+            c = over_pix(c, pix_hex(0x1D4ED8u32, 1.0), cov_from_sd(d, aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_buzz_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let b1 = sd_seg(x, y, 0.16, -0.74, -0.34, 0.04, 0.12)
+            let b2 = sd_seg(x, y, -0.34, 0.04, 0.22, 0.04, 0.12)
+            let b3 = sd_seg(x, y, 0.22, 0.04, -0.18, 0.74, 0.12)
+            let d = min_f(b1, min_f(b2, b3))
+            c = over_pix(c, pix_hex(0xE11D48u32, 1.0), cov_from_sd(d - 0.05, aa))
+            c = over_pix(c, pix_hex(0xFACC15u32, 1.0), cov_from_sd(d, aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_clip_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            // Rotated 45 deg paperclip
+            let u = (x + y) * 0.7071
+            let w = (y - x) * 0.7071
+            let outer = abs_f(sd_box(u, w, 0.0, 0.0, 0.62, 0.26, 0.24)) - 0.075
+            let inner = abs_f(sd_box(u, w, -0.08, 0.0, 0.36, 0.12, 0.11)) - 0.065
+            c = over_pix(c, pix_hex(0x475569u32, 1.0), cov_from_sd(min_f(outer, inner), aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_avatar_toggle_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let hd = sd_circle(x, y, -0.20, -0.28, 0.24)
+            let bd = max_f(sd_circle(x, y, -0.20, 0.56, 0.46), y - 0.56)
+            let c1 = sd_seg(x, y, 0.36, -0.26, 0.64, 0.0, 0.08)
+            let c2 = sd_seg(x, y, 0.64, 0.0, 0.36, 0.26, 0.08)
+            c = over_pix(c, pix_hex(0x7B0099u32, 1.0), cov_from_sd(min_f(min_f(hd, bd), min_f(c1, c2)), aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_shield_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let s = sd_box(x, y, 0.0, -0.06, 0.58, 0.66, 0.26)
+            let col = mix_pix(pix_hex(0x3B82F6u32, 1.0), pix_hex(0x1D4ED8u32, 1.0), (y + 0.72) / 1.44)
+            c = over_pix(c, col, cov_from_sd(s, aa))
+            let k1 = sd_seg(x, y, -0.24, 0.02, -0.04, 0.24, 0.09)
+            let k2 = sd_seg(x, y, -0.04, 0.24, 0.30, -0.20, 0.09)
+            c = over_pix(c, pix_hex(0xFFFFFFu32, 1.0), cov_from_sd(min_f(k1, k2), aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_win_min_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let bar = sd_box(x, y, 0.0, 0.34, 0.44, 0.10, 0.03)
+            c = over_pix(c, pix_hex(0x2B3E56u32, 1.0), cov_from_sd(bar, aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_win_max_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let outer = abs_f(sd_box(x, y, 0.0, 0.0, 0.48, 0.44, 0.04)) - 0.09
+            let top_cap = sd_box(x, y, 0.0, -0.34, 0.48, 0.13, 0.02)
+            c = over_pix(c, pix_hex(0x2B3E56u32, 1.0), cov_from_sd(min_f(outer, top_cap), aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}
+
+priv fn gen_win_close_icon(sz: u32) -> IconBitmap {
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(n * n * 4u64)
+    let inv = 2.0 / sz.to_f32()
+    let aa = inv * 1.1
+    for py in 0..n {
+        let y = (py.to_f32() + 0.5) * inv - 1.0
+        for px in 0..n {
+            let x = (px.to_f32() + 0.5) * inv - 1.0
+            let c = Pix { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            let d1 = sd_seg(x, y, -0.40, -0.40, 0.40, 0.40, 0.12)
+            let d2 = sd_seg(x, y, 0.40, -0.40, -0.40, 0.40, 0.12)
+            c = over_pix(c, pix_hex(0xFFFFFFu32, 1.0), cov_from_sd(min_f(d1, d2), aa))
+            push_pix(mut buf, c)
+        }
+    }
+    IconBitmap { w: sz, h: sz, rgba: buf }
+}

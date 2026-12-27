@@ -1,0 +1,12 @@
+.blood/
+.impeccable/
+blood_session.json
+blood_threads_cache.json
+*session*.json
+*threads_cache*.json
+*.db
+*.db-wal
+*.db-shm
+*.exe
+*.pdb
+*.obj

@@ -1,0 +1,127 @@
+/// Native Windows WinHTTP client FFI bindings (`win_http.c`).
+/// Uses Windows Schannel so BOTH TLS 1.2 (e.g. `tt-group-cm.api.zaloapp.com`)
+/// and TLS 1.3 Zalo hosts work natively with proper timeouts & gzip/deflate decompression.
+namespace ctdozlite_blood
+
+@repr(C) @derive(Copy)
+pub struct WinHttpMeta {
+    pub status: i32
+    pub body_len: u64
+    pub cookie_len: u64
+}
+
+pub shareable extern service WinHttpSys {
+    fn request(
+        method: [u8],
+        url: [u8],
+        cookie: [u8],
+        body: [u8],
+        timeout_ms: i32,
+        mut out_buf: [u8],
+        mut out_cookie: [u8],
+        mut meta: WinHttpMeta,
+    ) -> i32 = "ctdo_http_request";
+}
+
+pub fn win_http_get(
+    url: str,
+    cookie_header: Option<str>,
+    timeout_ms: i32,
+) -> HttpResp needs { WinHttpSys } fails { ApiError } {
+    let m_bytes = std.bytes.of_str("GET")
+    let u_bytes = std.bytes.of_str(url)
+    let c_bytes = if cookie_header is .Some(ck) { std.bytes.of_str(ck) } else { [] }
+    let empty_body: [u8; 0] = []
+
+    let out_buf: Vec<u8> = []
+    out_buf.resize_u8(2097152u64, 0u8)
+    let out_ck: Vec<u8> = []
+    out_ck.resize_u8(1024u64, 0u8)
+
+    let meta = WinHttpMeta { status: 0, body_len: 0u64, cookie_len: 0u64 }
+    let rc = WinHttpSys.request(
+        m_bytes.view_of(),
+        u_bytes.view_of(),
+        c_bytes.view_of(),
+        empty_body,
+        timeout_ms,
+        mut out_buf.view_of_mut(),
+        mut out_ck.view_of_mut(),
+        mut meta,
+    )
+    if rc == -100 {
+        // Timeout (expected on idle lp_chat long-poll): return synthetic 204 empty
+        return HttpResp { status: 204u16, body: [], zpw_sek: .None }
+    }
+    if rc <= 0 {
+        fail .Network
+    }
+
+    let body: Vec<u8> = Vec.with_capacity(meta.body_len)
+    for i in 0..meta.body_len {
+        body.push(out_buf[i])
+    }
+
+    let sek: Option<str> = if meta.cookie_len > 0u64 {
+        let ck_slice = out_ck.view_of()[0..meta.cookie_len]
+        try { .Some(std.text.from_utf8_slice(ck_slice)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+
+    HttpResp {
+        status: meta.status.to_u16(),
+        body,
+        zpw_sek: sek,
+    }
+}
+
+pub fn win_http_post_form(
+    url: str,
+    cookie_header: str,
+    form_body: str,
+    timeout_ms: i32,
+) -> HttpResp needs { WinHttpSys } fails { ApiError } {
+    let m_bytes = std.bytes.of_str("POST")
+    let u_bytes = std.bytes.of_str(url)
+    let c_bytes = std.bytes.of_str(cookie_header)
+    let b_bytes = std.bytes.of_str(form_body)
+
+    let out_buf: Vec<u8> = []
+    out_buf.resize_u8(2097152u64, 0u8)
+    let out_ck: Vec<u8> = []
+    out_ck.resize_u8(1024u64, 0u8)
+
+    let meta = WinHttpMeta { status: 0, body_len: 0u64, cookie_len: 0u64 }
+    let rc = WinHttpSys.request(
+        m_bytes.view_of(),
+        u_bytes.view_of(),
+        c_bytes.view_of(),
+        b_bytes.view_of(),
+        timeout_ms,
+        mut out_buf.view_of_mut(),
+        mut out_ck.view_of_mut(),
+        mut meta,
+    )
+    if rc <= 0 {
+        fail .Network
+    }
+
+    let body: Vec<u8> = Vec.with_capacity(meta.body_len)
+    for i in 0..meta.body_len {
+        body.push(out_buf[i])
+    }
+
+    let sek: Option<str> = if meta.cookie_len > 0u64 {
+        let ck_slice = out_ck.view_of()[0..meta.cookie_len]
+        try { .Some(std.text.from_utf8_slice(ck_slice)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+
+    HttpResp {
+        status: meta.status.to_u16(),
+        body,
+        zpw_sek: sek,
+    }
+}

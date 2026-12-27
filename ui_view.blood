@@ -1,0 +1,1269 @@
+/// Complete ctdozlite messenger multi-window desktop UI (`pkg/ui` Direct3D 12 + DirectWrite).
+/// - Window 1 (`WinId.BuddyList`, 320x680): Login window / narrow vertical Buddy List
+///   (ctdozlite messenger Vista glass banner, Themes switcher, Menu bar, 48x48 recessed user avatar,
+///   presence cycler, `What are you doing?` input, golden `Contacts` / `Updates` tabs,
+///   search strip, collapsible blue-headed groups with glossy 3D yellow/gray smileys).
+/// - Window 2 (`WinId.Chat`, 670x550): Independent IM Conversation window
+///   (IM menu bar, conversation tabs, 2-group big toolbar `Video Call / Voice Call / Scenes /
+///   Activities / Photos`, peer status bar with `Show Recent Messages (F3)`, split white transcript
+///   + 108px right-hand dual 92x92 avatar rail, format/emoticon/BUZZ bar, `Send As:` strip,
+///   recessed composer + glossy ice-blue `Send` button).
+namespace ctdozlite_blood
+
+priv fn rgb(hex: u32) -> ui.Color {
+    let r = ((hex >> 16u32) & 0xffu32).to_u8()
+    let g = ((hex >> 8u32) & 0xffu32).to_u8()
+    let b = (hex & 0xffu32).to_u8()
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+priv fn rgba(hex: u32, a: f32) -> ui.Color {
+    let r = ((hex >> 16u32) & 0xffu32).to_u8()
+    let g = ((hex >> 8u32) & 0xffu32).to_u8()
+    let b = (hex & 0xffu32).to_u8()
+    ui.Color.srgb(r, g, b, a)
+}
+
+priv fn vgrad(top_hex: u32, bot_hex: u32) -> Option<ui.Gradient> {
+    .Some(ui.Gradient { from: rgb(top_hex), to: rgb(bot_hex), vertical: true, rim_alpha: 0.0 })
+}
+
+priv struct YmSkin {
+    name: str
+    header_top: u32
+    header_bot: u32
+    header_fg: ui.Color
+    menu_top: u32
+    menu_bot: u32
+    menu_fg: ui.Color
+    profile_top: u32
+    profile_bot: u32
+    toolbar_top: u32
+    toolbar_bot: u32
+    tab_active_top: u32
+    tab_active_bot: u32
+    tab_idle_top: u32
+    tab_idle_bot: u32
+    send_top: u32
+    send_bot: u32
+    send_border: ui.Color
+    chrome_bg: ui.Color
+    rail_bg: ui.Color
+    paper_bg: ui.Color
+    border: ui.Color
+    border_recess: ui.Color
+    group_fg: ui.Color
+    link_fg: ui.Color
+    text_primary: ui.Color
+    text_muted: ui.Color
+    nick_me: ui.Color
+    nick_peer: ui.Color
+    hover_bg: ui.Color
+    selected_bg: ui.Color
+    sticky_bg: ui.Color
+    sticky_border: ui.Color
+    buzz_red: ui.Color
+    buzz_bg: ui.Color
+    white: ui.Color
+}
+
+priv fn skin_for(theme: YmTheme) -> YmSkin {
+    match theme {
+        .VistaBlue => YmSkin {
+            name: "Vista Blue",
+            header_top: 0xBED8F5u32,
+            header_bot: 0xDDEBF9u32,
+            header_fg: rgb(0x3B5373u32),
+            menu_top: 0xD6E6F7u32,
+            menu_bot: 0xE6F0FAu32,
+            menu_fg: rgb(0x1E293Bu32),
+            profile_top: 0xE3EEFBu32,
+            profile_bot: 0xF2F7FDu32,
+            toolbar_top: 0xF7FAFEu32,
+            toolbar_bot: 0xDFECF9u32,
+            tab_active_top: 0xFFF1A8u32,
+            tab_active_bot: 0xF5C242u32,
+            tab_idle_top: 0xEDF4FCu32,
+            tab_idle_bot: 0xCFE0F3u32,
+            send_top: 0xE6F3FEu32,
+            send_bot: 0xB8D8F7u32,
+            send_border: rgb(0x88AFD6u32),
+            chrome_bg: rgb(0xDCE8F6u32),
+            rail_bg: rgb(0xD8E5F4u32),
+            paper_bg: rgb(0xFFFFFFu32),
+            border: rgb(0xB4C6DCu32),
+            border_recess: rgb(0x8EA8C6u32),
+            group_fg: rgb(0x1E5AA8u32),
+            link_fg: rgb(0x1D5FB8u32),
+            text_primary: rgb(0x111827u32),
+            text_muted: rgb(0x5A687Cu32),
+            nick_me: rgb(0x5B21B6u32),
+            nick_peer: rgb(0x1D4ED8u32),
+            hover_bg: rgb(0xE8F2FCu32),
+            selected_bg: rgb(0xD5E7FAu32),
+            sticky_bg: rgb(0xFFF9DBu32),
+            sticky_border: rgb(0xDEC05Cu32),
+            buzz_red: rgb(0xE11D48u32),
+            buzz_bg: rgb(0xFFF1F2u32),
+            white: rgb(0xFFFFFFu32),
+        }
+        .SilverSlate => YmSkin {
+            name: "Silver",
+            header_top: 0xAEAFB8u32,
+            header_bot: 0xDCDDE2u32,
+            header_fg: rgb(0x272930u32),
+            menu_top: 0xD3D5DCu32,
+            menu_bot: 0xE5E6EBu32,
+            menu_fg: rgb(0x1F232Au32),
+            profile_top: 0xE6E7ECu32,
+            profile_bot: 0xF4F5F7u32,
+            toolbar_top: 0xF6F7F9u32,
+            toolbar_bot: 0xE0E2E8u32,
+            tab_active_top: 0xFFFFFFu32,
+            tab_active_bot: 0xD5D8E0u32,
+            tab_idle_top: 0xECEEF2u32,
+            tab_idle_bot: 0xCFD2DAu32,
+            send_top: 0xF4F5F7u32,
+            send_bot: 0xD2D5DDu32,
+            send_border: rgb(0x9A9FAEu32),
+            chrome_bg: rgb(0xDDDFE5u32),
+            rail_bg: rgb(0xD5D8DFu32),
+            paper_bg: rgb(0xFFFFFFu32),
+            border: rgb(0xB8BCC6u32),
+            border_recess: rgb(0x9196A4u32),
+            group_fg: rgb(0x334155u32),
+            link_fg: rgb(0x1D4ED8u32),
+            text_primary: rgb(0x111827u32),
+            text_muted: rgb(0x525B69u32),
+            nick_me: rgb(0x4C1D95u32),
+            nick_peer: rgb(0x1E40AFu32),
+            hover_bg: rgb(0xEAECEFu32),
+            selected_bg: rgb(0xDCE1EBu32),
+            sticky_bg: rgb(0xFFFBEBu32),
+            sticky_border: rgb(0xD9C270u32),
+            buzz_red: rgb(0xDC2626u32),
+            buzz_bg: rgb(0xFEF2F2u32),
+            white: rgb(0xFFFFFFu32),
+        }
+        .SakuraPastel => YmSkin {
+            name: "Sakura",
+            header_top: 0xFBCFAEu32,
+            header_bot: 0xFADBEAu32,
+            header_fg: rgb(0x7C2D53u32),
+            menu_top: 0xFBE4D8u32,
+            menu_bot: 0xFDF0E9u32,
+            menu_fg: rgb(0x4A2535u32),
+            profile_top: 0xFFF2EBu32,
+            profile_bot: 0xFFF7FAu32,
+            toolbar_top: 0xFFF8F3u32,
+            toolbar_bot: 0xFBE3EEu32,
+            tab_active_top: 0xD7F2B8u32,
+            tab_active_bot: 0xA6DC7Cu32,
+            tab_idle_top: 0xFBD6E4u32,
+            tab_idle_bot: 0xF2B2CAu32,
+            send_top: 0xFCE8F2u32,
+            send_bot: 0xF4C2DAu32,
+            send_border: rgb(0xD48FB0u32),
+            chrome_bg: rgb(0xFBEAEFu32),
+            rail_bg: rgb(0xF8E0EAu32),
+            paper_bg: rgb(0xFFFFFFu32),
+            border: rgb(0xE4BCCDu32),
+            border_recess: rgb(0xC998AEu32),
+            group_fg: rgb(0x8B2F68u32),
+            link_fg: rgb(0x9D174Du32),
+            text_primary: rgb(0x2D1622u32),
+            text_muted: rgb(0x7A5468u32),
+            nick_me: rgb(0x9D174Du32),
+            nick_peer: rgb(0x4338CAu32),
+            hover_bg: rgb(0xFDF0F6u32),
+            selected_bg: rgb(0xFBE0ECu32),
+            sticky_bg: rgb(0xFFF9DBu32),
+            sticky_border: rgb(0xE6C76Au32),
+            buzz_red: rgb(0xE11D48u32),
+            buzz_bg: rgb(0xFFF1F2u32),
+            white: rgb(0xFFFFFFu32),
+        }
+        .ClassicXp => YmSkin {
+            name: "XP Purple",
+            header_top: 0x8F8AD1u32,
+            header_bot: 0x5E58A6u32,
+            header_fg: rgb(0xFFFFFFu32),
+            menu_top: 0xECEBF5u32,
+            menu_bot: 0xDBD9EBu32,
+            menu_fg: rgb(0x1F1D36u32),
+            profile_top: 0xF3F2FAu32,
+            profile_bot: 0xE6E4F4u32,
+            toolbar_top: 0xF8F7FCu32,
+            toolbar_bot: 0xE4E2F3u32,
+            tab_active_top: 0xFFFFFFu32,
+            tab_active_bot: 0xECEBF5u32,
+            tab_idle_top: 0xDFDDF0u32,
+            tab_idle_bot: 0xC8C5E3u32,
+            send_top: 0xEBE9F8u32,
+            send_bot: 0xC6C2E8u32,
+            send_border: rgb(0x7B75B8u32),
+            chrome_bg: rgb(0xE6E4F2u32),
+            rail_bg: rgb(0xDCD9ECu32),
+            paper_bg: rgb(0xFFFFFFu32),
+            border: rgb(0xB8B4D4u32),
+            border_recess: rgb(0x8A85B5u32),
+            group_fg: rgb(0x52308Au32),
+            link_fg: rgb(0x2563EBu32),
+            text_primary: rgb(0x18162Bu32),
+            text_muted: rgb(0x5B5878u32),
+            nick_me: rgb(0x6D28D9u32),
+            nick_peer: rgb(0x1D4ED8u32),
+            hover_bg: rgb(0xEFEFFAu32),
+            selected_bg: rgb(0xDEDBF5u32),
+            sticky_bg: rgb(0xFFF9DBu32),
+            sticky_border: rgb(0xDEC05Cu32),
+            buzz_red: rgb(0xE11D48u32),
+            buzz_bg: rgb(0xFFF1F2u32),
+            white: rgb(0xFFFFFFu32),
+        }
+    }
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let byte_pos: u64 = 0u64
+    while byte_pos < s.len() {
+        if count >= max_chars {
+            let safe = s.floor_char_boundary(byte_pos)
+            return "${s[0..safe]}..."
+        }
+        let dec = std.text.decode_char(s, byte_pos)
+        let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+        byte_pos += step
+        count += 1u64
+    }
+    s.clone()
+}
+
+priv fn draw_img_or_dot(mut v: ui.View<Msg>, key: str, id: ui.ImageId, sz: f32, fallback_col: ui.Color) {
+    if id.raw != 0u32 {
+        v.image(key, ui.Size { w: sz, h: sz }, id)
+    } else {
+        let st = v.style(ui.Style { bg: .Some(fallback_col), radius: sz * 0.5 })
+        v.rect(key, ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, style: st })
+    }
+}
+
+priv fn draw_menu_btn(mut v: ui.View<Msg>, key: str, label: str, p: YmSkin, move msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(7.0, 3.0),
+        radius: 3.0,
+        hover_bg: .Some(p.hover_bg),
+    })
+    let txt = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.menu_fg) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("ml", label, txt)
+    }
+}
+
+priv fn draw_gloss_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    p: YmSkin,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 4.0),
+        radius: 3.0,
+        gradient: if active { vgrad(p.tab_active_top, p.tab_active_bot) } else { vgrad(p.toolbar_top, p.toolbar_bot) },
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(if active { p.border_recess } else { p.border }),
+    })
+    let txt = v.style(ui.Style {
+        font: ui.Font.sized(11.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+        color: .Some(p.text_primary),
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("gl", label, txt)
+    }
+}
+
+priv fn draw_icon_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon_id: ui.ImageId,
+    sz: f32,
+    active: bool,
+    p: YmSkin,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.all(4.0),
+        radius: 3.0,
+        bg: if active { .Some(p.selected_bg) } else { .None },
+        hover_bg: .Some(p.hover_bg),
+        border_w: if active { 1.0 } else { 0.0 },
+        border: .Some(p.border_recess),
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        draw_img_or_dot(mut v, "ic", icon_id, sz, p.group_fg)
+    }
+}
+
+/// Iconic YM10/11 big toolbar button (26x26 raster icon stacked over crisp 10.5pt label).
+priv fn draw_big_ym_tool(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon_id: ui.ImageId,
+    label: str,
+    p: YmSkin,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 4.0),
+        radius: 4.0,
+        hover_bg: .Some(p.hover_bg),
+    })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(p.text_primary) })
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        draw_img_or_dot(mut v, "bi", icon_id, 26.0, p.group_fg)
+        v.text("bl", label, lbl_st)
+    }
+}
+
+priv fn presence_label(st: PresenceStatus) -> str {
+    match st {
+        .Available => "Available"
+        .Busy => "Busy"
+        .Brb => "Be Right Back"
+        .Invisible => "Invisible"
+    }
+}
+
+priv fn presence_icon(st: PresenceStatus, icons: YmIconIds) -> ui.ImageId {
+    match st {
+        .Available => icons.smiley_online
+        .Busy => icons.badge_busy
+        .Brb => icons.badge_idle
+        .Invisible => icons.smiley_offline
+    }
+}
+
+priv fn draw_win_controls(
+    mut v: ui.View<Msg>,
+    win: WinId,
+    icons: YmIconIds,
+    p: YmSkin,
+    move close_msg: Msg,
+) {
+    let min_st = v.style(ui.Style {
+        gradient: vgrad(p.toolbar_top, p.toolbar_bot),
+        hover_bg: .Some(p.selected_bg),
+        border_w: 1.0,
+        border: .Some(p.border_recess),
+        radius: 3.0,
+    })
+    let close_st = v.style(ui.Style {
+        gradient: vgrad(0xF07A74u32, 0xC8322Bu32),
+        hover_bg: .Some(rgb(0xE11D48u32)),
+        border_w: 1.0,
+        border: .Some(rgb(0x991B1Bu32)),
+        radius: 3.0,
+    })
+    v.row("win-ctrls", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+        v.row("wc-min", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: min_st }) { mut v =>
+            v.on_click(.WinMinimize { win })
+            draw_img_or_dot(mut v, "wmi", icons.ic_win_min, 11.0, p.text_primary)
+        }
+        v.row("wc-max", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: min_st }) { mut v =>
+            v.on_click(.WinToggleMaximize { win })
+            draw_img_or_dot(mut v, "wxi", icons.ic_win_max, 11.0, p.text_primary)
+        }
+        v.row("wc-cls", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: close_st }) { mut v =>
+            v.on_click(move close_msg)
+            draw_img_or_dot(mut v, "wci", icons.ic_win_close, 10.0, p.white)
+        }
+    }
+}
+
+/// Top-level multi-window dispatcher called by `main.blood`.
+pub fn draw_window(win: WinId, s: AppState, icons: YmIconIds, mut v: ui.View<Msg>) {
+    let p = skin_for(s.ym_theme)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .EscapePressed)
+    match win {
+        .BuddyList => {
+            match s.screen {
+                .QrLogin => draw_ym_login_window(s, icons, mut v, p)
+                .Authenticated => draw_ym_buddy_list_window(s, icons, mut v, p)
+            }
+        }
+        .Chat => {
+            v.key(ui.KeyIn.Enter, ui.Mods {}, .SendMessage)
+            v.key(ui.KeyIn.F { n: 3u8 }, ui.Mods {}, .LoadRecentMessages)
+            draw_ym_chat_window(s, icons, mut v, p)
+        }
+    }
+}
+
+// =============================================================================
+// WINDOW 1A: CTDOZLITE MESSENGER LOGIN WINDOW (QR)
+// =============================================================================
+
+priv fn draw_ym_login_window(s: AppState, icons: YmIconIds, mut v: ui.View<Msg>, p: YmSkin) {
+    let root_st = v.style(ui.Style { bg: .Some(p.chrome_bg), border_w: 1.0, border: .Some(p.border_recess) })
+    let hdr_st = v.style(ui.Style { gradient: vgrad(p.header_top, p.header_bot), pad: ui.Insets.xy(12.0, 9.0), border_w: 1.0, border: .Some(p.border) })
+    let brand_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD), color: .Some(p.header_fg) })
+    let body_st = v.style(ui.Style { gradient: vgrad(p.profile_top, p.profile_bot), pad: ui.Insets.all(16.0) })
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(p.group_fg) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.text_muted) })
+    let err_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(p.buzz_red) })
+
+    let qr_border = match s.qr_phase {
+        .Scanned | .Syncing => rgb(0x16A34Au32)
+        .Failed => p.buzz_red
+        _ => p.border_recess
+    }
+    let qr_card_st = v.style(ui.Style {
+        bg: .Some(p.white),
+        border_w: 1.5,
+        border: .Some(qr_border),
+        radius: 4.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let note_st = v.style(ui.Style {
+        bg: .Some(p.sticky_bg),
+        border_w: 1.0,
+        border: .Some(p.sticky_border),
+        radius: 3.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let note_txt = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(p.text_primary) })
+    let pri_btn = v.style(ui.Style {
+        gradient: vgrad(p.tab_active_top, p.tab_active_bot),
+        hover_bg: .Some(p.sticky_bg),
+        border_w: 1.0,
+        border: .Some(p.sticky_border),
+        radius: 4.0,
+        pad: ui.Insets.xy(14.0, 6.0),
+    })
+    let pri_txt = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(p.text_primary) })
+    let send_btn = v.style(ui.Style {
+        gradient: vgrad(p.send_top, p.send_bot),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.send_border),
+        radius: 4.0,
+        pad: ui.Insets.xy(14.0, 6.0),
+    })
+
+    v.stack("ym-l-stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ym-l-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+            // Custom Frameless Glass Titlebar (`C! ctdozlite messenger` + Themes + `- □ ×`)
+            v.row("ym-l-hdr", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, justify: .SpaceBetween, align: .Center, style: hdr_st }) { mut v =>
+                v.row("ym-l-br", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    draw_img_or_dot(mut v, "yl", icons.y_logo, 19.0, p.group_fg)
+                    v.text("yb", "ctdozlite messenger", brand_st)
+                }
+                v.row("ym-l-r", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    draw_gloss_btn(mut v, "ym-l-th", "Themes", false, p, .CycleTheme)
+                    draw_win_controls(mut v, .BuddyList, icons, p, .QuitApp)
+                }
+            }
+
+            // Narrow Login Body
+            v.col("ym-l-body", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, justify: .Center, style: body_st }) { mut v =>
+                draw_img_or_dot(mut v, "l-av", icons.avatar_self, 56.0, p.border_recess)
+                v.text("lh1", "Đăng nhập Zalo qua mã QR", heading_st)
+                v.text("lh2", "Quét trực tiếp bằng ứng dụng Zalo trên điện thoại", muted_st)
+
+                v.col("qr-well", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 220.0 }, align: .Center, justify: .Center, style: qr_card_st }) { mut v =>
+                    if s.qr_image_id.raw != 0u32 {
+                        v.image("qr-img", ui.Size { w: 198.0, h: 198.0 }, s.qr_image_id)
+                    } else if s.qr_phase is .Loading {
+                        v.text("ql", "Đang tải mã QR...", heading_st)
+                    } else {
+                        v.text("qe", "Chưa có mã QR", muted_st)
+                    }
+                }
+
+                v.row("qr-st", ui.Box { w: .Fill, align: .Center, justify: .Center, style: note_st }) { mut v =>
+                    v.text("qst", if s.qr_status_text.is_empty() { "Sẵn sàng" } else { s.qr_status_text }, note_txt)
+                }
+
+                if !s.qr_error_text.is_empty() {
+                    v.text("qerr", s.qr_error_text, err_st)
+                }
+
+                v.row("l-act1", ui.Box { w: .Fill, gap: 8.0, justify: .Center }) { mut v =>
+                    v.row("l-ref", ui.Box { w: .Hug, align: .Center, justify: .Center, style: send_btn }) { mut v =>
+                        v.on_click(.RefreshQr)
+                        v.text("lrt", "Tạo mã QR mới", pri_txt)
+                    }
+                    v.row("l-demo", ui.Box { w: .Hug, align: .Center, justify: .Center, style: pri_btn }) { mut v =>
+                        v.on_click(.EnterDemoPreview)
+                        v.text("ldt", "Xem thử giao diện", pri_txt)
+                    }
+                }
+
+                v.row("l-pg-row", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    draw_img_or_dot(mut v, "lsh", icons.ic_shield, 16.0, p.group_fg)
+                    draw_gloss_btn(mut v, "l-pg", "Privacy Guard (${s.privacy.active_count()}/3)", false, p, .OpenSettings)
+                }
+            }
+        }
+        if s.show_settings_modal {
+            draw_settings_modal(s, mut v, p)
+        }
+    }
+}
+
+// =============================================================================
+// WINDOW 1B: CTDOZLITE MESSENGER BUDDY LIST WINDOW (320 x 680)
+// =============================================================================
+
+priv fn draw_ym_buddy_row(
+    conv: Conversation,
+    idx: u64,
+    active: bool,
+    icons: YmIconIds,
+    mut v: ui.View<Msg>,
+    p: YmSkin,
+) {
+    let row_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 4.0),
+        bg: if active { .Some(p.selected_bg) } else { .None },
+        hover_bg: .Some(if active { p.selected_bg } else { p.hover_bg }),
+        border_w: if active { 1.0 } else { 0.0 },
+        border: .Some(p.border_recess),
+    })
+    let nick_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, if conv.online || conv.is_cloud || active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+        color: .Some(if conv.online || conv.is_cloud || active { p.text_primary } else { p.text_muted }),
+    })
+    let dash_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
+
+    v.row("b-row-${idx}", ui.Box { w: .Fill, gap: 6.0, align: .Center, style: row_st }) { mut v =>
+        v.on_click(.SelectConv { idx })
+        let sm = if conv.is_group {
+            icons.ic_activities
+        } else if conv.online || conv.is_cloud {
+            icons.smiley_online
+        } else {
+            icons.smiley_offline
+        }
+        draw_img_or_dot(mut v, "bsm", sm, 15.0, p.group_fg)
+        v.col("bcol", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+            v.row("bline", ui.Box { w: .Fill, gap: 4.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("bln-l", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    v.text("bn", truncate_chars(conv.name, 16u64), nick_st)
+                    if conv.unread_count > 0u64 {
+                        let ub = v.style(ui.Style { bg: .Some(p.buzz_red), radius: 7.0, pad: ui.Insets.xy(5.0, 1.0) })
+                        let ut = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), color: .Some(p.white) })
+                        v.row("bu", ui.Box { w: .Hug, style: ub }) { mut v => v.text("but", "${conv.unread_count}", ut) }
+                    }
+                }
+                if !conv.last_time.is_empty() {
+                    v.text("bt", conv.last_time, dash_st)
+                }
+            }
+            let preview = conv_last_preview(conv)
+            if !preview.is_empty() {
+                v.text("bst", truncate_chars(preview, 32u64), dash_st)
+            }
+        }
+    }
+}
+
+priv fn draw_ym_group_hdr(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    count: u64,
+    open: bool,
+    p: YmSkin,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 4.0),
+        hover_bg: .Some(p.hover_bg),
+    })
+    let txt = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(p.group_fg) })
+    let tri = if open { "▾" } else { "▸" }
+    v.row(key, ui.Box { w: .Fill, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("gt", "${tri} ${title} (${count})", txt)
+    }
+}
+
+priv fn draw_ym_buddy_list_window(s: AppState, icons: YmIconIds, mut v: ui.View<Msg>, p: YmSkin) {
+    let root_st = v.style(ui.Style { bg: .Some(p.chrome_bg), border_w: 1.0, border: .Some(p.border_recess) })
+    let hdr_st = v.style(ui.Style { gradient: vgrad(p.header_top, p.header_bot), pad: ui.Insets.xy(10.0, 6.0) })
+    let menu_st = v.style(ui.Style { gradient: vgrad(p.menu_top, p.menu_bot), pad: ui.Insets.xy(4.0, 2.0), border_w: 1.0, border: .Some(p.border) })
+    let prof_st = v.style(ui.Style { gradient: vgrad(p.profile_top, p.profile_bot), pad: ui.Insets.xy(10.0, 9.0), border_w: 1.0, border: .Some(p.border) })
+    let av_frame = v.style(ui.Style { bg: .Some(p.white), border_w: 1.5, border: .Some(p.border_recess), radius: 3.0, pad: ui.Insets.all(2.0) })
+    let brand_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(p.header_fg) })
+    let nick_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(p.text_primary) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
+    let recessed_field = v.style(ui.Style {
+        bg: .Some(p.white),
+        border_w: 1.0,
+        border: .Some(p.border_recess),
+        radius: 2.0,
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+    })
+
+    let tab_contacts_st = v.style(ui.Style {
+        gradient: if s.buddy_tab is .Contacts { vgrad(p.tab_active_top, p.tab_active_bot) } else { vgrad(p.tab_idle_top, p.tab_idle_bot) },
+        border_w: 1.0,
+        border: .Some(p.border_recess),
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let tab_updates_st = v.style(ui.Style {
+        gradient: if s.buddy_tab is .Updates { vgrad(p.tab_active_top, p.tab_active_bot) } else { vgrad(p.tab_idle_top, p.tab_idle_bot) },
+        border_w: 1.0,
+        border: .Some(p.border_recess),
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let tab_bold = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(p.text_primary) })
+    let tab_norm = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.group_fg) })
+
+    v.stack("bl-stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("bl-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+            // 1. Custom Frameless Glass Titlebar (`C! ctdozlite messenger` + Themes + `- □ ×`)
+            v.row("bl-hdr", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, justify: .SpaceBetween, align: .Center, style: hdr_st }) { mut v =>
+                v.row("bl-br", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    draw_img_or_dot(mut v, "byl", icons.y_logo, 18.0, p.group_fg)
+                    v.text("byb", "ctdozlite messenger", brand_st)
+                }
+                v.row("bl-r", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    draw_gloss_btn(mut v, "bl-th", "Themes", false, p, .CycleTheme)
+                    draw_win_controls(mut v, .BuddyList, icons, p, .QuitApp)
+                }
+            }
+
+            // 2. Classic Menu Bar (`Messenger | Contacts | Actions | Help`)
+            v.row("bl-menu", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: menu_st }) { mut v =>
+                v.row("bl-ml", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                    draw_menu_btn(mut v, "bm-msg", "Messenger", p, .OpenSettings)
+                    draw_menu_btn(mut v, "bm-ct", "Contacts", p, .RefreshFriends)
+                    draw_menu_btn(mut v, "bm-act", "Actions", p, .ToggleInspector)
+                    draw_menu_btn(mut v, "bm-hlp", "Sign Out", p, .RequestLogout)
+                }
+            }
+
+            // 3. User Profile Card (48x48 avatar + status + What are you doing?)
+            let my_name = if s.session is .Some(sess) { sess.display_name } else { "ctdozlite_9x" }
+            v.row("bl-prof", ui.Box { w: .Fill, gap: 9.0, align: .Start, style: prof_st }) { mut v =>
+                v.row("bl-av", ui.Box { w: .Fixed { pt: 50.0 }, h: .Fixed { pt: 50.0 }, align: .Center, justify: .Center, style: av_frame }) { mut v =>
+                    v.on_click(.OpenSettings)
+                    draw_img_or_dot(mut v, "bav", icons.avatar_self, 44.0, p.border_recess)
+                }
+                v.col("bl-pmeta", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                    v.row("bl-prow", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        let pres_st = v.style(ui.Style { pad: ui.Insets.xy(4.0, 2.0), radius: 3.0, hover_bg: .Some(p.hover_bg) })
+                        v.row("bl-pres", ui.Box { w: .Hug, gap: 5.0, align: .Center, style: pres_st }) { mut v =>
+                            v.on_click(.CyclePresence)
+                            draw_img_or_dot(mut v, "bpi", presence_icon(s.presence, icons), 14.0, p.group_fg)
+                            v.text("bpn", "${truncate_chars(my_name, 14u64)} ▾", nick_st)
+                        }
+                        v.row("bl-guard", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                            v.on_click(.OpenSettings)
+                            draw_img_or_dot(mut v, "bgsh", icons.ic_shield, 14.0, p.group_fg)
+                            v.text("bgt", "Guard ${s.privacy.active_count()}", muted_st)
+                        }
+                    }
+                    v.field(
+                        "ym-status-msg",
+                        "What are you doing?",
+                        s.my_status_msg,
+                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 24.0 }, style: recessed_field },
+                        { move txt => .StatusMsgChanged { text: txt } },
+                    )
+                    v.row("bl-sub", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        v.text("bsv", "${presence_label(s.presence)} · ${p.name}", muted_st)
+                        v.text("bsy", if s.session.is_some() { "Zalo Live" } else { "Demo" }, muted_st)
+                    }
+                }
+            }
+
+            // 4. Iconic 2-Tab Bar (`Contacts` golden-amber | `Updates` cool blue)
+            v.row("bl-tabs", ui.Box { w: .Fill }) { mut v =>
+                v.row("bt-contacts", ui.Box { w: .Fill, align: .Center, justify: .Center, style: tab_contacts_st }) { mut v =>
+                    v.on_click(.SelectBuddyTab { tab: .Contacts })
+                    v.text("btc", "Contacts ▾", if s.buddy_tab is .Contacts { tab_bold } else { tab_norm })
+                }
+                v.row("bt-updates", ui.Box { w: .Fill, align: .Center, justify: .Center, style: tab_updates_st }) { mut v =>
+                    v.on_click(.SelectBuddyTab { tab: .Updates })
+                    v.text("btu", "Updates", if s.buddy_tab is .Updates { tab_bold } else { tab_norm })
+                }
+            }
+
+            // 5. Contact Search Strip (`Add User` + `Type some contact information...`)
+            let srch_bar_st = v.style(ui.Style { bg: .Some(p.chrome_bg), pad: ui.Insets.xy(6.0, 5.0), border_w: 1.0, border: .Some(p.border) })
+            v.row("bl-srch", ui.Box { w: .Fill, gap: 5.0, align: .Center, style: srch_bar_st }) { mut v =>
+                draw_icon_btn(mut v, "bl-add", icons.ic_add_user, 18.0, s.friends_loading, p, .RefreshFriends)
+                draw_img_or_dot(mut v, "bl-mag", icons.ic_search, 14.0, p.group_fg)
+                v.field(
+                    "z-search",
+                    "Type some contact information...",
+                    s.search_text,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 24.0 }, style: recessed_field },
+                    { move txt => .SearchChanged { text: txt } },
+                )
+            }
+
+            // Sync / error strip
+            if s.friends_loading || !s.friends_error.is_empty() {
+                let sbar = v.style(ui.Style { bg: .Some(p.sticky_bg), pad: ui.Insets.xy(8.0, 4.0), border_w: 1.0, border: .Some(p.sticky_border) })
+                v.row("bl-sync", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: sbar }) { mut v =>
+                    v.text("bst", if s.friends_loading { "Đang đồng bộ danh bạ Zalo..." } else { "Lỗi tải danh bạ" }, muted_st)
+                    if !s.friends_error.is_empty() {
+                        draw_gloss_btn(mut v, "bl-rty", "Thử lại", false, p, .RefreshFriends)
+                    }
+                }
+            }
+
+            // 6. Main White Buddy List OR Updates Feed
+            let list_st = v.style(ui.Style { bg: .Some(p.paper_bg), border_w: 1.0, border: .Some(p.border_recess) })
+            if s.buddy_tab is .Contacts {
+                let cloud_cnt: u64 = 0u64
+                let group_cnt: u64 = 0u64
+                let online_cnt: u64 = 0u64
+                let offline_cnt: u64 = 0u64
+                for ci in 0..s.conversations.len() {
+                    let c = s.conversations[ci]
+                    if !conv_matches_filter(s, c) { continue }
+                    if c.is_cloud {
+                        cloud_cnt += 1u64
+                    } else if c.is_group {
+                        group_cnt += 1u64
+                    } else if c.online {
+                        online_cnt += 1u64
+                    } else {
+                        offline_cnt += 1u64
+                    }
+                }
+
+                v.scroll("bl-scroll", ui.Box { w: .Fill, h: .Fill, gap: 1.0, pad: ui.Insets.xy(2.0, 4.0), style: list_st }) { mut v =>
+                    if cloud_cnt > 0u64 {
+                        draw_ym_group_hdr(mut v, "g-cl", "Cloud & Ghim", cloud_cnt, s.grp_cloud_open, p, .ToggleCloudGroup)
+                        if s.grp_cloud_open {
+                            for ci in 0..s.conversations.len() {
+                                let c = s.conversations[ci]
+                                if c.is_cloud && conv_matches_filter(s, c) {
+                                    draw_ym_buddy_row(c, ci, s.chat_win_open && ci == s.active_conv_idx, icons, mut v, p)
+                                }
+                            }
+                        }
+                    }
+
+                    if group_cnt > 0u64 {
+                        draw_ym_group_hdr(mut v, "g-grp", "Nhóm Zalo", group_cnt, s.grp_groups_open, p, .ToggleGroupsGroup)
+                        if s.grp_groups_open {
+                            for ci in 0..s.conversations.len() {
+                                let c = s.conversations[ci]
+                                if !c.is_cloud && c.is_group && conv_matches_filter(s, c) {
+                                    draw_ym_buddy_row(c, ci, s.chat_win_open && ci == s.active_conv_idx, icons, mut v, p)
+                                }
+                            }
+                        }
+                    }
+
+                    draw_ym_group_hdr(mut v, "g-on", "Online", online_cnt, s.grp_online_open, p, .ToggleOnlineGroup)
+                    if s.grp_online_open {
+                        for ci in 0..s.conversations.len() {
+                            let c = s.conversations[ci]
+                            if !c.is_cloud && !c.is_group && c.online && conv_matches_filter(s, c) {
+                                draw_ym_buddy_row(c, ci, s.chat_win_open && ci == s.active_conv_idx, icons, mut v, p)
+                            }
+                        }
+                    }
+
+                    draw_ym_group_hdr(mut v, "g-off", "Offline", offline_cnt, s.grp_offline_open, p, .ToggleOfflineGroup)
+                    if s.grp_offline_open {
+                        for ci in 0..s.conversations.len() {
+                            let c = s.conversations[ci]
+                            if !c.is_cloud && !c.is_group && !c.online && conv_matches_filter(s, c) {
+                                draw_ym_buddy_row(c, ci, s.chat_win_open && ci == s.active_conv_idx, icons, mut v, p)
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Updates Feed
+                v.scroll("bl-upd", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(10.0), style: list_st }) { mut v =>
+                    v.text("uh", "Cập nhật trạng thái mới nhất", nick_st)
+                    for ci in 0..s.conversations.len() {
+                        let c = s.conversations[ci]
+                        let ucard = v.style(ui.Style { bg: .Some(p.hover_bg), border_w: 1.0, border: .Some(p.border), radius: 3.0, pad: ui.Insets.all(8.0) })
+                        v.col("upd-${ci}", ui.Box { w: .Fill, gap: 2.0, style: ucard }) { mut v =>
+                            v.on_click(.SelectConv { idx: ci })
+                            v.row("utop", ui.Box { w: .Fill, gap: 5.0, align: .Center }) { mut v =>
+                                draw_img_or_dot(mut v, "usm", if c.online { icons.smiley_online } else { icons.smiley_offline }, 13.0, p.group_fg)
+                                v.text("un", c.name, nick_st)
+                            }
+                            v.text("usub", c.subtitle, muted_st)
+                        }
+                    }
+                }
+            }
+
+            // 7. Bottom Classic Footer Bar (`Active Now [N] · Open Chat`)
+            let foot_st = v.style(ui.Style { gradient: vgrad(p.toolbar_top, p.toolbar_bot), pad: ui.Insets.xy(10.0, 5.0), border_w: 1.0, border: .Some(p.border) })
+            let active_total: u64 = 0u64
+            for ci in 0..s.conversations.len() {
+                if s.conversations[ci].online { active_total += 1u64 }
+            }
+            v.row("bl-foot", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: foot_st }) { mut v =>
+                v.text("bf-cnt", "Active Now [${active_total}]", muted_st)
+                if s.conversations.len() > 0u64 && !s.chat_win_open {
+                    draw_gloss_btn(mut v, "bf-open", "Mở cửa sổ IM", false, p, .SelectConv { idx: s.active_conv_idx })
+                } else {
+                    v.text("bf-st", if s.chat_win_open { "Cửa sổ IM đang mở" } else { "ctdozlite · Blood" }, muted_st)
+                }
+            }
+        }
+
+        if s.show_settings_modal {
+            draw_settings_modal(s, mut v, p)
+        }
+        if s.show_logout_modal {
+            draw_logout_modal(mut v, p)
+        }
+    }
+}
+
+// =============================================================================
+// WINDOW 2: CTDOZLITE MESSENGER IM CONVERSATION WINDOW (670 x 550)
+// =============================================================================
+
+priv fn draw_ym_transcript_entry(msg: Message, idx: u64, font_pt: f32, bold_fmt: bool, mut v: ui.View<Msg>, p: YmSkin) {
+    let time_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
+    let fail_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.buzz_red) })
+    let nick_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+        color: .Some(if msg.from_me { p.nick_me } else { p.nick_peer }),
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(font_pt, if bold_fmt { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+        color: .Some(p.text_primary),
+    })
+    let row_pad = v.style(ui.Style { pad: ui.Insets.xy(10.0, 3.0) })
+
+    match msg.kind {
+        .Buzz => {
+            let bz_st = v.style(ui.Style { bg: .Some(p.buzz_bg), border_w: 1.0, border: .Some(p.buzz_red), radius: 3.0, pad: ui.Insets.xy(10.0, 5.0) })
+            let bz_t = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD), color: .Some(p.buzz_red) })
+            v.row("im-bz-${idx}", ui.Box { w: .Fill, pad: ui.Insets.xy(8.0, 3.0) }) { mut v =>
+                v.row("bz-in", ui.Box { w: .Fill, gap: 6.0, align: .Center, style: bz_st }) { mut v =>
+                    v.text("bzn", "${msg.sender} (${msg.time}):", nick_st)
+                    v.text("bzt", "BUZZ!!!", bz_t)
+                }
+            }
+        }
+        .Text => {
+            v.col("im-txt-${idx}", ui.Box { w: .Fill, gap: 1.0, style: row_pad }) { mut v =>
+                v.row("it-h", ui.Box { w: .Fill, gap: 5.0, align: .Center }) { mut v =>
+                    v.text("itn", "${msg.sender}", nick_st)
+                    v.text("itt", "(${msg.time}):", time_st)
+                    if msg.from_me {
+                        let st_str = match msg.status {
+                            .Sending => "đang gửi..."
+                            .Sent => ""
+                            .Failed => "lỗi gửi!"
+                            .None => ""
+                        }
+                        if !st_str.is_empty() {
+                            v.text("its", st_str, if msg.status is .Failed { fail_st } else { time_st })
+                        }
+                    }
+                    v.space()
+                    if msg.reaction_count > 0u64 {
+                        draw_gloss_btn(mut v, "ir-${idx}", ":) ${msg.reaction_count}", msg.my_reacted, p, .ToggleReaction { msg_idx: idx })
+                    }
+                }
+                v.row("it-b", ui.Box { w: .Fill, pad: ui.Insets { left: 8.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                    v.text("itbd", msg.body, body_st)
+                }
+            }
+        }
+        .File => {
+            let card_st = v.style(ui.Style { bg: .Some(p.hover_bg), border_w: 1.0, border: .Some(p.border_recess), radius: 3.0, pad: ui.Insets.xy(10.0, 6.0) })
+            let ftag_st = v.style(ui.Style { bg: .Some(rgb(msg.file_badge_hex)), radius: 2.0, pad: ui.Insets.xy(5.0, 2.0) })
+            let ftag_t = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(p.white) })
+            let fn_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(p.text_primary) })
+            v.col("im-file-${idx}", ui.Box { w: .Fill, gap: 3.0, style: row_pad }) { mut v =>
+                v.text("ifh", "${msg.sender} (${msg.time}) sent a file:", nick_st)
+                v.row("ifc", ui.Box { w: .Fixed { pt: 320.0 }, gap: 8.0, align: .Center, style: card_st }) { mut v =>
+                    v.row("ift", ui.Box { w: .Hug, style: ftag_st }) { mut v => v.text("ifte", msg.file_ext, ftag_t) }
+                    v.col("ifi", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                        v.text("ifn", msg.body, fn_st)
+                        v.text("ifs", if msg.downloaded { "Saved to disk" } else { msg.file_size }, time_st)
+                    }
+                    draw_gloss_btn(mut v, "ifdl-${idx}", if msg.downloaded { "Saved" } else { "Save As..." }, msg.downloaded, p, .DownloadFile { msg_idx: idx })
+                }
+            }
+        }
+        .Contact => {
+            let card_st = v.style(ui.Style { bg: .Some(p.hover_bg), border_w: 1.0, border: .Some(p.border_recess), radius: 3.0, pad: ui.Insets.xy(10.0, 6.0) })
+            let cn_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(p.text_primary) })
+            v.col("im-ct-${idx}", ui.Box { w: .Fill, gap: 3.0, style: row_pad }) { mut v =>
+                v.text("ich", "${msg.sender} (${msg.time}) shared a contact:", nick_st)
+                v.row("icc", ui.Box { w: .Fixed { pt: 300.0 }, gap: 8.0, align: .Center, style: card_st }) { mut v =>
+                    v.col("icm", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                        v.text("icn", msg.contact_name, cn_st)
+                        v.text("icp", msg.contact_phone, time_st)
+                    }
+                    draw_gloss_btn(mut v, "iccp-${idx}", "Copy", false, p, .CopyContactPhone { phone: msg.contact_phone.clone() })
+                }
+            }
+        }
+        .Photo => {
+            let card_st = v.style(ui.Style { bg: .Some(p.hover_bg), border_w: 1.0, border: .Some(p.border_recess), radius: 3.0, pad: ui.Insets.all(8.0) })
+            let media_st = v.style(ui.Style { bg: .Some(p.chrome_bg), border_w: 1.0, border: .Some(p.border), pad: ui.Insets.all(10.0) })
+            v.col("im-ph-${idx}", ui.Box { w: .Fill, gap: 3.0, style: row_pad }) { mut v =>
+                v.text("iph", "${msg.sender} (${msg.time}) shared a photo:", nick_st)
+                v.col("ipc", ui.Box { w: .Fixed { pt: 260.0 }, gap: 5.0, style: card_st }) { mut v =>
+                    v.col("ipm", ui.Box { w: .Fill, h: .Fixed { pt: 88.0 }, gap: 5.0, align: .Center, justify: .Center, style: media_st }) { mut v =>
+                        v.text("ipt", if msg.photo_failed { "Cannot load photo" } else { "Photo ready (1280x720)" }, time_st)
+                        draw_gloss_btn(mut v, "ipr-${idx}", if msg.photo_failed { "Retry" } else { "Toggle" }, !msg.photo_failed, p, .RetryPhoto { msg_idx: idx })
+                    }
+                    if !msg.body.is_empty() {
+                        v.text("ipcap", msg.body, body_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_ym_chat_window(s: AppState, icons: YmIconIds, mut v: ui.View<Msg>, p: YmSkin) {
+    let root_st = v.style(ui.Style { bg: .Some(p.chrome_bg), border_w: 1.0, border: .Some(p.border_recess) })
+    let titlebar_st = v.style(ui.Style { gradient: vgrad(p.header_top, p.header_bot), pad: ui.Insets.xy(10.0, 5.0), border_w: 1.0, border: .Some(p.border) })
+    let titlebar_txt = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(p.header_fg) })
+    let menu_st = v.style(ui.Style { gradient: vgrad(p.menu_top, p.menu_bot), pad: ui.Insets.xy(6.0, 2.0), border_w: 1.0, border: .Some(p.border) })
+    let big_bar_st = v.style(ui.Style { gradient: vgrad(p.toolbar_top, p.toolbar_bot), pad: ui.Insets.xy(10.0, 5.0), border_w: 1.0, border: .Some(p.border) })
+    let peer_bar_st = v.style(ui.Style { bg: .Some(p.hover_bg), pad: ui.Insets.xy(10.0, 4.0), border_w: 1.0, border: .Some(p.border) })
+    let paper_st = v.style(ui.Style { bg: .Some(p.paper_bg), border_w: 1.0, border: .Some(p.border_recess) })
+    let fmt_bar_st = v.style(ui.Style { gradient: vgrad(p.toolbar_top, p.toolbar_bot), pad: ui.Insets.xy(6.0, 4.0), border_w: 1.0, border: .Some(p.border) })
+    let rail_st = v.style(ui.Style { bg: .Some(p.rail_bg), pad: ui.Insets.xy(7.0, 8.0), border_w: 1.0, border: .Some(p.border) })
+    let av_card_st = v.style(ui.Style { bg: .Some(p.white), border_w: 1.5, border: .Some(p.border_recess), radius: 3.0, pad: ui.Insets.all(2.0) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(p.text_primary) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
+    let link_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.link_fg) })
+    let send_as_box = v.style(ui.Style { bg: .Some(p.white), border_w: 1.0, border: .Some(p.border_recess), radius: 2.0, pad: ui.Insets.xy(8.0, 2.0) })
+    let field_st = v.style(ui.Style {
+        bg: .Some(p.white),
+        border_w: 1.0,
+        border: .Some(p.border_recess),
+        radius: 2.0,
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+    })
+    let send_btn_st = v.style(ui.Style {
+        gradient: vgrad(p.send_top, p.send_bot),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.send_border),
+        radius: 4.0,
+    })
+    let send_txt_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(p.group_fg) })
+
+    v.col("im-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // 0. Custom Frameless Vista/XP Glass Titlebar (peer smiley + title + `- □ ×`)
+        let im_title = if s.conversations.len() > 0u64 && s.active_conv_idx < s.conversations.len() {
+            "${s.conversations[s.active_conv_idx].name} - Instant Message"
+        } else {
+            "ctdozlite messenger - Instant Message"
+        }
+        let im_peer_online = if s.conversations.len() > 0u64 && s.active_conv_idx < s.conversations.len() {
+            s.conversations[s.active_conv_idx].online || s.conversations[s.active_conv_idx].is_cloud
+        } else {
+            true
+        }
+        v.row("im-titlebar", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, justify: .SpaceBetween, align: .Center, style: titlebar_st }) { mut v =>
+            v.row("im-tb-l", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                draw_img_or_dot(mut v, "im-tbsm", if im_peer_online { icons.smiley_online } else { icons.smiley_offline }, 15.0, p.group_fg)
+                v.text("im-tbt", im_title, titlebar_txt)
+            }
+            draw_win_controls(mut v, .Chat, icons, p, .CloseChatWindow)
+        }
+
+        // 1. IM Menu Bar (`Conversation | Edit | View | Actions | Help`)
+        v.row("im-menu", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: menu_st }) { mut v =>
+            v.row("imm-l", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                draw_menu_btn(mut v, "im-m-conv", "Conversation", p, .ToggleChatSearch)
+                draw_menu_btn(mut v, "im-m-edit", "Edit", p, .ToggleBoldFmt)
+                draw_menu_btn(mut v, "im-m-view", "View", p, .ToggleAvatarRail)
+                draw_menu_btn(mut v, "im-m-act", "Actions", p, .SendBuzz)
+                draw_menu_btn(mut v, "im-m-hlp", "Help", p, .ToggleInspector)
+            }
+            // Conversation Tabs inline when > 1 open
+            if s.open_tabs.len() > 1u64 {
+                v.row("im-tabs", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                    for ti in 0..s.open_tabs.len() {
+                        let cidx = s.open_tabs[ti]
+                        if cidx >= s.conversations.len() { continue }
+                        let tc = s.conversations[cidx]
+                        let is_cur = cidx == s.active_conv_idx
+                        draw_gloss_btn(mut v, "imt-${cidx}", truncate_chars(tc.name, 11u64), is_cur, p, .SelectConv { idx: cidx })
+                    }
+                }
+            }
+        }
+
+        // 2. Classic 2-Group IM Toolbar (`Video Call | Voice Call` --- `Scenes | Activities | Photos`)
+        v.row("im-bigbar", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: big_bar_st }) { mut v =>
+            v.row("bb-l", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                draw_big_ym_tool(mut v, "tb-vid", icons.ic_video, "Video Call", p, .VideoCall)
+                draw_big_ym_tool(mut v, "tb-voc", icons.ic_voice, "Voice Call", p, .VoiceCall)
+            }
+            v.row("bb-r", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                draw_big_ym_tool(mut v, "tb-imv", icons.ic_imv, "Scenes", p, .CycleTheme)
+                draw_big_ym_tool(mut v, "tb-act", icons.ic_activities, "Activities", p, .InsertSampleContact)
+                draw_big_ym_tool(mut v, "tb-pho", icons.ic_photos, "Photos", p, .InsertSamplePhoto)
+            }
+        }
+
+        if s.conversations.len() > 0u64 && s.active_conv_idx < s.conversations.len() {
+            let conv = s.conversations[s.active_conv_idx]
+            let my_name = if s.session is .Some(sess) { sess.display_name } else { "ctdozlite_9x" }
+
+            // 3. Peer Status Sub-Bar (smiley + peer name + Show Recent Messages (F3))
+            v.row("im-peer", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: peer_bar_st }) { mut v =>
+                v.row("ip-l", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    draw_img_or_dot(mut v, "ipsm", if conv.online || conv.is_cloud { icons.smiley_online } else { icons.smiley_offline }, 15.0, p.group_fg)
+                    v.text("ipn", conv.name, title_st)
+                    v.text("ips", "— ${truncate_chars(conv.subtitle, 34u64)}", muted_st)
+                }
+                let lnk_st = v.style(ui.Style { pad: ui.Insets.xy(4.0, 1.0), radius: 2.0, hover_bg: .Some(p.selected_bg) })
+                v.row("ip-rec", ui.Box { w: .Hug, style: lnk_st }) { mut v =>
+                    v.on_click(.LoadRecentMessages)
+                    v.text("iprt", "Show Recent Messages (F3)", link_st)
+                }
+            }
+
+            // 4. MAIN SPLIT: LEFT CHAT COLUMN + RIGHT 108px DUAL-AVATAR SIDEBAR (Screenshots 3 & 5!)
+            v.row("im-split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                // LEFT CHAT COLUMN
+                v.col("im-left", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(6.0), gap: 5.0 }) { mut v =>
+                    // Optional yellow sticky Pinned Note bar
+                    if conv.pins.len() > 0u64 {
+                        let pin_st = v.style(ui.Style { bg: .Some(p.sticky_bg), pad: ui.Insets.xy(10.0, 5.0), border_w: 1.0, border: .Some(p.sticky_border) })
+                        let last_pin = conv.pins[conv.pins.len() - 1u64]
+                        v.col("im-pin", ui.Box { w: .Fill, gap: 3.0, style: pin_st }) { mut v =>
+                            v.row("pt", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                v.text("ptx", "${last_pin.author}: ${truncate_chars(last_pin.text, 54u64)}", title_st)
+                                draw_gloss_btn(mut v, "ptg", "+${conv.pins.len()} ghim", s.pins_expanded, p, .TogglePins)
+                            }
+                            if s.pins_expanded {
+                                for pi in 0..conv.pins.len() {
+                                    let pn = conv.pins[pi]
+                                    v.text("pi-${pi}", "• ${pn.author}: ${pn.text}", muted_st)
+                                }
+                            }
+                        }
+                    }
+
+                    // Inline Chat Search
+                    if s.show_chat_search {
+                        v.row("im-srch", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                            v.field(
+                                "chat-search",
+                                "Tìm tin nhắn... (Esc để đóng)",
+                                s.chat_search_text,
+                                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: field_st },
+                                { move txt => .ChatSearchChanged { text: txt } },
+                            )
+                            draw_gloss_btn(mut v, "cs-x", "Đóng", false, p, .ToggleChatSearch)
+                        }
+                    }
+
+                    // Optional Wire Inspector
+                    if s.show_inspector {
+                        let ist = v.style(ui.Style { bg: .Some(p.hover_bg), pad: ui.Insets.xy(8.0, 4.0), border_w: 1.0, border: .Some(p.border_recess) })
+                        let itxt = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(p.group_fg) })
+                        v.row("im-wire", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: ist }) { mut v =>
+                            v.text("iwt", "WIRE · ${s.last_frame_len}B (${s.last_worker_us}us) ${s.last_frame_hex}", itxt)
+                            v.text("iwb", s.status_banner, muted_st)
+                        }
+                    }
+
+                    // Toast Notice (cool ice-blue tint so yellow stays reserved for Pinned notes)
+                    if !s.toast_text.is_empty() {
+                        let tst = v.style(ui.Style { bg: .Some(p.selected_bg), pad: ui.Insets.xy(8.0, 4.0), border_w: 1.0, border: .Some(p.border_recess) })
+                        v.row("im-toast", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: tst }) { mut v =>
+                            v.text("tt", s.toast_text, muted_st)
+                            draw_gloss_btn(mut v, "tx", "×", false, p, .ClearToast)
+                        }
+                    }
+
+                    // PURE WHITE RECESSED IM TRANSCRIPT BOX
+                    v.scroll("im-scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets.xy(0.0, 6.0), style: paper_st }) { mut v =>
+                        if s.presence is .Invisible {
+                            let off_st = v.style(ui.Style { bg: .Some(p.hover_bg), pad: ui.Insets.xy(10.0, 5.0), border_w: 1.0, border: .Some(p.border) })
+                            v.row("im-invis", ui.Box { w: .Fill, gap: 6.0, align: .Center, style: off_st }) { mut v =>
+                                draw_img_or_dot(mut v, "invis-sm", icons.smiley_offline, 13.0, p.text_muted)
+                                v.text("inv-t", "You currently appear offline to ${conv.name}.", muted_st)
+                            }
+                        } else if !conv.online && !conv.is_cloud {
+                            let off_st = v.style(ui.Style { bg: .Some(p.hover_bg), pad: ui.Insets.xy(10.0, 5.0), border_w: 1.0, border: .Some(p.border) })
+                            v.row("im-off", ui.Box { w: .Fill, gap: 6.0, align: .Center, style: off_st }) { mut v =>
+                                draw_img_or_dot(mut v, "off-sm", icons.smiley_offline, 13.0, p.text_muted)
+                                v.text("off-t", "${conv.name} has signed out. Messages will be delivered via Zalo.", muted_st)
+                            }
+                        }
+
+                        if conv.messages.len() > 0u64 {
+                            for mi in 0..conv.messages.len() {
+                                let msg = conv.messages[mi]
+                                if !msg_matches_chat_search(s, msg) { continue }
+                                draw_ym_transcript_entry(msg, mi, s.chat_font_pt, s.fmt_bold, mut v, p)
+                            }
+                        } else {
+                            v.col("im-empty", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center, pad: ui.Insets.all(20.0) }) { mut v =>
+                                v.text("iet", "Bắt đầu cuộc trò chuyện với ${conv.name}", muted_st)
+                            }
+                        }
+                    }
+
+                    // Classic Emoticons Picker Drawer
+                    if s.show_smiley_bar {
+                        let sm_st = v.style(ui.Style { bg: .Some(p.sticky_bg), pad: ui.Insets.xy(6.0, 4.0), border_w: 1.0, border: .Some(p.sticky_border) })
+                        let smileys: [str; 12] = [":)", ":(", ";)", ":D", ";;)", ">:D<", ":-/", ":x", "=))", ":-*", "O:)", ":@"]
+                        v.row("im-smileys", ui.Box { w: .Fill, gap: 3.0, align: .Center, style: sm_st }) { mut v =>
+                            for si in 0..12u64 {
+                                let code = smileys[si]
+                                draw_gloss_btn(mut v, "sm-${si}", code, false, p, .InsertSmiley { code: code.clone() })
+                            }
+                        }
+                    }
+
+                    // Attach Drawer
+                    if s.show_attach_menu {
+                        v.row("im-att", ui.Box { w: .Fill, gap: 5.0, align: .Center, style: fmt_bar_st }) { mut v =>
+                            draw_gloss_btn(mut v, "a-pdf", "PDF File", false, p, .InsertSampleFile)
+                            draw_gloss_btn(mut v, "a-ct", "Contact Card", false, p, .InsertSampleContact)
+                            draw_gloss_btn(mut v, "a-ph", "Photo", false, p, .InsertSamplePhoto)
+                            draw_gloss_btn(mut v, "a-pin", "Pin Last", false, p, .PinLastMessage)
+                        }
+                    }
+
+                    // ICONIC YM10/11 FORMAT & ACTION BAR (Smiley, Audible, T, BUZZ, Clip ... Avatar Toggle)
+                    v.row("im-fmt", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: fmt_bar_st }) { mut v =>
+                        v.row("if-l", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                            draw_icon_btn(mut v, "if-sm", icons.smiley_online, 18.0, s.show_smiley_bar, p, .ToggleSmileyBar)
+                            draw_icon_btn(mut v, "if-aud", icons.ic_audible, 18.0, false, p, .InsertSmiley { code: ";;)" })
+                            draw_icon_btn(mut v, "if-t", icons.ic_font_t, 18.0, s.fmt_bold, p, .ToggleBoldFmt)
+                            draw_icon_btn(mut v, "if-bz", icons.ic_buzz, 18.0, false, p, .SendBuzz)
+                            draw_icon_btn(mut v, "if-cl", icons.ic_clip, 18.0, s.show_attach_menu, p, .ToggleAttachMenu)
+                            draw_gloss_btn(mut v, "if-sz", "${s.chat_font_pt.to_u64()}pt", false, p, .CycleFontSize)
+                        }
+                        draw_icon_btn(mut v, "if-avt", icons.ic_avatar_toggle, 18.0, s.show_avatar_rail, p, .ToggleAvatarRail)
+                    }
+
+                    // `Send As:` Classic Dropdown Row (exact match to Screenshots 3 & 5!)
+                    v.row("im-sendas", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        v.row("sa-l", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.text("sal", "Send As:", muted_st)
+                            v.row("sab", ui.Box { w: .Fixed { pt: 150.0 }, justify: .SpaceBetween, align: .Center, style: send_as_box }) { mut v =>
+                                v.text("san", truncate_chars(my_name, 16u64), muted_st)
+                                v.text("sad", "▾", muted_st)
+                            }
+                        }
+                        v.text("sa-r", if s.privacy.block_typing { "Privacy: ẩn Đang nhập" } else { "Typing: bật" }, muted_st)
+                    }
+
+                    // BOTTOM RECESSED COMPOSER + GLOSSY ICE-BLUE `Send` BUTTON
+                    v.row("im-comp", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                        v.field(
+                            "z-composer",
+                            "Nhập tin nhắn gửi tới ${conv.name}...",
+                            s.composer_text,
+                            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 48.0 }, style: field_st },
+                            { move txt => .ComposerChanged { text: txt } },
+                        )
+                        v.row("z-send", ui.Box { w: .Fixed { pt: 68.0 }, h: .Fixed { pt: 46.0 }, align: .Center, justify: .Center, style: send_btn_st }) { mut v =>
+                            v.on_click(.SendMessage)
+                            v.text("zst", "Send", send_txt_st)
+                        }
+                    }
+                }
+
+                // RIGHT 108px DUAL-AVATAR SIDEBAR (Peer top 92x92 + Self bottom 92x92 — signature YM10/11!)
+                if s.show_avatar_rail {
+                    v.col("im-rail", ui.Box { w: .Fixed { pt: 108.0 }, h: .Fill, align: .Center, justify: .SpaceBetween, style: rail_st }) { mut v =>
+                        v.col("ir-top", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                            v.row("ir-pav", ui.Box { w: .Fixed { pt: 92.0 }, h: .Fixed { pt: 92.0 }, align: .Center, justify: .Center, style: av_card_st }) { mut v =>
+                                draw_img_or_dot(mut v, "irpi", icons.avatar_peer, 84.0, p.group_fg)
+                            }
+                            v.text("ir-pn", truncate_chars(conv.name, 12u64), muted_st)
+                        }
+                        v.col("ir-bot", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                            v.row("ir-sav", ui.Box { w: .Fixed { pt: 92.0 }, h: .Fixed { pt: 92.0 }, align: .Center, justify: .Center, style: av_card_st }) { mut v =>
+                                draw_img_or_dot(mut v, "irsi", icons.avatar_self, 84.0, p.border_recess)
+                            }
+                            v.text("ir-sn", truncate_chars(my_name, 12u64), muted_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, p: YmSkin) {
+    let backdrop_st = v.style(ui.Style { bg: .Some(rgba(0x000000u32, 0.35)), overlay: true, blocks_input: true })
+    let card_st = v.style(ui.Style { bg: .Some(p.paper_bg), border_w: 1.5, border: .Some(p.border_recess), radius: 5.0, clip_children: true })
+    let hdr_st = v.style(ui.Style { gradient: vgrad(p.header_top, p.header_bot), pad: ui.Insets.xy(14.0, 9.0), border_w: 1.0, border: .Some(p.border) })
+    let body_st = v.style(ui.Style { pad: ui.Insets.all(14.0) })
+    let hdr_t = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(p.header_fg) })
+    let sub_t = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.text_muted) })
+
+    v.col("settings-backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("settings-card", ui.Box { w: .Fixed { pt: 292.0 }, style: card_st }) { mut v =>
+            v.row("st-hdr", ui.Box { w: .Fill, style: hdr_st }) { mut v =>
+                v.text("st-t", "ctdozlite Preferences · Privacy", hdr_t)
+            }
+            v.col("st-body", ui.Box { w: .Fill, gap: 10.0, style: body_st }) { mut v =>
+                v.text("st-d", "Chặn trạng thái gửi lên Zalo:", sub_t)
+                ui.kit.switch(mut v, "pg-typing", "Ẩn 'Đang nhập...' (typing)", s.privacy.block_typing, .ToggleTyping, .Light)
+                ui.kit.switch(mut v, "pg-deliv", "Ẩn 'Đã nhận' (delivered)", s.privacy.block_delivered, .ToggleDelivered, .Light)
+                ui.kit.switch(mut v, "pg-seen", "Ẩn 'Đã xem' (seen)", s.privacy.block_seen, .ToggleSeen, .Light)
+                v.row("st-f", ui.Box { w: .Fill, justify: .End }) { mut v =>
+                    draw_gloss_btn(mut v, "st-c", "OK · Đóng", true, p, .CloseSettings)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_logout_modal(mut v: ui.View<Msg>, p: YmSkin) {
+    let backdrop_st = v.style(ui.Style { bg: .Some(rgba(0x000000u32, 0.35)), overlay: true, blocks_input: true })
+    let card_st = v.style(ui.Style { bg: .Some(p.paper_bg), border_w: 1.5, border: .Some(p.border_recess), radius: 5.0, clip_children: true })
+    let hdr_st = v.style(ui.Style { gradient: vgrad(p.header_top, p.header_bot), pad: ui.Insets.xy(14.0, 9.0), border_w: 1.0, border: .Some(p.border) })
+    let body_st = v.style(ui.Style { pad: ui.Insets.all(14.0) })
+    let hdr_t = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(p.header_fg) })
+    let sub_t = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.text_primary) })
+    let red_st = v.style(ui.Style { bg: .Some(p.buzz_red), radius: 3.0, pad: ui.Insets.xy(12.0, 5.0) })
+    let wt = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(p.white) })
+
+    v.col("logout-backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("logout-card", ui.Box { w: .Fixed { pt: 280.0 }, style: card_st }) { mut v =>
+            v.row("lo-h", ui.Box { w: .Fill, style: hdr_st }) { mut v => v.text("lot", "Sign Out", hdr_t) }
+            v.col("lo-b", ui.Box { w: .Fill, gap: 12.0, style: body_st }) { mut v =>
+                v.text("lom", "Đăng xuất phiên Zalo hiện tại và quay lại màn QR?", sub_t)
+                v.row("lo-f", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+                    draw_gloss_btn(mut v, "lo-no", "Hủy", false, p, .CancelLogout)
+                    v.row("lo-ok", ui.Box { w: .Hug, align: .Center, justify: .Center, style: red_st }) { mut v =>
+                        v.on_click(.ConfirmLogout)
+                        v.text("lok", "Sign Out", wt)
+                    }
+                }
+            }
+        }
+    }
+}

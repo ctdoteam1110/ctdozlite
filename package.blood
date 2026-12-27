@@ -1,0 +1,23 @@
+Package {
+    name: "ctdozlite_blood"
+    version: "0.1.0"
+    entry: "ctdozlite_blood.main"
+    ffi: Ffi {
+        symbols: ["ctdo_win_*", "ctdo_http_*"]
+        windows: Link {
+            c_sources: ["win_chrome.c", "win_http.c"]
+            libs: ["user32", "dwmapi", "winhttp"]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

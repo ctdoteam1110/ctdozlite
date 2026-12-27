@@ -1,0 +1,360 @@
+/// Real Zalo PC QR login over HTTPS/TLS using Blood's `pkg/http` + `pkg/image`.
+namespace ctdozlite_blood
+
+pub const ZALO_USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.11.12 Chrome/128.0.0.0 Electron/32.0.0 Safari/537.36"
+
+priv const AUTH_HOSTS: [str; 2] = [
+    "https://wpa.zaloapp.com",
+    "https://wpa.chat.zalo.me",
+]
+
+@derive(Copy, Eq, Show)
+pub enum QrError {
+    Network
+    HttpStatusNotOk
+    InvalidJson
+    RateLimited
+    ZaloServerError
+    MissingQrData
+    MissingQrImage
+    MissingScanUrl
+    InvalidQrPng
+    NoAuthHostAvailable
+}
+
+pub struct HttpResp {
+    pub status: u16
+    pub body: Vec<u8>
+    pub zpw_sek: Option<str>
+}
+
+pub struct QrTicket {
+    pub token_id: str
+    pub chk_wait_scan: str
+    pub chk_wait_cfirm: str
+    pub qr_timeout: u64
+    pub qr_w: u32
+    pub qr_h: u32
+    pub qr_rgba: Vec<u8>
+}
+
+pub enum ScanPollResult {
+    Waiting
+    Scanned { pub display_name: str }
+    Failed { pub msg: str }
+}
+
+pub enum ConfirmPollResult {
+    Waiting
+    Confirmed { pub zpw_sek: str, pub display_name: str }
+    Failed { pub msg: str }
+}
+
+pub fn extract_cookie_value(header_val: str, name: str) -> Option<str> {
+    let head = try {
+        let semi = header_val.find(";")?
+        header_val[0..semi].trim()
+    } catch {
+        std.NotFound {} => header_val.trim()
+    }
+    let eq = try {
+        head.find("=")?
+    } catch {
+        std.NotFound {} => return .None
+    }
+    let k = head[0..eq].trim()
+    if k != name {
+        return .None
+    }
+    .Some(head[(eq + 1u64)..head.len()].trim())
+}
+
+pub fn strip_data_uri_prefix(s: str) -> str {
+    let trimmed = s.trim()
+    try {
+        let idx = trimmed.find("base64,")?
+        trimmed[(idx + 7u64)..trimmed.len()].clone()
+    } catch {
+        std.NotFound {} => trimmed
+    }
+}
+
+/// Perform an HTTPS GET with Zalo PC headers + transparent decompression, extracting `zpw_sek`.
+pub fn http_get(url: str, cookie_header: Option<str>) -> HttpResp needs { http.Client } fails { QrError } {
+    let req = http.ClientRequest.get(url)
+    let req = try {
+        let r1 = req.with_header("User-Agent", ZALO_USER_AGENT)?
+        let r2 = r1.with_header("Origin", "https://chat.zalo.me")?
+        let r3 = r2.with_header("Referer", "https://chat.zalo.me/")?
+        let r4 = r3.with_header("Accept", "application/json, text/plain, */*")?
+        if cookie_header is .Some(ck) {
+            r4.with_header("Cookie", ck)?
+        } else {
+            r4
+        }
+    } catch {
+        _ => fail .Network
+    }
+
+    let resp = try {
+        provide { http.Client.Decompress(4u64 * 1024u64 * 1024u64) } {
+            http.Client.execute(req)?
+        }
+    } catch {
+        _ => fail .Network
+    }
+
+    let zpw_sek: Option<str> = .None
+    let set_cookies = resp.headers.get_all("set-cookie")
+    for hdr_val in set_cookies {
+        if extract_cookie_value(hdr_val, "zpw_sek") is .Some(val) {
+            if !val.is_empty() && val != "EXPIRED" {
+                zpw_sek = .Some(val)
+            }
+        }
+    }
+
+    HttpResp {
+        status: resp.status,
+        body: resp.body,
+        zpw_sek,
+    }
+}
+
+/// Generate a realistic Zalo PC IMEI string using `std.sys.Random`.
+pub fn generate_imei() -> str needs { std.sys.Random } {
+    let rnd = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        _ => std.bytes.of_str("0123456789ABCDEF")
+    }
+    let hex = std.enc.hex_str_in(rnd.view_of(), .Upper)
+    if hex.len() < 32u64 {
+        return "CTDO0001-0002-0003-0004-000000000005-blood"
+    }
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}-blood"
+}
+
+priv fn unix_now_ms() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1000000
+}
+
+priv fn json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        c.opt_str(key)?
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn json_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    try {
+        c.opt_i64(key)?
+    } catch {
+        _ => .None
+    }
+}
+
+/// Request a REAL QR ticket + server-rendered PNG (`self_g=0`) from Zalo's login server.
+pub fn request_qr(imei: str, computer_name: str) -> QrTicket needs { http.Client, std.sys.Clock } fails { QrError } {
+    let client_time_str = "${unix_now_ms()}"
+    let sign_params: [SignParam; 9] = [
+        SignParam { key: "client_time", val: client_time_str.clone() },
+        SignParam { key: "client_version", val: ZPW_VER },
+        SignParam { key: "computer_name", val: computer_name.clone() },
+        SignParam { key: "imei", val: imei.clone() },
+        SignParam { key: "language", val: "vi" },
+        SignParam { key: "logged_uids", val: "[]" },
+        SignParam { key: "qr_form", val: "0" },
+        SignParam { key: "self_g", val: "0" },
+        SignParam { key: "type", val: ZPW_TYPE },
+    ]
+    let sig = sign_key("reqqr", sign_params)
+
+    let all_params: [SignParam; 10] = [
+        SignParam { key: "client_time", val: client_time_str },
+        SignParam { key: "client_version", val: ZPW_VER },
+        SignParam { key: "computer_name", val: computer_name.clone() },
+        SignParam { key: "imei", val: imei.clone() },
+        SignParam { key: "language", val: "vi" },
+        SignParam { key: "logged_uids", val: "[]" },
+        SignParam { key: "qr_form", val: "0" },
+        SignParam { key: "self_g", val: "0" },
+        SignParam { key: "signkey", val: sig },
+        SignParam { key: "type", val: ZPW_TYPE },
+    ]
+
+    let query = ""
+    for i in 0..10u64 {
+        if i > 0u64 {
+            query.push("&")
+        }
+        query.push(all_params[i].key)
+        query.push("=")
+        query.push(url_encode(all_params[i].val))
+    }
+
+    let last_err = QrError.NoAuthHostAvailable
+    for host in AUTH_HOSTS {
+        let url = "${host}/api/login/reqqr?${query}"
+        let resp = try {
+            http_get(url, .None)?
+        } catch {
+            e => {
+                last_err = e
+                continue
+            }
+        }
+        if resp.status != 200u16 {
+            last_err = .HttpStatusNotOk
+            continue
+        }
+
+        let root = std.json.Cursor.new(resp.body.view_of())
+        let err_code = json_opt_i64(root, "error_code") ?? 0
+        if err_code == 18012 {
+            fail .RateLimited
+        }
+        if err_code != 0 {
+            fail .ZaloServerError
+        }
+
+        let data_opt = try {
+            root.opt_field("data")?
+        } catch {
+            _ => {
+                last_err = .InvalidJson
+                continue
+            }
+        }
+        let .Some(data) = data_opt else { fail .MissingQrData }
+
+        let .Some(b64_raw) = json_opt_str(data, "base64_qr") else { fail .MissingQrImage }
+        let b64_clean = strip_data_uri_prefix(b64_raw)
+        let b64_bytes = std.bytes.of_str(b64_clean)
+        let png_bytes = try {
+            std.enc.base64_decode_vec(b64_bytes.view_of(), .Standard)?
+        } catch {
+            _ => fail .InvalidQrPng
+        }
+
+        let decoded = try {
+            image.decode(png_bytes.view_of(), image.Caps.default())?
+        } catch {
+            _ => fail .InvalidQrPng
+        }
+
+        let token_id = json_opt_str(data, "token_id") ?? ""
+        let chk_scan = json_opt_str(data, "chk_wait_scan") ?? ""
+        let chk_cfirm = json_opt_str(data, "chk_wait_cfirm") ?? ""
+        if chk_scan.is_empty() {
+            fail .MissingScanUrl
+        }
+        let raw_timeout = json_opt_i64(data, "qr_timeout") ?? 180
+        let qr_timeout: u64 = if raw_timeout > 0 { raw_timeout.to_u64() } else { 180u64 }
+
+        return QrTicket {
+            token_id,
+            chk_wait_scan: chk_scan,
+            chk_wait_cfirm: chk_cfirm,
+            qr_timeout,
+            qr_w: decoded.w,
+            qr_h: decoded.h,
+            qr_rgba: decoded.pixels,
+        }
+    }
+    fail last_err
+}
+
+/// One long-poll step against `chk_wait_scan`.
+pub fn poll_scan_once(chk_wait_scan: str) -> ScanPollResult needs { http.Client } {
+    let url = "${chk_wait_scan}&lang=vi"
+    let resp = try {
+        http_get(url, .None)?
+    } catch {
+        _ => return .Failed { msg: "Lỗi mạng khi chờ quét QR" }
+    }
+    if resp.status == 408u16 {
+        return .Waiting
+    }
+    if resp.status != 200u16 {
+        return .Failed { msg: "Máy chủ QR trả về HTTP ${resp.status}" }
+    }
+
+    let root = std.json.Cursor.new(resp.body.view_of())
+    let code = json_opt_i64(root, "error_code") ?? 0
+    if code != 0 {
+        return .Waiting
+    }
+
+    let data_opt = try {
+        root.opt_field("data")?
+    } catch {
+        _ => return .Waiting
+    }
+    let .Some(data) = data_opt else { return .Waiting }
+    let kind = try {
+        data.kind()?
+    } catch {
+        _ => return .Waiting
+    }
+    if kind is .Null {
+        return .Waiting
+    }
+
+    let name = if kind is .Object {
+        json_opt_str(data, "display_name") ?? (json_opt_str(data, "displayName") ?? "Tài khoản Zalo")
+    } else {
+        "Tài khoản Zalo"
+    }
+    .Scanned { display_name: name }
+}
+
+/// One long-poll step against `chk_wait_cfirm`.
+pub fn poll_confirm_once(chk_wait_cfirm: str) -> ConfirmPollResult needs { http.Client } {
+    let resp = try {
+        http_get(chk_wait_cfirm, .None)?
+    } catch {
+        _ => return .Failed { msg: "Lỗi mạng khi chờ xác nhận" }
+    }
+    if resp.status == 408u16 {
+        return .Waiting
+    }
+    if resp.status != 200u16 {
+        return .Failed { msg: "pc-status trả về HTTP ${resp.status}" }
+    }
+
+    let root = std.json.Cursor.new(resp.body.view_of())
+    let code = json_opt_i64(root, "error_code") ?? 0
+    if code == 18012 {
+        return .Waiting
+    }
+    if code != 0 {
+        let emsg = json_opt_str(root, "error_message") ?? "Xác nhận bị từ chối hoặc hết hạn"
+        return .Failed { msg: emsg }
+    }
+
+    let sek = resp.zpw_sek ?? ""
+    let disp = "Người dùng Zalo"
+    let data_opt = try {
+        root.opt_field("data")?
+    } catch {
+        _ => .None
+    }
+    if data_opt is .Some(dv) {
+        let k = try { dv.kind()? } catch { _ => std.json.Kind.Null }
+        if k is .Object {
+            if sek.is_empty() {
+                sek = json_opt_str(dv, "zpw_sek") ?? (json_opt_str(dv, "zpw_kt") ?? (json_opt_str(dv, "token") ?? ""))
+            }
+            if json_opt_str(dv, "display_name") is .Some(n) {
+                disp = n
+            } else if json_opt_str(dv, "displayName") is .Some(n) {
+                disp = n
+            }
+        }
+    }
+
+    .Confirmed { zpw_sek: sek, display_name: disp }
+}

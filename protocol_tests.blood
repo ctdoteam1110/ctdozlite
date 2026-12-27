@@ -1,0 +1,268 @@
+/// Offline unit & headless UI tests for ctdozlite-blood.
+namespace ctdozlite_blood
+
+test "FIPS-197 AES-128 block encrypt and decrypt match standard vector" {
+    let key: [u8; 16] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8,
+    ]
+    let pt: [u8; 16] = [
+        0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8,
+        0x88u8, 0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8,
+    ]
+    let want: [u8; 16] = [
+        0x69u8, 0xc4u8, 0xe0u8, 0xd8u8, 0x6au8, 0x7bu8, 0x04u8, 0x30u8,
+        0xd8u8, 0xcdu8, 0xb7u8, 0x80u8, 0x70u8, 0xb4u8, 0xc5u8, 0x5au8,
+    ]
+    let ct = aes_encrypt_block(key, pt)?
+    for i in 0..16u64 {
+        assert ct[i] == want[i]
+    }
+    let back = aes_decrypt_block(key, ct)?
+    for i in 0..16u64 {
+        assert back[i] == pt[i]
+    }
+}
+
+test "FIPS-197 AES-256 block encrypt and decrypt match standard vector" {
+    let key: [u8; 32] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8,
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1au8, 0x1bu8, 0x1cu8, 0x1du8, 0x1eu8, 0x1fu8,
+    ]
+    let pt: [u8; 16] = [
+        0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8,
+        0x88u8, 0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8,
+    ]
+    let want: [u8; 16] = [
+        0x8eu8, 0xa2u8, 0xb7u8, 0xcau8, 0x51u8, 0x67u8, 0x45u8, 0xbfu8,
+        0xeau8, 0xfcu8, 0x49u8, 0x90u8, 0x4bu8, 0x49u8, 0x60u8, 0x89u8,
+    ]
+    let ct = aes_encrypt_block(key, pt)?
+    for i in 0..16u64 {
+        assert ct[i] == want[i]
+    }
+    let back = aes_decrypt_block(key, ct)?
+    for i in 0..16u64 {
+        assert back[i] == pt[i]
+    }
+}
+
+test "Zalo WebSocket binary frame encode and decode round-trip" {
+    let payload = "{\"msg\":\"Xin chào Blood!\",\"clientId\":1797857400}"
+    let payload_bytes = std.bytes.of_str(payload)
+    let wire = encode_frame(501u16, 1u8, 1u8, payload_bytes.view_of())
+
+    assert wire[0] == 1u8
+    assert wire[1] == 0xF5u8
+    assert wire[2] == 0x01u8
+    assert wire[3] == 1u8
+
+    let .Some(decoded) = decode_frame(wire.view_of()) else {
+        assert false
+        return
+    }
+    assert decoded.version == 1u8
+    assert decoded.cmd == 501u16
+    assert decoded.sub_cmd == 1u8
+    let back = std.text.from_utf8(decoded.body)?
+    assert back == payload
+    assert decode_frame(wire.view_of()[0..3]).is_none()
+}
+
+test "ParamCipher v2 full pipeline: zcid, key derivation, AES-128/256 Base64, signKey" {
+    let pc = ParamCipher.new(ZPW_TYPE, "test-imei-blood-001", 1797857400, "9f4a2c1e8b")?
+    let payload = "{\"type\":30,\"msg\":\"Blood zero-dep Zalo crypto\"}"
+    let enc_b64 = pc.encrypt_payload_b64(payload)?
+    let dec = decode_aes_b64(pc.encrypt_key, enc_b64)?
+    assert dec == payload
+
+    let sig = pc.compute_sign_key("getlogininfo", ZPW_TYPE, ZPW_VER, enc_b64)
+    assert sig.len() == 32u64
+
+    let key128 = std.bytes.of_str("0123456789ABCDEF")
+    let b128 = encode_aes_b64(key128.view_of(), "AES-128 Zalo")?
+    let p128 = decode_aes_b64(key128.view_of(), b128)?
+    assert p128 == "AES-128 Zalo"
+}
+
+test "PrivacyConfig blocks typing/delivered/seen endpoints accurately" {
+    let cfg = PrivacyConfig {
+        block_typing: true,
+        block_delivered: false,
+        block_seen: true,
+    }
+    assert cfg.is_url_blocked("https://tt-chat.chat.zalo.me/api/message/typing")
+    assert !cfg.is_url_blocked("https://tt-chat.chat.zalo.me/api/message/delivered")
+    assert cfg.is_url_blocked("https://tt-chat.chat.zalo.me/api/e2ee/pc/t/message/seen")
+    assert !cfg.is_url_blocked("https://tt-chat.chat.zalo.me/api/message/sms")
+    assert cfg.active_count() == 2u64
+}
+
+test "url_encode, percent_decode, cookie extraction, and data-uri stripping" {
+    assert url_encode("[] a+b") == "%5B%5D%20a%2Bb"
+    assert percent_decode("abc%2Bdef%2F123%3D%ZZ+ok") == "abc+def/123=%ZZ+ok"
+    let .Some(sek) = extract_cookie_value("zpw_sek=abc123.XYZ; Path=/; HttpOnly; Secure", "zpw_sek") else {
+        assert false
+        return
+    }
+    assert sek == "abc123.XYZ"
+    assert strip_data_uri_prefix("data:image/png;base64,YWJj") == "YWJj"
+}
+
+test "session save and load round-trip via MemFs handles quotes and UTF-8" {
+    provide { std.sys.MemFs } {
+        let sess = ZaloSession {
+            imei: "imei-test-1",
+            computer_name: "ctdozlite-blood",
+            uid: "123456",
+            display_name: "Nguyễn \"Blood\" Văn A",
+            send2me_id: "999999",
+            zpw_sek: "sek-token-value",
+            zpw_enk: "0123456789ABCDEF",
+            friend_host: "https://tt-friend-wpa.api.zaloapp.com",
+            profile_host: "https://tt-profile-wpa.chat.zalo.me",
+            chat_host: "https://tt-chat3-wpa.api.zaloapp.com",
+            group_host: "https://tt-group-wpa.api.zaloapp.com",
+            convers_host: "https://tt-convers-wpa.chat.zalo.me",
+            cloud_msg_host: "https://tt-group-cm.api.zaloapp.com",
+            lp_chat_host: "https://p4-msg-chat.zaloapp.com",
+        }
+        save_session(sess)?
+        let .Some(loaded) = load_session() else {
+            assert false
+            return
+        }
+        assert loaded.uid == "123456"
+        assert loaded.display_name == "Nguyễn \"Blood\" Văn A"
+        assert loaded.zpw_sek == "sek-token-value"
+        assert loaded.convers_host == "https://tt-convers-wpa.chat.zalo.me"
+        assert loaded.lp_chat_host == "https://p4-msg-chat.zaloapp.com"
+        delete_session_file()
+        assert load_session().is_none()
+    }
+}
+
+test "AppState transitions and headless UI draw work cleanly" {
+    let s = new_app_state("test-imei")
+    assert s.screen is .QrLogin
+    apply_backend_event(mut s, .BootstrapDone {
+        session: .Some(ZaloSession {
+            imei: "test-imei",
+            computer_name: "ctdozlite-blood",
+            uid: "42",
+            display_name: "Tester",
+            send2me_id: "100",
+            zpw_sek: "sek",
+            zpw_enk: "0123456789ABCDEF",
+            friend_host: "https://tt-friend-wpa.api.zaloapp.com",
+            profile_host: "https://tt-profile-wpa.chat.zalo.me",
+            chat_host: "https://tt-chat3-wpa.api.zaloapp.com",
+            group_host: "https://tt-group-wpa.api.zaloapp.com",
+            convers_host: "https://tt-convers-wpa.chat.zalo.me",
+            cloud_msg_host: "https://tt-group-cm.api.zaloapp.com",
+            lp_chat_host: "https://p4-msg-chat.zaloapp.com",
+        }),
+        friends: [
+            FriendEntry { user_id: "200", display_name: "Minh Anh", status_text: "Đang hoạt động", is_online: true },
+        ],
+        groups: [
+            GroupEntry { group_id: "300", name: "Nhóm Dev", total_members: 5u64 },
+        ],
+        messages: [
+            SyncedMessage {
+                msg_id: "m1",
+                thread_id: "300",
+                is_group: true,
+                uid_from: "200",
+                sender: "Minh Anh",
+                text: "Chào cả nhóm",
+                ts_ms: 1700000000000,
+                time_str: "05:13",
+                from_me: false,
+                msg_type: "webchat",
+            },
+        ],
+        err_msg: .None,
+    })
+    assert s.screen is .Authenticated
+    assert s.conversations.len() == 3u64
+    assert s.conversations[1].is_group
+    assert s.conversations[1].messages.len() == 1u64
+
+    // Deduplication test: re-merging same msg_id must not duplicate
+    let extra: [SyncedMessage; 1] = [
+        SyncedMessage {
+            msg_id: "m1",
+            thread_id: "300",
+            is_group: true,
+            uid_from: "200",
+            sender: "Minh Anh",
+            text: "Chào cả nhóm",
+            ts_ms: 1700000000000,
+            time_str: "05:13",
+            from_me: false,
+            msg_type: "webchat",
+        },
+    ]
+    assert merge_synced_messages(mut s, extra, true) == 0u64
+
+    // Poll params + VN HH:MM + threads cache round-trip
+    let ps = PollState {}
+    let pp = encode_poll_params(ps)
+    assert pp.starts_with("1,1,")
+    assert format_vn_hhmm(1700000000000) == "05:13"
+    assert clean_thread_id("group_12345") == "12345"
+    provide { std.sys.MemFs } {
+        let .Some(cache) = export_threads_cache(s) else {
+            assert false
+            return
+        }
+        save_threads_cache(cache)
+        let .Some(back) = load_threads_cache("42") else {
+            assert false
+            return
+        }
+        assert back.threads.len() == 3u64
+        assert back.threads[1].messages.len() == 1u64
+    }
+
+    update_state(mut s, .InsertSampleFile)
+    update_state(mut s, .InsertSampleContact)
+    update_state(mut s, .InsertSamplePhoto)
+    update_state(mut s, .SendBuzz)
+    update_state(mut s, .InsertSmiley { code: "=))" })
+    update_state(mut s, .CyclePresence)
+    update_state(mut s, .SelectConv { idx: 1u64 })
+    update_state(mut s, .PinLastMessage)
+    update_state(mut s, .SelectConv { idx: 0u64 })
+    update_state(mut s, .ToggleReaction { msg_idx: 0u64 })
+    assert s.conversations[0].messages.len() == 4u64
+    assert s.conversations[0].messages[0].reaction_count == 3u64
+    assert s.conversations[0].messages[3].kind is .Buzz
+    assert s.composer_text.contains("=))")
+    assert s.presence is .Busy
+    assert s.open_tabs.len() == 2u64
+    assert s.chat_win_open
+
+    update_state(mut s, .CycleTheme)
+    assert s.ym_theme is .SilverSlate
+    update_state(mut s, .SelectBuddyTab { tab: .Updates })
+    assert s.buddy_tab is .Updates
+    update_state(mut s, .SelectBuddyTab { tab: .Contacts })
+
+    let pack = build_ym_icon_pack()
+    assert pack.smiley_online.w == 32u32
+    assert pack.avatar_self.w == 64u32
+    assert pack.ic_video.rgba.len() == 32u64 * 32u64 * 4u64
+
+    let dummy_icons = YmIconIds {}
+    let sc_buddy = ui.Scene.open<Msg>(1024u64, 320.0, 680.0)
+    draw_window(.BuddyList, s, dummy_icons, mut sc_buddy.draft)
+    assert sc_buddy.draft.decl.kind.len() > 0u64
+
+    let sc_chat = ui.Scene.open<Msg>(1024u64, 670.0, 550.0)
+    draw_window(.Chat, s, dummy_icons, mut sc_chat.draft)
+    assert sc_chat.draft.decl.kind.len() > 0u64
+}

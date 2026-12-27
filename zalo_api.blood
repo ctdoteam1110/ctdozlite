@@ -1,0 +1,1531 @@
+/// Real Zalo PC authenticated REST & Long-Polling Sync API client in pure Blood 0.0.25.
+/// Matches `ctdozlite` (`zalo-rust/src/chat.rs` & `session.rs`):
+/// - `fetch_login_info`: parses `zpw_enk`, `uid`, `send2me_id`, `zpw_service_map_v3`, `zpw_chts_new`
+/// - `fetch_friends`: `GET /api/social/friend/getfriends` (multi-host failover)
+/// - `fetch_groups`: `GET /api/group/getlg/v4` + `POST /api/group/getmg-v2`
+/// - `fetch_last_msgs`: `GET /api/preloadconvers/get-last-msgs` (recent 1-1 & group threads)
+/// - `fetch_cloud_messages`: `GET /api/cm/getrecentv2` (Cloud của tôi & group history)
+/// - `fetch_group_history`: `GET /api/group/history` fallback
+/// - `poll_lp_chat`: `GET {lp_chat_host}/?...` live long-polling (`PollState`)
+/// - `send_text_message` (1-1 `POST /api/message/sms`) & `send_group_message` (`POST /api/group/sendmsg`)
+/// - `save_session` / `load_session` (`blood_session.json`) & `save_threads_cache` / `load_threads_cache`
+namespace ctdozlite_blood
+
+pub const SESSION_FILE: str = "blood_session.json"
+pub const THREADS_CACHE_FILE: str = "blood_threads_cache.json"
+
+priv const DEFAULT_FRIEND_HOST: str = "https://tt-friend-wpa.api.zaloapp.com"
+priv const DEFAULT_PROFILE_HOST: str = "https://tt-profile-wpa.chat.zalo.me"
+priv const DEFAULT_CHAT_HOST: str = "https://tt-chat3-wpa.api.zaloapp.com"
+priv const DEFAULT_GROUP_HOST: str = "https://tt-group-wpa.api.zaloapp.com"
+priv const DEFAULT_CONVERS_HOST: str = "https://tt-convers-wpa.chat.zalo.me"
+priv const DEFAULT_CLOUD_MSG_HOST: str = "https://tt-group-cm.api.zaloapp.com"
+priv const DEFAULT_LP_CHAT_HOST: str = "https://p4-msg-chat.zaloapp.com"
+
+@derive(Copy, Eq, Show)
+pub enum ApiError {
+    Network
+    HttpStatusNotOk
+    InvalidJson
+    MissingLoginInfoData
+    MissingZpwEnk
+    CryptoFailed
+    SendRejected
+    LoginInfoFailed
+}
+
+@derive(std.Json)
+pub struct ZaloSession {
+    pub imei: str
+    pub computer_name: str
+    pub uid: str
+    pub display_name: str
+    pub send2me_id: str
+    pub zpw_sek: str
+    pub zpw_enk: str
+    pub friend_host: str
+    pub profile_host: str
+    pub chat_host: str
+    pub group_host: str
+    pub convers_host: str
+    pub cloud_msg_host: str
+    pub lp_chat_host: str
+}
+
+pub struct ClearUnreadThread {
+    pub peer_id: str
+    pub is_group: bool
+}
+
+pub struct LastMsgsResult {
+    pub messages: Vec<SyncedMessage>
+    pub clear_unreads: Vec<ClearUnreadThread>
+}
+
+pub struct PollLpResult {
+    pub messages: Vec<SyncedMessage>
+    pub has_more: bool
+}
+
+pub struct ProfileEntry {
+    pub user_id: str
+    pub display_name: str
+}
+
+pub struct FriendEntry {
+    pub user_id: str
+    pub display_name: str
+    pub status_text: str
+    pub is_online: bool
+}
+
+pub struct GroupEntry {
+    pub group_id: str
+    pub name: str
+    pub total_members: u64
+}
+
+@derive(std.Json)
+pub struct SyncedMessage {
+    pub msg_id: str
+    pub thread_id: str
+    pub is_group: bool
+    pub uid_from: str
+    pub sender: str
+    pub text: str
+    pub ts_ms: i64
+    pub time_str: str
+    pub from_me: bool
+    pub msg_type: str
+}
+
+@derive(std.Json)
+pub struct CachedThread {
+    pub peer_id: str
+    pub name: str
+    pub is_cloud: bool
+    pub is_group: bool
+    pub online: bool
+    pub subtitle: str
+    pub last_time: str
+    pub messages: Vec<SyncedMessage>
+}
+
+@derive(std.Json)
+pub struct CachedThreadsFile {
+    pub uid: str
+    pub threads: Vec<CachedThread>
+}
+
+@derive(std.Json)
+pub struct QueueCursor {
+    pub lastId: str
+    pub ids: Vec<str>
+}
+
+pub struct PollState {
+    pub last_action_id: str = "1"
+    pub last_action_id_other: str = "1"
+    pub q1: QueueCursor = QueueCursor { lastId: "1", ids: [] }
+    pub q2: QueueCursor = QueueCursor { lastId: "1", ids: [] }
+    pub q3: QueueCursor = QueueCursor { lastId: "1", ids: [] }
+}
+
+@derive(std.Json)
+priv struct LoginInfoPayload {
+    pub imei: str
+    pub computer_name: str
+    pub language: str
+    pub ts: i64
+}
+
+@derive(std.Json)
+priv struct FriendsPayload {
+    pub incInvalid: i64
+    pub page: i64
+    pub count: i64
+    pub avatar_size: i64
+    pub actiontime: i64
+    pub imei: str
+}
+
+@derive(std.Json)
+priv struct SmsPayload {
+    pub toid: str
+    pub message: str
+    pub clientId: u64
+    pub imei: str
+}
+
+@derive(std.Json)
+priv struct GroupSmsPayload {
+    pub grid: str
+    pub message: str
+    pub clientId: u64
+    pub imei: str
+    pub visibility: i64
+}
+
+@derive(std.Json)
+priv struct LastMsgsPayload {
+    pub threadIdLocalMsgId: str
+    pub imei: str
+}
+
+@derive(std.Json)
+priv struct GroupMgPayload {
+    pub gridVerMap: str
+    pub imei: str
+}
+
+@derive(std.Json)
+priv struct GroupHistPayload {
+    pub grid: str
+    pub count: u64
+    pub imei: str
+}
+
+@derive(std.Json)
+priv struct CloudMsgPayload {
+    pub groupId: str
+    pub globalMsgId: str
+    pub count: u64
+    pub msgIds: Vec<str>
+    pub imei: str
+    pub src: i64
+}
+
+@derive(std.Json)
+priv struct CloudMsgOaPayload {
+    pub groupId: str
+    pub globalMsgId: str
+    pub count: u64
+    pub msgIds: Vec<str>
+    pub imei: str
+    pub isOA: i64
+    pub src: i64
+}
+
+@derive(std.Json)
+priv struct MiniProfilesPayload {
+    pub friend_pversion_map: Vec<str>
+}
+
+priv fn api_unix_now_sec() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000
+}
+
+priv fn api_unix_now_ms() -> u64 needs { std.sys.Clock } {
+    let ms = std.sys.Clock.wall().ns / 1000000
+    if ms > 0 { ms.to_u64() } else { 1u64 }
+}
+
+pub fn format_vn_hhmm(ts_ms: i64) -> str {
+    if ts_ms <= 0 {
+        return ""
+    }
+    let secs = if ts_ms > 1000000000000 { ts_ms / 1000 } else { ts_ms }
+    let vn_secs = secs + 7 * 3600
+    let day_secs = ((vn_secs % 86400) + 86400) % 86400
+    let hh = day_secs / 3600
+    let mm = (day_secs % 3600) / 60
+    let h_str = if hh < 10 { "0${hh}" } else { "${hh}" }
+    let m_str = if mm < 10 { "0${mm}" } else { "${mm}" }
+    "${h_str}:${m_str}"
+}
+
+pub fn clean_thread_id(id: str) -> str {
+    let s = id.trim()
+    if s.starts_with("group_") {
+        return s[6..s.len()].clone()
+    }
+    if s.starts_with("g_") || s.starts_with("G_") {
+        return s[2..s.len()].clone()
+    }
+    if s.starts_with("g") || s.starts_with("G") {
+        if s.len() > 1u64 {
+            return s[1..s.len()].clone()
+        }
+    }
+    s
+}
+
+pub fn is_valid_numeric_id(id: str) -> bool {
+    let c = clean_thread_id(id)
+    if c.is_empty() || c == "0" {
+        return false
+    }
+    for i in 0..c.len() {
+        let b = c.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn http_post_form(url: str, cookie_header: str, form_body: str) -> HttpResp needs { http.Client } fails { ApiError } {
+    let req = try {
+        let r0 = http.ClientRequest.post(url)
+        let r1 = r0.with_header("User-Agent", ZALO_USER_AGENT)?
+        let r2 = r1.with_header("Origin", "https://chat.zalo.me")?
+        let r3 = r2.with_header("Referer", "https://chat.zalo.me/")?
+        let r4 = r3.with_header("Accept", "application/json, text/plain, */*")?
+        let r5 = r4.with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let r6 = r5.with_header("Cookie", cookie_header)?
+        r6.with_text_body(form_body)
+    } catch {
+        _ => fail .Network
+    }
+
+    let resp = try {
+        provide { http.Client.Decompress(4u64 * 1024u64 * 1024u64) } {
+            http.Client.execute(req)?
+        }
+    } catch {
+        _ => fail .Network
+    }
+
+    HttpResp {
+        status: resp.status,
+        body: resp.body,
+        zpw_sek: .None,
+    }
+}
+
+priv fn cur_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cur_str_or_num(c: std.json.Cursor, key: str) -> Option<str> {
+    let f_opt = try { c.opt_field(key)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(f) = f_opt else { return .None }
+    let k = try { f.kind()? } catch { std.json.Bad { .. } => return .None }
+    match k {
+        .Str => try { .Some(f.as_str()?) } catch { std.json.Bad { .. } => .None }
+        .Number => try { .Some("${f.as_i64()?}") } catch { std.json.Bad { .. } => .None }
+        _ => .None
+    }
+}
+
+priv fn cur_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    let f_opt = try { c.opt_field(key)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(f) = f_opt else { return .None }
+    let k = try { f.kind()? } catch { std.json.Bad { .. } => return .None }
+    match k {
+        .Number => try { .Some(f.as_i64()?) } catch { std.json.Bad { .. } => .None }
+        .Str => {
+            let s = try { f.as_str()? } catch { std.json.Bad { .. } => return .None }
+            try { .Some(std.num.parse_i64(s.trim())?) } catch { _ => .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn normalize_host_url(raw_url: str) -> Option<str> {
+    let trimmed = raw_url.trim()
+    while trimmed.ends_with("/") && trimmed.len() > 1u64 {
+        trimmed = trimmed[0..(trimmed.len() - 1u64)].clone()
+    }
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        .Some(trimmed)
+    } else {
+        .Some("https://${trimmed}")
+    }
+}
+
+priv fn extract_first_url_field(obj: std.json.Cursor, key: str) -> Option<str> {
+    let entry_opt = try { obj.opt_field(key)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(entry) = entry_opt else { return .None }
+    let k = try { entry.kind()? } catch { std.json.Bad { .. } => return .None }
+    let raw_url = match k {
+        .Str => try { entry.as_str()? } catch { std.json.Bad { .. } => return .None }
+        .Array => {
+            let first = try { entry.index(0u64)? } catch { std.json.Bad { .. } => return .None }
+            try { first.as_str()? } catch { std.json.Bad { .. } => return .None }
+        }
+        _ => return .None
+    }
+    normalize_host_url(raw_url)
+}
+
+priv fn extract_service_host(cfg: std.json.Cursor, key: str) -> Option<str> {
+    let sm_opt = try {
+        let v1 = cfg.opt_field("zpw_service_map_v3")?
+        if v1.is_some() { v1 } else { cfg.opt_field("zpw_service_map_new")? }
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(sm) = sm_opt else { return .None }
+    extract_first_url_field(sm, key)
+}
+
+/// Unwrap `{ data: "<aes_b64 or json string>" }` recursively (handles 2-layer Zalo envelopes).
+priv fn decrypt_api_body(secret_key: [u8], resp_body: [u8]) -> Vec<u8> {
+    let cur_bytes: Vec<u8> = Vec.with_capacity(resp_body.len)
+    for i in 0..resp_body.len { cur_bytes.push(resp_body[i]) }
+
+    for _ in 0..3u64 {
+        let root = std.json.Cursor.new(cur_bytes.view_of())
+        let dv_opt = try { root.opt_field("data")? } catch { std.json.Bad { .. } => break }
+        let .Some(dv) = dv_opt else { break }
+        let dvk = try { dv.kind()? } catch { std.json.Bad { .. } => break }
+        if !(dvk is .Str) { break }
+        let enc_str = try { dv.as_str()? } catch { std.json.Bad { .. } => break }
+        let trimmed = enc_str.trim()
+        if trimmed.is_empty() { break }
+        if (trimmed.starts_with("{") && trimmed.ends_with("}")) || (trimmed.starts_with("[") && trimmed.ends_with("]")) {
+            cur_bytes = std.bytes.of_str(trimmed)
+            continue
+        }
+        let dec = try {
+            decode_aes_b64(secret_key, trimmed)?
+        } catch {
+            _ => break
+        }
+        cur_bytes = std.bytes.of_str(dec)
+    }
+    cur_bytes
+}
+
+/// Unwrap outer `{ data: ... }` or `{ data: { data: ... } }` cursor.
+priv fn unwrap_data_node(root: std.json.Cursor) -> std.json.Cursor {
+    let cur = root
+    let d1 = try { cur.opt_field("data")? } catch { std.json.Bad { .. } => .None }
+    if d1 is .Some(v1) {
+        let k1 = try { v1.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+        if k1 is .Object || k1 is .Array {
+            cur = v1
+            if k1 is .Object {
+                let d2 = try { cur.opt_field("data")? } catch { std.json.Bad { .. } => .None }
+                if d2 is .Some(v2) {
+                    let k2 = try { v2.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                    if k2 is .Object || k2 is .Array {
+                        cur = v2
+                    }
+                }
+            }
+        }
+    }
+    cur
+}
+
+/// `GET /api/login/getLoginInfo` — turns `zpw_sek` into `zpw_enk`, `uid`, `send2me_id`, and all service hosts.
+pub fn fetch_login_info(
+    imei: str,
+    computer_name: str,
+    zpw_sek: str,
+    fallback_name: str,
+) -> ZaloSession needs { WinHttpSys, std.sys.Clock } fails { ApiError } {
+    let ts = api_unix_now_sec()
+    let payload = std.json.encode(LoginInfoPayload {
+        imei: imei.clone(),
+        computer_name: computer_name.clone(),
+        language: "vi",
+        ts,
+    })
+
+    let pc = try {
+        ParamCipher.new(ZPW_TYPE, imei, ts, "9f4a2c1e8b")?
+    } catch {
+        _ => fail .CryptoFailed
+    }
+    let enc_b64 = try {
+        pc.encrypt_payload_b64(payload)?
+    } catch {
+        _ => fail .CryptoFailed
+    }
+    let sig = pc.compute_sign_key("getlogininfo", ZPW_TYPE, ZPW_VER, enc_b64)
+
+    let q_params: [SignParam; 7] = [
+        SignParam { key: "client_version", val: ZPW_VER },
+        SignParam { key: "enc_ver", val: "v2" },
+        SignParam { key: "params", val: enc_b64 },
+        SignParam { key: "signkey", val: sig },
+        SignParam { key: "type", val: ZPW_TYPE },
+        SignParam { key: "zcid", val: pc.zcid.clone() },
+        SignParam { key: "zcid_ext", val: pc.zcid_ext.clone() },
+    ]
+    let query = ""
+    for i in 0..7u64 {
+        if i > 0u64 { query.push("&") }
+        query.push(q_params[i].key)
+        query.push("=")
+        query.push(url_encode(q_params[i].val))
+    }
+
+    let cookie = "zpw_sek=${zpw_sek}"
+    let hosts: [str; 2] = ["https://wpa.zaloapp.com", "https://wpa.chat.zalo.me"]
+    let last_err = ApiError.LoginInfoFailed
+
+    for host in hosts {
+        let url = "${host}/api/login/getLoginInfo?${query}&nretry=0"
+        let resp = try {
+            win_http_get(url, .Some(cookie.clone()), 15000)?
+        } catch {
+            _ => { last_err = .Network; continue }
+        }
+        if resp.status != 200u16 {
+            last_err = .HttpStatusNotOk
+            continue
+        }
+
+        let dec_bytes = decrypt_api_body(pc.encrypt_key, resp.body.view_of())
+        if dec_bytes.is_empty() {
+            last_err = .MissingLoginInfoData
+            continue
+        }
+        let cfg = unwrap_data_node(std.json.Cursor.new(dec_bytes.view_of()))
+        let zpw_enk = cur_opt_str(cfg, "zpw_enk") ?? ""
+        if zpw_enk.is_empty() {
+            last_err = .MissingZpwEnk
+            continue
+        }
+
+        let uid = cur_str_or_num(cfg, "uid") ?? (cur_str_or_num(cfg, "userId") ?? "")
+        let send2me = cur_str_or_num(cfg, "send2me_id") ?? ""
+        let disp = cur_opt_str(cfg, "display_name") ?? fallback_name.clone()
+        let acc_opt = try { cfg.opt_field("account")? } catch { std.json.Bad { .. } => .None }
+        if acc_opt is .Some(acc) {
+            if cur_opt_str(acc, "display_name") is .Some(dn) {
+                if !dn.is_empty() { disp = dn }
+            }
+        }
+        if disp.is_empty() { disp = "Zalo User" }
+
+        let friend_host = extract_service_host(cfg, "friend") ?? DEFAULT_FRIEND_HOST
+        let profile_host = extract_service_host(cfg, "profile") ?? DEFAULT_PROFILE_HOST
+        let chat_host = extract_service_host(cfg, "chat") ?? DEFAULT_CHAT_HOST
+        let group_host = extract_service_host(cfg, "group") ?? DEFAULT_GROUP_HOST
+        let convers_host = extract_service_host(cfg, "conversation") ?? DEFAULT_CONVERS_HOST
+        let cloud_msg_host = extract_service_host(cfg, "group_cloud_message") ?? DEFAULT_CLOUD_MSG_HOST
+        let lp_chat_host = extract_first_url_field(cfg, "zpw_chts_new") ?? DEFAULT_LP_CHAT_HOST
+        let final_sek = resp.zpw_sek ?? zpw_sek.clone()
+
+        return ZaloSession {
+            imei: imei.clone(),
+            computer_name: computer_name.clone(),
+            uid,
+            display_name: disp,
+            send2me_id: send2me,
+            zpw_sek: final_sek,
+            zpw_enk,
+            friend_host,
+            profile_host,
+            chat_host,
+            group_host,
+            convers_host,
+            cloud_msg_host,
+            lp_chat_host,
+        }
+    }
+    fail last_err
+}
+
+/// `GET {friend_host}/api/social/friend/getfriends` with multi-host failover.
+pub fn fetch_friends(sess: ZaloSession) -> Vec<FriendEntry> needs { WinHttpSys } fails { ApiError } {
+    let body_json = std.json.encode(FriendsPayload {
+        incInvalid: 1,
+        page: 1,
+        count: 200,
+        avatar_size: 160,
+        actiontime: 0,
+        imei: sess.imei.clone(),
+    })
+
+    let secret_key = parse_secret_key(sess.zpw_enk)
+    let enc_b64 = try {
+        encode_aes_b64(secret_key.view_of(), body_json)?
+    } catch {
+        _ => fail .CryptoFailed
+    }
+    let enc_param = url_encode(enc_b64)
+    let cookie = "zpw_sek=${sess.zpw_sek}"
+
+    let hosts: [str; 4] = [
+        sess.friend_host.clone(),
+        DEFAULT_FRIEND_HOST,
+        "https://tt-friend-wpa.chat.zalo.me",
+        "https://tt-profile-wpa.chat.zalo.me",
+    ]
+
+    let last_err = ApiError.HttpStatusNotOk
+    for hi in 0..4u64 {
+        let host = hosts[hi]
+        if host.is_empty() { continue }
+        if hi > 0u64 && host == sess.friend_host { continue }
+
+        let url = "${host}/api/social/friend/getfriends?zpw_ver=${ZPW_VER}&zpw_type=${ZPW_TYPE}&params=${enc_param}"
+        let resp = try {
+            win_http_get(url, .Some(cookie.clone()), 15000)?
+        } catch {
+            _ => { last_err = .Network; continue }
+        }
+        if resp.status != 200u16 {
+            last_err = .HttpStatusNotOk
+            continue
+        }
+
+        let dec_bytes = decrypt_api_body(secret_key.view_of(), resp.body.view_of())
+        if dec_bytes.is_empty() {
+            last_err = .CryptoFailed
+            continue
+        }
+        let node = unwrap_data_node(std.json.Cursor.new(dec_bytes.view_of()))
+        let nk = try { node.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+        let arr_opt: Option<std.json.Cursor> = match nk {
+            .Array => .Some(node)
+            .Object => try { node.opt_field("friends")? } catch { std.json.Bad { .. } => .None }
+            _ => .None
+        }
+
+        let out: Vec<FriendEntry> = []
+        if arr_opt is .Some(arr) {
+            let iter = arr
+            loop {
+                let next_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(item) = next_opt else { break }
+                let ik = try { item.kind()? } catch { std.json.Bad { .. } => continue }
+                if !(ik is .Object) { continue }
+                let .Some(uid_str) = cur_str_or_num(item, "userId") else { continue }
+                let name = cur_opt_str(item, "displayName") ?? (cur_opt_str(item, "zaloName") ?? (cur_opt_str(item, "username") ?? "Zalo User"))
+                let status_text = cur_opt_str(item, "status") ?? ""
+                let is_online = try {
+                    if item.opt_field("isOnline")? is .Some(onv) {
+                        match onv.kind()? {
+                            .Bool => onv.as_bool()?
+                            .Number => onv.as_i64()? != 0
+                            _ => false
+                        }
+                    } else {
+                        false
+                    }
+                } catch {
+                    std.json.Bad { .. } => false
+                }
+                out.push(FriendEntry {
+                    user_id: uid_str,
+                    display_name: name,
+                    status_text,
+                    is_online,
+                })
+            }
+        }
+        return out
+    }
+    fail last_err
+}
+
+/// `POST {profile_host}/api/social/group/members` — resolves display names for non-friend / OA / recent user IDs.
+pub fn fetch_mini_profiles(
+    sess: ZaloSession,
+    user_ids: [str],
+) -> Vec<ProfileEntry> needs { WinHttpSys } fails { ApiError } {
+    if user_ids.len == 0u64 { return [] }
+    let versioned: Vec<str> = []
+    for i in 0..user_ids.len {
+        let uid = clean_thread_id(user_ids[i])
+        if is_valid_numeric_id(uid) {
+            versioned.push("${uid}_0")
+        }
+    }
+    if versioned.is_empty() { return [] }
+
+    let body_json = std.json.encode(MiniProfilesPayload { friend_pversion_map: versioned })
+    let secret_key = parse_secret_key(sess.zpw_enk)
+    let enc_b64 = try {
+        encode_aes_b64(secret_key.view_of(), body_json)?
+    } catch {
+        _ => fail .CryptoFailed
+    }
+    let form = "params=${url_encode(enc_b64)}"
+    let cookie = "zpw_sek=${sess.zpw_sek}"
+    let host = if sess.profile_host.is_empty() { DEFAULT_PROFILE_HOST } else { sess.profile_host }
+    let url = "${host}/api/social/group/members?zpw_ver=${ZPW_VER}&zpw_type=${ZPW_TYPE}"
+    let resp = try {
+        win_http_post_form(url, cookie, form, 15000)?
+    } catch {
+        _ => fail .Network
+    }
+    if resp.status != 200u16 { fail .HttpStatusNotOk }
+    let dec = decrypt_api_body(secret_key.view_of(), resp.body.view_of())
+    if dec.is_empty() { return [] }
+
+    let node = unwrap_data_node(std.json.Cursor.new(dec.view_of()))
+    let prof_opt = try { node.opt_field("profiles")? } catch { std.json.Bad { .. } => .None }
+    let map_cur = if prof_opt is .Some(p) { p } else { node }
+    let mk = try { map_cur.kind()? } catch { std.json.Bad { .. } => return [] }
+    if !(mk is .Object) { return [] }
+
+    let out: Vec<ProfileEntry> = []
+    let iter = map_cur
+    loop {
+        let fld = try { iter.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = fld else { break }
+        let fkey = try { std.text.from_utf8_slice(f.key_raw)? } catch { _ => "" }
+        if fkey.is_empty() { continue }
+        let dn = cur_opt_str(f.value, "displayName")
+            ?? (cur_opt_str(f.value, "zaloName")
+            ?? (cur_opt_str(f.value, "name")
+            ?? (cur_opt_str(f.value, "display_name") ?? "")))
+        if !dn.is_empty() {
+            out.push(ProfileEntry { user_id: clean_thread_id(fkey), display_name: dn })
+        }
+    }
+    out
+}
+
+/// `GET /api/group/getlg/v4` + `POST /api/group/getmg-v2` — fetches all real Zalo groups and their metadata.
+pub fn fetch_groups(sess: ZaloSession) -> Vec<GroupEntry> needs { WinHttpSys } fails { ApiError } {
+    let secret_key = parse_secret_key(sess.zpw_enk)
+    let cookie = "zpw_sek=${sess.zpw_sek}"
+    let hosts: [str; 3] = [
+        sess.group_host.clone(),
+        DEFAULT_GROUP_HOST,
+        "https://tt-group-wpa.chat.zalo.me",
+    ]
+
+    let gids: Vec<str> = []
+    let winning_host = sess.group_host.clone()
+    let got_list = false
+    for hi in 0..3u64 {
+        let host = hosts[hi]
+        if host.is_empty() { continue }
+        if hi > 0u64 && host == sess.group_host { continue }
+
+        let url = "${host}/api/group/getlg/v4?zpw_ver=${ZPW_VER}&zpw_type=${ZPW_TYPE}"
+        let resp = try {
+            win_http_get(url, .Some(cookie.clone()), 15000)?
+        } catch {
+            _ => continue
+        }
+        if resp.status != 200u16 { continue }
+        let dec_bytes = decrypt_api_body(secret_key.view_of(), resp.body.view_of())
+        if dec_bytes.is_empty() { continue }
+        let node = unwrap_data_node(std.json.Cursor.new(dec_bytes.view_of()))
+        let gvm_opt = try { node.opt_field("gridVerMap")? } catch { std.json.Bad { .. } => .None }
+        if gvm_opt is .Some(gvm) {
+            let iter = gvm
+            loop {
+                let fld = try { iter.next_field()? } catch { std.json.Bad { .. } => break }
+                let .Some(f) = fld else { break }
+                let fkey = try { std.text.from_utf8_slice(f.key_raw)? } catch { _ => "" }
+                if !fkey.is_empty() {
+                    gids.push(fkey)
+                }
+            }
+        }
+        winning_host = host.clone()
+        got_list = true
+        break
+    }
+
+    if !got_list {
+        fail .Network
+    }
+    if gids.is_empty() {
+        return []
+    }
+
+    let gv_json = "{"
+    for i in 0..gids.len() {
+        if i > 0u64 { gv_json.push(",") }
+        gv_json.push("\"${gids[i]}\":0")
+    }
+    gv_json.push("}")
+
+    let body_json = std.json.encode(GroupMgPayload {
+        gridVerMap: gv_json,
+        imei: sess.imei.clone(),
+    })
+    let enc_b64 = try {
+        encode_aes_b64(secret_key.view_of(), body_json)?
+    } catch {
+        _ => fail .CryptoFailed
+    }
+    let form = "params=${url_encode(enc_b64)}"
+    let mg_url = "${winning_host}/api/group/getmg-v2?zpw_ver=${ZPW_VER}&zpw_type=${ZPW_TYPE}"
+
+    let names: Map<str, str> = Map.new()
+    let counts: Map<str, u64> = Map.new()
+    let removed: Set<str> = Set.new()
+
+    let mg_resp_res = try win_http_post_form(mg_url, cookie, form, 15000)
+    if mg_resp_res is .Ok(mg_resp) {
+        if mg_resp.status == 200u16 {
+            let dec_mg = decrypt_api_body(secret_key.view_of(), mg_resp.body.view_of())
+            if !dec_mg.is_empty() {
+                let mg_node = unwrap_data_node(std.json.Cursor.new(dec_mg.view_of()))
+                let rem_opt = try { mg_node.opt_field("removedsGroup")? } catch { std.json.Bad { .. } => .None }
+                if rem_opt is .Some(rem_arr) {
+                    let riter = rem_arr
+                    loop {
+                        let nxt = try { riter.next_elem()? } catch { std.json.Bad { .. } => break }
+                        let .Some(rv) = nxt else { break }
+                        let rs = try { rv.as_str()? } catch { std.json.Bad { .. } => "" }
+                        if !rs.is_empty() {
+                            let _ = removed.insert(rs)
+                        }
+                    }
+                }
+                let info_opt = try { mg_node.opt_field("gridInfoMap")? } catch { std.json.Bad { .. } => .None }
+                if info_opt is .Some(info_map) {
+                    let iiter = info_map
+                    loop {
+                        let fld = try { iiter.next_field()? } catch { std.json.Bad { .. } => break }
+                        let .Some(f) = fld else { break }
+                        let fkey = try { std.text.from_utf8_slice(f.key_raw)? } catch { _ => "" }
+                        if fkey.is_empty() { continue }
+                        let gname = cur_opt_str(f.value, "name") ?? (cur_opt_str(f.value, "groupName") ?? (cur_opt_str(f.value, "displayName") ?? ""))
+                        if !gname.is_empty() {
+                            names.insert(fkey.clone(), gname)
+                        }
+                        let tm = cur_i64(f.value, "totalMember") ?? 0
+                        if tm > 0 {
+                            counts.insert(fkey, tm.to_u64())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let out: Vec<GroupEntry> = []
+    for i in 0..gids.len() {
+        let gid = gids[i]
+        if removed.contains(gid) { continue }
+        let name = if names.get_view(gid) is .Some(nv) { "${nv}" } else { "Nhóm ${gid}" }
+        let total: u64 = if counts.get_view(gid) is .Some(cv) { cv + 0u64 } else { 0u64 }
+        out.push(GroupEntry {
+            group_id: gid.clone(),
+            name,
+            total_members: total,
+        })
+    }
+    out
+}
+
+// =============================================================================
+// MESSAGE PARSING (matches `zalo-rust/src/chat.rs::parse_chat_message_for_account`)
+// =============================================================================
+
+priv fn extract_msg_text(c: std.json.Cursor, msg_type: str) -> str {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => return "" }
+    match k {
+        .Str => {
+            let s = try { c.as_str()? } catch { std.json.Bad { .. } => return "" }
+            let trimmed = s.trim()
+            if trimmed == "sendBubbleMessage" { return "" }
+            if (trimmed.starts_with("{") && trimmed.ends_with("}")) {
+                let inner_bytes = std.bytes.of_str(trimmed)
+                let inner = std.json.Cursor.new(inner_bytes.view_of())
+                let sub = extract_msg_text(inner, msg_type)
+                if !sub.is_empty() { return sub }
+            }
+            trimmed
+        }
+        .Object => {
+            if cur_opt_str(c, "title") is .Some(t) {
+                if !t.is_empty() { return t }
+            }
+            if cur_opt_str(c, "description") is .Some(d) {
+                if !d.is_empty() { return d }
+            }
+            if cur_opt_str(c, "msg") is .Some(m) {
+                if !m.is_empty() { return m }
+            }
+            if cur_opt_str(c, "text") is .Some(tx) {
+                if !tx.is_empty() { return tx }
+            }
+            if cur_opt_str(c, "href") is .Some(h) {
+                if !h.is_empty() { return h }
+            }
+            if msg_type.contains("photo") || msg_type == "2" { return "[Hình ảnh]" }
+            if msg_type.contains("sticker") || msg_type == "5" { return "[Sticker]" }
+            if msg_type.contains("voice") || msg_type == "3" { return "[Tin nhắn thoại]" }
+            if msg_type.contains("video") || msg_type == "18" { return "[Video]" }
+            if msg_type.contains("file") || msg_type == "19" { return "[Tệp đính kèm]" }
+            if msg_type.contains("undo") || msg_type == "31" { return "[Tin nhắn đã thu hồi]" }
+            ""
+        }
+        _ => ""
+    }
+}
+
+priv fn parse_one_wire_msg(
+    m_cur: std.json.Cursor,
+    is_group_hint: bool,
+    fallback_thread_id: str,
+    self_uid: str,
+) -> Option<SyncedMessage> {
+    let mk = try { m_cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(mk is .Object) { return .None }
+
+    let msg_type = cur_str_or_num(m_cur, "msgType") ?? ""
+    if msg_type == "chat.reaction" || msg_type == "chat.del" {
+        return .None
+    }
+
+    let msg_id = cur_str_or_num(m_cur, "msgId")
+        ?? (cur_str_or_num(m_cur, "globalMsgId")
+        ?? (cur_str_or_num(m_cur, "cliMsgId")
+        ?? (cur_str_or_num(m_cur, "id") ?? "")))
+
+    let text = ""
+    let content_opt = try { m_cur.opt_field("content")? } catch { std.json.Bad { .. } => .None }
+    if content_opt is .Some(cv) {
+        text = extract_msg_text(cv, msg_type)
+    }
+    if text.is_empty() {
+        let msg_opt = try { m_cur.opt_field("msg")? } catch { std.json.Bad { .. } => .None }
+        if msg_opt is .Some(mv) {
+            text = extract_msg_text(mv, msg_type)
+        }
+    }
+    if text.is_empty() {
+        if msg_type.contains("photo") || msg_type == "2" {
+            text = "[Hình ảnh]"
+        } else if msg_type.contains("sticker") || msg_type == "5" {
+            text = "[Sticker]"
+        } else if msg_type.contains("voice") || msg_type == "3" {
+            text = "[Tin nhắn thoại]"
+        } else if msg_type.contains("video") || msg_type == "18" {
+            text = "[Video]"
+        } else if msg_type.contains("file") || msg_type == "19" {
+            text = "[Tệp đính kèm]"
+        } else if msg_type.contains("undo") || msg_type == "31" {
+            text = "[Tin nhắn đã thu hồi]"
+        }
+    }
+    if text.is_empty() && msg_id.is_empty() {
+        return .None
+    }
+    if text.is_empty() {
+        return .None
+    }
+
+    let uid_from = cur_str_or_num(m_cur, "uidFrom")
+        ?? (cur_str_or_num(m_cur, "fromUid")
+        ?? (cur_str_or_num(m_cur, "fromId") ?? ""))
+    let id_to = cur_str_or_num(m_cur, "idTo")
+        ?? (cur_str_or_num(m_cur, "toId")
+        ?? (cur_str_or_num(m_cur, "grid")
+        ?? (cur_str_or_num(m_cur, "groupId") ?? "")))
+
+    let from_me = uid_from == "0" || uid_from.is_empty() || (!self_uid.is_empty() && uid_from == self_uid)
+    let is_group = is_group_hint || (cur_i64(m_cur, "isGroup") ?? 0) != 0 || (cur_str_or_num(m_cur, "grid").is_some())
+
+    let thread_id = if !fallback_thread_id.is_empty() {
+        clean_thread_id(fallback_thread_id)
+    } else if is_group {
+        clean_thread_id(if !id_to.is_empty() && id_to != "0" { id_to } else { uid_from })
+    } else if from_me {
+        clean_thread_id(id_to)
+    } else {
+        clean_thread_id(if !uid_from.is_empty() && uid_from != "0" { uid_from } else { id_to })
+    }
+
+    if thread_id.is_empty() {
+        return .None
+    }
+
+    let dname = cur_opt_str(m_cur, "dName") ?? (cur_opt_str(m_cur, "displayName") ?? "")
+    let sender = if from_me {
+        "Bạn"
+    } else if !dname.is_empty() {
+        dname
+    } else {
+        uid_from.clone()
+    }
+
+    let ts_ms = cur_i64(m_cur, "ts")
+        ?? (cur_i64(m_cur, "sendTime")
+        ?? (cur_i64(m_cur, "serverTime")
+        ?? (cur_i64(m_cur, "cliMsgId") ?? 0)))
+    let time_str = format_vn_hhmm(ts_ms)
+
+    .Some(SyncedMessage {
+        msg_id,
+        thread_id,
+        is_group,
+        uid_from,
+        sender,
+        text,
+        ts_ms,
+        time_str: if time_str.is_empty() { "Vừa xong" } else { time_str },
+        from_me,
+        msg_type,
+    })
+}
+
+priv fn collect_msgs_from_array(
+    arr: std.json.Cursor,
+    is_group_hint: bool,
+    fallback_tid: str,
+    self_uid: str,
+    mut out: Vec<SyncedMessage>,
+) {
+    let iter = arr
+    loop {
+        let nxt = try { iter.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = nxt else { break }
+        collect_msgs_from_entry(item, is_group_hint, fallback_tid, self_uid, mut out)
+    }
+}
+
+priv fn collect_msgs_from_entry(
+    entry: std.json.Cursor,
+    is_group_hint: bool,
+    fallback_tid: str,
+    self_uid: str,
+    mut out: Vec<SyncedMessage>,
+) {
+    let ek = try { entry.kind()? } catch { std.json.Bad { .. } => return }
+    if !(ek is .Object) { return }
+
+    let has_nested = false
+    let keys: [str; 4] = ["messages", "msgs", "groupMsgs", "pageMsgs"]
+    for ki in 0..4u64 {
+        let key = keys[ki]
+        let is_g = is_group_hint || key == "groupMsgs"
+        let sub_opt = try { entry.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+        if sub_opt is .Some(sub) {
+            let sk = try { sub.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if sk is .Array {
+                collect_msgs_from_array(sub, is_g, fallback_tid, self_uid, mut out)
+                has_nested = true
+            }
+        }
+    }
+    let last_opt = try { entry.opt_field("lastMsg")? } catch { std.json.Bad { .. } => .None }
+    if last_opt is .Some(lm) {
+        if parse_one_wire_msg(lm, is_group_hint, fallback_tid, self_uid) is .Some(pm) {
+            out.push(pm)
+            has_nested = true
+        }
+    }
+    let msg_opt = try { entry.opt_field("message")? } catch { std.json.Bad { .. } => .None }
+    if msg_opt is .Some(mm) {
+        let mk = try { mm.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+        if mk is .Object {
+            if parse_one_wire_msg(mm, is_group_hint, fallback_tid, self_uid) is .Some(pm) {
+                out.push(pm)
+                has_nested = true
+            }
+        }
+    }
+    if !has_nested {
+        if parse_one_wire_msg(entry, is_group_hint, fallback_tid, self_uid) is .Some(pm) {
+            out.push(pm)
+        }
+    }
+}
+
+priv fn parse_messages_envelope(
+    dec_bytes: [u8],
+    is_group_hint: bool,
+    fallback_tid: str,
+    self_uid: str,
+) -> Vec<SyncedMessage> {
+    let out: Vec<SyncedMessage> = []
+    if dec_bytes.len == 0u64 { return out }
+    let node = unwrap_data_node(std.json.Cursor.new(dec_bytes))
+    let nk = try { node.kind()? } catch { std.json.Bad { .. } => return out }
+    match nk {
+        .Array => collect_msgs_from_array(node, is_group_hint, fallback_tid, self_uid, mut out)
+        .Object => {
+            let found_bucket = false
+            let buckets: [str; 8] = ["messages", "msgs", "groupMsgs", "pageMsgs", "conversations", "threads", "allmsgs", "list"]
+            for bi in 0..8u64 {
+                let bk = buckets[bi]
+                let b_is_g = is_group_hint || bk == "groupMsgs"
+                let b_opt = try { node.opt_field(bk)? } catch { std.json.Bad { .. } => .None }
+                if b_opt is .Some(bv) {
+                    let bvk = try { bv.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                    if bvk is .Array {
+                        collect_msgs_from_array(bv, b_is_g, fallback_tid, self_uid, mut out)
+                        found_bucket = true
+                    }
+                }
+            }
+            if !found_bucket {
+                let iter = node
+                loop {
+                    let fld = try { iter.next_field()? } catch { std.json.Bad { .. } => break }
+                    let .Some(f) = fld else { break }
+                    collect_msgs_from_entry(f.value, is_group_hint, fallback_tid, self_uid, mut out)
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+priv fn parse_clear_unreads(dec_bytes: [u8]) -> Vec<ClearUnreadThread> {
+    let out: Vec<ClearUnreadThread> = []
+    if dec_bytes.len == 0u64 { return out }
+    let node = unwrap_data_node(std.json.Cursor.new(dec_bytes))
+    let cu_opt = try { node.opt_field("clearUnreads")? } catch { std.json.Bad { .. } => .None }
+    let .Some(cu_arr) = cu_opt else { return out }
+    let iter = cu_arr
+    loop {
+        let nxt = try { iter.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = nxt else { break }
+        let tid_raw = cur_str_or_num(item, "idTo")
+            ?? (cur_str_or_num(item, "threadId")
+            ?? (cur_str_or_num(item, "userId") ?? ""))
+        let tid = clean_thread_id(tid_raw)
+        if !is_valid_numeric_id(tid) { continue }
+        let is_g = (cur_i64(item, "isGroup") ?? 0) != 0
+        out.push(ClearUnreadThread { peer_id: tid, is_group: is_g })
+    }
+    out
+}
+
+/// `GET {convers_host}/api/preloadconvers/get-last-msgs` — fetches recent messages & `clearUnreads` threads.
+pub fn fetch_last_msgs(
+    sess: ZaloSession,
+    thread_keys: [str],
+) -> LastMsgsResult needs { WinHttpSys } fails { ApiError } {
+    let map_json = "{"
+    let added: u64 = 0u64
+    for i in 0..thread_keys.len {
+        let tk = thread_keys[i]
+        if tk.is_empty() { continue }
+        if added > 0u64 { map_json.push(",") }
+        map_json.push("\"${tk}\":\"1\"")
+        added += 1u64
+    }
+    map_json.push("}")
+
+    let body_json = std.json.encode(LastMsgsPayload {
+        threadIdLocalMsgId: map_json,
+        imei: sess.imei.clone(),
+    })
+    let secret_key = parse_secret_key(sess.zpw_enk)
+    let enc_b64 = try {
+        encode_aes_b64(secret_key.view_of(), body_json)?
+    } catch {
+        _ => fail .CryptoFailed
+    }
+    let enc_param = url_encode(enc_b64)
+    let cookie = "zpw_sek=${sess.zpw_sek}"
+
+    let hosts: [str; 3] = [
+        sess.convers_host.clone(),
+        DEFAULT_CONVERS_HOST,
+        "https://tt-convers-wpa.api.zaloapp.com",
+    ]
+    let last_err = ApiError.HttpStatusNotOk
+    for hi in 0..3u64 {
+        let host = hosts[hi]
+        if host.is_empty() { continue }
+        if hi > 0u64 && host == sess.convers_host { continue }
+
+        let url = "${host}/api/preloadconvers/get-last-msgs?zpw_ver=${ZPW_VER}&zpw_type=${ZPW_TYPE}&params=${enc_param}"
+        let resp = try {
+            win_http_get(url, .Some(cookie.clone()), 15000)?
+        } catch {
+            _ => { last_err = .Network; continue }
+        }
+        if resp.status != 200u16 {
+            last_err = .HttpStatusNotOk
+            continue
+        }
+        let dec = decrypt_api_body(secret_key.view_of(), resp.body.view_of())
+        let msgs = parse_messages_envelope(dec.view_of(), false, "", sess.uid)
+        let cus = parse_clear_unreads(dec.view_of())
+        return LastMsgsResult { messages: msgs, clear_unreads: cus }
+    }
+    fail last_err
+}
+
+/// `GET {cloud_msg_host}/api/cm/getrecentv2` — fetches Cloud của tôi (`is_send2me=true`) or Group message history (TLS 1.2 via WinHTTP).
+pub fn fetch_cloud_messages(
+    sess: ZaloSession,
+    conv_id: str,
+    is_send2me: bool,
+    count: u64,
+) -> Vec<SyncedMessage> needs { WinHttpSys } fails { ApiError } {
+    let clean_id = clean_thread_id(conv_id)
+    let body_json = if is_send2me {
+        std.json.encode(CloudMsgOaPayload {
+            groupId: clean_id.clone(),
+            globalMsgId: "9223372036854775808",
+            count,
+            msgIds: [],
+            imei: sess.imei.clone(),
+            isOA: 1,
+            src: 1,
+        })
+    } else {
+        std.json.encode(CloudMsgPayload {
+            groupId: clean_id.clone(),
+            globalMsgId: "9223372036854775808",
+            count,
+            msgIds: [],
+            imei: sess.imei.clone(),
+            src: 1,
+        })
+    }
+
+    let secret_key = parse_secret_key(sess.zpw_enk)
+    let enc_b64 = try {
+        encode_aes_b64(secret_key.view_of(), body_json)?
+    } catch {
+        _ => fail .CryptoFailed
+    }
+    let enc_param = url_encode(enc_b64)
+    let cookie = "zpw_sek=${sess.zpw_sek}"
+
+    let hosts: [str; 3] = [
+        sess.cloud_msg_host.clone(),
+        DEFAULT_CLOUD_MSG_HOST,
+        "https://tt-group-cm.chat.zalo.me",
+    ]
+    let last_err = ApiError.HttpStatusNotOk
+    for hi in 0..3u64 {
+        let host = hosts[hi]
+        if host.is_empty() { continue }
+        if hi > 0u64 && host == sess.cloud_msg_host { continue }
+
+        let url = "${host}/api/cm/getrecentv2?zpw_ver=${ZPW_VER}&zpw_type=${ZPW_TYPE}&params=${enc_param}&nretry=0"
+        let resp = try {
+            win_http_get(url, .Some(cookie.clone()), 15000)?
+        } catch {
+            _ => { last_err = .Network; continue }
+        }
+        if resp.status != 200u16 {
+            last_err = .HttpStatusNotOk
+            continue
+        }
+        let dec = decrypt_api_body(secret_key.view_of(), resp.body.view_of())
+        return parse_messages_envelope(dec.view_of(), !is_send2me, clean_id, sess.uid)
+    }
+    fail last_err
+}
+
+/// `GET {group_host}/api/group/history` — fallback group history endpoint.
+pub fn fetch_group_history(
+    sess: ZaloSession,
+    group_id: str,
+    count: u64,
+) -> Vec<SyncedMessage> needs { WinHttpSys } fails { ApiError } {
+    let grid = clean_thread_id(group_id)
+    let body_json = std.json.encode(GroupHistPayload {
+        grid: grid.clone(),
+        count,
+        imei: sess.imei.clone(),
+    })
+    let secret_key = parse_secret_key(sess.zpw_enk)
+    let enc_b64 = try {
+        encode_aes_b64(secret_key.view_of(), body_json)?
+    } catch {
+        _ => fail .CryptoFailed
+    }
+    let enc_param = url_encode(enc_b64)
+    let cookie = "zpw_sek=${sess.zpw_sek}"
+    let host = if sess.group_host.is_empty() { DEFAULT_GROUP_HOST } else { sess.group_host }
+    let url = "${host}/api/group/history?zpw_ver=${ZPW_VER}&zpw_type=${ZPW_TYPE}&params=${enc_param}"
+    let resp = try {
+        win_http_get(url, .Some(cookie), 15000)?
+    } catch {
+        _ => fail .Network
+    }
+    if resp.status != 200u16 { fail .HttpStatusNotOk }
+    let dec = decrypt_api_body(secret_key.view_of(), resp.body.view_of())
+    parse_messages_envelope(dec.view_of(), true, grid, sess.uid)
+}
+
+/// Encode `PollState` query parameter for `lp_chat` (`getChatFromPolling`).
+pub fn encode_poll_params(ps: PollState) -> str {
+    let j1 = std.json.encode(ps.q1)
+    let j2 = std.json.encode(ps.q2)
+    let j3 = std.json.encode(ps.q3)
+    let q_json = "{\"1\":${j1},\"2\":${j2},\"3\":${j3}}"
+    let q_bytes = std.bytes.of_str(q_json)
+    let b64 = std.enc.base64_str(q_bytes.view_of(), .Standard)
+    let tail = url_encode("${b64},1")
+    "${ps.last_action_id},${ps.last_action_id_other},${tail}"
+}
+
+priv fn max_id_str(a: str, b: str) -> str {
+    let na = try { std.num.parse_u64(a)? } catch { _ => 0u64 }
+    let nb = try { std.num.parse_u64(b)? } catch { _ => 0u64 }
+    if nb >= na && nb > 0u64 {
+        b.clone()
+    } else if na > 0u64 {
+        a.clone()
+    } else {
+        "1"
+    }
+}
+
+priv fn update_queue_cursor(mut q: QueueCursor, qval: std.json.Cursor) {
+    if cur_str_or_num(qval, "lastId") is .Some(lid) {
+        if lid != "0" {
+            q.lastId = max_id_str(q.lastId, lid)
+        }
+    }
+    let ids_opt = try { qval.opt_field("ids")? } catch { std.json.Bad { .. } => .None }
+    if ids_opt is .Some(arr) {
+        let fresh: Vec<str> = []
+        let iter = arr
+        loop {
+            let nxt = try { iter.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(iv) = nxt else { break }
+            let ik = try { iv.kind()? } catch { std.json.Bad { .. } => continue }
+            let s = match ik {
+                .Str => try { iv.as_str()? } catch { std.json.Bad { .. } => "" }
+                .Number => try { "${iv.as_i64()?}" } catch { std.json.Bad { .. } => "" }
+                _ => ""
+            }
+            if !s.is_empty() && fresh.len() < 10u64 {
+                fresh.push(s)
+            }
+        }
+        if !fresh.is_empty() {
+            q.ids = fresh
+        }
+    }
+}
+
+/// Call Zalo's HTTP long-polling endpoint (`getChatFromPolling`) with timeout and advance `PollState`.
+pub fn poll_lp_chat(
+    sess: ZaloSession,
+    mut ps: PollState,
+    timeout_ms: i32,
+) -> PollLpResult needs { WinHttpSys, std.sys.Clock } fails { ApiError } {
+    let host = if sess.lp_chat_host.is_empty() { DEFAULT_LP_CHAT_HOST } else { sess.lp_chat_host }
+    let ts = api_unix_now_sec()
+    let params = encode_poll_params(ps)
+    let url = "${host}/?zpw_ver=${ZPW_VER}&zpw_type=${ZPW_TYPE}&params=${params}&ts=${ts}"
+    let cookie = "zpw_sek=${sess.zpw_sek}"
+
+    let resp = try {
+        win_http_get(url, .Some(cookie), timeout_ms)?
+    } catch {
+        _ => fail .Network
+    }
+    if resp.status == 204u16 {
+        return PollLpResult { messages: [], has_more: false }
+    }
+    if resp.status != 200u16 {
+        fail .HttpStatusNotOk
+    }
+
+    let secret_key = parse_secret_key(sess.zpw_enk)
+    let dec = decrypt_api_body(secret_key.view_of(), resp.body.view_of())
+    if dec.is_empty() {
+        return PollLpResult { messages: [], has_more: false }
+    }
+
+    let node = unwrap_data_node(std.json.Cursor.new(dec.view_of()))
+    let has_reset = false
+    if cur_str_or_num(node, "resetLastActionId") is .Some(rid) {
+        if rid != "0" && !rid.is_empty() {
+            ps.last_action_id = rid.clone()
+            ps.last_action_id_other = "1"
+            ps.q1 = QueueCursor { lastId: rid.clone(), ids: [] }
+            ps.q2 = QueueCursor { lastId: rid.clone(), ids: [] }
+            ps.q3 = QueueCursor { lastId: rid, ids: [] }
+            has_reset = true
+        }
+    }
+    if !has_reset {
+        if cur_str_or_num(node, "lastActionId") is .Some(lai) {
+            if lai != "0" { ps.last_action_id = max_id_str(ps.last_action_id, lai) }
+        }
+        if cur_str_or_num(node, "lastActionIdOther") is .Some(laio) {
+            if laio != "0" { ps.last_action_id_other = max_id_str(ps.last_action_id_other, laio) }
+        }
+        let qs_opt = try { node.opt_field("queueStatus")? } catch { std.json.Bad { .. } => .None }
+        if qs_opt is .Some(qs) {
+            let q1_opt = try { qs.opt_field("1")? } catch { std.json.Bad { .. } => .None }
+            if q1_opt is .Some(v1) { update_queue_cursor(mut ps.q1, v1) }
+            let q2_opt = try { qs.opt_field("2")? } catch { std.json.Bad { .. } => .None }
+            if q2_opt is .Some(v2) { update_queue_cursor(mut ps.q2, v2) }
+            let q3_opt = try { qs.opt_field("3")? } catch { std.json.Bad { .. } => .None }
+            if q3_opt is .Some(v3) { update_queue_cursor(mut ps.q3, v3) }
+        }
+    }
+
+    let more_flag = (cur_i64(node, "more") ?? 0) != 0
+    let msgs = parse_messages_envelope(dec.view_of(), false, "", sess.uid)
+    PollLpResult { messages: msgs, has_more: more_flag || has_reset }
+}
+
+/// `POST {chat_host}/api/message/sms` — sends a REAL encrypted 1-1 message on Zalo.
+pub fn send_text_message(sess: ZaloSession, to_id: str, message: str) needs { WinHttpSys, std.sys.Clock } fails { ApiError } {
+    let client_id = api_unix_now_ms()
+    let body_json = std.json.encode(SmsPayload {
+        toid: clean_thread_id(to_id),
+        message: message.clone(),
+        clientId: client_id,
+        imei: sess.imei.clone(),
+    })
+
+    let secret_key = parse_secret_key(sess.zpw_enk)
+    let enc_b64 = try {
+        encode_aes_b64(secret_key.view_of(), body_json)?
+    } catch {
+        _ => fail .CryptoFailed
+    }
+    let form = "params=${url_encode(enc_b64)}"
+    let cookie = "zpw_sek=${sess.zpw_sek}"
+
+    let hosts: [str; 3] = [
+        sess.chat_host.clone(),
+        DEFAULT_CHAT_HOST,
+        "https://tt-chat3-wpa.chat.zalo.me",
+    ]
+    let last_err = ApiError.HttpStatusNotOk
+    for hi in 0..3u64 {
+        let host = hosts[hi]
+        if host.is_empty() { continue }
+        if hi > 0u64 && host == sess.chat_host { continue }
+
+        let url = "${host}/api/message/sms?zpw_ver=${ZPW_VER}&zpw_type=${ZPW_TYPE}"
+        let resp = try {
+            win_http_post_form(url, cookie, form, 15000)?
+        } catch {
+            e => { last_err = e; continue }
+        }
+        if resp.status != 200u16 {
+            last_err = .HttpStatusNotOk
+            continue
+        }
+
+        let root = std.json.Cursor.new(resp.body.view_of())
+        let ec = try { root.opt_i64("error_code")? } catch { std.json.Bad { .. } => .None }
+        if ec is .Some(code) {
+            if code != 0 { fail .SendRejected }
+        }
+        return
+    }
+    fail last_err
+}
+
+/// `POST {group_host}/api/group/sendmsg` — sends a REAL encrypted message to a Zalo Group!
+pub fn send_group_message(sess: ZaloSession, grid: str, message: str) needs { WinHttpSys, std.sys.Clock } fails { ApiError } {
+    let client_id = api_unix_now_ms()
+    let body_json = std.json.encode(GroupSmsPayload {
+        grid: clean_thread_id(grid),
+        message: message.clone(),
+        clientId: client_id,
+        imei: sess.imei.clone(),
+        visibility: 0,
+    })
+
+    let secret_key = parse_secret_key(sess.zpw_enk)
+    let enc_b64 = try {
+        encode_aes_b64(secret_key.view_of(), body_json)?
+    } catch {
+        _ => fail .CryptoFailed
+    }
+    let form = "params=${url_encode(enc_b64)}"
+    let cookie = "zpw_sek=${sess.zpw_sek}"
+
+    let hosts: [str; 3] = [
+        sess.group_host.clone(),
+        DEFAULT_GROUP_HOST,
+        "https://tt-group-wpa.chat.zalo.me",
+    ]
+    let last_err = ApiError.HttpStatusNotOk
+    for hi in 0..3u64 {
+        let host = hosts[hi]
+        if host.is_empty() { continue }
+        if hi > 0u64 && host == sess.group_host { continue }
+
+        let url = "${host}/api/group/sendmsg?zpw_ver=${ZPW_VER}&zpw_type=${ZPW_TYPE}"
+        let resp = try {
+            win_http_post_form(url, cookie, form, 15000)?
+        } catch {
+            e => { last_err = e; continue }
+        }
+        if resp.status != 200u16 {
+            last_err = .HttpStatusNotOk
+            continue
+        }
+
+        let root = std.json.Cursor.new(resp.body.view_of())
+        let ec = try { root.opt_i64("error_code")? } catch { std.json.Bad { .. } => .None }
+        if ec is .Some(code) {
+            if code != 0 { fail .SendRejected }
+        }
+        return
+    }
+    fail last_err
+}
+
+/// Persist authenticated session cleanly as JSON via `std.sys.Fs`.
+pub fn save_session(sess: ZaloSession) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let content = std.json.encode(sess)
+    std.sys.write_text(SESSION_FILE, content)?
+}
+
+/// Load `blood_session.json` if present (backward-compatible with older session files lacking new host keys).
+pub fn load_session() -> Option<ZaloSession> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_text(SESSION_FILE)?
+    } catch {
+        _ => return .None
+    }
+    let raw_bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(raw_bytes.view_of())
+    let zpw_sek = cur_opt_str(c, "zpw_sek") ?? ""
+    let zpw_enk = cur_opt_str(c, "zpw_enk") ?? ""
+    if zpw_sek.is_empty() || zpw_enk.is_empty() {
+        return .None
+    }
+    .Some(ZaloSession {
+        imei: cur_opt_str(c, "imei") ?? "ctdozlite-blood-imei",
+        computer_name: cur_opt_str(c, "computer_name") ?? "ctdozlite-blood",
+        uid: cur_opt_str(c, "uid") ?? "",
+        display_name: cur_opt_str(c, "display_name") ?? "Zalo User",
+        send2me_id: cur_opt_str(c, "send2me_id") ?? "",
+        zpw_sek,
+        zpw_enk,
+        friend_host: cur_opt_str(c, "friend_host") ?? DEFAULT_FRIEND_HOST,
+        profile_host: cur_opt_str(c, "profile_host") ?? "",
+        chat_host: cur_opt_str(c, "chat_host") ?? DEFAULT_CHAT_HOST,
+        group_host: cur_opt_str(c, "group_host") ?? DEFAULT_GROUP_HOST,
+        convers_host: cur_opt_str(c, "convers_host") ?? "",
+        cloud_msg_host: cur_opt_str(c, "cloud_msg_host") ?? "",
+        lp_chat_host: cur_opt_str(c, "lp_chat_host") ?? "",
+    })
+}
+
+/// Remove saved session & thread cache files on logout.
+pub fn delete_session_file() needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(SESSION_FILE)
+    let _ = try std.sys.Fs.remove(THREADS_CACHE_FILE)
+}
+
+/// Persist synced threads & messages locally for instant cold startup.
+pub fn save_threads_cache(cache: CachedThreadsFile) needs { std.sys.Fs } {
+    let content = std.json.encode(cache)
+    let _ = try std.sys.write_text(THREADS_CACHE_FILE, content)
+}
+
+/// Load locally cached threads if they belong to the same `uid`.
+pub fn load_threads_cache(uid: str) -> Option<CachedThreadsFile> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_text(THREADS_CACHE_FILE)?
+    } catch {
+        _ => return .None
+    }
+    let parsed = try {
+        std.json.decode<CachedThreadsFile>(raw)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !uid.is_empty() && !parsed.uid.is_empty() && parsed.uid != uid {
+        return .None
+    }
+    .Some(parsed)
+}

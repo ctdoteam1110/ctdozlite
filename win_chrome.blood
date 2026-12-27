@@ -1,0 +1,15 @@
+/// Native Win32 frameless window chrome FFI bindings (`win_chrome.c`).
+namespace ctdozlite_blood
+
+pub extern service WinChromeSys {
+    fn make_frameless(kind: i32, caption_h_pt: i32, right_controls_w_pt: i32) -> i32 = "ctdo_win_make_frameless";
+    fn minimize(kind: i32) = "ctdo_win_minimize";
+    fn toggle_maximize(kind: i32) = "ctdo_win_toggle_maximize";
+}
+
+pub fn win_kind_code(win: WinId) -> i32 {
+    match win {
+        .BuddyList => 0
+        .Chat => 1
+    }
+}

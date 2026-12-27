@@ -1,0 +1,433 @@
+/// Asynchronous Zalo backend worker running on Blood's `std.tasks.PoolTasks` + `std.sync.Channel`.
+/// Performs full multi-source synchronization matching `ctdozlite` (`zalo-rust`):
+/// 1. Session host upgrade via `fetch_login_info` when new service hosts are missing
+/// 2. Friends (`getfriends`) + Groups (`getlg/v4` + `getmg-v2`)
+/// 3. Live `lp_chat` catch-up (up to 3 pages while `more != 0 || has_reset`)
+/// 4. Preload recent messages & `clearUnreads` (`get-last-msgs`, `{}` + chunks of 25 `<id>_0` / `<id>_1`)
+/// 5. Cloud của tôi (`getrecentv2`, `isOA: 1`) + Group cloud history (`getrecentv2` via WinHTTP TLS 1.2)
+/// 6. Profile name resolution (`POST /api/social/group/members`) for non-friend / OA / recent threads
+namespace ctdozlite_blood
+
+pub struct FullSyncResult {
+    pub session: ZaloSession
+    pub friends: Vec<FriendEntry>
+    pub groups: Vec<GroupEntry>
+    pub messages: Vec<SyncedMessage>
+    pub err_msg: Option<str>
+    pub lp_count: u64
+    pub last_msgs_count: u64
+    pub cloud_count: u64
+    pub group_hist_count: u64
+}
+
+priv fn append_msgs(mut dst: Vec<SyncedMessage>, src: Vec<SyncedMessage>) {
+    for i in 0..src.len() {
+        dst.push(src[i].clone())
+    }
+}
+
+priv fn vec_contains_str(list: Vec<str>, needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
+/// Executes full multi-source Zalo data synchronization matching original `ctdozlite`.
+pub fn run_full_sync(
+    initial_sess: ZaloSession,
+    mut poll_state: PollState,
+) -> FullSyncResult needs { WinHttpSys, std.sys.Clock, std.sys.Fs } {
+    let sess = initial_sess.clone()
+    let err_msg: Option<str> = .None
+
+    // Upgrade older blood_session.json automatically to populate all v3 service hosts
+    if sess.profile_host.is_empty()
+        || sess.convers_host.is_empty()
+        || sess.cloud_msg_host.is_empty()
+        || sess.lp_chat_host.is_empty()
+    {
+        let up_res = try fetch_login_info(sess.imei, sess.computer_name, sess.zpw_sek, sess.display_name)
+        if move up_res is .Ok(upgraded) {
+            sess = upgraded
+            try { save_session(sess)? } catch { _ => () }
+        }
+    }
+
+    let friends: Vec<FriendEntry> = []
+    match try fetch_friends(sess) {
+        .Ok(fr) => friends = fr
+        .Err(err) => err_msg = .Some("Lỗi tải danh bạ (${std.text.show(err)})")
+    }
+
+    let groups: Vec<GroupEntry> = []
+    let gr_res = try fetch_groups(sess)
+    if move gr_res is .Ok(gr) {
+        groups = gr
+    }
+
+    let messages: Vec<SyncedMessage> = []
+    let discovered_dm_ids: Vec<str> = []
+    let lp_count: u64 = 0u64
+    let last_msgs_count: u64 = 0u64
+    let cloud_count: u64 = 0u64
+    let group_hist_count: u64 = 0u64
+
+    // 1. lp_chat catch-up (up to 3 pages while `more != 0 || has_reset`, 8s timeout)
+    for _ in 0..3u64 {
+        let lp_res = try poll_lp_chat(sess, mut poll_state, 8000)
+        if move lp_res is .Ok(pr) {
+            lp_count += pr.messages.len()
+            append_msgs(mut messages, pr.messages)
+            if !pr.has_more { break }
+        } else {
+            break
+        }
+    }
+
+    // 2. Default preload recent conversations (`threadIdLocalMsgId: "{}"`) + `clearUnreads` discovery
+    let empty_keys: [str; 0] = []
+    let base_res = try fetch_last_msgs(sess, empty_keys)
+    if move base_res is .Ok(res) {
+        last_msgs_count += res.messages.len()
+        append_msgs(mut messages, res.messages)
+        for ci in 0..res.clear_unreads.len() {
+            let cu = res.clear_unreads[ci]
+            if !cu.is_group && !vec_contains_str(discovered_dm_ids, cu.peer_id) {
+                discovered_dm_ids.push(cu.peer_id.clone())
+            }
+        }
+    }
+
+    // 3. Chunked get-last-msgs for Cloud + groups + friends + discovered recent DMs (25 keys per batch)
+    let keys: Vec<str> = []
+    if is_valid_numeric_id(sess.send2me_id) {
+        keys.push("${clean_thread_id(sess.send2me_id)}_0")
+    }
+    let max_gr_keys = if groups.len() < 50u64 { groups.len() } else { 50u64 }
+    for gi in 0..max_gr_keys {
+        let gid = clean_thread_id(groups[gi].group_id)
+        if is_valid_numeric_id(gid) {
+            let k = "${gid}_1"
+            if !vec_contains_str(keys, k) { keys.push(k) }
+        }
+    }
+    let max_fr_keys = if friends.len() < 75u64 { friends.len() } else { 75u64 }
+    for fi in 0..max_fr_keys {
+        let fid = clean_thread_id(friends[fi].user_id)
+        if is_valid_numeric_id(fid) {
+            let k = "${fid}_0"
+            if !vec_contains_str(keys, k) { keys.push(k) }
+        }
+    }
+    for di in 0..discovered_dm_ids.len() {
+        let did = clean_thread_id(discovered_dm_ids[di])
+        if is_valid_numeric_id(did) {
+            let k = "${did}_0"
+            if !vec_contains_str(keys, k) { keys.push(k) }
+        }
+    }
+
+    let pos: u64 = 0u64
+    while pos < keys.len() {
+        let end = if pos + 25u64 < keys.len() { pos + 25u64 } else { keys.len() }
+        let chunk: Vec<str> = []
+        for ki in pos..end {
+            chunk.push(keys[ki].clone())
+        }
+        let chunk_res = try fetch_last_msgs(sess, chunk.view_of())
+        if move chunk_res is .Ok(cres) {
+            last_msgs_count += cres.messages.len()
+            append_msgs(mut messages, cres.messages)
+        }
+        pos = end
+    }
+
+    // 4. Cloud của tôi full recent history (`getrecentv2`, isOA: 1 — TLS 1.2 via WinHTTP)
+    if is_valid_numeric_id(sess.send2me_id) {
+        let cm_res = try fetch_cloud_messages(sess, sess.send2me_id, true, 50u64)
+        if move cm_res is .Ok(cm) {
+            cloud_count += cm.len()
+            append_msgs(mut messages, cm)
+        }
+    }
+
+    // 5. Recent history for top groups (`getrecentv2` via WinHTTP, fallback `/api/group/history`)
+    let max_hist_groups = if groups.len() < 15u64 { groups.len() } else { 15u64 }
+    for gi in 0..max_hist_groups {
+        let gid = clean_thread_id(groups[gi].group_id)
+        if !is_valid_numeric_id(gid) { continue }
+        let got_group_msgs = false
+        let gm_res = try fetch_cloud_messages(sess, gid, false, 35u64)
+        if move gm_res is .Ok(gm) {
+            if !gm.is_empty() {
+                group_hist_count += gm.len()
+                append_msgs(mut messages, gm)
+                got_group_msgs = true
+            }
+        }
+        if !got_group_msgs {
+            let gh_res = try fetch_group_history(sess, gid, 35u64)
+            if move gh_res is .Ok(gh) {
+                group_hist_count += gh.len()
+                append_msgs(mut messages, gh)
+            }
+        }
+    }
+
+    // 6. Resolve display names for unknown recent DM / OA / lp_chat threads via `/api/social/group/members`
+    let known_ids: Set<str> = Set.new()
+    if !sess.uid.is_empty() { let _ = known_ids.insert(clean_thread_id(sess.uid)) }
+    if !sess.send2me_id.is_empty() { let _ = known_ids.insert(clean_thread_id(sess.send2me_id)) }
+    for fi in 0..friends.len() {
+        let _ = known_ids.insert(clean_thread_id(friends[fi].user_id))
+    }
+    for gi in 0..groups.len() {
+        let _ = known_ids.insert(clean_thread_id(groups[gi].group_id))
+    }
+
+    let unknown_ids: Vec<str> = []
+    for mi in 0..messages.len() {
+        let m = messages[mi]
+        if !m.is_group {
+            let tid = clean_thread_id(m.thread_id)
+            if is_valid_numeric_id(tid) && !known_ids.contains(tid) && !vec_contains_str(unknown_ids, tid) {
+                unknown_ids.push(tid)
+            }
+        }
+    }
+    for di in 0..discovered_dm_ids.len() {
+        let did = clean_thread_id(discovered_dm_ids[di])
+        if is_valid_numeric_id(did) && !known_ids.contains(did) && !vec_contains_str(unknown_ids, did) {
+            unknown_ids.push(did)
+        }
+    }
+
+    let upos: u64 = 0u64
+    while upos < unknown_ids.len() {
+        let uend = if upos + 50u64 < unknown_ids.len() { upos + 50u64 } else { unknown_ids.len() }
+        let chunk: Vec<str> = []
+        for ui in upos..uend { chunk.push(unknown_ids[ui].clone()) }
+        let prof_res = try fetch_mini_profiles(sess, chunk.view_of())
+        if move prof_res is .Ok(profs) {
+            for pi in 0..profs.len() {
+                let p = profs[pi]
+                if !known_ids.contains(p.user_id) {
+                    let _ = known_ids.insert(p.user_id.clone())
+                    friends.push(FriendEntry {
+                        user_id: p.user_id.clone(),
+                        display_name: p.display_name.clone(),
+                        status_text: "Hội thoại gần đây",
+                        is_online: false,
+                    })
+                }
+            }
+        }
+        upos = uend
+    }
+
+    FullSyncResult {
+        session: sess,
+        friends,
+        groups,
+        messages,
+        err_msg,
+        lp_count,
+        last_msgs_count,
+        cloud_count,
+        group_hist_count,
+    }
+}
+
+priv fn sync_single_thread(
+    sess: ZaloSession,
+    peer_id: str,
+    is_group: bool,
+    is_cloud: bool,
+) -> Vec<SyncedMessage> needs { WinHttpSys } {
+    let out: Vec<SyncedMessage> = []
+    let cid = clean_thread_id(peer_id)
+    if !is_valid_numeric_id(cid) {
+        return out
+    }
+
+    if is_cloud {
+        let cm_res = try fetch_cloud_messages(sess, cid, true, 50u64)
+        if move cm_res is .Ok(cm) {
+            append_msgs(mut out, cm)
+        }
+        let tk: [str; 1] = ["${cid}_0"]
+        let lm_res = try fetch_last_msgs(sess, tk)
+        if move lm_res is .Ok(lres) {
+            append_msgs(mut out, lres.messages)
+        }
+    } else if is_group {
+        let got = false
+        let gm_res = try fetch_cloud_messages(sess, cid, false, 50u64)
+        if move gm_res is .Ok(gm) {
+            if !gm.is_empty() {
+                append_msgs(mut out, gm)
+                got = true
+            }
+        }
+        if !got {
+            let gh_res = try fetch_group_history(sess, cid, 50u64)
+            if move gh_res is .Ok(gh) {
+                append_msgs(mut out, gh)
+            }
+        }
+        let tk: [str; 1] = ["${cid}_1"]
+        let lm_res = try fetch_last_msgs(sess, tk)
+        if move lm_res is .Ok(lres) {
+            append_msgs(mut out, lres.messages)
+        }
+    } else {
+        let tk: [str; 1] = ["${cid}_0"]
+        let lm_res = try fetch_last_msgs(sess, tk)
+        if move lm_res is .Ok(lres) {
+            append_msgs(mut out, lres.messages)
+        }
+    }
+    out
+}
+
+pub fn backend_worker(
+    cmd_rx: std.sync.Channel<BackendCmd>,
+    evt_tx: std.sync.Sink<BackendEvent>,
+) needs { http.Client, WinHttpSys, std.sys.Clock, std.sys.Fs } {
+    let poll_state = PollState {}
+    loop {
+        let cmd = try {
+            cmd_rx.recv()?
+        } catch {
+            _ => break
+        }
+        match move cmd {
+            .RequestQr { generation, imei, computer_name } => {
+                let res = try request_qr(imei, computer_name)
+                match move res {
+                    .Ok(ticket) => {
+                        if evt_tx.send(.QrReady { generation, ticket }).is_err() { break }
+                    }
+                    .Err(err) => {
+                        let msg = if err is .RateLimited {
+                            "Quá nhiều yêu cầu tạo mã QR (18012). Vui lòng đợi vài chục giây rồi thử lại."
+                        } else {
+                            "Không thể lấy mã QR (${std.text.show(err)}). Kiểm tra kết nối mạng rồi thử lại."
+                        }
+                        if evt_tx.send(.QrFailed { generation, err_msg: msg }).is_err() { break }
+                    }
+                }
+            }
+            .PollScan { generation, url } => {
+                let res = poll_scan_once(url)
+                if evt_tx.send(.ScanResult { generation, res }).is_err() { break }
+            }
+            .PollConfirm { generation, url } => {
+                let res = poll_confirm_once(url)
+                if evt_tx.send(.ConfirmResult { generation, res }).is_err() { break }
+            }
+            .BootstrapFromSek { imei, computer_name, zpw_sek, fallback_name } => {
+                let login_res = try fetch_login_info(imei, computer_name, zpw_sek, fallback_name)
+                match move login_res {
+                    .Ok(sess) => {
+                        try { save_session(sess)? } catch { _ => () }
+                        let synced = run_full_sync(sess, mut poll_state)
+                        if evt_tx.send(.BootstrapDone {
+                            session: .Some(synced.session),
+                            friends: synced.friends,
+                            groups: synced.groups,
+                            messages: synced.messages,
+                            err_msg: synced.err_msg,
+                        }).is_err() { break }
+                    }
+                    .Err(err) => {
+                        let emsg = "Lỗi getLoginInfo (${std.text.show(err)}). Hãy thử đăng nhập QR lại."
+                        if evt_tx.send(.BootstrapDone {
+                            session: .None,
+                            friends: [],
+                            groups: [],
+                            messages: [],
+                            err_msg: .Some(emsg),
+                        }).is_err() { break }
+                    }
+                }
+            }
+            .BootstrapExisting { session } => {
+                let synced = run_full_sync(session, mut poll_state)
+                if evt_tx.send(.BootstrapDone {
+                    session: .Some(synced.session),
+                    friends: synced.friends,
+                    groups: synced.groups,
+                    messages: synced.messages,
+                    err_msg: synced.err_msg,
+                }).is_err() { break }
+            }
+            .SyncThread { session, peer_id, is_group, is_cloud } => {
+                let msgs = sync_single_thread(session, peer_id, is_group, is_cloud)
+                if evt_tx.send(.MessagesSynced { messages: msgs, is_live: false }).is_err() { break }
+            }
+            .PollLive { session } => {
+                let msgs: Vec<SyncedMessage> = []
+                let lp_res = try poll_lp_chat(session, mut poll_state, 6000)
+                if move lp_res is .Ok(pr) {
+                    append_msgs(mut msgs, pr.messages)
+                }
+                let empty_keys: [str; 0] = []
+                let lm_res = try fetch_last_msgs(session, empty_keys)
+                if move lm_res is .Ok(lres) {
+                    append_msgs(mut msgs, lres.messages)
+                }
+                if evt_tx.send(.MessagesSynced { messages: msgs, is_live: true }).is_err() { break }
+            }
+            .SendMessage { session, conv_idx, msg_idx, to_id, is_group, text } => {
+                let t0 = std.sys.Clock.now()
+                let raw_txt = std.bytes.of_str(text)
+                let wire = encode_frame(501u16, 1u8, 1u8, raw_txt.view_of())
+                let frame_len = wire.len()
+                let frame_hex = format_hex_preview(wire.view_of(), 18u64)
+
+                let send_res = if is_group {
+                    try send_group_message(session, to_id, text)
+                } else {
+                    try send_text_message(session, to_id, text)
+                }
+                let elapsed_ns = std.sys.Clock.now() - t0
+                let latency_us = if elapsed_ns / 1000u64 > 0u64 { elapsed_ns / 1000u64 } else { 1u64 }
+
+                match send_res {
+                    .Ok(_) => {
+                        if evt_tx.send(.SendDone {
+                            conv_idx,
+                            msg_idx,
+                            ok: true,
+                            err_msg: .None,
+                            frame_len,
+                            frame_hex,
+                            latency_us,
+                        }).is_err() { break }
+                    }
+                    .Err(err) => {
+                        let emsg = "Gửi thất bại (${std.text.show(err)})"
+                        if evt_tx.send(.SendDone {
+                            conv_idx,
+                            msg_idx,
+                            ok: false,
+                            err_msg: .Some(emsg),
+                            frame_len,
+                            frame_hex,
+                            latency_us,
+                        }).is_err() { break }
+                    }
+                }
+            }
+            .SaveCache { cache } => {
+                save_threads_cache(cache)
+            }
+            .DeleteSession => {
+                poll_state = PollState {}
+                delete_session_file()
+            }
+        }
+    }
+}
