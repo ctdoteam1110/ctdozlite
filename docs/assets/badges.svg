@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 38" width="880" height="38" role="img" aria-label="Tech Stack: Blood v0.0.25 · Direct3D 12 + DirectWrite · Windows x86-64 · Zero Electron · Tests 8/8 Passing">
+  <defs>
+    <linearGradient id="bDark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="bPurple" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#5b21b6"/>
+    </linearGradient>
+    <linearGradient id="bBlue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#0369a1"/>
+    </linearGradient>
+    <linearGradient id="bNavy" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+    <linearGradient id="bGreen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#16a34a"/>
+      <stop offset="100%" stop-color="#15803d"/>
+    </linearGradient>
+    <linearGradient id="bCyan" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0891b2"/>
+      <stop offset="100%" stop-color="#0e7490"/>
+    </linearGradient>
+    <clipPath id="c1"><rect x="6" y="4" width="168" height="30" rx="6"/></clipPath>
+    <clipPath id="c2"><rect x="184" y="4" width="212" height="30" rx="6"/></clipPath>
+    <clipPath id="c3"><rect x="406" y="4" width="154" height="30" rx="6"/></clipPath>
+    <clipPath id="c4"><rect x="570" y="4" width="154" height="30" rx="6"/></clipPath>
+    <clipPath id="c5"><rect x="734" y="4" width="140" height="30" rx="6"/></clipPath>
+  </defs>
+
+  <g font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="700" text-anchor="middle">
+    <!-- 1: Language | Blood v0.0.25 -->
+    <g clip-path="url(#c1)">
+      <rect x="6" y="4" width="70" height="30" fill="url(#bDark)"/>
+      <rect x="76" y="4" width="98" height="30" fill="url(#bPurple)"/>
+      <text x="41" y="23" fill="#e2e8f0" font-weight="600">LANGUAGE</text>
+      <text x="125" y="23" fill="#ffffff">BLOOD v0.0.25</text>
+    </g>
+    <rect x="6" y="4" width="168" height="30" rx="6" fill="none" stroke="#94a3b8" stroke-opacity="0.35"/>
+
+    <!-- 2: Renderer | Direct3D 12 + DirectWrite -->
+    <g clip-path="url(#c2)">
+      <rect x="184" y="4" width="72" height="30" fill="url(#bDark)"/>
+      <rect x="256" y="4" width="140" height="30" fill="url(#bBlue)"/>
+      <text x="220" y="23" fill="#e2e8f0" font-weight="600">GPU UI</text>
+      <text x="326" y="23" fill="#ffffff">D3D12 + DirectWrite</text>
+    </g>
+    <rect x="184" y="4" width="212" height="30" rx="6" fill="none" stroke="#94a3b8" stroke-opacity="0.35"/>
+
+    <!-- 3: Platform | Windows x64 -->
+    <g clip-path="url(#c3)">
+      <rect x="406" y="4" width="68" height="30" fill="url(#bDark)"/>
+      <rect x="474" y="4" width="86" height="30" fill="url(#bNavy)"/>
+      <text x="440" y="23" fill="#e2e8f0" font-weight="600">PLATFORM</text>
+      <text x="517" y="23" fill="#ffffff">WIN x86-64</text>
+    </g>
+    <rect x="406" y="4" width="154" height="30" rx="6" fill="none" stroke="#94a3b8" stroke-opacity="0.35"/>
+
+    <!-- 4: Runtime | Zero Electron -->
+    <g clip-path="url(#c4)">
+      <rect x="570" y="4" width="60" height="30" fill="url(#bDark)"/>
+      <rect x="630" y="4" width="94" height="30" fill="url(#bGreen)"/>
+      <text x="600" y="23" fill="#e2e8f0" font-weight="600">RUNTIME</text>
+      <text x="677" y="23" fill="#ffffff">ZERO ELECTRON</text>
+    </g>
+    <rect x="570" y="4" width="154" height="30" rx="6" fill="none" stroke="#94a3b8" stroke-opacity="0.35"/>
+
+    <!-- 5: Tests | 8/8 Passing -->
+    <g clip-path="url(#c5)">
+      <rect x="734" y="4" width="52" height="30" fill="url(#bDark)"/>
+      <rect x="786" y="4" width="88" height="30" fill="url(#bCyan)"/>
+      <text x="760" y="23" fill="#e2e8f0" font-weight="600">TESTS</text>
+      <text x="830" y="23" fill="#ffffff">8/8 PASSING</text>
+    </g>
+    <rect x="734" y="4" width="140" height="30" rx="6" fill="none" stroke="#94a3b8" stroke-opacity="0.35"/>
+  </g>
+</svg>

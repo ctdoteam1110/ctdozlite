@@ -3,11 +3,7 @@
 <img src="./docs/assets/hero-banner.svg" alt="ctdozlite-blood — ctdozlite messenger" width="100%" />
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Language-Blood%20v0.0.25-6d28d9?style=for-the-badge" alt="Blood v0.0.25" />
-  <img src="https://img.shields.io/badge/Renderer-Direct3D%2012%20%2B%20DirectWrite-0078d4?style=for-the-badge" alt="Direct3D 12" />
-  <img src="https://img.shields.io/badge/Platform-Windows%20x86--64-1e5aa8?style=for-the-badge" alt="Windows x64" />
-  <img src="https://img.shields.io/badge/Runtime-Zero%20Electron%20%7C%20Zero%20Node.js-16a34a?style=for-the-badge" alt="Zero Electron" />
-  <img src="https://img.shields.io/badge/Tests-8%2F8%20Passing-0ea5e9?style=for-the-badge" alt="Tests Passing" />
+  <img src="./docs/assets/badges.svg" alt="Blood v0.0.25 · Direct3D 12 + DirectWrite · Windows x86-64 · Zero Electron · Tests 8/8 Passing" width="880" />
 </p>
 
 <h3>
