@@ -465,13 +465,13 @@ pub enum ParkedMemoryCheck {
         current_bytes: u64,
         growth_bytes: u64,
     },
-    /// Private memory grew at or above the threshold while parked; warning logged and fallback
-    /// trim triggered.
+    /// Private memory grew at or above the threshold while parked; warning logged and caller
+    /// should run fallback cache/texture cleanup followed by `trim_process_memory(true)`.
     AbnormalGrowth(ParkedMemoryAlert),
 }
 
 impl ParkedMemoryCheck {
-    /// Returns `true` when callers should also run UI-side fallback cleanup (e.g. texture purge).
+    /// Returns `true` when callers should run fallback cache/texture cleanup and process trim.
     pub fn needs_fallback(&self) -> bool {
         matches!(self, Self::AbnormalGrowth(_))
     }
@@ -491,7 +491,7 @@ pub fn format_parked_growth_warning(alert: ParkedMemoryAlert) -> String {
 }
 
 /// Tracks process private memory baseline while parked in the tray, detects abnormal growth,
-/// emits rate-limited diagnostic warnings, and triggers forced fallback memory trims.
+/// emits rate-limited diagnostic warnings, and signals callers to run fallback cleanup and trim.
 #[derive(Clone, Debug)]
 pub struct ParkedMemoryMonitor {
     config: ParkedMemoryConfig,
@@ -561,8 +561,9 @@ impl ParkedMemoryMonitor {
     }
 
     /// Poll process private memory while parked (rate-limited by `sample_interval_secs`).
-    /// On abnormal growth, logs a diagnostic warning, runs `trim_process_memory(true)`, and
-    /// returns [`ParkedMemoryCheck::AbnormalGrowth`] so the GUI can run fallback cache cleanup.
+    /// On abnormal growth, logs a diagnostic warning and returns
+    /// [`ParkedMemoryCheck::AbnormalGrowth`] so the caller can free caches/textures and run a
+    /// single `trim_process_memory(true)` afterwards.
     pub fn check_while_parked(&mut self) -> ParkedMemoryCheck {
         let now_secs = self.elapsed_secs();
         if !self.should_sample_at(now_secs) {
@@ -574,7 +575,6 @@ impl ParkedMemoryMonitor {
             crate::logger::log_sync(&msg);
             crate::logger::log_error("mem_compact::parked_growth", &msg);
             eprintln!("{msg}");
-            trim_process_memory(true);
         }
         outcome
     }

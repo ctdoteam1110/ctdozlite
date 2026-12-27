@@ -3374,12 +3374,15 @@ pub(super) struct AppLockUiState {
     pub(super) draft_confirm: String,
     pub(super) settings_error: Option<String>,
     pub(super) last_activity_ui_time: f64,
+    pub(super) last_activity_mono: std::time::Instant,
     pub(super) last_frame_wall_unix: i64,
     pub(super) last_frame_ui_time: f64,
+    pub(super) last_frame_mono: std::time::Instant,
 }
 
 impl Default for AppLockUiState {
     fn default() -> Self {
+        let now_mono = crate::clock::monotonic_now();
         Self {
             unlock_input: String::new(),
             unlock_error: None,
@@ -3393,13 +3396,20 @@ impl Default for AppLockUiState {
             draft_confirm: String::new(),
             settings_error: None,
             last_activity_ui_time: 0.0,
+            last_activity_mono: now_mono,
             last_frame_wall_unix: crate::login::unix_now(),
             last_frame_ui_time: 0.0,
+            last_frame_mono: now_mono,
         }
     }
 }
 
 impl AppLockUiState {
+    /// Record user activity against both egui UI time and the monotonic clock.
+    pub(super) fn record_activity(&mut self, now_ui: f64) {
+        self.last_activity_ui_time = now_ui;
+        self.last_activity_mono = crate::clock::monotonic_now();
+    }
     /// Reset Settings -> Privacy passcode form drafts and inline validation error.
     pub(super) fn reset_settings_drafts(&mut self) {
         self.settings_action = AppLockSettingsAction::Idle;
@@ -8743,7 +8753,7 @@ impl ZaloGuiApp {
                     self.composer_sticker_cache.retain(|_, v| !v.is_empty());
                     self.status_msg = "Trực tuyến · Đồng bộ thời gian thực".into();
                     if !self.app_locked {
-                        self.app_lock_ui.last_activity_ui_time = ctx.input(|i| i.time);
+                        self.app_lock_ui.record_activity(ctx.input(|i| i.time));
                     }
                 }
                 GuiEvent::LoginFailed(failure) => {
@@ -9774,7 +9784,7 @@ impl ZaloGuiApp {
                         let _ = tx.send(WorkerCmd::RefreshThreads);
                     }
                     if !self.app_locked {
-                        self.app_lock_ui.last_activity_ui_time = ctx.input(|i| i.time);
+                        self.app_lock_ui.record_activity(ctx.input(|i| i.time));
                     }
                 }
                 GuiEvent::StyledMessageSent {
@@ -12643,17 +12653,30 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::LockWatchdogTick => {
-                    let now_ui = ctx.input(|i| i.time);
-                    if !self.app_locked
-                        && self.app_lock_config.enabled
-                        && crate::app_lock::is_idle_expired(
-                            self.app_lock_ui.last_activity_ui_time,
-                            now_ui,
-                            self.app_lock_config.idle_timeout_secs,
-                            is_live_active_call(self.active_call.as_ref()),
-                        )
-                    {
-                        self.try_trigger_lock(ctx);
+                    if !self.app_locked && self.app_lock_config.enabled {
+                        let in_call = is_live_active_call(self.active_call.as_ref());
+                        let idle_expired = if self.is_parked_in_windows_tray() {
+                            let idle_elapsed = crate::clock::monotonic_now()
+                                .saturating_duration_since(self.app_lock_ui.last_activity_mono)
+                                .as_secs_f64();
+                            crate::app_lock::is_idle_expired(
+                                0.0,
+                                idle_elapsed,
+                                self.app_lock_config.idle_timeout_secs,
+                                in_call,
+                            )
+                        } else {
+                            let now_ui = ctx.input(|i| i.time);
+                            crate::app_lock::is_idle_expired(
+                                self.app_lock_ui.last_activity_ui_time,
+                                now_ui,
+                                self.app_lock_config.idle_timeout_secs,
+                                in_call,
+                            )
+                        };
+                        if idle_expired {
+                            self.try_trigger_lock(ctx);
+                        }
                     }
                 }
                 GuiEvent::ForgotLockSignedOut => {
@@ -13008,6 +13031,41 @@ pub fn decide_hidden_ui_pass(
     HiddenUiPassAction::RequestPaintWhileHidden
 }
 
+/// Minimum excess of wall-clock jump over monotonic elapsed time (seconds) required to classify
+/// a gap as OS sleep/hibernate rather than delayed timer delivery.
+const SLEEP_JUMP_MONOTONIC_GAP_SECS: f64 = 30.0;
+
+/// Pure decision policy for sleep-jump and idle-timeout auto-lock while parked in the Windows tray.
+///
+/// Compares `wall_delta_secs` against `monotonic_delta_secs` (matching [`ZaloGuiApp::update_frame`])
+/// so Windows timer coalescing or large `CTDOZLITE_PARKED_MEM_SAMPLE_SECS` intervals do not
+/// trigger false sleep locks, while `idle_timeout_secs` still activates lock (and
+/// `hide_notifications_when_locked`) before unpark.
+pub fn should_lock_while_parked(
+    app_locked: bool,
+    config: &crate::app_lock::AppLockConfig,
+    wall_delta_secs: i64,
+    monotonic_delta_secs: f64,
+    idle_elapsed_secs: f64,
+    in_active_call: bool,
+) -> bool {
+    if app_locked || !config.enabled {
+        return false;
+    }
+    let sleep_jumped = config.lock_on_sleep
+        && wall_delta_secs >= crate::app_lock::SLEEP_JUMP_THRESHOLD_SECS
+        && monotonic_delta_secs.is_finite()
+        && (wall_delta_secs as f64 - monotonic_delta_secs.max(0.0))
+            >= SLEEP_JUMP_MONOTONIC_GAP_SECS;
+    let idle_expired = crate::app_lock::is_idle_expired(
+        0.0,
+        idle_elapsed_secs,
+        config.idle_timeout_secs,
+        in_active_call,
+    );
+    sleep_jumped || idle_expired
+}
+
 #[cfg(target_os = "windows")]
 fn ensure_windows_toast_wired(ctx: &egui::Context) {
     static WINDOWS_TOAST_WIRED: std::sync::atomic::AtomicBool =
@@ -13147,6 +13205,30 @@ impl ZaloGuiApp {
         );
         ensure_windows_toast_wired(ctx);
         self.drain_windows_toast_actions(ctx);
+        if !self.is_parked_in_windows_tray() || self.windows_quit_ready {
+            return;
+        }
+        let now_wall = crate::login::unix_now();
+        let now_mono = crate::clock::monotonic_now();
+        let wall_delta = now_wall.saturating_sub(self.app_lock_ui.last_frame_wall_unix);
+        let mono_delta = now_mono
+            .saturating_duration_since(self.app_lock_ui.last_frame_mono)
+            .as_secs_f64();
+        let idle_elapsed = now_mono
+            .saturating_duration_since(self.app_lock_ui.last_activity_mono)
+            .as_secs_f64();
+        self.app_lock_ui.last_frame_wall_unix = now_wall;
+        self.app_lock_ui.last_frame_mono = now_mono;
+        if should_lock_while_parked(
+            self.app_locked,
+            &self.app_lock_config,
+            wall_delta,
+            mono_delta,
+            idle_elapsed,
+            is_live_active_call(self.active_call.as_ref()),
+        ) {
+            self.try_trigger_lock(ctx);
+        }
         self.check_events(ctx);
         if !self.is_parked_in_windows_tray() || self.windows_quit_ready {
             return;
@@ -13163,16 +13245,6 @@ impl ZaloGuiApp {
             .is_some_and(crate::audio::VoicePlaybackHandle::is_finished)
         {
             self.voice_player = None;
-        }
-        let now_wall = crate::login::unix_now();
-        let wall_delta = now_wall.saturating_sub(self.app_lock_ui.last_frame_wall_unix);
-        self.app_lock_ui.last_frame_wall_unix = now_wall;
-        if !self.app_locked
-            && self.app_lock_config.enabled
-            && self.app_lock_config.lock_on_sleep
-            && wall_delta >= crate::app_lock::SLEEP_JUMP_THRESHOLD_SECS
-        {
-            self.try_trigger_lock(ctx);
         }
         self.memory_compact_ticks = self.memory_compact_ticks.wrapping_add(1);
         if self.memory_compact_ticks.is_multiple_of(128) {
@@ -13388,6 +13460,9 @@ impl ZaloGuiApp {
             now_ui,
             has_user_input,
         );
+        if has_user_input {
+            self.app_lock_ui.last_activity_mono = crate::clock::monotonic_now();
+        }
 
         self.check_events(ctx);
         // After the events, so a parked window shows the message that woke this pass.
@@ -13429,11 +13504,12 @@ impl ZaloGuiApp {
         let ui_delta = (now_ui - self.app_lock_ui.last_frame_ui_time).max(0.0);
         self.app_lock_ui.last_frame_wall_unix = now_wall;
         self.app_lock_ui.last_frame_ui_time = now_ui;
+        self.app_lock_ui.last_frame_mono = crate::clock::monotonic_now();
 
         if !self.app_locked && self.app_lock_config.enabled {
             let sleep_jumped = self.app_lock_config.lock_on_sleep
                 && wall_delta >= crate::app_lock::SLEEP_JUMP_THRESHOLD_SECS
-                && (wall_delta as f64 - ui_delta) >= 30.0;
+                && (wall_delta as f64 - ui_delta) >= SLEEP_JUMP_MONOTONIC_GAP_SECS;
             let idle_expired = crate::app_lock::is_idle_expired(
                 self.app_lock_ui.last_activity_ui_time,
                 now_ui,

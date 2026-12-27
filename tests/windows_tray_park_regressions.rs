@@ -4,12 +4,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontId, Pos2, TextureHandle, TextureOptions};
+use zalo_rust::app_lock::AppLockConfig;
 use zalo_rust::gui::{
     apply_doc_preview_ready, decide_hidden_ui_pass, image_viewer_should_request_hd,
     invalidate_missing_hd_tex_key, parked_logic_wakeup_interval, rebuild_doc_preview_thumb,
-    release_parked_texture_stores, should_request_paint_while_parked, shrink_idle_texture_stores,
-    DocPreviewStores, HiddenUiPassAction, IdleTextureStores, ParkedTextureStores,
-    VideoFrameMailbox,
+    release_parked_texture_stores, should_lock_while_parked, should_request_paint_while_parked,
+    shrink_idle_texture_stores, DocPreviewStores, HiddenUiPassAction, IdleTextureStores,
+    ParkedTextureStores, VideoFrameMailbox,
 };
 use zalo_rust::media_resources::ResourceLru;
 use zalo_rust::mem_compact::{BoundedCache, CompressedTextCache};
@@ -712,7 +713,16 @@ fn windows_tray_park_wires_logic_only_processing_and_memory_monitor() {
 
     let tick_fn = fn_body("    fn tick_parked_windows_tray(");
     assert!(tick_fn.contains("self.drain_windows_toast_actions(ctx);"));
-    assert!(tick_fn.contains("self.check_events(ctx);"));
+    let lock_pos = tick_fn
+        .find("if should_lock_while_parked(")
+        .expect("tick_parked_windows_tray must evaluate should_lock_while_parked");
+    let events_pos = tick_fn
+        .find("self.check_events(ctx);")
+        .expect("tick_parked_windows_tray must check events");
+    assert!(
+        lock_pos < events_pos,
+        "parked sleep/idle lock must run before check_events so notifications are masked immediately"
+    );
     assert!(tick_fn.contains("self.parked_memory_monitor.check_while_parked()"));
     assert!(tick_fn.contains("ctx.request_repaint_after(self.parked_logic_wakeup_delay());"));
 
@@ -727,4 +737,56 @@ fn windows_tray_park_wires_logic_only_processing_and_memory_monitor() {
 
     let restore_fn = fn_body("    fn restore_windows_tray(");
     assert!(restore_fn.contains("self.parked_memory_monitor.on_unpark();"));
+}
+
+#[test]
+fn parked_sleep_lock_requires_monotonic_gap_and_honors_idle_timeout() {
+    let mut cfg = AppLockConfig {
+        enabled: true,
+        lock_on_sleep: true,
+        idle_timeout_secs: 300,
+        ..Default::default()
+    };
+
+    // Delayed wakeup (e.g. Windows timer coalescing or CTDOZLITE_PARKED_MEM_SAMPLE_SECS >= 45)
+    // advances monotonic time along with wall clock and must not falsely trigger sleep lock.
+    assert!(!should_lock_while_parked(
+        false, &cfg, 45, 45.0, 45.0, false
+    ));
+    assert!(!should_lock_while_parked(
+        false, &cfg, 90, 90.0, 90.0, false
+    ));
+    assert!(!should_lock_while_parked(
+        false, &cfg, 60, 31.0, 60.0, false
+    ));
+
+    // Genuine OS sleep: wall clock jumps >= 45s while monotonic clock lags by >= 30s.
+    assert!(should_lock_while_parked(false, &cfg, 45, 15.0, 15.0, false));
+    assert!(should_lock_while_parked(false, &cfg, 120, 5.0, 5.0, false));
+
+    // Idle timeout expires while parked even without a sleep jump, unless in an active call.
+    assert!(!should_lock_while_parked(
+        false, &cfg, 30, 30.0, 299.9, false
+    ));
+    assert!(should_lock_while_parked(
+        false, &cfg, 30, 30.0, 300.0, false
+    ));
+    assert!(!should_lock_while_parked(
+        false, &cfg, 30, 30.0, 600.0, true
+    ));
+
+    // Already locked or disabled config never re-triggers lock.
+    assert!(!should_lock_while_parked(true, &cfg, 120, 0.0, 600.0, false));
+    cfg.enabled = false;
+    assert!(!should_lock_while_parked(
+        false, &cfg, 120, 0.0, 600.0, false
+    ));
+
+    // With lock_on_sleep disabled, sleep jump does not lock, while idle timeout still locks.
+    cfg.enabled = true;
+    cfg.lock_on_sleep = false;
+    assert!(!should_lock_while_parked(false, &cfg, 120, 5.0, 10.0, false));
+    assert!(should_lock_while_parked(
+        false, &cfg, 30, 30.0, 300.0, false
+    ));
 }

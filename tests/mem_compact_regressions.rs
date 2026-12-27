@@ -352,3 +352,20 @@ fn format_parked_growth_warning_includes_english_diagnostics() {
     assert!(msg.contains("delta=+80.0 MiB"));
     assert!(msg.contains("threshold=64.0 MiB"));
 }
+
+#[test]
+fn check_while_parked_defers_trim_process_memory_to_caller_after_cache_cleanup() {
+    const MEM_COMPACT_SRC: &str = include_str!("../src/mem_compact.rs");
+    let src = MEM_COMPACT_SRC.replace("\r\n", "\n");
+    let start = src
+        .find("    pub fn check_while_parked(")
+        .expect("check_while_parked must exist");
+    let end = src[start..]
+        .find("\n    }\n")
+        .expect("check_while_parked must end");
+    let body = &src[start..start + end];
+    assert!(
+        !body.contains("trim_process_memory("),
+        "check_while_parked must not call trim_process_memory before callers free caches and textures"
+    );
+}
