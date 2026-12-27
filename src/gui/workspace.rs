@@ -1726,12 +1726,35 @@ impl ZaloGuiApp {
                             ui.horizontal(|ui| {
                                 let split_enabled = self.settings.split_priority_inbox;
                                 let avail_tab_w = ui.available_width();
-                                let compact_tabs = split_enabled && avail_tab_w < 275.0;
-                                let ultra_compact_tabs = split_enabled && avail_tab_w < 225.0;
+                                let pinned_cnt_est = self
+                                    .threads
+                                    .iter()
+                                    .filter(|t| {
+                                        t.presentation.pinned
+                                            || self.settings.pinned_threads.contains(&t.id)
+                                            || crate::chat::is_pinned_in_list(
+                                                &t.id,
+                                                t.is_group,
+                                                &self.settings.pinned_threads,
+                                            )
+                                    })
+                                    .count();
+                                let est_reserve = match (
+                                    pinned_cnt_est > 0,
+                                    folder_entry.show_inline_manage_button,
+                                ) {
+                                    (true, true) => 92.0,
+                                    (true, false) => 64.0,
+                                    (false, true) => 28.0,
+                                    (false, false) => 0.0,
+                                };
+                                let effective_tab_w = (avail_tab_w - est_reserve).max(120.0);
+                                let compact_tabs = effective_tab_w < 250.0;
+                                let ultra_compact_tabs = effective_tab_w < 210.0;
                                 let tab_font_size = if ultra_compact_tabs {
-                                    11.5
+                                    11.0
                                 } else if compact_tabs {
-                                    12.0
+                                    11.5
                                 } else {
                                     12.5
                                 };
@@ -1740,12 +1763,10 @@ impl ZaloGuiApp {
                                         5.0
                                     } else if compact_tabs {
                                         7.0
-                                    } else if split_enabled {
-                                        if avail_tab_w < 320.0 { 8.0 } else { 12.0 }
-                                    } else if avail_tab_w < 280.0 {
-                                        10.0
+                                    } else if effective_tab_w < 290.0 {
+                                        9.0
                                     } else {
-                                        14.0
+                                        13.0
                                     },
                                     4.0,
                                 );
@@ -2500,10 +2521,23 @@ impl ZaloGuiApp {
                 }
                 let mut pending_ctx_action: Option<ThreadCtxAction> = None;
                 let now_unix = crate::login::unix_now() as i64;
-                egui::ScrollArea::vertical()
+                let search_scroll_key = Id::new("threads_list_last_search_query");
+                let prev_search_query: String = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<String>(search_scroll_key))
+                    .unwrap_or_default();
+                let reset_thread_scroll = prev_search_query != self.search_query;
+                if reset_thread_scroll {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(search_scroll_key, self.search_query.clone()));
+                }
+                let mut threads_scroll = egui::ScrollArea::vertical()
                     .id_salt("threads_list_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                    .auto_shrink([false, false]);
+                if reset_thread_scroll {
+                    threads_scroll = threads_scroll.vertical_scroll_offset(0.0);
+                }
+                threads_scroll.show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.add_space(4.0);
                         let row_target_w = (ui.available_width() - 14.0).max(44.0);
