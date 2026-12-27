@@ -1049,6 +1049,66 @@ async fn jxl_fallback_preserves_retryability_on_transient_503_and_permanent_on_b
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn transient_fallback_failure_preserves_concurrently_installed_suppression_deadline() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let failed_cache = Arc::new(Mutex::new(FailedImageDecodeCache::new(
+        16,
+        Duration::from_secs(1800),
+    )));
+    let cache_srv = failed_cache.clone();
+    let expected_deadline = Arc::new(Mutex::new(None::<Instant>));
+    let deadline_srv = expected_deadline.clone();
+
+    let server = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let resp = if attempt == 0 {
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                // Simulate a newer request installing a suppression deadline while this
+                // fallback request is in flight.
+                let (_, deadline) = cache_srv
+                    .lock()
+                    .unwrap()
+                    .record_failure_with_deadline("thumb_jxl_race", Instant::now());
+                *deadline_srv.lock().unwrap() = deadline;
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            format!("http://{addr}/jxl/race.jxl"),
+            "thumb_jxl_race",
+            dir.path().join("thumb_jxl_race.png"),
+            failed_cache.clone(),
+        ),
+        || {},
+    )
+    .await;
+    server.await.unwrap();
+
+    let expected = expected_deadline
+        .lock()
+        .unwrap()
+        .expect("server must have installed suppression deadline");
+    assert!(matches!(
+        out,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(d),
+        } if d == expected
+    ));
+}
+
 #[test]
 fn compact_failed_sticker_caches_clears_loading_marker_for_pruned_timed_failures() {
     let t0 = Instant::now();

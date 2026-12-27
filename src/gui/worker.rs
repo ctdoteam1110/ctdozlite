@@ -11696,27 +11696,34 @@ async fn fetch_and_decode_image_preview(
                 .clear_key(&key);
         }
         if prior_candidate_transient {
-            if is_svg_payload(&bytes) {
+            if !is_svg_payload(&bytes) {
+                if let Some((image, transcoded_png)) =
+                    decode_image_with_fallback(&bytes, &decode_hint)
+                {
+                    failed_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_key(&key);
+                    if source == ImageBytesSource::Network {
+                        let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
+                        let _ = std::fs::write(&cache_path, to_cache);
+                    }
+                    return (
+                        ImagePreviewFetchOutcome::Ready(finalize_preview_color_image(&key, image)),
+                        false,
+                    );
+                }
+            }
+            if let Some(retry_after) = failed_decode_suppression_deadline(
+                &failed_cache,
+                &key,
+                crate::clock::monotonic_now(),
+            ) {
                 return (
                     ImagePreviewFetchOutcome::Failed {
-                        permanent: false,
-                        retry_after: None,
+                        permanent: true,
+                        retry_after: Some(retry_after),
                     },
-                    false,
-                );
-            }
-            if let Some((image, transcoded_png)) = decode_image_with_fallback(&bytes, &decode_hint)
-            {
-                failed_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear_key(&key);
-                if source == ImageBytesSource::Network {
-                    let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
-                    let _ = std::fs::write(&cache_path, to_cache);
-                }
-                return (
-                    ImagePreviewFetchOutcome::Ready(finalize_preview_color_image(&key, image)),
                     false,
                 );
             }
