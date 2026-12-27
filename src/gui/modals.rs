@@ -754,6 +754,26 @@ pub fn image_viewer_display_size(base_w: f32, base_h: f32, zoom: f32) -> (f32, f
 /// Parses an optional due-date edit string for a saved message.
 ///
 /// Empty or whitespace-only input returns `Ok(None)` (clear due date).
+/// Resolves the recipient `(thread_id, thread_name, is_group)` shown in the schedule modal.
+/// When editing an existing scheduled message (`editing_id == Some(id)`), always shows that
+/// scheduled item's own recipient instead of the currently open chat (#386).
+pub fn resolve_schedule_modal_target(
+    editing_id: Option<i64>,
+    scheduled_items: &[crate::scheduler::ScheduledMessage],
+    current_thread: Option<&(String, String, bool)>,
+) -> Option<(String, String, bool)> {
+    if let Some(id) = editing_id {
+        if let Some(item) = scheduled_items.iter().find(|it| it.id == id) {
+            return Some((
+                item.thread_id.clone(),
+                item.thread_name.clone(),
+                item.is_group,
+            ));
+        }
+    }
+    current_thread.cloned()
+}
+
 /// Valid schedule input returns `Ok(Some(ts))`.
 /// Non-empty invalid input returns `Err(msg)`.
 pub fn parse_saved_due_edit(raw: &str, now_ts: i64) -> Result<Option<i64>, String> {
@@ -8855,12 +8875,24 @@ impl ZaloGuiApp {
 
     pub(super) fn render_schedule_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.schedule_modal_open {
+            self.schedule_draft_seeded = false;
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.schedule_modal_open = false;
             self.schedule_editing_id = None;
+            self.schedule_draft_text.clear();
+            self.schedule_draft_seeded = false;
             return;
+        }
+        if !self.schedule_draft_seeded {
+            self.schedule_draft_seeded = true;
+            if self.schedule_editing_id.is_none()
+                && self.schedule_draft_text.trim().is_empty()
+                && !self.input_message.trim().is_empty()
+            {
+                self.schedule_draft_text = self.input_message.clone();
+            }
         }
 
         let mut open = true;
@@ -8868,6 +8900,11 @@ impl ZaloGuiApp {
             .threads
             .get(self.selected_thread_index)
             .map(|t| (t.id.clone(), t.name.clone(), t.is_group));
+        let modal_target = resolve_schedule_modal_target(
+            self.schedule_editing_id,
+            &self.scheduled_items,
+            cur_thread.as_ref(),
+        );
         let now_ts = crate::login::unix_now() as i64;
         let mut schedule_at: Option<i64> = None;
         let mut action_send_now: Option<crate::scheduler::ScheduledMessage> = None;
@@ -8988,7 +9025,7 @@ impl ZaloGuiApp {
                             });
                         ui.add_space(8.0);
 
-                        if let Some((_, ref tname, is_grp)) = cur_thread {
+                        if let Some((_, ref tname, is_grp)) = modal_target {
                             egui::Frame::NONE
                                 .fill(pal.bg_input)
                                 .stroke(Stroke::new(1.0_f32, pal.border))
@@ -9012,6 +9049,13 @@ impl ZaloGuiApp {
                                                 .color(pal.primary_hover)
                                                 .strong(),
                                         );
+                                        if self.schedule_editing_id.is_some() {
+                                            ui.label(
+                                                RichText::new("(đang sửa lịch)")
+                                                    .size(11.0)
+                                                    .color(pal.text_muted),
+                                            );
+                                        }
                                     });
                                 });
                             ui.add_space(10.0);
@@ -9031,7 +9075,7 @@ impl ZaloGuiApp {
                             .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.add(
-                                    egui::TextEdit::multiline(&mut self.input_message)
+                                    egui::TextEdit::multiline(&mut self.schedule_draft_text)
                                         .desired_rows(3)
                                         .frame(egui::Frame::NONE)
                                         .desired_width(inner_w - 20.0)
@@ -9214,67 +9258,72 @@ impl ZaloGuiApp {
         }
         let sched_db = crate::store::db_path_for_account(&self.user_uin);
         if let Some(target_ts) = schedule_at {
-            let text = self.input_message.trim().to_string();
+            let text = self.schedule_draft_text.trim().to_string();
             if text.is_empty() {
                 self.show_toast("Vui lòng nhập nội dung tin nhắn trước khi hẹn giờ");
-            } else if let Some((tid, tname, is_group)) = cur_thread {
-                if let Some(edit_id) = self.schedule_editing_id.take() {
-                    match crate::scheduler::update_scheduled_message(
-                        &sched_db,
-                        edit_id,
-                        &text,
-                        target_ts,
-                    ) {
-                        Ok(true) => {
-                            self.input_message.clear();
-                            self.refresh_scheduled_items();
-                            self.show_toast(format!(
-                                "✅ Đã cập nhật lịch gửi lúc {}",
-                                crate::scheduler::format_schedule_time(target_ts)
-                            ));
-                        }
-                        Ok(false) => {
-                            self.refresh_scheduled_items();
-                            self.show_toast(
-                                "⚠️ Không thể cập nhật: tin nhắn đang gửi hoặc không còn trong hàng đợi.",
-                            );
-                        }
-                        Err(e) => {
-                            self.show_toast(format!("⚠️ Lỗi cập nhật lịch hẹn: {e}"));
-                        }
+            } else if let Some(edit_id) = self.schedule_editing_id.take() {
+                match crate::scheduler::update_scheduled_message(
+                    &sched_db,
+                    edit_id,
+                    &text,
+                    target_ts,
+                ) {
+                    Ok(true) => {
+                        self.schedule_draft_text.clear();
+                        self.refresh_scheduled_items();
+                        self.show_toast(format!(
+                            "✅ Đã cập nhật lịch gửi lúc {}",
+                            crate::scheduler::format_schedule_time(target_ts)
+                        ));
                     }
-                } else {
-                    match crate::scheduler::schedule_message(
-                        &sched_db,
-                        &tid,
-                        &tname,
-                        is_group,
-                        &text,
-                        target_ts,
-                        now_ts,
-                    ) {
-                        Ok(_) => {
+                    Ok(false) => {
+                        self.refresh_scheduled_items();
+                        self.show_toast(
+                            "⚠️ Không thể cập nhật: tin nhắn đang gửi hoặc không còn trong hàng đợi.",
+                        );
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("⚠️ Lỗi cập nhật lịch hẹn: {e}"));
+                    }
+                }
+            } else if let Some((tid, tname, is_group)) = modal_target {
+                match crate::scheduler::schedule_message(
+                    &sched_db,
+                    &tid,
+                    &tname,
+                    is_group,
+                    &text,
+                    target_ts,
+                    now_ts,
+                ) {
+                    Ok(_) => {
+                        self.schedule_draft_text.clear();
+                        if self.input_message.trim() == text {
                             self.input_message.clear();
-                            self.refresh_scheduled_items();
-                            self.show_toast(format!(
-                                "✅ Đã hẹn giờ gửi tới {tname} lúc {}",
-                                crate::scheduler::format_schedule_time(target_ts)
-                            ));
                         }
-                        Err(e) => {
-                            self.show_toast(format!("⚠️ Lỗi đặt lịch hẹn giờ: {e}"));
-                        }
+                        self.refresh_scheduled_items();
+                        self.show_toast(format!(
+                            "✅ Đã hẹn giờ gửi tới {tname} lúc {}",
+                            crate::scheduler::format_schedule_time(target_ts)
+                        ));
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("⚠️ Lỗi đặt lịch hẹn giờ: {e}"));
                     }
                 }
             }
         }
         if let Some(id) = action_cancel {
             let cancelled = crate::scheduler::cancel_scheduled_message(&sched_db, id);
+            if self.schedule_editing_id == Some(id) {
+                self.schedule_editing_id = None;
+                self.schedule_draft_text.clear();
+            }
             self.refresh_scheduled_items();
             self.show_toast(crate::scheduler::cancel_result_message(&cancelled));
         }
         if let Some(item) = action_edit {
-            self.input_message = item.text;
+            self.schedule_draft_text = item.text;
             self.schedule_editing_id = Some(item.id);
             self.schedule_custom_input = crate::scheduler::format_schedule_time(item.deliver_at);
         }
@@ -9298,6 +9347,8 @@ impl ZaloGuiApp {
         if !open {
             self.schedule_modal_open = false;
             self.schedule_editing_id = None;
+            self.schedule_draft_text.clear();
+            self.schedule_draft_seeded = false;
         }
     }
     /// Lịch sử sửa tin (WaveA3): các bản text cũ theo thời gian + bản hiện tại.

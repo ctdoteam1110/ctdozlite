@@ -10067,11 +10067,12 @@ impl ZaloGuiApp {
                                 }
                                 BubbleAction::ScheduleReminder => {
                                     let snippet = m.text.trim();
-                                    if self.input_message.trim().is_empty() && !snippet.is_empty() {
-                                        self.input_message = format!("⏰ [Nhắc hẹn] {snippet}");
-                                    } else if self.input_message.trim().is_empty() {
-                                        self.input_message = "⏰ [Nhắc hẹn] Kiểm tra lại tin nhắn".into();
-                                    }
+                                    self.schedule_draft_text = if !snippet.is_empty() {
+                                        format!("⏰ [Nhắc hẹn] {snippet}")
+                                    } else {
+                                        "⏰ [Nhắc hẹn] Kiểm tra lại tin nhắn".into()
+                                    };
+                                    self.schedule_draft_seeded = true;
                                     self.schedule_editing_id = None;
                                     self.schedule_modal_open = true;
                                     self.refresh_scheduled_items();

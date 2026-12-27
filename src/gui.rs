@@ -68,7 +68,7 @@ pub use modals::{
     call_bottom_panel_height, clamp_progress_fraction, compute_call_incoming_columns,
     compute_call_top_bar_layout, image_viewer_display_size, image_viewer_fetch_exhausted,
     image_viewer_fit_base_size, image_viewer_wheel_zoom, parse_saved_due_edit,
-    toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
+    resolve_schedule_modal_target, toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
 pub use i18n::UiLang;
 pub use theme::{
@@ -3925,6 +3925,8 @@ pub struct ZaloGuiApp {
     contacts_search_query: String,
     schedule_modal_open: bool,
     schedule_custom_input: String,
+    schedule_draft_text: String,
+    schedule_draft_seeded: bool,
     schedule_editing_id: Option<i64>,
     scheduled_items: Vec<crate::scheduler::ScheduledMessage>,
     phone_sync_progress: f32,
@@ -4675,6 +4677,8 @@ impl ZaloGuiApp {
             contacts_search_query: String::new(),
             schedule_modal_open: false,
             schedule_custom_input: String::new(),
+            schedule_draft_text: String::new(),
+            schedule_draft_seeded: false,
             schedule_editing_id: None,
             scheduled_items: crate::scheduler::list_pending_scheduled(&startup_sched_db, None)
                 .unwrap_or_default(),
