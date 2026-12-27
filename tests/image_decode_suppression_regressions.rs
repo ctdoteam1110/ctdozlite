@@ -5,11 +5,11 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zalo_rust::gui::{
-    decode_image_with_fallback, decode_preview_with_suppression, expire_sticker_fetch_deadlines,
-    failed_decode_suppression_deadline, fetch_and_decode_image_preview_with_client,
-    handle_sticker_fetch_failure_with_deadline, is_failed_decode_suppressed, is_svg_payload,
-    FailedImageDecodeCache, ImageBytesSource, ImagePreviewFetchOutcome, ImagePreviewFetchParams,
-    PreviewDecodeOutcome, PreviewDecodeRequest,
+    compact_failed_sticker_caches, decode_image_with_fallback, decode_preview_with_suppression,
+    expire_sticker_fetch_deadlines, failed_decode_suppression_deadline,
+    fetch_and_decode_image_preview_with_client, handle_sticker_fetch_failure_with_deadline,
+    is_failed_decode_suppressed, is_svg_payload, FailedImageDecodeCache, ImageBytesSource,
+    ImagePreviewFetchOutcome, ImagePreviewFetchParams, PreviewDecodeOutcome, PreviewDecodeRequest,
 };
 
 fn sample_png_bytes() -> Vec<u8> {
@@ -75,6 +75,23 @@ fn test_fetch_params(
         cache_path,
         key: key.to_string(),
         url,
+        force_retry: false,
+        failed_decode_cache,
+    }
+}
+
+fn test_retry_params(
+    url: String,
+    key: &str,
+    cache_path: std::path::PathBuf,
+    failed_decode_cache: Arc<Mutex<FailedImageDecodeCache>>,
+) -> ImagePreviewFetchParams {
+    ImagePreviewFetchParams {
+        client: reqwest::Client::new(),
+        cache_path,
+        key: key.to_string(),
+        url,
+        force_retry: true,
         failed_decode_cache,
     }
 }
@@ -854,33 +871,48 @@ async fn corrupt_disk_cache_still_recovers_via_http_when_cache_delete_fails() {
 }
 
 #[tokio::test]
-async fn jxl_fallback_404_after_transient_jpg_503_is_marked_permanent() {
+async fn jxl_fallback_preserves_retryability_on_transient_503_and_permanent_on_both_404() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_srv = hits.clone();
 
     let server = tokio::spawn(async move {
-        for attempt in 0..2 {
+        for attempt in 0..4 {
             let (mut sock, _) = listener.accept().await.unwrap();
             hits_srv.fetch_add(1, Ordering::SeqCst);
             let mut req_buf = [0u8; 1024];
             let n = sock.read(&mut req_buf).await.unwrap_or(0);
             let req_line = String::from_utf8_lossy(&req_buf[..n]);
-            let resp = if attempt == 0 {
-                // First request tries converted .jpg URL -> transient 503.
-                assert!(
-                    req_line.starts_with("GET /jpg/photo.jpg "),
-                    "expected converted jpg request first, got {req_line}"
-                );
-                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            } else {
-                // Fallback request tries original .jxl URL -> permanent 404.
-                assert!(
-                    req_line.starts_with("GET /jxl/photo.jxl "),
-                    "expected original jxl fallback request second, got {req_line}"
-                );
-                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let resp = match attempt {
+                0 => {
+                    assert!(
+                        req_line.starts_with("GET /jpg/mixed.jpg "),
+                        "expected converted jpg request first, got {req_line}"
+                    );
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                }
+                1 => {
+                    assert!(
+                        req_line.starts_with("GET /jxl/mixed.jxl "),
+                        "expected original jxl fallback request second, got {req_line}"
+                    );
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                }
+                2 => {
+                    assert!(
+                        req_line.starts_with("GET /jpg/gone.jpg "),
+                        "expected converted jpg request third, got {req_line}"
+                    );
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                }
+                _ => {
+                    assert!(
+                        req_line.starts_with("GET /jxl/gone.jxl "),
+                        "expected original jxl fallback request fourth, got {req_line}"
+                    );
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                }
             };
             sock.write_all(resp.as_bytes()).await.unwrap();
             let _ = sock.shutdown().await;
@@ -888,26 +920,282 @@ async fn jxl_fallback_404_after_transient_jpg_503_is_marked_permanent() {
     });
 
     let dir = tempfile::tempdir().unwrap();
-    let cache_path = dir.path().join("thumb_jxl_404.png");
     let failed_cache = Arc::new(Mutex::new(FailedImageDecodeCache::new(
         16,
         Duration::from_secs(1800),
     )));
-    let url = format!("http://{addr}/jxl/photo.jxl");
 
-    let out = fetch_and_decode_image_preview_with_client(
-        test_fetch_params(url, "thumb_jxl_404", cache_path, failed_cache),
+    // Sub-case A: converted .jpg returns transient 503, original .jxl returns 404 -> retryable.
+    let mixed_out = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            format!("http://{addr}/jxl/mixed.jxl"),
+            "thumb_jxl_mixed",
+            dir.path().join("thumb_jxl_mixed.png"),
+            failed_cache.clone(),
+        ),
         || {},
     )
     .await;
     assert!(matches!(
-        out,
+        mixed_out,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: false,
+            retry_after: None,
+        }
+    ));
+
+    // Sub-case B: both converted .jpg and original .jxl return 404 -> permanent.
+    let gone_out = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            format!("http://{addr}/jxl/gone.jxl"),
+            "thumb_jxl_gone",
+            dir.path().join("thumb_jxl_gone.png"),
+            failed_cache,
+        ),
+        || {},
+    )
+    .await;
+    assert!(matches!(
+        gone_out,
         ImagePreviewFetchOutcome::Failed {
             permanent: true,
             retry_after: None,
         }
     ));
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+    server.await.unwrap();
+}
+
+#[test]
+fn compact_failed_sticker_caches_clears_loading_marker_for_pruned_timed_failures() {
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_secs(1800);
+    let mut loading = HashSet::new();
+    let mut failures = HashMap::new();
+    let mut deadlines = HashMap::new();
+
+    for i in 0..10 {
+        let key = format!("thumb_timed_{i}");
+        loading.insert(key.clone());
+        handle_sticker_fetch_failure_with_deadline(
+            &mut loading,
+            &mut failures,
+            &mut deadlines,
+            &key,
+            t0,
+            true,
+            Some(deadline),
+        );
+    }
+    // An unrelated genuinely in-flight request (not in failures) must stay in loading.
+    loading.insert("thumb_inflight".to_string());
+
+    compact_failed_sticker_caches(&mut loading, &mut failures, &mut deadlines, 4);
+
+    assert_eq!(failures.len(), 4);
+    assert_eq!(deadlines.len(), 4);
+    assert!(
+        loading.contains("thumb_inflight"),
+        "active in-flight key without a failure entry must not be removed"
+    );
+    for i in 0..10 {
+        let key = format!("thumb_timed_{i}");
+        if failures.contains_key(&key) {
+            assert!(deadlines.contains_key(&key));
+            assert!(loading.contains(&key));
+        } else {
+            assert!(
+                !deadlines.contains_key(&key),
+                "pruned failure {key} must not retain a deadline"
+            );
+            assert!(
+                !loading.contains(&key),
+                "pruned failure {key} must clear its loading marker so it can retry"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_retry_bypasses_decode_suppression_for_thumb_and_hd_keys() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let png = sample_png_bytes();
+    let png_srv = png.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+
+    // Attempts 0 & 1 return corrupt bytes for thumb and hd keys; attempts 2 & 3 return repaired PNGs.
+    let server = tokio::spawn(async move {
+        for attempt in 0..4 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let body: &[u8] = if attempt < 2 {
+                b"temporarily-corrupt-payload"
+            } else {
+                &png_srv
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(body).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let failed_cache = Arc::new(Mutex::new(FailedImageDecodeCache::new(
+        16,
+        Duration::from_secs(1800),
+    )));
+    let thumb_url = format!("http://{addr}/repaired_thumb.png");
+    let hd_url = format!("http://{addr}/repaired_hd.png");
+    let thumb_cache = dir.path().join("thumb_repaired.png");
+    let hd_cache = dir.path().join("hd_repaired.png");
+
+    // 1. Initial automatic fetches fail decode and populate suppression cache.
+    let t_fail = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            thumb_url.clone(),
+            "thumb_repaired",
+            thumb_cache.clone(),
+            failed_cache.clone(),
+        ),
+        || {},
+    )
+    .await;
+    assert!(matches!(
+        t_fail,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(_),
+        }
+    ));
+    let h_fail = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            hd_url.clone(),
+            "hd_repaired",
+            hd_cache.clone(),
+            failed_cache.clone(),
+        ),
+        || {},
+    )
+    .await;
+    assert!(matches!(
+        h_fail,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(_),
+        }
+    ));
     assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 2. Subsequent automatic fetches remain suppressed without hitting the server.
+    let t_auto = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            thumb_url.clone(),
+            "thumb_repaired",
+            thumb_cache.clone(),
+            failed_cache.clone(),
+        ),
+        || {},
+    )
+    .await;
+    assert!(matches!(
+        t_auto,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(_),
+        }
+    ));
+    let h_auto = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            hd_url.clone(),
+            "hd_repaired",
+            hd_cache.clone(),
+            failed_cache.clone(),
+        ),
+        || {},
+    )
+    .await;
+    assert!(matches!(
+        h_auto,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(_),
+        }
+    ));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "automatic requests must stay suppressed during cooldown"
+    );
+
+    // 3. Explicit user retries bypass suppression and load the repaired thumb and HD images.
+    let t_retry = fetch_and_decode_image_preview_with_client(
+        test_retry_params(
+            thumb_url,
+            "thumb_repaired",
+            thumb_cache,
+            failed_cache.clone(),
+        ),
+        || {},
+    )
+    .await;
+    match t_retry {
+        ImagePreviewFetchOutcome::Ready(img) => assert_eq!(img.resolution(), [2, 2]),
+        ImagePreviewFetchOutcome::Failed { .. } => {
+            panic!("explicit thumbnail retry must bypass suppression and decode repaired image")
+        }
+    }
+    let h_retry = fetch_and_decode_image_preview_with_client(
+        test_retry_params(hd_url, "hd_repaired", hd_cache, failed_cache.clone()),
+        || {},
+    )
+    .await;
+    match h_retry {
+        ImagePreviewFetchOutcome::Ready(img) => assert_eq!(img.resolution(), [2, 2]),
+        ImagePreviewFetchOutcome::Failed { .. } => {
+            panic!("explicit HD retry must bypass suppression and decode repaired image")
+        }
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    assert!(failed_cache.lock().unwrap().is_empty());
+
+    // 4. Verify both UI retry actions wire explicit retries for workspace bubbles and image viewer.
+    let workspace_src = include_str!("../src/gui/workspace.rs");
+    let retry_action = workspace_src
+        .find("BubbleAction::RetryMediaFetch { key, url } => {")
+        .expect("RetryMediaFetch arm must exist");
+    let retry_block = &workspace_src[retry_action..retry_action + 600];
+    assert!(
+        retry_block.contains("queue_sticker_retry("),
+        "workspace RetryMediaFetch must use queue_sticker_retry to bypass suppression"
+    );
+
+    let modals_src = include_str!("../src/gui/modals.rs").replace("\r\n", "\n");
+    let viewer_retry = modals_src
+        .find("Id::new(\"img_viewer_retry\")")
+        .and_then(|pos| modals_src[pos..].find("if retry_resp.clicked() {").map(|off| pos + off))
+        .expect("image viewer retry button handler must exist");
+    let viewer_end = modals_src[viewer_retry..]
+        .find("\n                        }\n")
+        .map(|off| viewer_retry + off)
+        .expect("image viewer retry block must close");
+    let viewer_block = &modals_src[viewer_retry..viewer_end];
+    assert!(
+        viewer_block.contains("request_sticker_image_retry("),
+        "image viewer retry must use request_sticker_image_retry for thumbnail key"
+    );
+    assert!(
+        viewer_block.contains("request_hd_texture_with_retry(&viewer.full_url, true)"),
+        "image viewer retry must use request_hd_texture_with_retry(..., true) for HD key"
+    );
 
     server.await.unwrap();
 }

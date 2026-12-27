@@ -5226,6 +5226,31 @@ pub fn expire_sticker_fetch_deadlines(
     expired.len()
 }
 
+/// Caps `failed_stickers` to `max_entries`, synchronizing `failed_sticker_deadlines` and removing
+/// any pruned keys from `loading_stickers` so pruned failures cannot remain stranded without a
+/// retry deadline.
+#[doc(hidden)]
+pub fn compact_failed_sticker_caches(
+    loading: &mut HashSet<String>,
+    failures: &mut HashMap<String, (u8, std::time::Instant)>,
+    deadlines: &mut HashMap<String, std::time::Instant>,
+    max_entries: usize,
+) {
+    if failures.len() <= max_entries {
+        deadlines.retain(|k, _| failures.contains_key(k));
+        return;
+    }
+    let prev_keys: Vec<String> = failures.keys().cloned().collect();
+    crate::mem_compact::cap_hash_map(failures, max_entries, None);
+    for key in prev_keys {
+        if !failures.contains_key(&key) {
+            deadlines.remove(&key);
+            loading.remove(&key);
+        }
+    }
+    deadlines.retain(|k, _| failures.contains_key(k));
+}
+
 /// Releases cooled non-call failed keys from `loading` when retries remain, leaving exhausted keys blocked.
 pub(crate) fn release_cooled_failed_stickers_with_elapsed<F>(
     loading: &mut HashSet<String>,
@@ -5748,6 +5773,43 @@ pub(crate) fn queue_sticker_fetch(
     key: String,
     url: String,
 ) {
+    queue_sticker_fetch_with_retry(
+        sticker_textures,
+        loading_stickers,
+        failed_stickers,
+        key,
+        url,
+        false,
+    );
+}
+
+/// Queues an explicit user-triggered retry for a sticker/avatar/thumbnail that invalidates any
+/// worker decode-suppression cooldown for `key`.
+pub(crate) fn queue_sticker_retry(
+    sticker_textures: &HashMap<String, TextureHandle>,
+    loading_stickers: &mut HashSet<String>,
+    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
+    key: String,
+    url: String,
+) {
+    queue_sticker_fetch_with_retry(
+        sticker_textures,
+        loading_stickers,
+        failed_stickers,
+        key,
+        url,
+        true,
+    );
+}
+
+fn queue_sticker_fetch_with_retry(
+    sticker_textures: &HashMap<String, TextureHandle>,
+    loading_stickers: &mut HashSet<String>,
+    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
+    key: String,
+    url: String,
+    force_retry: bool,
+) {
     if sticker_textures.contains_key(&key) {
         mark_texture_used(&key);
         return;
@@ -5766,7 +5828,11 @@ pub(crate) fn queue_sticker_fetch(
             media_id: media_id.to_owned(),
         }
     } else {
-        WorkerCmd::FetchStickerImage { key: key.clone(), url }
+        WorkerCmd::FetchStickerImage {
+            key: key.clone(),
+            url,
+            force_retry,
+        }
     };
     enqueue_fetch_cmd(loading_stickers, failed_stickers, key, cmd);
 }
@@ -6207,6 +6273,17 @@ impl ZaloGuiApp {
     /// Queues a worker download for a sticker/avatar/thumbnail once retry backoff allows it.
     pub(super) fn request_sticker_image(&mut self, key: String, url: String) {
         queue_sticker_fetch(
+            &self.sticker_textures,
+            &mut self.loading_stickers,
+            &self.failed_stickers,
+            key,
+            url,
+        );
+    }
+
+    /// Queues an explicit retry for a sticker/avatar/thumbnail, bypassing worker decode suppression.
+    pub(super) fn request_sticker_image_retry(&mut self, key: String, url: String) {
+        queue_sticker_retry(
             &self.sticker_textures,
             &mut self.loading_stickers,
             &self.failed_stickers,
@@ -6860,9 +6937,12 @@ impl ZaloGuiApp {
         crate::mem_compact::cap_hash_map(&mut self.group_members_map, 48, active_tid.as_ref());
         crate::mem_compact::cap_hash_map(&mut self.group_stats_cache, 24, active_tid.as_ref());
         crate::mem_compact::cap_hash_map(&mut self.edit_history_cache, 48, None);
-        crate::mem_compact::cap_hash_map(&mut self.failed_stickers, 384, None);
-        self.failed_sticker_deadlines
-            .retain(|k, _| self.failed_stickers.contains_key(k));
+        compact_failed_sticker_caches(
+            &mut self.loading_stickers,
+            &mut self.failed_stickers,
+            &mut self.failed_sticker_deadlines,
+            384,
+        );
         crate::mem_compact::cap_hash_map(&mut self.map_textures, 16, None);
         crate::mem_compact::cap_hash_map(&mut self.failed_maps, 96, None);
         crate::mem_compact::cap_hash_map(&mut self.polls, 96, None);

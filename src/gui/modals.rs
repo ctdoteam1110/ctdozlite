@@ -14725,12 +14725,13 @@ impl ZaloGuiApp {
                                 .get(viewer.gallery_index)
                                 .filter(|g| !g.thumb_url.is_empty())
                             {
-                                self.request_sticker_image(
+                                self.request_sticker_image_retry(
                                     viewer.tex_key.clone(),
                                     g.thumb_url.clone(),
                                 );
                             }
-                            viewer.hd_tex_key = self.request_hd_texture(&viewer.full_url);
+                            viewer.hd_tex_key =
+                                self.request_hd_texture_with_retry(&viewer.full_url, true);
                         }
                     } else {
                         painter.text(
@@ -17483,6 +17484,7 @@ impl ZaloGuiApp {
                                 let _ = tx.send(WorkerCmd::FetchStickerImage {
                                     key: ckey.clone(),
                                     url: prof.cover_url.clone(),
+                                    force_retry: false,
                                 });
                             }
                         }
@@ -17789,6 +17791,7 @@ impl ZaloGuiApp {
                                     let _ = tx.send(WorkerCmd::FetchStickerImage {
                                         key: mkey.clone(),
                                         url: m.thumbnail.clone(),
+                                        force_retry: false,
                                     });
                                 }
                             }
@@ -17898,6 +17901,7 @@ impl ZaloGuiApp {
                                                     let _ = tx.send(WorkerCmd::FetchStickerImage {
                                                         key: mkey.clone(),
                                                         url: m.thumbnail.clone(),
+                                                        force_retry: false,
                                                     });
                                                 }
                                             }
@@ -18157,6 +18161,7 @@ impl ZaloGuiApp {
                                 let _ = tx.send(WorkerCmd::FetchStickerImage {
                                     key: tkey.clone(),
                                     url: item.thumbnail.clone(),
+                                    force_retry: false,
                                 });
                             }
                         }

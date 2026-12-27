@@ -902,6 +902,7 @@ pub enum WorkerCmd {
     FetchStickerImage {
         key: String,
         url: String,
+        force_retry: bool,
     },
     /// Decode a restored image for the originating account's cache generation.
     FetchBackupImage {
@@ -7853,7 +7854,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx.request_repaint();
                             });
                         }
-                        WorkerCmd::FetchStickerImage { key, url } => {
+                        WorkerCmd::FetchStickerImage {
+                            key,
+                            url,
+                            force_retry,
+                        } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
@@ -7887,7 +7892,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                 }
                             }
-                            if let Some(retry_after) = failed_decode_suppression_deadline(
+                            if force_retry {
+                                failed_decode_cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clear_key(&key);
+                            } else if let Some(retry_after) = failed_decode_suppression_deadline(
                                 &failed_decode_cache,
                                 &key,
                                 crate::clock::monotonic_now(),
@@ -7916,6 +7926,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         cache_path,
                                         key: key.clone(),
                                         url,
+                                        force_retry,
                                         decode_sem,
                                         fetch_sem,
                                         failed_decode_cache,
@@ -11377,6 +11388,7 @@ struct ImagePreviewFetchContext {
     cache_path: std::path::PathBuf,
     key: String,
     url: String,
+    force_retry: bool,
     decode_sem: std::sync::Arc<tokio::sync::Semaphore>,
     fetch_sem: std::sync::Arc<tokio::sync::Semaphore>,
     failed_decode_cache: std::sync::Arc<std::sync::Mutex<FailedImageDecodeCache>>,
@@ -11388,6 +11400,7 @@ pub struct ImagePreviewFetchParams {
     pub cache_path: std::path::PathBuf,
     pub key: String,
     pub url: String,
+    pub force_retry: bool,
     pub failed_decode_cache: std::sync::Arc<std::sync::Mutex<FailedImageDecodeCache>>,
 }
 
@@ -11411,6 +11424,7 @@ pub async fn fetch_and_decode_image_preview_with_client(
             cache_path: params.cache_path,
             key: params.key,
             url: params.url,
+            force_retry: params.force_retry,
             decode_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
             fetch_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
             failed_decode_cache: params.failed_decode_cache,
@@ -11429,7 +11443,12 @@ async fn fetch_and_decode_image_preview(
     ctx: ImagePreviewFetchContext,
     mut on_decode_failed: impl FnMut(),
 ) -> ImagePreviewFetchOutcome {
-    if let Some(deadline) = failed_decode_suppression_deadline(
+    if ctx.force_retry {
+        ctx.failed_decode_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_key(&ctx.key);
+    } else if let Some(deadline) = failed_decode_suppression_deadline(
         &ctx.failed_decode_cache,
         &ctx.key,
         crate::clock::monotonic_now(),
@@ -11458,9 +11477,16 @@ async fn fetch_and_decode_image_preview(
         let key = ctx.key.clone();
         let hint = ctx.url.clone();
         let cache_path = ctx.cache_path.clone();
+        let force_retry = ctx.force_retry;
         let step_res = tokio::task::spawn_blocking(move || {
             let _permit_guard = decode_permit;
             let now = crate::clock::monotonic_now();
+            if force_retry {
+                failed_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear_key(&key);
+            }
             match decode_preview_with_suppression(
                 &failed_cache,
                 PreviewDecodeRequest {
@@ -11622,7 +11648,7 @@ async fn fetch_and_decode_image_preview(
                 }
                 Ok(resp) => {
                     log_response(resp.status());
-                    permanent = matches!(resp.status().as_u16(), 403 | 404 | 410);
+                    permanent = permanent && matches!(resp.status().as_u16(), 403 | 404 | 410);
                     None
                 }
                 Err(_) => {
@@ -11655,9 +11681,16 @@ async fn fetch_and_decode_image_preview(
     let failed_cache = ctx.failed_decode_cache;
     let key = ctx.key;
     let cache_path = ctx.cache_path;
+    let force_retry = ctx.force_retry;
     let photo_preview = key.starts_with("thumb_");
     let join_res = tokio::task::spawn_blocking(move || {
         let _permit_guard = decode_permit;
+        if force_retry {
+            failed_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_key(&key);
+        }
         match decode_preview_with_suppression(
             &failed_cache,
             PreviewDecodeRequest {

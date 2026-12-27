@@ -855,6 +855,14 @@ impl ZaloGuiApp {
     /// Start loading the full-resolution texture the image viewer shows. Message bubbles and
     /// the media grid keep a 480 px copy; the `hd_` key keeps this one (and its disk cache) apart.
     pub(super) fn request_hd_texture(&mut self, full_url: &str) -> Option<String> {
+        self.request_hd_texture_with_retry(full_url, false)
+    }
+
+    pub(super) fn request_hd_texture_with_retry(
+        &mut self,
+        full_url: &str,
+        force_retry: bool,
+    ) -> Option<String> {
         let lower_u = full_url.to_lowercase();
         let is_direct_img = crate::chat::is_zalo_photo_cdn_url(full_url)
             || crate::chat::is_safe_external_image_url(full_url)
@@ -863,7 +871,11 @@ impl ZaloGuiApp {
             return None;
         }
         let hk = super::hd_cache_key(full_url);
-        self.request_sticker_image(hk.clone(), full_url.to_string());
+        if force_retry {
+            self.request_sticker_image_retry(hk.clone(), full_url.to_string());
+        } else {
+            self.request_sticker_image(hk.clone(), full_url.to_string());
+        }
         Some(hk)
     }
 
@@ -10532,7 +10544,7 @@ impl ZaloGuiApp {
                                     self.failed_stickers.remove(&key);
                                     self.failed_sticker_deadlines.remove(&key);
                                     self.loading_stickers.remove(&key);
-                                    crate::gui::queue_sticker_fetch(
+                                    crate::gui::queue_sticker_retry(
                                         &self.sticker_textures,
                                         &mut self.loading_stickers,
                                         &self.failed_stickers,
