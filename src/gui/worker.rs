@@ -11563,7 +11563,7 @@ async fn fetch_and_decode_image_preview(
         }
     }
 
-    let (bytes_opt, source, permanent_fail, decode_hint) = if !is_http {
+    let (bytes_opt, source, permanent_fail, prior_candidate_transient, decode_hint) = if !is_http {
         let file_path = ctx
             .url
             .strip_prefix("local://")
@@ -11576,6 +11576,7 @@ async fn fetch_and_decode_image_preview(
         (
             local_bytes,
             ImageBytesSource::LocalFile,
+            false,
             false,
             ctx.url.clone(),
         )
@@ -11598,6 +11599,7 @@ async fn fetch_and_decode_image_preview(
             }
         };
         let mut permanent = false;
+        let mut prior_candidate_transient = false;
         let mut hint = fetch_url.clone();
         let mut body = match client
             .get(&fetch_url)
@@ -11630,6 +11632,7 @@ async fn fetch_and_decode_image_preview(
             }
         };
         if body.is_none() && fetch_url != ctx.url {
+            prior_candidate_transient = !permanent;
             hint = ctx.url.clone();
             body = match client
                 .get(&ctx.url)
@@ -11661,6 +11664,7 @@ async fn fetch_and_decode_image_preview(
             body.map(|b| b.to_vec()),
             ImageBytesSource::Network,
             permanent,
+            prior_candidate_transient,
             hint,
         )
     };
@@ -11690,6 +11694,39 @@ async fn fetch_and_decode_image_preview(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear_key(&key);
+        }
+        if prior_candidate_transient {
+            if is_svg_payload(&bytes) {
+                return (
+                    ImagePreviewFetchOutcome::Failed {
+                        permanent: false,
+                        retry_after: None,
+                    },
+                    false,
+                );
+            }
+            if let Some((image, transcoded_png)) = decode_image_with_fallback(&bytes, &decode_hint)
+            {
+                failed_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear_key(&key);
+                if source == ImageBytesSource::Network {
+                    let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
+                    let _ = std::fs::write(&cache_path, to_cache);
+                }
+                return (
+                    ImagePreviewFetchOutcome::Ready(finalize_preview_color_image(&key, image)),
+                    false,
+                );
+            }
+            return (
+                ImagePreviewFetchOutcome::Failed {
+                    permanent: false,
+                    retry_after: None,
+                },
+                false,
+            );
         }
         match decode_preview_with_suppression(
             &failed_cache,

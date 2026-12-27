@@ -878,7 +878,7 @@ async fn jxl_fallback_preserves_retryability_on_transient_503_and_permanent_on_b
     let hits_srv = hits.clone();
 
     let server = tokio::spawn(async move {
-        for attempt in 0..4 {
+        for attempt in 0..8 {
             let (mut sock, _) = listener.accept().await.unwrap();
             hits_srv.fetch_add(1, Ordering::SeqCst);
             let mut req_buf = [0u8; 1024];
@@ -906,12 +906,40 @@ async fn jxl_fallback_preserves_retryability_on_transient_503_and_permanent_on_b
                     );
                     "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 }
-                _ => {
+                3 => {
                     assert!(
                         req_line.starts_with("GET /jxl/gone.jxl "),
                         "expected original jxl fallback request fourth, got {req_line}"
                     );
                     "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                }
+                4 => {
+                    assert!(
+                        req_line.starts_with("GET /jpg/empty_retry.jpg "),
+                        "expected converted jpg request fifth, got {req_line}"
+                    );
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                }
+                5 => {
+                    assert!(
+                        req_line.starts_with("GET /jxl/empty_retry.jxl "),
+                        "expected original jxl fallback request sixth, got {req_line}"
+                    );
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                }
+                6 => {
+                    assert!(
+                        req_line.starts_with("GET /jpg/empty_perm.jpg "),
+                        "expected converted jpg request seventh, got {req_line}"
+                    );
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                }
+                _ => {
+                    assert!(
+                        req_line.starts_with("GET /jxl/empty_perm.jxl "),
+                        "expected original jxl fallback request eighth, got {req_line}"
+                    );
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 }
             };
             sock.write_all(resp.as_bytes()).await.unwrap();
@@ -950,7 +978,7 @@ async fn jxl_fallback_preserves_retryability_on_transient_503_and_permanent_on_b
             format!("http://{addr}/jxl/gone.jxl"),
             "thumb_jxl_gone",
             dir.path().join("thumb_jxl_gone.png"),
-            failed_cache,
+            failed_cache.clone(),
         ),
         || {},
     )
@@ -962,7 +990,61 @@ async fn jxl_fallback_preserves_retryability_on_transient_503_and_permanent_on_b
             retry_after: None,
         }
     ));
-    assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+    // Sub-case C: converted .jpg returns transient 503, original .jxl returns empty 200 ->
+    // retryable without installing key-wide suppression.
+    let empty_retry_out = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            format!("http://{addr}/jxl/empty_retry.jxl"),
+            "thumb_jxl_empty_retry",
+            dir.path().join("thumb_jxl_empty_retry.png"),
+            failed_cache.clone(),
+        ),
+        || {},
+    )
+    .await;
+    assert!(matches!(
+        empty_retry_out,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: false,
+            retry_after: None,
+        }
+    ));
+    assert!(
+        !failed_cache
+            .lock()
+            .unwrap()
+            .contains_key("thumb_jxl_empty_retry"),
+        "transient primary + empty 200 fallback must not install key-wide suppression"
+    );
+
+    // Sub-case D: converted .jpg returns permanent 404, original .jxl returns empty 200 ->
+    // both candidates permanently failed, so key-wide suppression is installed.
+    let empty_perm_out = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            format!("http://{addr}/jxl/empty_perm.jxl"),
+            "thumb_jxl_empty_perm",
+            dir.path().join("thumb_jxl_empty_perm.png"),
+            failed_cache.clone(),
+        ),
+        || {},
+    )
+    .await;
+    assert!(matches!(
+        empty_perm_out,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(_),
+        }
+    ));
+    assert!(
+        failed_cache
+            .lock()
+            .unwrap()
+            .contains_key("thumb_jxl_empty_perm"),
+        "permanent primary + empty 200 fallback must install decode suppression"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 8);
 
     server.await.unwrap();
 }
