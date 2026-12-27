@@ -2921,6 +2921,7 @@ pub(super) struct MessageBodyOpts<'a> {
     pub preview_error: Option<&'a str>,
     pub md: MdOptions,
     pub voice_playback: Option<&'a VoicePlaybackView<'a>>,
+    pub lang: UiLang,
 }
 
 pub(super) struct MessageBodyMedia<'a, 'b> {
@@ -2949,6 +2950,7 @@ pub(super) fn render_message_body(
         preview_error,
         md,
         voice_playback,
+        lang,
     } = *opts;
     let sticker_textures = media.sticker_textures;
     let loading_stickers = &mut *media.loading_stickers;
@@ -2976,7 +2978,7 @@ pub(super) fn render_message_body(
         || (msg.is_outgoing && trimmed_text.starts_with("[Đã thu hồi]"))
     {
         ui.label(
-            RichText::new(format!("{} Tin nhắn đã được thu hồi", lucide::BAN))
+            RichText::new(format!("{} {}", lucide::BAN, lang.preview_recalled()))
                 .color(meta_col)
                 .italics()
                 .size(13.8),
@@ -3019,17 +3021,21 @@ pub(super) fn render_message_body(
             .inner_margin(Margin::symmetric(8, 3))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new(format!("{} Đã thu hồi (giữ lại)", lucide::SHIELD_CHECK))
-                        .size(11.0)
-                        .color(badge_fg)
-                        .strong(),
+                    RichText::new(format!(
+                        "{} {}",
+                        lucide::SHIELD_CHECK,
+                        lang.msg_recalled_preserved()
+                    ))
+                    .size(11.0)
+                    .color(badge_fg)
+                    .strong(),
                 );
             });
         ui.add_space(4.0);
     }
 
     let sender_label = if msg.is_outgoing {
-        "Bạn".to_string()
+        lang.msg_sender_you().to_string()
     } else if !msg.sender.is_empty() && msg.sender != "0" {
         msg.sender.clone()
     } else {
@@ -6776,6 +6782,7 @@ pub(super) fn render_chat_bubble(
     preview_error: Option<&str>,
     md: MdOptions,
     voice_playback: Option<&VoicePlaybackView<'_>>,
+    lang: UiLang,
 ) -> Option<BubbleAction> {
     let raw_avail_w = (ui.available_width() - 8.0).max(0.0);
     let avail_w = raw_avail_w.max(140.0_f32.min(raw_avail_w));
@@ -7235,6 +7242,7 @@ pub(super) fn render_chat_bubble(
                                     preview_error,
                                     md,
                                     voice_playback,
+                                    lang,
                                 };
                                 let mut body_media = MessageBodyMedia {
                                     sticker_textures,
@@ -7273,11 +7281,11 @@ pub(super) fn render_chat_bubble(
                                 } else {
                                     match msg.delivery {
                                         crate::message_model::DeliveryState::Pending => (
-                                            format!("{} · Đang gửi…", msg.time),
+                                            format!("{} · {}", msg.time, lang.msg_sending()),
                                             pal.text_muted,
                                         ),
                                         crate::message_model::DeliveryState::Failed => (
-                                            format!("{} · Lỗi gửi", msg.time),
+                                            format!("{} · {}", msg.time, lang.msg_send_failed()),
                                             pal.danger_text,
                                         ),
                                         crate::message_model::DeliveryState::Read if is_latest_outgoing => {
@@ -7286,18 +7294,17 @@ pub(super) fn render_chat_bubble(
                                             } else {
                                                 pal.primary
                                             };
-                                            (format!("{} · Đã xem", msg.time), seen_col)
+                                            (format!("{} · {}", msg.time, lang.msg_seen()), seen_col)
                                         }
-                                        _ if is_latest_outgoing => {
-                                            (format!("{} · Đã nhận", msg.time), pal.bubble_out_meta)
-                                        }
+                                        _ if is_latest_outgoing => (
+                                            format!("{} · {}", msg.time, lang.msg_delivered()),
+                                            pal.bubble_out_meta,
+                                        ),
                                         _ => (msg.time.clone(), pal.bubble_out_meta),
                                     }
                                 };
-                                // Nhãn "(đã sửa)": tooltip liệt kê bản cũ; click handled
-                                // qua menu "Xem lịch sử sửa" (BubbleAction::ShowEditHistory).
                                 let status_str = if msg.edited {
-                                    format!("{status_str} · (đã sửa)")
+                                    format!("{status_str} · {}", lang.msg_edited_tag())
                                 } else {
                                     status_str
                                 };
@@ -7305,7 +7312,7 @@ pub(super) fn render_chat_bubble(
                                     RichText::new(status_str).size(11.0).color(status_col),
                                 )
                                 .on_hover_text(if msg.edited {
-                                    "Tin này đã được sửa (thu hồi + gửi lại). Mở menu chuột phải → Xem lịch sử sửa."
+                                    lang.msg_edited_tooltip()
                                 } else {
                                     ""
                                 });
@@ -7480,6 +7487,7 @@ pub(super) fn render_chat_bubble(
                                     preview_error,
                                     md,
                                     voice_playback,
+                                    lang,
                                 };
                                 let mut body_media = MessageBodyMedia {
                                     sticker_textures,
@@ -7503,7 +7511,7 @@ pub(super) fn render_chat_bubble(
                             if show_timestamp && !has_sticker && !is_frameless_photo {
                                 ui.add_space(if has_interactive_card { 8.0 } else { 3.5 });
                                 let ts = if msg.edited {
-                                    format!("{} · (đã sửa)", msg.time)
+                                    format!("{} · {}", msg.time, lang.msg_edited_tag())
                                 } else {
                                     msg.time.clone()
                                 };

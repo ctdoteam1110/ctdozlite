@@ -51,7 +51,8 @@ pub use workspace::{
     is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, merge_sidebar_search_hits,
     message_matches_raw_query, message_matches_search_query, render_chat_stream_frame,
     render_clamped_centered_banner, replace_active_mention_in_text, resolve_avatar_wallpaper_key,
-    sanitize_sidebar_preview_text, ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit,
+    sanitize_sidebar_preview_text, sanitize_sidebar_preview_text_for_lang, ChatFolderEntryLayout,
+    ChatStreamFrameOpts, SidebarSearchHit,
 };
 pub use stickers::{
     is_gif_search_tab_visible, resolve_picker_gif_tab_active, search_gif_catalog,
