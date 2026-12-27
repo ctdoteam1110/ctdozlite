@@ -1372,6 +1372,60 @@ pub(super) fn extract_msg_id(resp: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
+/// Result of committing a message edit (recall original + send replacement) (#389).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditCommitOutcome {
+    Edited { new_msg_id: String },
+    RecallFailed(String),
+    SendFailed(String),
+}
+
+/// Runs the two-step edit commit: recalls the original message first (unless it is local-only)
+/// and aborts without sending a replacement if recall fails (#389).
+pub async fn execute_edit_commit<FR, FS, FutR, FutS>(
+    old_id: &str,
+    client_id: u64,
+    recall: FR,
+    send_new: FS,
+) -> EditCommitOutcome
+where
+    FR: FnOnce() -> FutR,
+    FS: FnOnce() -> FutS,
+    FutR: std::future::Future<Output = anyhow::Result<serde_json::Value>>,
+    FutS: std::future::Future<Output = anyhow::Result<serde_json::Value>>,
+{
+    let local_only =
+        old_id.is_empty() || old_id.starts_with("out_") || old_id.starts_with("local_");
+    if !local_only {
+        match recall().await {
+            Ok(resp) => {
+                if let Some(code) = resp_error_code(&resp) {
+                    return EditCommitOutcome::RecallFailed(format!("server error {code}"));
+                }
+            }
+            Err(e) => return EditCommitOutcome::RecallFailed(e.to_string()),
+        }
+    }
+    match send_new().await {
+        Ok(resp) if resp_error_code(&resp).is_none() => {
+            let msg_id = extract_msg_id(&resp);
+            let final_id = if msg_id.is_empty() {
+                format!("out_{client_id}")
+            } else {
+                msg_id
+            };
+            EditCommitOutcome::Edited {
+                new_msg_id: final_id,
+            }
+        }
+        Ok(resp) => EditCommitOutcome::SendFailed(format!(
+            "server error {}",
+            resp_error_code(&resp).unwrap_or(0)
+        )),
+        Err(e) => EditCommitOutcome::SendFailed(e.to_string()),
+    }
+}
+
 pub(super) fn resp_error_code(resp: &serde_json::Value) -> Option<i64> {
     resp.get("error_code")
         .and_then(|v| {
@@ -7492,59 +7546,55 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
                                 let old_id = old_msg.id.clone();
+                                let old_ts = old_msg.ts;
                                 let old_text = old_msg.text.clone();
-                                // 1. Recall tin cũ (local-only thì bỏ qua gọi mạng).
-                                let local_only = old_id.is_empty()
-                                    || old_id.starts_with("out_")
-                                    || old_id.starts_with("local_");
-                                if !local_only {
-                                    let _ =
-                                        crate::chat::recall_message(&s, &to_id, is_group, &old_msg)
-                                            .await;
-                                }
                                 let client_id = crate::chat::next_client_message_id();
-                                let res = if is_group {
-                                    crate::chat::send_group_message_with_client_id(
-                                        &s, &to_id, &new_text, client_id,
-                                    )
-                                    .await
-                                } else {
-                                    crate::chat::send_message_with_client_id(
-                                        &s, &to_id, &new_text, client_id,
-                                    )
-                                    .await
-                                };
-                                match res {
-                                    Ok(resp) if resp_error_code(&resp).is_none() => {
-                                        let msg_id = extract_msg_id(&resp);
-                                        let final_id = if msg_id.is_empty() {
-                                            format!("out_{client_id}")
+                                let outcome = execute_edit_commit(
+                                    &old_id,
+                                    client_id,
+                                    || crate::chat::recall_message(&s, &to_id, is_group, &old_msg),
+                                    || async {
+                                        if is_group {
+                                            crate::chat::send_group_message_with_client_id(
+                                                &s, &to_id, &new_text, client_id,
+                                            )
+                                            .await
                                         } else {
-                                            msg_id
-                                        };
+                                            crate::chat::send_message_with_client_id(
+                                                &s, &to_id, &new_text, client_id,
+                                            )
+                                            .await
+                                        }
+                                    },
+                                )
+                                .await;
+                                match outcome {
+                                    EditCommitOutcome::Edited { new_msg_id } => {
                                         let _ = gui_tx_clone.send(GuiEvent::MessageEdited {
                                             thread_id: to_id,
                                             old_msg_id: old_id,
                                             old_text,
                                             new_text,
-                                            new_msg_id: final_id,
+                                            new_msg_id,
                                             new_ts: chrono::Utc::now().timestamp_millis(),
                                         });
                                     }
-                                    Ok(resp) => {
-                                        let err_s = format!(
-                                            "server error {}",
-                                            resp_error_code(&resp).unwrap_or(0)
-                                        );
-                                        crate::logger::log_error("gui::edit", &err_s);
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                            "Sửa tin nhắn thất bại: {err_s}"
-                                        )));
+                                    EditCommitOutcome::RecallFailed(reason) => {
+                                        crate::logger::log_error("gui::edit::recall", &reason);
+                                        let _ = gui_tx_clone.send(GuiEvent::MessageEditFailed {
+                                            thread_id: to_id,
+                                            is_group,
+                                            old_msg_id: old_id,
+                                            old_msg_ts: old_ts,
+                                            old_text,
+                                            new_text,
+                                            reason,
+                                        });
                                     }
-                                    Err(e) => {
-                                        crate::logger::log_error("gui::edit", &e.to_string());
+                                    EditCommitOutcome::SendFailed(reason) => {
+                                        crate::logger::log_error("gui::edit", &reason);
                                         let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                            "Sửa tin nhắn thất bại: {e}"
+                                            "Sửa tin nhắn thất bại: {reason}"
                                         )));
                                     }
                                 }

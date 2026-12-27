@@ -75,7 +75,7 @@ pub use theme::{
     clickable_row_with_bg, emoji_to_tex_key, load_app_icon, load_app_icon_with_badge, lucide,
     render_tray_icon_with_badge, REACTION_LIST,
 };
-pub use worker::WorkerCmd;
+pub use worker::{execute_edit_commit, EditCommitOutcome, WorkerCmd};
 #[cfg(windows)]
 pub use worker::{
     flush_app_settings_with, save_app_settings_with, start_settings_writer_with,
@@ -1628,6 +1628,16 @@ pub enum GuiEvent {
         new_text: String,
         new_msg_id: String,
         new_ts: i64,
+    },
+    /// Thu hồi tin cũ thất bại khi sửa tin (#389): giữ nguyên tin cũ, trả lại nội dung đang sửa.
+    MessageEditFailed {
+        thread_id: String,
+        is_group: bool,
+        old_msg_id: String,
+        old_msg_ts: i64,
+        old_text: String,
+        new_text: String,
+        reason: String,
     },
     /// Tin nhắn tự xoá đã hết hạn (worker sweep 2s) — apply text biến mất vào GUI.
     VanishExpired {
@@ -9963,6 +9973,54 @@ impl ZaloGuiApp {
                         edited_at: new_ts,
                     });
                     self.status_msg = format!("Đã sửa tin nhắn lúc {}", crate::ui::clock());
+                }
+                GuiEvent::MessageEditFailed {
+                    thread_id,
+                    is_group,
+                    old_msg_id,
+                    old_msg_ts,
+                    old_text,
+                    new_text,
+                    reason,
+                } => {
+                    let active_tid = self
+                        .threads
+                        .get(self.selected_thread_index)
+                        .map(|t| t.id.as_str());
+                    if active_tid == Some(thread_id.as_str())
+                        && self.input_message.trim().is_empty()
+                        && self.editing_message.is_none()
+                    {
+                        self.editing_message = Some(EditingMessage {
+                            thread_id: thread_id.clone(),
+                            is_group,
+                            msg_id: old_msg_id,
+                            msg_ts: old_msg_ts,
+                            old_text,
+                            draft: String::new(),
+                        });
+                        self.input_message = new_text;
+                        self.composer_prev_text = self.input_message.clone();
+                        self.composer_focus_pending = true;
+                    } else if !new_text.trim().is_empty()
+                        && self
+                            .draft_map
+                            .get(&thread_id)
+                            .is_none_or(|d| d.trim().is_empty())
+                    {
+                        self.draft_map.insert(thread_id.clone(), new_text.clone());
+                        self.draft_threads.insert(thread_id.clone());
+                        self.persist_gui_db_write_async(worker::GuiDbWrite::SetDraft {
+                            thread_id,
+                            text: new_text,
+                            reply_ref: String::new(),
+                            mentions_json: String::new(),
+                            updated_at: crate::login::unix_now() as i64,
+                        });
+                    }
+                    let msg = format!("Không thu hồi được tin cũ để sửa: {reason}");
+                    self.status_msg = msg.clone();
+                    self.show_toast(msg);
                 }
                 GuiEvent::VanishSettingChanged {
                     thread_id,
