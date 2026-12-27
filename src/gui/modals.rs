@@ -9096,18 +9096,14 @@ impl ZaloGuiApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let btn_w = (inner_w - 18.0) / 4.0;
-                            for (preset, short_lbl) in [
-                                (crate::scheduler::SchedulePreset::In15Minutes, "⚡ +15 phút"),
-                                (crate::scheduler::SchedulePreset::In1Hour, "⏱ +1 giờ"),
-                                (
-                                    crate::scheduler::SchedulePreset::Today18h,
-                                    "🌆 Tối nay 18:00",
-                                ),
-                                (
-                                    crate::scheduler::SchedulePreset::Tomorrow08h,
-                                    "🌅 Mai 08:00",
-                                ),
+                            for preset in [
+                                crate::scheduler::SchedulePreset::In15Minutes,
+                                crate::scheduler::SchedulePreset::In1Hour,
+                                crate::scheduler::SchedulePreset::Today18h,
+                                crate::scheduler::SchedulePreset::Tomorrow08h,
                             ] {
+                                let short_lbl = preset.short_label_at(now_ts);
+                                let hover_lbl = preset.label_at(now_ts);
                                 let btn = egui::Button::new(
                                     RichText::new(short_lbl)
                                         .size(12.0)
@@ -9121,7 +9117,7 @@ impl ZaloGuiApp {
                                 if ui
                                     .add(btn)
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(preset.label())
+                                    .on_hover_text(hover_lbl)
                                     .clicked()
                                 {
                                     schedule_at = Some(preset.resolve_unix_ts(now_ts));
@@ -9178,74 +9174,200 @@ impl ZaloGuiApp {
                         });
 
                         if !self.scheduled_items.is_empty() {
+                            let failed_items: Vec<&crate::scheduler::ScheduledMessage> = self
+                                .scheduled_items
+                                .iter()
+                                .filter(|it| it.status == "failed")
+                                .collect();
+                            let active_items: Vec<&crate::scheduler::ScheduledMessage> = self
+                                .scheduled_items
+                                .iter()
+                                .filter(|it| it.status != "failed")
+                                .collect();
+                            let err_color = Color32::from_rgb(239, 68, 68);
                             ui.add_space(12.0);
                             ui.separator();
                             ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Danh sách tin nhắn đang chờ gửi ({})",
-                                    self.scheduled_items.len()
-                                ))
-                                .size(12.5)
-                                .color(pal.text_primary)
-                                .strong(),
-                            );
-                            ui.add_space(4.0);
                             egui::ScrollArea::vertical()
-                                .max_height(150.0)
+                                .max_height(190.0)
                                 .show(ui, |ui| {
-                                    for item in &self.scheduled_items {
-                                        egui::Frame::NONE
-                                            .fill(pal.bg_input)
-                                            .stroke(Stroke::new(1.0_f32, pal.border))
-                                            .corner_radius(CornerRadius::same(8))
-                                            .inner_margin(Margin::symmetric(10, 7))
-                                            .show(ui, |ui| {
-                                                ui.set_width(inner_w - 20.0);
-                                                ui.horizontal(|ui| {
-                                                    ui.vertical(|ui| {
-                                                        ui.label(
-                                                            RichText::new(format!(
-                                                                "{} · 🕒 {}",
-                                                                truncate_chars(
-                                                                    &item.thread_name,
-                                                                    24
-                                                                ),
-                                                                crate::scheduler::format_schedule_time(
-                                                                    item.deliver_at
-                                                                )
-                                                            ))
-                                                            .size(11.5)
-                                                            .color(pal.primary_hover)
-                                                            .strong(),
-                                                        );
-                                                        ui.label(
-                                                            RichText::new(truncate_chars(
-                                                                &item.text, 42,
-                                                            ))
-                                                            .size(12.0)
-                                                            .color(pal.text_primary),
+                                    if !failed_items.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "⚠ Gửi thất bại ({})",
+                                                failed_items.len()
+                                            ))
+                                            .size(12.5)
+                                            .color(err_color)
+                                            .strong(),
+                                        );
+                                        ui.add_space(4.0);
+                                        for item in &failed_items {
+                                            egui::Frame::NONE
+                                                .fill(pal.bg_input)
+                                                .stroke(Stroke::new(1.0_f32, err_color))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(10, 7))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(inner_w - 20.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{} · ⚠ Thất bại ({})",
+                                                                    truncate_chars(
+                                                                        &item.thread_name,
+                                                                        22
+                                                                    ),
+                                                                    crate::scheduler::format_schedule_time(
+                                                                        item.deliver_at
+                                                                    )
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(err_color)
+                                                                .strong(),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(truncate_chars(
+                                                                    &item.text, 42,
+                                                                ))
+                                                                .size(12.0)
+                                                                .color(pal.text_primary),
+                                                            );
+                                                            let reason =
+                                                                if item.error_msg.trim().is_empty()
+                                                                {
+                                                                    "Không gửi được tin nhắn"
+                                                                } else {
+                                                                    item.error_msg.trim()
+                                                                };
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "Lý do: {}",
+                                                                    truncate_chars(reason, 60)
+                                                                ))
+                                                                .size(11.2)
+                                                                .color(err_color),
+                                                            );
+                                                        });
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                if ui.small_button("Hủy").clicked()
+                                                                {
+                                                                    action_cancel = Some(item.id);
+                                                                }
+                                                                if ui.small_button("Sửa").clicked()
+                                                                {
+                                                                    action_edit =
+                                                                        Some((*item).clone());
+                                                                }
+                                                                if ui
+                                                                    .small_button("Thử lại")
+                                                                    .clicked()
+                                                                {
+                                                                    action_send_now =
+                                                                        Some((*item).clone());
+                                                                }
+                                                            },
                                                         );
                                                     });
-                                                    ui.with_layout(
-                                                        Layout::right_to_left(Align::Center),
-                                                        |ui| {
-                                                            if ui.small_button("Hủy").clicked() {
-                                                                action_cancel = Some(item.id);
-                                                            }
-                                                            if ui.small_button("Sửa").clicked() {
-                                                                action_edit = Some(item.clone());
-                                                            }
-                                                            if ui.small_button("Gửi ngay").clicked()
-                                                            {
-                                                                action_send_now =
-                                                                    Some(item.clone());
-                                                            }
-                                                        },
-                                                    );
                                                 });
-                                            });
+                                            ui.add_space(4.0);
+                                        }
+                                        if !active_items.is_empty() {
+                                            ui.add_space(6.0);
+                                        }
+                                    }
+                                    if !active_items.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Danh sách tin nhắn đang chờ gửi ({})",
+                                                active_items.len()
+                                            ))
+                                            .size(12.5)
+                                            .color(pal.text_primary)
+                                            .strong(),
+                                        );
                                         ui.add_space(4.0);
+                                        for item in &active_items {
+                                            let is_sending = item.status == "sending";
+                                            egui::Frame::NONE
+                                                .fill(pal.bg_input)
+                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(10, 7))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(inner_w - 20.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.vertical(|ui| {
+                                                            let suffix = if is_sending {
+                                                                " · Đang gửi…"
+                                                            } else {
+                                                                ""
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{} · 🕒 {}{}",
+                                                                    truncate_chars(
+                                                                        &item.thread_name,
+                                                                        24
+                                                                    ),
+                                                                    crate::scheduler::format_schedule_time(
+                                                                        item.deliver_at
+                                                                    ),
+                                                                    suffix
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(pal.primary_hover)
+                                                                .strong(),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(truncate_chars(
+                                                                    &item.text, 42,
+                                                                ))
+                                                                .size(12.0)
+                                                                .color(pal.text_primary),
+                                                            );
+                                                        });
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                if is_sending {
+                                                                    ui.label(
+                                                                        RichText::new("Đang gửi…")
+                                                                            .size(11.5)
+                                                                            .color(pal.text_muted),
+                                                                    );
+                                                                } else {
+                                                                    if ui
+                                                                        .small_button("Hủy")
+                                                                        .clicked()
+                                                                    {
+                                                                        action_cancel =
+                                                                            Some(item.id);
+                                                                    }
+                                                                    if ui
+                                                                        .small_button("Sửa")
+                                                                        .clicked()
+                                                                    {
+                                                                        action_edit =
+                                                                            Some((*item).clone());
+                                                                    }
+                                                                    if ui
+                                                                        .small_button("Gửi ngay")
+                                                                        .clicked()
+                                                                    {
+                                                                        action_send_now =
+                                                                            Some((*item).clone());
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                            ui.add_space(4.0);
+                                        }
                                     }
                                 });
                         }
@@ -9328,21 +9450,11 @@ impl ZaloGuiApp {
             self.schedule_custom_input = crate::scheduler::format_schedule_time(item.deliver_at);
         }
         if let Some(item) = action_send_now {
-            let taken_back = crate::scheduler::cancel_scheduled_message(&sched_db, item.id);
-            self.refresh_scheduled_items();
-            if matches!(taken_back, Ok(true)) {
-                if let Some(tx) = WORKER_TX.get() {
-                    let _ = tx.send(WorkerCmd::SendMessage {
-                        to_id: item.thread_id,
-                        text: item.text,
-                        is_group: item.is_group,
-                        mentions: Vec::new(),
-                    });
-                }
-                self.show_toast("Đang gửi ngay tin nhắn hẹn giờ…");
-            } else {
-                self.show_toast(crate::scheduler::cancel_result_message(&taken_back));
+            if self.schedule_editing_id == Some(item.id) {
+                self.schedule_editing_id = None;
+                self.schedule_draft_text.clear();
             }
+            self.trigger_send_scheduled_now(item.id);
         }
         if !open {
             self.schedule_modal_open = false;

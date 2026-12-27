@@ -3958,6 +3958,7 @@ pub struct ZaloGuiApp {
     remind_pick_msg: Option<(String, String, String)>,
     remind_custom_open: bool,
     remind_custom_input: String,
+    remind_custom_error: Option<String>,
     /// Tin đang sửa (WaveA3): None = không sửa; Some = editor mở với text cũ.
     pub(crate) editing_message: Option<EditingMessage>,
     /// Lịch sử bản cũ đã nạp (msg_id → records) để vẽ modal (WaveA3).
@@ -4701,6 +4702,7 @@ impl ZaloGuiApp {
             remind_pick_msg: None,
             remind_custom_open: false,
             remind_custom_input: String::new(),
+            remind_custom_error: None,
             editing_message: None,
             edit_history_cache: HashMap::new(),
             edit_history_open: None,
@@ -5909,6 +5911,50 @@ impl ZaloGuiApp {
         self.scheduled_items =
             crate::scheduler::list_pending_scheduled(&db, None).unwrap_or_default();
     }
+
+    /// Atomically claim a scheduled message as `'sending'` and dispatch immediate delivery
+    /// without deleting the row up front; reverts to `'failed'` if the worker is unavailable.
+    pub(super) fn trigger_send_scheduled_now(&mut self, item_id: i64) {
+        let sched_db = crate::store::db_path_for_account(&self.user_uin);
+        match crate::scheduler::claim_scheduled_message_now(&sched_db, item_id) {
+            Ok(Some(claimed)) => {
+                let dispatched = WORKER_TX
+                    .get()
+                    .map(|tx| {
+                        tx.send(WorkerCmd::SendScheduledNow {
+                            db_path: sched_db.clone(),
+                            item: claimed.clone(),
+                        })
+                        .is_ok()
+                    })
+                    .unwrap_or(false);
+                if dispatched {
+                    self.refresh_scheduled_items();
+                    self.show_toast("Đang gửi ngay tin nhắn hẹn giờ…");
+                } else {
+                    let _ = crate::scheduler::mark_scheduled_failed(
+                        &sched_db,
+                        claimed.id,
+                        "Không thể gửi khi ngoại tuyến hoặc tiến trình gửi chưa sẵn sàng",
+                    );
+                    self.refresh_scheduled_items();
+                    self.show_toast(
+                        "⚠ Không gửi được ngay: tiến trình gửi chưa sẵn sàng (đã giữ lại để thử lại)",
+                    );
+                }
+            }
+            Ok(None) => {
+                self.refresh_scheduled_items();
+                self.show_toast(
+                    "Tin nhắn hẹn giờ đang được gửi hoặc không còn trong hàng đợi",
+                );
+            }
+            Err(e) => {
+                self.refresh_scheduled_items();
+                self.show_toast(format!("⚠ Lỗi chuẩn bị gửi ngay: {e}"));
+            }
+        }
+    }
     /// Tải lại hộp Đã lưu từ DB acc hiện tại (WaveA2).
     pub(super) fn refresh_saved_items(&mut self) {
         let db = crate::store::db_path_for_account(&self.user_uin);
@@ -7018,6 +7064,7 @@ impl ZaloGuiApp {
         self.editing_message = None;
         self.edit_history_open = None;
         self.remind_pick_msg = None;
+        self.remind_custom_error = None;
         self.vanish_picker_open = false;
         self.sticker_picker_open = false;
         self.sticker_picker_last_rect = None;
@@ -9188,6 +9235,7 @@ impl ZaloGuiApp {
                     self.remind_pick_msg = None;
                     self.remind_custom_open = false;
                     self.remind_custom_input.clear();
+                    self.remind_custom_error = None;
                     self.input_message.clear();
                     self.composer_prev_text.clear();
                     self.replying_to = None;
@@ -10980,8 +11028,33 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::ScheduledListUpdated => {
                     let prev_cnt = self.scheduled_items.len();
+                    let prev_failed_ids: HashSet<i64> = self
+                        .scheduled_items
+                        .iter()
+                        .filter(|s| s.status == "failed")
+                        .map(|s| s.id)
+                        .collect();
                     self.refresh_scheduled_items();
-                    if self.scheduled_items.len() < prev_cnt {
+                    let newly_failed: Vec<&crate::scheduler::ScheduledMessage> = self
+                        .scheduled_items
+                        .iter()
+                        .filter(|s| s.status == "failed" && !prev_failed_ids.contains(&s.id))
+                        .collect();
+                    if let Some(first_fail) = newly_failed.first() {
+                        let reason = if first_fail.error_msg.trim().is_empty() {
+                            "Không thể gửi tin nhắn hẹn giờ".to_string()
+                        } else {
+                            first_fail.error_msg.trim().to_string()
+                        };
+                        if newly_failed.len() > 1 {
+                            self.show_toast(format!(
+                                "⚠ {} tin hẹn giờ gửi thất bại (vd: {reason})",
+                                newly_failed.len()
+                            ));
+                        } else {
+                            self.show_toast(format!("⚠ Tin hẹn giờ gửi thất bại: {reason}"));
+                        }
+                    } else if self.scheduled_items.len() < prev_cnt {
                         if self.settings.enable_notifications
                             && self.settings.play_notification_sound
                         {

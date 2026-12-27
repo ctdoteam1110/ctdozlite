@@ -11080,37 +11080,56 @@ impl ZaloGuiApp {
                         }
                     }
 
-                    let thread_sched: Vec<crate::scheduler::ScheduledMessage> = self
-                        .scheduled_items
-                        .iter()
-                        .filter(|s| s.thread_id == thread_id)
-                        .cloned()
-                        .collect();
-                    if let Some(next_sched) = thread_sched.first() {
+                    let sched_summary = crate::scheduler::summarize_thread_scheduled(
+                        &self.scheduled_items,
+                        &thread_id,
+                    );
+                    if let Some(banner_text) =
+                        crate::scheduler::format_thread_schedule_banner(&sched_summary)
+                    {
                         let mut open_sched_mgr = false;
                         let mut cancel_sched_id: Option<i64> = None;
+                        let mut retry_sched_id: Option<i64> = None;
+                        let is_failed_only =
+                            sched_summary.next_pending.is_none() && !sched_summary.failed.is_empty();
+                        let banner_color = if is_failed_only {
+                            Color32::from_rgb(239, 68, 68)
+                        } else {
+                            pal.primary_hover
+                        };
                         egui::Frame::NONE
                             .fill(pal.bg_elevated)
                             .inner_margin(Margin::symmetric(14, 5))
-                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if is_failed_only {
+                                    banner_color
+                                } else {
+                                    pal.border
+                                },
+                            ))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(format!(
-                                            "🕒 Hẹn giờ gửi ({}) · Tiếp theo lúc {}: \"{}\"",
-                                            thread_sched.len(),
-                                            crate::scheduler::format_schedule_time(
-                                                next_sched.deliver_at
-                                            ),
-                                            truncate_chars(&next_sched.text, 36)
-                                        ))
-                                        .size(11.6)
-                                        .color(pal.primary_hover)
-                                        .strong(),
+                                        RichText::new(banner_text)
+                                            .size(11.6)
+                                            .color(banner_color)
+                                            .strong(),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("Hủy").clicked() {
-                                            cancel_sched_id = Some(next_sched.id);
+                                        if let Some(ref next_sched) = sched_summary.next_pending {
+                                            if ui.small_button("Hủy").clicked() {
+                                                cancel_sched_id = Some(next_sched.id);
+                                            }
+                                        } else if let Some(first_failed) =
+                                            sched_summary.failed.first()
+                                        {
+                                            if ui.small_button("Hủy").clicked() {
+                                                cancel_sched_id = Some(first_failed.id);
+                                            }
+                                            if ui.small_button("Thử lại").clicked() {
+                                                retry_sched_id = Some(first_failed.id);
+                                            }
                                         }
                                         if ui.small_button("Quản lý").clicked() {
                                             open_sched_mgr = true;
@@ -11123,6 +11142,9 @@ impl ZaloGuiApp {
                             let cancelled = crate::scheduler::cancel_scheduled_message(&db, cid);
                             self.refresh_scheduled_items();
                             self.show_toast(crate::scheduler::cancel_result_message(&cancelled));
+                        }
+                        if let Some(rid) = retry_sched_id {
+                            self.trigger_send_scheduled_now(rid);
                         }
                         if open_sched_mgr {
                             self.schedule_modal_open = true;
@@ -15715,6 +15737,7 @@ impl ZaloGuiApp {
         self.remind_pick_msg = Some((thread_id.to_string(), m.id.clone(), preview));
         self.remind_custom_open = false;
         self.remind_custom_input.clear();
+        self.remind_custom_error = None;
         self.refresh_draft_reminder_cache();
     }
 
@@ -15732,6 +15755,7 @@ impl ZaloGuiApp {
                     self.remind_pick_msg = None;
                     self.remind_custom_open = false;
                     self.remind_custom_input.clear();
+                    self.remind_custom_error = None;
                     self.refresh_draft_reminder_cache();
                     self.show_toast(format!(
                         "⏰ Sẽ nhắc lại lúc {}",
@@ -15846,7 +15870,6 @@ impl ZaloGuiApp {
         }
         // Picker nhanh: +15m / +1h / tối nay 21h / mai 8h / tuỳ chọn.
         let mut save_at: Option<i64> = None;
-        let mut save_err: Option<String> = None;
         let now_sec = crate::login::unix_now() as i64;
         if let Some((tid, mid, preview)) = self.remind_pick_msg.clone() {
             egui::Window::new("⏰ Nhắc tôi về tin này")
@@ -15863,12 +15886,7 @@ impl ZaloGuiApp {
                             .italics(),
                     );
                     ui.add_space(6.0);
-                    let quick: [(&str, i64); 4] = [
-                        ("+15 phút", now_sec + 15 * 60),
-                        ("+1 giờ", now_sec + 3600),
-                        ("Tối nay (21:00)", crate::scheduler::parse_custom_schedule_input("21:00", now_sec).unwrap_or(now_sec + 3 * 3600)),
-                        ("Mai 8h", crate::scheduler::parse_custom_schedule_input("08:00", now_sec + 86_400).unwrap_or(now_sec + 12 * 3600)),
-                    ];
+                    let quick = crate::scheduler::reminder_quick_presets(now_sec);
                     for (label, ts) in quick {
                         if ui
                             .add(
@@ -15884,6 +15902,7 @@ impl ZaloGuiApp {
                             )
                             .clicked()
                         {
+                            self.remind_custom_error = None;
                             save_at = Some(ts);
                         }
                     }
@@ -15895,6 +15914,9 @@ impl ZaloGuiApp {
                                 .hint_text("08:00, +30m, 31/12 09:30…")
                                 .desired_width(170.0),
                         );
+                        if resp.changed() {
+                            self.remind_custom_error = None;
+                        }
                         let commit = resp.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if ui.button("Lưu").clicked() || commit {
@@ -15902,13 +15924,22 @@ impl ZaloGuiApp {
                                 &self.remind_custom_input,
                                 now_sec,
                             ) {
-                                Ok(ts) => save_at = Some(ts),
-                                Err(e) => save_err = Some(e),
+                                Ok(ts) => {
+                                    self.remind_custom_error = None;
+                                    save_at = Some(ts);
+                                }
+                                Err(e) => {
+                                    self.remind_custom_error = Some(e);
+                                }
                             }
                         }
                     });
-                    if let Some(e) = save_err.clone() {
-                        ui.label(RichText::new(e).size(12.0).color(Color32::from_rgb(239, 68, 68)));
+                    if let Some(ref e) = self.remind_custom_error {
+                        ui.label(
+                            RichText::new(e.as_str())
+                                .size(12.0)
+                                .color(Color32::from_rgb(239, 68, 68)),
+                        );
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -15918,6 +15949,7 @@ impl ZaloGuiApp {
                         if ui.button("Đóng").clicked() {
                             self.remind_pick_msg = None;
                             self.remind_custom_open = false;
+                            self.remind_custom_error = None;
                         }
                     });
                     let _ = (tid, mid);

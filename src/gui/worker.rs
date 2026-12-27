@@ -798,6 +798,12 @@ pub enum WorkerCmd {
         is_group: bool,
         mentions: Vec<crate::chat::OutgoingMention>,
     },
+    /// Deliver a scheduled message that was atomically claimed (`status = 'sending'`)
+    /// via `Send Now` / `Retry`, marking it `sent` on success or `failed` on error.
+    SendScheduledNow {
+        db_path: String,
+        item: crate::scheduler::ScheduledMessage,
+    },
     /// Send a text message with rich [`crate::chat::TextEffect`] (`Aa` font/color/size).
     SendStyledMessage {
         to_id: String,
@@ -2335,6 +2341,53 @@ fn load_hydrated_threads_for_account(uin: &str, limit_per_thread: usize) -> Vec<
     })
 }
 
+async fn deliver_claimed_scheduled_message(
+    s: &Session,
+    db_path: &str,
+    item: &crate::scheduler::ScheduledMessage,
+    gui_tx: &GuiTx,
+) {
+    if s.login.is_none() || !session_matches_active(s) {
+        let _ = crate::scheduler::mark_scheduled_failed(
+            db_path,
+            item.id,
+            "Chưa đăng nhập phiên Zalo",
+        );
+        return;
+    }
+    let client_id = crate::chat::next_client_message_id();
+    let send_res = if item.is_group {
+        crate::chat::send_group_message_with_client_id(s, &item.thread_id, &item.text, client_id)
+            .await
+    } else {
+        crate::chat::send_message_with_client_id(s, &item.thread_id, &item.text, client_id).await
+    };
+    match send_res {
+        Ok(resp) => {
+            if let Some(code) = resp_error_code(&resp) {
+                let _ = crate::scheduler::mark_scheduled_failed(
+                    db_path,
+                    item.id,
+                    &format!("Mã lỗi Zalo {code}"),
+                );
+            } else {
+                let msg_id = extract_msg_id(&resp);
+                let _ = crate::scheduler::mark_scheduled_sent(db_path, item.id);
+                let _ = gui_tx.send(GuiEvent::MessageSent {
+                    client_message_id: client_id.to_string(),
+                    thread_id: item.thread_id.clone(),
+                    text: item.text.clone(),
+                    msg_id,
+                    mentions: Vec::new(),
+                });
+            }
+        }
+        Err(e) => {
+            let _ = crate::scheduler::mark_scheduled_failed(db_path, item.id, &e.to_string());
+        }
+    }
+}
+
 pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: egui::Context) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
     let _ = WORKER_TX.set(cmd_tx);
@@ -2850,57 +2903,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             let s = s_sched.lock().await.clone();
-                            if s.login.is_none() || !session_matches_active(&s) {
-                                for item in due {
-                                    let _ = crate::scheduler::mark_scheduled_failed(
-                                        &db_path,
-                                        item.id,
-                                        "Chưa đăng nhập phiên Zalo",
-                                    );
-                                }
-                                let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
-                                ctx_sched.request_repaint();
-                                continue;
-                            }
                             for item in due {
-                                let client_id = crate::chat::next_client_message_id();
-                                let send_res = if item.is_group {
-                                    crate::chat::send_group_message_with_client_id(&s, &item.thread_id, &item.text, client_id)
-                                        .await
-                                } else {
-                                    crate::chat::send_message_with_client_id(&s, &item.thread_id, &item.text, client_id).await
-                                };
-                                match send_res {
-                                    Ok(resp) => {
-                                        if let Some(code) = resp_error_code(&resp) {
-                                            let _ = crate::scheduler::mark_scheduled_failed(
-                                                &db_path,
-                                                item.id,
-                                                &format!("Mã lỗi Zalo {code}"),
-                                            );
-                                        } else {
-                                            let msg_id = extract_msg_id(&resp);
-                                            let _ = crate::scheduler::mark_scheduled_sent(
-                                                &db_path,
-                                                item.id,
-                                            );
-                                            let _ = gui_tx_sched.send(GuiEvent::MessageSent {
-                                                client_message_id: client_id.to_string(),
-                                                thread_id: item.thread_id.clone(),
-                                                text: item.text.clone(),
-                                                msg_id,
-                                                mentions: Vec::new(),
-                                            });
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = crate::scheduler::mark_scheduled_failed(
-                                            &db_path,
-                                            item.id,
-                                            &e.to_string(),
-                                        );
-                                    }
-                                }
+                                deliver_claimed_scheduled_message(
+                                    &s,
+                                    &db_path,
+                                    &item,
+                                    &gui_tx_sched,
+                                )
+                                .await;
                             }
                             let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
                             ctx_sched.request_repaint();
@@ -6993,6 +7003,23 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         ctx_clone.request_repaint();
                                     }
                                 }
+                            });
+                        }
+                        WorkerCmd::SendScheduledNow { db_path, item } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                deliver_claimed_scheduled_message(
+                                    &s,
+                                    &db_path,
+                                    &item,
+                                    &gui_tx_clone,
+                                )
+                                .await;
+                                let _ = gui_tx_clone.send(GuiEvent::ScheduledListUpdated);
+                                ctx_clone.request_repaint();
                             });
                         }
                         WorkerCmd::SendMessage {
