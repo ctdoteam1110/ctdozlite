@@ -66,6 +66,13 @@ pub use messages::{
     resolve_oa_card_primary_url, voice_duration_secs, ExcelPasteAction, InlineMdRun,
     OaBannerState,
 };
+#[doc(hidden)]
+pub use worker::{
+    decode_image_with_fallback, decode_preview_with_suppression,
+    fetch_and_decode_image_preview_with_client, is_failed_decode_suppressed,
+    FailedImageDecodeCache, ImageBytesSource, ImagePreviewFetchOutcome, ImagePreviewFetchParams,
+    PreviewDecodeOutcome, PreviewDecodeRequest,
+};
 use messages::*;
 use poll_card::*;
 use stickers::*;
@@ -3097,6 +3104,37 @@ pub struct VideoFrameMailbox {
     state: std::sync::Mutex<VideoFrameState>,
 }
 
+impl VideoFrameMailbox {
+    /// Drop buffered video frames and shrink backing maps when no call is active.
+    #[doc(hidden)]
+    pub fn clear_idle_frames(&self, has_active_call: bool) -> usize {
+        if has_active_call {
+            return 0;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped = state.frames.len();
+        state.frames.clear();
+        state.frames.shrink_to_fit();
+        state.removed.clear();
+        state.removed.shrink_to_fit();
+        dropped
+    }
+
+    #[doc(hidden)]
+    pub fn frame_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.frames.len())
+            .unwrap_or(0)
+    }
+
+    #[doc(hidden)]
+    pub fn insert_frame_for_test(&self, key: &str, image: egui::ColorImage) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.frames.insert(key.to_owned(), image);
+    }
+}
+
 #[derive(Default)]
 struct VideoFrameState {
     generation: u64,
@@ -3867,6 +3905,7 @@ pub struct ZaloGuiApp {
     /// Xem trước tài liệu (session-only): msg_id → text đã trích.
     doc_previews: crate::mem_compact::CompressedTextCache,
     memory_compact_ticks: u32,
+    parked_memory_monitor: crate::mem_compact::ParkedMemoryMonitor,
     doc_preview_blobs: crate::mem_compact::BoundedCache<String, Vec<Box<[u8]>>>,
     doc_preview_thumbs: crate::mem_compact::BoundedCache<String, (TextureHandle, usize)>,
     doc_viewer_textures: Option<(String, Vec<TextureHandle>)>,
@@ -3997,6 +4036,10 @@ pub struct ZaloGuiApp {
     /// Input time of the last UI pass.
     ui_clock_secs: f64,
     hidden_pass_asked: bool,
+    /// One-shot flag requesting a single hidden paint pass to flush `textures_delta.free`
+    /// (`gl.delete_texture`) after releasing textures while already parked/minimized.
+    #[cfg(windows)]
+    parked_texture_flush_pending: bool,
     ime_active: bool,
     ime_preedit_active: bool,
     ime_just_committed: bool,
@@ -4628,6 +4671,7 @@ impl ZaloGuiApp {
             composer_prev_text: String::new(),
             doc_previews: crate::mem_compact::CompressedTextCache::new(32, 1024 * 1024),
             memory_compact_ticks: 0,
+            parked_memory_monitor: crate::mem_compact::ParkedMemoryMonitor::from_env(),
             doc_preview_blobs: crate::mem_compact::BoundedCache::new(4, 4 * 1024 * 1024),
             doc_preview_thumbs: crate::mem_compact::BoundedCache::new(6, 3 * 1024 * 1024),
             doc_viewer_textures: None,
@@ -4735,6 +4779,8 @@ impl ZaloGuiApp {
             color_emoji: Default::default(),
             ui_clock_secs: 0.0,
             hidden_pass_asked: false,
+            #[cfg(windows)]
+            parked_texture_flush_pending: false,
             ime_active: false,
             ime_preedit_active: false,
             ime_just_committed: false,
@@ -5291,6 +5337,117 @@ pub(super) fn clear_call_video_textures<T>(
     if include_local {
         remove_cached_texture(textures, texture_lru, last_frame_textures, "call_local_video");
     }
+}
+
+/// Mutable references to GUI texture and video-frame stores cleaned on idle/unfocused ticks.
+#[doc(hidden)]
+pub struct IdleTextureStores<'a> {
+    pub sticker_textures: &'a mut HashMap<String, TextureHandle>,
+    pub texture_lru: &'a mut crate::media_resources::ResourceLru,
+    pub last_frame_textures: &'a mut HashSet<String>,
+    pub map_textures: &'a mut HashMap<String, TextureHandle>,
+    pub doc_viewer_textures: &'a mut Option<(String, Vec<TextureHandle>)>,
+    pub video_frames: &'a VideoFrameMailbox,
+    pub map_viewer_open: bool,
+    pub doc_viewer_open: bool,
+    pub active_call: bool,
+}
+
+/// Evicts unprotected LRU textures down to `target_budget` and clears inactive map, doc-viewer,
+/// and call video frame buffers.
+#[doc(hidden)]
+pub fn shrink_idle_texture_stores(stores: IdleTextureStores<'_>, target_budget: u64) {
+    let evicted = stores
+        .texture_lru
+        .shrink_to_budget(target_budget, stores.last_frame_textures);
+    for key in evicted {
+        stores.sticker_textures.remove(&key);
+    }
+    if stores.sticker_textures.capacity() > 64
+        && stores.sticker_textures.capacity() > stores.sticker_textures.len() * 4
+    {
+        stores.sticker_textures.shrink_to_fit();
+    }
+    if !stores.map_viewer_open && !stores.map_textures.is_empty() {
+        stores.map_textures.clear();
+        stores.map_textures.shrink_to_fit();
+    }
+    if !stores.doc_viewer_open {
+        *stores.doc_viewer_textures = None;
+    }
+    if !stores.active_call {
+        clear_call_video_textures(
+            stores.sticker_textures,
+            stores.texture_lru,
+            stores.last_frame_textures,
+            true,
+        );
+        stores.video_frames.clear_idle_frames(false);
+    }
+}
+
+/// Mutable references to all non-essential GPU texture and pixel caches purged when parked in tray.
+#[doc(hidden)]
+pub struct ParkedTextureStores<'a, P> {
+    pub sticker_textures: &'a mut HashMap<String, TextureHandle>,
+    pub texture_lru: &'a mut crate::media_resources::ResourceLru,
+    pub last_frame_textures: &'a mut HashSet<String>,
+    pub loading_stickers: &'a mut HashSet<String>,
+    pub pending_texture_uploads: &'a mut VecDeque<(String, P)>,
+    pub map_textures: &'a mut HashMap<String, TextureHandle>,
+    pub doc_viewer_textures: &'a mut Option<(String, Vec<TextureHandle>)>,
+    pub doc_preview_thumbs: &'a mut crate::mem_compact::BoundedCache<String, (TextureHandle, usize)>,
+    pub qr_texture: &'a mut Option<TextureHandle>,
+    pub video_frames: &'a VideoFrameMailbox,
+    pub is_logged_in: bool,
+    pub active_call: bool,
+}
+
+/// Releases all non-displayed GPU textures and pending pixel buffers while parked in the tray.
+/// Returns `true` if at least one `TextureHandle` was dropped and requires a paint flush to run
+/// `gl.delete_texture`.
+#[doc(hidden)]
+pub fn release_parked_texture_stores<P>(stores: ParkedTextureStores<'_, P>) -> bool {
+    let mut dropped_gpu_texture = !stores.sticker_textures.is_empty()
+        || !stores.map_textures.is_empty()
+        || stores.doc_viewer_textures.is_some()
+        || !stores.doc_preview_thumbs.is_empty();
+
+    stores.last_frame_textures.clear();
+    stores.last_frame_textures.shrink_to_fit();
+    while let Some((key, _)) = stores.pending_texture_uploads.pop_front() {
+        stores.loading_stickers.remove(&key);
+    }
+    stores.pending_texture_uploads.shrink_to_fit();
+
+    shrink_idle_texture_stores(
+        IdleTextureStores {
+            sticker_textures: stores.sticker_textures,
+            texture_lru: stores.texture_lru,
+            last_frame_textures: stores.last_frame_textures,
+            map_textures: stores.map_textures,
+            doc_viewer_textures: stores.doc_viewer_textures,
+            video_frames: stores.video_frames,
+            map_viewer_open: false,
+            doc_viewer_open: false,
+            active_call: stores.active_call,
+        },
+        0,
+    );
+
+    if !stores.active_call && !stores.sticker_textures.is_empty() {
+        stores.sticker_textures.clear();
+        stores.sticker_textures.shrink_to_fit();
+    }
+    stores.map_textures.clear();
+    stores.map_textures.shrink_to_fit();
+    *stores.doc_viewer_textures = None;
+    stores.doc_preview_thumbs.clear();
+    if stores.is_logged_in && stores.qr_texture.take().is_some() {
+        dropped_gpu_texture = true;
+    }
+    stores.video_frames.clear_idle_frames(stores.active_call);
+    dropped_gpu_texture
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6499,19 +6656,52 @@ impl ZaloGuiApp {
         crate::mem_compact::trim_process_memory(false);
     }
 
-    /// Evict unprotected cached textures down to `target_budget` bytes when idle or locked.
+    /// Evict unprotected cached textures down to `target_budget` bytes when idle or locked,
+    /// and release inactive map, document-viewer, and call video-frame buffers.
     pub(crate) fn shrink_idle_textures(&mut self, target_budget: u64) {
-        let evicted = self
-            .texture_lru
-            .shrink_to_budget(target_budget, &self.last_frame_textures);
-        for key in evicted {
-            self.sticker_textures.remove(&key);
+        shrink_idle_texture_stores(
+            IdleTextureStores {
+                sticker_textures: &mut self.sticker_textures,
+                texture_lru: &mut self.texture_lru,
+                last_frame_textures: &mut self.last_frame_textures,
+                map_textures: &mut self.map_textures,
+                doc_viewer_textures: &mut self.doc_viewer_textures,
+                video_frames: &self.video_frames,
+                map_viewer_open: self.map_viewer.is_some(),
+                doc_viewer_open: self.doc_viewer.is_some(),
+                active_call: self.active_call.is_some(),
+            },
+            target_budget,
+        );
+    }
+
+    /// Release all temporary and cached GPU textures not displayed while parked in the tray.
+    /// Returns `true` if any texture handle was dropped and needs a paint pass to flush deletes.
+    pub(crate) fn release_parked_textures(&mut self) -> bool {
+        let mut dropped_gpu_texture = release_parked_texture_stores(ParkedTextureStores {
+            sticker_textures: &mut self.sticker_textures,
+            texture_lru: &mut self.texture_lru,
+            last_frame_textures: &mut self.last_frame_textures,
+            loading_stickers: &mut self.loading_stickers,
+            pending_texture_uploads: &mut self.pending_texture_uploads,
+            map_textures: &mut self.map_textures,
+            doc_viewer_textures: &mut self.doc_viewer_textures,
+            doc_preview_thumbs: &mut self.doc_preview_thumbs,
+            qr_texture: &mut self.qr_texture,
+            video_frames: &self.video_frames,
+            is_logged_in: self.is_logged_in,
+            active_call: self.active_call.is_some(),
+        });
+        if self.color_emoji.clear() {
+            dropped_gpu_texture = true;
         }
-        if self.sticker_textures.capacity() > 64
-            && self.sticker_textures.capacity() > self.sticker_textures.len() * 4
-        {
-            self.sticker_textures.shrink_to_fit();
+        if let Some(print_modal) = self.image_print_modal.as_mut() {
+            if print_modal.preview_tex.take().is_some() {
+                dropped_gpu_texture = true;
+            }
+            print_modal.preview_key = None;
         }
+        dropped_gpu_texture
     }
 
     pub(super) fn load_selected_local_history(&mut self) {
@@ -8956,7 +9146,9 @@ impl ZaloGuiApp {
                                     }
                                 }
                             }
-                            ctx.request_repaint();
+                            if !parked {
+                                ctx.request_repaint();
+                            }
                             if !is_focused && !parked {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                                     egui::UserAttentionType::Informational,
@@ -10327,32 +10519,36 @@ impl ZaloGuiApp {
                             &key,
                         );
                     }
-                    for (key, image) in frames {
-                        self.upload_decoded_texture(ctx, key, image);
+                    if self.active_call.is_some() || !self.is_parked_in_windows_tray() {
+                        for (key, image) in frames {
+                            self.upload_decoded_texture(ctx, key, image);
+                        }
                     }
                 }
                 GuiEvent::StickerImageReady { key, image } => {
                     self.failed_stickers.remove(&key);
                     if is_call_texture_key(&key) {
                         self.upload_decoded_texture(ctx, key, image);
-                    } else {
-                        if let Some(evicted) = push_pending_texture_upload(
-                            &mut self.pending_texture_uploads,
-                            key,
-                            PendingTextureUpload { image, backup: None },
-                        ) {
-                            self.loading_stickers.remove(&evicted);
-                        }
+                    } else if self.is_parked_in_windows_tray() {
+                        self.loading_stickers.remove(&key);
+                    } else if let Some(evicted) = push_pending_texture_upload(
+                        &mut self.pending_texture_uploads,
+                        key,
+                        PendingTextureUpload { image, backup: None },
+                    ) {
+                        self.loading_stickers.remove(&evicted);
                     }
                 }
                 GuiEvent::MapImageReady { key, image } => {
                     self.loading_maps.remove(&key);
                     self.failed_maps.remove(&key);
-                    if self.map_textures.len() >= 64 && !self.map_textures.contains_key(&key) {
-                        self.map_textures.clear();
+                    if !self.is_parked_in_windows_tray() {
+                        if self.map_textures.len() >= 64 && !self.map_textures.contains_key(&key) {
+                            self.map_textures.clear();
+                        }
+                        let tex = ctx.load_texture(&key, image, TextureOptions::LINEAR);
+                        self.map_textures.insert(key, tex);
                     }
-                    let tex = ctx.load_texture(&key, image, TextureOptions::LINEAR);
-                    self.map_textures.insert(key, tex);
                 }
                 GuiEvent::MapImageFailed { key, error } => {
                     self.loading_maps.remove(&key);
@@ -10426,9 +10622,11 @@ impl ZaloGuiApp {
                             &key,
                         );
                     }
-                    ctx.request_repaint();
-                    if !permanent && !is_sticker_fetch_exhausted(&self.failed_stickers, &key) {
-                        ctx.request_repaint_after(STICKER_RETRY_COOLDOWN);
+                    if !self.is_parked_in_windows_tray() {
+                        ctx.request_repaint();
+                        if !permanent && !is_sticker_fetch_exhausted(&self.failed_stickers, &key) {
+                            ctx.request_repaint_after(STICKER_RETRY_COOLDOWN);
+                        }
                     }
                 }
                 GuiEvent::BackupImageFetched { scope, key, result } => {
@@ -10443,7 +10641,9 @@ impl ZaloGuiApp {
                     match result {
                         Ok((image, permit)) => {
                             self.failed_stickers.remove(&key);
-                            if let Some(evicted) = push_pending_texture_upload(
+                            if self.is_parked_in_windows_tray() {
+                                self.loading_stickers.remove(&key);
+                            } else if let Some(evicted) = push_pending_texture_upload(
                                 &mut self.pending_texture_uploads,
                                 key,
                                 PendingTextureUpload { image, backup: Some((scope, permit)) },
@@ -10460,7 +10660,9 @@ impl ZaloGuiApp {
                                 &key,
                                 std::time::Instant::now(),
                             );
-                            if !is_sticker_fetch_exhausted(&self.failed_stickers, &key) {
+                            if !self.is_parked_in_windows_tray()
+                                && !is_sticker_fetch_exhausted(&self.failed_stickers, &key)
+                            {
                                 ctx.request_repaint_after(STICKER_RETRY_COOLDOWN);
                             }
                         }
@@ -12015,19 +12217,21 @@ impl ZaloGuiApp {
                             .insert(msg_id.clone(), pages_png, total_png_bytes);
                     }
                     if let Some(img) = thumb {
-                        let thumb_bytes = img.size()[0]
-                            .saturating_mul(img.size()[1])
-                            .saturating_mul(4);
-                        let handle = ctx.load_texture(
-                            format!("docthumb_{msg_id}"),
-                            img,
-                            TextureOptions::LINEAR,
-                        );
-                        self.doc_preview_thumbs.insert(
-                            msg_id.clone(),
-                            (handle, page_count.max(1)),
-                            thumb_bytes,
-                        );
+                        if !self.is_parked_in_windows_tray() {
+                            let thumb_bytes = img.resolution()[0]
+                                .saturating_mul(img.resolution()[1])
+                                .saturating_mul(4);
+                            let handle = ctx.load_texture(
+                                format!("docthumb_{msg_id}"),
+                                img,
+                                TextureOptions::LINEAR,
+                            );
+                            self.doc_preview_thumbs.insert(
+                                msg_id.clone(),
+                                (handle, page_count.max(1)),
+                                thumb_bytes,
+                            );
+                        }
                     }
                     self.doc_previews.insert(msg_id.clone(), &text);
                     if let Some((pending_id, pending_name)) = self.doc_preview_auto_open.as_ref() {
@@ -12408,6 +12612,77 @@ const HIDDEN_HEARTBEAT: Duration = Duration::from_millis(150);
 pub(super) static URGENT_UI_WAKEUP: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Decision for a logic-only tick while the window is hidden, minimized, or parked in tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiddenUiPassAction {
+    /// Do not schedule a hidden UI pass or heartbeat timer.
+    Skip,
+    /// Schedule the next `HIDDEN_HEARTBEAT` wakeup (non-parked hidden/minimized windows).
+    ScheduleHeartbeat,
+    /// Send `egui::ViewportCommand::RequestPaintWhileHidden` for a single hidden UI pass.
+    RequestPaintWhileHidden,
+}
+
+/// Returns `true` at most once while parked in the Windows tray if queued texture deletions
+/// need a paint pass to execute `gl.delete_texture`; clears `hidden_pass_asked` either way.
+pub fn should_request_paint_while_parked(
+    parked_texture_flush_pending: &mut bool,
+    hidden_pass_asked: &mut bool,
+) -> bool {
+    *hidden_pass_asked = false;
+    std::mem::take(parked_texture_flush_pending)
+}
+
+/// Pure decision policy matching [`ZaloGuiApp::request_hidden_ui_pass`].
+///
+/// While parked in the Windows system tray, `App::logic` handles `GuiEvent`s and notifications
+/// directly without OpenGL rendering, so periodic `RequestPaintWhileHidden` passes (and their
+/// `SwapBuffers` calls) are suppressed unless a one-shot texture-deletion flush is pending.
+pub fn decide_hidden_ui_pass(
+    hidden: bool,
+    time: f64,
+    ui_clock_secs: f64,
+    parked_in_windows_tray: bool,
+    parked_texture_flush_pending: &mut bool,
+    urgent_wakeup: bool,
+    hidden_pass_asked: &mut bool,
+) -> HiddenUiPassAction {
+    if !hidden || time > ui_clock_secs {
+        return HiddenUiPassAction::Skip;
+    }
+    if parked_in_windows_tray {
+        return if should_request_paint_while_parked(
+            parked_texture_flush_pending,
+            hidden_pass_asked,
+        ) {
+            HiddenUiPassAction::RequestPaintWhileHidden
+        } else {
+            HiddenUiPassAction::Skip
+        };
+    }
+    if urgent_wakeup {
+        *hidden_pass_asked = false;
+    }
+    if std::mem::take(hidden_pass_asked) {
+        return HiddenUiPassAction::ScheduleHeartbeat;
+    }
+    *hidden_pass_asked = true;
+    HiddenUiPassAction::RequestPaintWhileHidden
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_windows_toast_wired(ctx: &egui::Context) {
+    static WINDOWS_TOAST_WIRED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if !WINDOWS_TOAST_WIRED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        crate::windows_toast::init_aumid();
+        let wake_ctx = ctx.clone();
+        crate::windows_toast::register_wakeup(Box::new(move || {
+            wake_ctx.request_repaint();
+        }));
+    }
+}
+
 /// Scales `egui::Event::MouseWheel` events by `scroll_scale` unless an image viewer
 /// overlay is open (where one wheel notch must always map to one zoom step).
 pub fn apply_wheel_scroll_scale(
@@ -12440,6 +12715,11 @@ impl eframe::App for ZaloGuiApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.ui_clock_secs = ui.input(|i| i.time);
+        #[cfg(windows)]
+        if self.is_parked_in_windows_tray() && self.screenshot_overlay.is_none() {
+            self.parked_texture_flush_pending = false;
+            return;
+        }
         self.update_frame(ui, frame);
         let ctx = ui.ctx().clone();
         if self.screenshot_overlay.is_some() {
@@ -12468,6 +12748,10 @@ impl eframe::App for ZaloGuiApp {
         self.poll_screenshot_helper(ctx);
         self.sync_screenshot_hotkey();
         self.poll_screenshot_hotkey(ctx);
+        #[cfg(windows)]
+        if self.is_parked_in_windows_tray() && !self.windows_quit_ready {
+            self.tick_parked_windows_tray(ctx);
+        }
         self.request_hidden_ui_pass(ctx);
     }
 
@@ -12513,12 +12797,70 @@ impl eframe::App for ZaloGuiApp {
 }
 
 impl ZaloGuiApp {
+    /// Process background events, tray notifications, unread badges, and memory compaction
+    /// directly inside `App::logic` while parked in the Windows system tray, avoiding OpenGL
+    /// rendering and `SwapBuffers`.
+    #[cfg(windows)]
+    fn tick_parked_windows_tray(&mut self, ctx: &egui::Context) {
+        crate::os_notify::set_app_lock_state(
+            self.app_locked,
+            self.app_lock_config.hide_notifications_when_locked,
+        );
+        ensure_windows_toast_wired(ctx);
+        self.drain_windows_toast_actions(ctx);
+        self.check_events(ctx);
+        if !self.is_parked_in_windows_tray() || self.windows_quit_ready {
+            return;
+        }
+        let total_unread =
+            self.global_unread_count() + self.background_unread.values().sum::<usize>();
+        if let Some(tray) = &mut self.windows_tray {
+            tray.set_unread(total_unread);
+        }
+        self.sync_active_presence_ping(ctx);
+        if self
+            .voice_player
+            .as_ref()
+            .is_some_and(crate::audio::VoicePlaybackHandle::is_finished)
+        {
+            self.voice_player = None;
+        }
+        let now_wall = crate::login::unix_now();
+        let wall_delta = now_wall.saturating_sub(self.app_lock_ui.last_frame_wall_unix);
+        self.app_lock_ui.last_frame_wall_unix = now_wall;
+        if !self.app_locked
+            && self.app_lock_config.enabled
+            && self.app_lock_config.lock_on_sleep
+            && wall_delta >= crate::app_lock::SLEEP_JUMP_THRESHOLD_SECS
+        {
+            self.try_trigger_lock(ctx);
+        }
+        self.memory_compact_ticks = self.memory_compact_ticks.wrapping_add(1);
+        if self.memory_compact_ticks.is_multiple_of(128) {
+            self.compact_session_memory();
+            if self.release_parked_textures() {
+                self.parked_texture_flush_pending = true;
+            }
+            crate::mem_compact::trim_process_memory(true);
+        }
+        if self.parked_memory_monitor.check_while_parked().needs_fallback() {
+            self.compact_session_memory();
+            if self.release_parked_textures() {
+                self.parked_texture_flush_pending = true;
+            }
+            crate::mem_compact::trim_process_memory(true);
+        }
+    }
+
     /// Ask for a UI pass while the window is hidden or minimized: eframe skips it there, but
     /// messages and notifications are handled in it.
     ///
     /// The input clock only moves with a UI pass, so an unmoved clock means none follows this
     /// call. The request itself wakes the window; answering that echo at once would never end,
     /// so the next request waits for `HIDDEN_HEARTBEAT` or for other work.
+    ///
+    /// When parked in the Windows system tray, `tick_parked_windows_tray` already runs in
+    /// `App::logic`, so periodic `RequestPaintWhileHidden` passes are suppressed completely.
     fn request_hidden_ui_pass(&mut self, ctx: &egui::Context) {
         let (hidden, time) = ctx.input(|i| {
             (
@@ -12529,14 +12871,31 @@ impl ZaloGuiApp {
         if !hidden || time > self.ui_clock_secs {
             return;
         }
-        if URGENT_UI_WAKEUP.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            self.hidden_pass_asked = false;
+        let urgent = URGENT_UI_WAKEUP.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if self.is_parked_in_windows_tray() {
+            #[cfg(windows)]
+            let needs_flush = should_request_paint_while_parked(
+                &mut self.parked_texture_flush_pending,
+                &mut self.hidden_pass_asked,
+            );
+            #[cfg(not(windows))]
+            let needs_flush = {
+                let mut flush = false;
+                should_request_paint_while_parked(&mut flush, &mut self.hidden_pass_asked)
+            };
+            if !needs_flush {
+                return;
+            }
+        } else {
+            if urgent {
+                self.hidden_pass_asked = false;
+            }
+            if std::mem::take(&mut self.hidden_pass_asked) {
+                ctx.request_repaint_after(HIDDEN_HEARTBEAT);
+                return;
+            }
+            self.hidden_pass_asked = true;
         }
-        if std::mem::take(&mut self.hidden_pass_asked) {
-            ctx.request_repaint_after(HIDDEN_HEARTBEAT);
-            return;
-        }
-        self.hidden_pass_asked = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
     }
 
@@ -12564,10 +12923,19 @@ impl ZaloGuiApp {
         if self.memory_compact_ticks == 16 || self.memory_compact_ticks % 128 == 0 {
             self.compact_session_memory();
             if self.is_parked_in_windows_tray() {
-                self.shrink_idle_textures(4 * 1024 * 1024);
+                self.release_parked_textures();
                 crate::mem_compact::trim_process_memory(true);
             } else if !ctx.input(|i| i.focused) {
                 self.shrink_idle_textures(8 * 1024 * 1024);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let hidden = ctx.input(|i| i.viewport().visible() == Some(false));
+            if self.parked_memory_monitor.tick_parked(hidden).needs_fallback() {
+                self.compact_session_memory();
+                self.release_parked_textures();
+                crate::mem_compact::trim_process_memory(true);
             }
         }
 
@@ -12581,6 +12949,9 @@ impl ZaloGuiApp {
             let close_requested = ctx.input(|i| i.viewport().close_requested());
             if close_requested && !self.allow_quit && self.hides_to_tray() {
                 self.try_trigger_lock(ctx);
+                self.release_parked_textures();
+                self.compact_session_memory();
+                crate::mem_compact::trim_process_memory(true);
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 #[cfg(target_os = "macos")]
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -12607,15 +12978,7 @@ impl ZaloGuiApp {
         );
         #[cfg(target_os = "windows")]
         {
-            static WINDOWS_TOAST_WIRED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WINDOWS_TOAST_WIRED.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                crate::windows_toast::init_aumid();
-                let wake_ctx = ctx.clone();
-                crate::windows_toast::register_wakeup(Box::new(move || {
-                    wake_ctx.request_repaint();
-                }));
-            }
+            ensure_windows_toast_wired(ctx);
             self.drain_windows_toast_actions(ctx);
         }
         if !self.app_locked
@@ -15832,9 +16195,21 @@ impl ZaloGuiApp {
     }
 
     #[cfg(windows)]
+    fn on_park_windows_tray(&mut self, ctx: &egui::Context, locked_on_park: bool) {
+        self.sync_active_presence_ping(ctx);
+        let dropped_textures = self.release_parked_textures();
+        self.parked_texture_flush_pending = dropped_textures || locked_on_park;
+        self.compact_session_memory();
+        crate::mem_compact::trim_process_memory(true);
+        self.parked_memory_monitor.on_park();
+    }
+
+    #[cfg(windows)]
     fn restore_windows_tray(&mut self, ctx: &egui::Context) {
         if let Some(tray) = self.windows_tray.take() {
             tray.restore_window();
+            self.parked_texture_flush_pending = false;
+            self.parked_memory_monitor.on_unpark();
             crate::os_notify::reset_windows_taskbar_badge_cache();
             if self.app_locked {
                 self.app_lock_ui.focus_requested = true;
@@ -15913,7 +16288,9 @@ impl ZaloGuiApp {
                         Ok(tray) => {
                             self.windows_tray = Some(tray);
                             self.incoming_popup = None;
+                            let was_locked = self.app_locked;
                             self.try_trigger_lock(ctx);
+                            self.on_park_windows_tray(ctx, !was_locked && self.app_locked);
                         }
                         Err(err) => {
                             crate::logger::log_error("gui::windows_tray", &err.to_string());
