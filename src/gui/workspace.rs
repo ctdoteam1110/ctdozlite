@@ -1,5 +1,47 @@
 use super::*;
 
+/// Resolve the cached avatar texture key (`avt_<md5>`) to paint behind the chat stream
+/// when `use_avatar_as_wallpaper` is enabled and no custom wallpaper/theme scene overrides it.
+pub fn resolve_avatar_wallpaper_key(
+    use_avatar_as_wallpaper: bool,
+    has_custom_wallpaper_override: bool,
+    thread_avatar_url: Option<&str>,
+) -> Option<String> {
+    if !use_avatar_as_wallpaper || has_custom_wallpaper_override {
+        return None;
+    }
+    thread_avatar_url.and_then(avatar_cache_key)
+}
+
+/// Whether the composer bar should expose quick-message insertion controls and `/` shortcut.
+pub fn is_quick_messages_composer_enabled(quick_messages_enabled: bool) -> bool {
+    quick_messages_enabled
+}
+
+/// Filter saved quick-message templates for a composer `/` query when `quick_messages_enabled`
+/// is on. Returns an empty list when disabled or when `input` does not start with `/`.
+pub fn filter_quick_message_candidates(
+    quick_messages_enabled: bool,
+    input: &str,
+    saved_items: &[String],
+) -> Vec<String> {
+    if !quick_messages_enabled {
+        return Vec::new();
+    }
+    let trimmed = input.trim_start();
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return Vec::new();
+    };
+    let needle = rest.trim().to_lowercase();
+    saved_items
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .filter(|s| needle.is_empty() || s.to_lowercase().contains(&needle))
+        .map(str::to_string)
+        .collect()
+}
+
 /// Options for [`render_chat_stream_frame`].
 pub struct ChatStreamFrameOpts<'a> {
     pub central_rect: Rect,
@@ -9040,6 +9082,16 @@ impl ZaloGuiApp {
                             self.dismissed_emoji_suggest_for.clear();
                         }
                     }
+                    let quick_msg_candidates =
+                        if mention_candidates.is_empty() && emoji_candidates.is_empty() {
+                            filter_quick_message_candidates(
+                                self.settings.quick_messages_enabled,
+                                &self.input_message,
+                                &self.settings.quick_reply_items,
+                            )
+                        } else {
+                            Vec::new()
+                        };
                     let composer_focused = ui.memory(|m| m.has_focus(composer_id));
                     let chat_modal_open = self.settings_modal_open
                         || self.sync_popover_open
@@ -9229,6 +9281,23 @@ impl ZaloGuiApp {
                             .layout(Layout::top_down(Align::Min)),
                     );
                     chat_host_ui.set_clip_rect(chat_host_rect.intersect(central_rect));
+                    if let Some(av_key) = resolve_avatar_wallpaper_key(
+                        self.settings.use_avatar_as_wallpaper,
+                        self.active_theme_scene().is_some(),
+                        thread_avatar.as_deref(),
+                    ) {
+                        if let Some(tex) = self.sticker_textures.get(&av_key) {
+                            crate::gui::mark_texture_used(&av_key);
+                            let [tw, th] = tex.size();
+                            let uv = super::messages::cover_uv_for(
+                                tw as f32,
+                                th as f32,
+                                chat_host_rect.width() / chat_host_rect.height().max(1.0),
+                            );
+                            let tint = Color32::from_white_alpha(if pal.is_dark { 28 } else { 34 });
+                            chat_host_ui.painter().image(tex.id(), chat_host_rect, uv, tint);
+                        }
+                    }
                     let real_id_key = Id::new(("chat_scroll_real_id", &thread_id));
                     let scroll_id = ctx
                         .data(|d| d.get_temp::<Id>(real_id_key))
@@ -12460,6 +12529,88 @@ impl ZaloGuiApp {
                                         self.composer_focus_pending = true;
                                     }
                                 }
+                                if is_quick_messages_composer_enabled(
+                                    self.settings.quick_messages_enabled,
+                                ) {
+                                    let qm_active = !quick_msg_candidates.is_empty();
+                                    let (qm_rect, qm_resp) = ui.allocate_exact_size(
+                                        Vec2::new(30.0, 28.0),
+                                        Sense::click(),
+                                    );
+                                    if qm_active {
+                                        ui.painter().rect_filled(
+                                            qm_rect,
+                                            CornerRadius::same(6),
+                                            pal.bg_selected,
+                                        );
+                                    } else if qm_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            qm_rect,
+                                            CornerRadius::same(6),
+                                            pal.bg_hover,
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        qm_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "/",
+                                        FontId::proportional(15.0),
+                                        if qm_active {
+                                            pal.primary
+                                        } else if qm_resp.hovered() {
+                                            pal.primary_hover
+                                        } else {
+                                            pal.text_secondary
+                                        },
+                                    );
+                                    let qm_menu_id = ui.make_persistent_id("composer_quick_msg_menu");
+                                    let qm_resp = qm_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Tin nhắn nhanh (gõ / để chèn nhanh)");
+                                    let mut picked_qm: Option<String> = None;
+                                    let templates = if self.settings.quick_reply_items.is_empty() {
+                                        crate::gui::default_quick_reply_items()
+                                    } else {
+                                        self.settings.quick_reply_items.clone()
+                                    };
+                                    egui::Popup::from_toggle_button_response(&qm_resp)
+                                        .id(qm_menu_id)
+                                        .align(egui::RectAlign::TOP_START)
+                                        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                                        .show(|ui| {
+                                            ui.set_min_width(240.0);
+                                            ui.set_max_width(320.0);
+                                            ui.label(
+                                                RichText::new("Tin nhắn nhanh")
+                                                    .size(11.5)
+                                                    .color(pal.primary)
+                                                    .strong(),
+                                            );
+                                            ui.separator();
+                                            for tpl in &templates {
+                                                let t = tpl.trim();
+                                                if t.is_empty() {
+                                                    continue;
+                                                }
+                                                if ui.button(t).clicked() {
+                                                    picked_qm = Some(t.to_string());
+                                                }
+                                            }
+                                        });
+                                    if let Some(tpl) = picked_qm {
+                                        let needs_space = self
+                                            .input_message
+                                            .chars()
+                                            .next_back()
+                                            .is_some_and(|c| !c.is_whitespace());
+                                        if needs_space {
+                                            self.input_message.push(' ');
+                                        }
+                                        self.input_message.push_str(&tpl);
+                                        self.composer_prev_text = self.input_message.clone();
+                                        self.composer_focus_pending = true;
+                                    }
+                                }
                                 if is_group {
                                     let poll_open = self.create_poll_modal.is_some();
                                     let (poll_rect, poll_resp) = ui.allocate_exact_size(
@@ -13474,6 +13625,7 @@ impl ZaloGuiApp {
                     // 4a. Floating suggest popovers (`egui::Area`, rendered AFTER composer bar)
                     let mut click_chosen_mention = None;
                     let mut click_chosen_emoji: Option<String> = None;
+                    let mut click_chosen_quick_msg: Option<String> = None;
                     if !mention_candidates.is_empty() {
                         if let Some(chosen) = self.render_mention_suggestion_popover(
                             ctx,
@@ -13494,6 +13646,15 @@ impl ZaloGuiApp {
                         ) {
                             click_chosen_emoji = Some(glyph);
                         }
+                    } else if !quick_msg_candidates.is_empty() && !self.sticker_picker_open {
+                        if let Some(tpl) = self.render_quick_message_suggestion_popover(
+                            ctx,
+                            composer_frame.response.rect,
+                            &quick_msg_candidates,
+                            pal,
+                        ) {
+                            click_chosen_quick_msg = Some(tpl);
+                        }
                     } else if !contextual_stickers.is_empty() && !self.sticker_picker_open {
                         self.render_contextual_sticker_popover(
                             ctx,
@@ -13503,6 +13664,11 @@ impl ZaloGuiApp {
                             is_group,
                             pal,
                         );
+                    }
+                    if let Some(tpl) = click_chosen_quick_msg {
+                        self.input_message = tpl;
+                        self.composer_prev_text = self.input_message.clone();
+                        self.composer_focus_pending = true;
                     }
                     self.render_sticker_picker_popover(
                         ctx,
@@ -15111,6 +15277,100 @@ impl ZaloGuiApp {
                 self.show_toast(format!("Không gửi được thoại: {e}"));
             }
         }
+    }
+
+    pub(super) fn render_quick_message_suggestion_popover(
+        &mut self,
+        ctx: &egui::Context,
+        composer_rect: Rect,
+        candidates: &[String],
+        pal: &ThemePalette,
+    ) -> Option<String> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let max_visible = 5;
+        let item_h = 34.0_f32;
+        let header_h = 26.0_f32;
+        let visible_items = candidates.len().min(max_visible);
+        let content_h = (visible_items as f32 * item_h) + header_h + 16.0;
+        let raw_comp_w = composer_rect.width();
+        let popover_w = if raw_comp_w.is_finite() {
+            raw_comp_w.clamp(280.0, 420.0_f32.max(280.0))
+        } else {
+            340.0
+        };
+        let pos = Pos2::new(
+            composer_rect.left() + 8.0,
+            (composer_rect.top() - content_h - 4.0).max(48.0),
+        );
+        let mut chosen = None;
+        egui::Area::new(Id::new("zalo_composer_quick_msg_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(if pal.is_dark {
+                        Color32::from_rgb(33, 37, 43)
+                    } else {
+                        Color32::WHITE
+                    })
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, -4],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if pal.is_dark { 120 } else { 35 }),
+                    })
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(popover_w - 20.0);
+                        ui.label(
+                            RichText::new("Tin nhắn nhanh (/…)")
+                                .size(11.0)
+                                .color(pal.primary)
+                                .strong(),
+                        );
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                        let scroll_max_h = (visible_items as f32 * item_h) + 2.0;
+                        egui::ScrollArea::vertical()
+                            .id_salt("quick_msg_candidates_scroll")
+                            .max_height(scroll_max_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for tpl in candidates {
+                                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), item_h),
+                                        Sense::click(),
+                                    );
+                                    if row_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            CornerRadius::same(6),
+                                            pal.bg_hover,
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        Pos2::new(row_rect.left() + 8.0, row_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        tpl,
+                                        FontId::proportional(12.5),
+                                        pal.text_primary,
+                                    );
+                                    if row_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        chosen = Some(tpl.clone());
+                                    }
+                                }
+                            });
+                    });
+            });
+        chosen
     }
 
     pub(super) fn render_emoji_suggestion_popover(

@@ -45,12 +45,16 @@ pub(crate) mod workspace;
 pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
 pub use workspace::{
     compute_chat_folder_entry_layout, extract_active_mention_query,
-    insert_newline_replacing_selection, insert_text_replacing_selection,
-    is_active_mention_already_committed,
+    filter_quick_message_candidates, insert_newline_replacing_selection,
+    insert_text_replacing_selection, is_active_mention_already_committed,
+    is_quick_messages_composer_enabled,
     is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, merge_sidebar_search_hits,
     message_matches_raw_query, message_matches_search_query, render_chat_stream_frame,
-    render_clamped_centered_banner, replace_active_mention_in_text, sanitize_sidebar_preview_text,
-    ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit,
+    render_clamped_centered_banner, replace_active_mention_in_text, resolve_avatar_wallpaper_key,
+    sanitize_sidebar_preview_text, ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit,
+};
+pub use stickers::{
+    is_gif_search_tab_visible, resolve_picker_gif_tab_active, search_gif_catalog,
 };
 pub use messages::{
     classify_oa_banner_state, compute_oa_banner_size, compute_oa_card_width,
@@ -3745,6 +3749,7 @@ pub struct ZaloGuiApp {
     failed_sticker_packs: HashSet<u64>,
     pinned_sticker_packs: Vec<(u64, String)>,
     sticker_search_query: String,
+    gif_search_query: String,
     sticker_search_results: Vec<crate::chat::StickerItem>,
     sticker_search_loading: bool,
     last_sticker_search_dispatched: String,
@@ -4544,6 +4549,7 @@ impl ZaloGuiApp {
                 .map(|&(cid, title)| (cid, title.to_string()))
                 .collect(),
             sticker_search_query: String::new(),
+            gif_search_query: String::new(),
             sticker_search_results: Vec::new(),
             sticker_search_loading: false,
             last_sticker_search_dispatched: String::new(),

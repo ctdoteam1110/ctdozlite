@@ -6488,14 +6488,18 @@ impl ZaloGuiApp {
                                             settings_card_frame(pal).show(ui, |ui| {
                                                 ui.set_min_width(card_w);
                                                 ui.set_max_width(card_w);
-                                                settings_toggle_row(
+                                                if settings_toggle_row(
                                                     ui,
                                                     card_w,
                                                     "Dùng ảnh đại diện làm hình nền trò chuyện",
                                                     None,
                                                     &mut self.settings.use_avatar_as_wallpaper,
                                                     pal,
-                                                );
+                                                )
+                                                .changed()
+                                                {
+                                                    self.settings.save();
+                                                }
                                             });
                                             ui.add_space(16.0);
 
@@ -6843,7 +6847,7 @@ impl ZaloGuiApp {
                                             settings_card_frame(pal).show(ui, |ui| {
                                                 ui.set_min_width(card_w);
                                                 ui.set_max_width(card_w);
-                                                settings_toggle_row(
+                                                if settings_toggle_row(
                                                     ui,
                                                     card_w,
                                                     lang.pick("Tin nhắn nhanh", "Quick messages"),
@@ -6853,7 +6857,11 @@ impl ZaloGuiApp {
                                                     )),
                                                     &mut self.settings.quick_messages_enabled,
                                                     pal,
-                                                );
+                                                )
+                                                .changed()
+                                                {
+                                                    self.settings.save();
+                                                }
                                                 settings_row_divider(ui, card_w, pal);
                                                 if settings_toggle_row(
                                                     ui,
@@ -7350,7 +7358,14 @@ impl ZaloGuiApp {
                                                         );
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.enable_gif_search, pal);
+                                                        if render_toggle_switch(ui, &mut self.settings.enable_gif_search, pal).changed() {
+                                                            if !self.settings.enable_gif_search
+                                                                && self.sticker_tab == StickerTab::Gif
+                                                            {
+                                                                self.sticker_tab = StickerTab::Popular;
+                                                            }
+                                                            self.settings.save();
+                                                        }
                                                     });
                                                 });
                                                 settings_row_divider(ui, card_w, pal);
