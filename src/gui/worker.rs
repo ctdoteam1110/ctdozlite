@@ -1244,6 +1244,10 @@ pub enum WorkerCmd {
     SendSeen {
         target: crate::chat::SeenReceiptTarget,
     },
+    /// Flush queued SQLite writes before process exit (#433).
+    FlushStorage {
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
     SendActivePing {
         status: u8,
     },
@@ -1257,6 +1261,18 @@ static BACKUP_RUNNING: std::sync::atomic::AtomicBool =
 
 pub(super) static WORKER_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<WorkerCmd>> =
     std::sync::OnceLock::new();
+
+/// Flush all queued background SQLite writes before process exit, bounded by a short timeout (#433).
+pub(super) fn flush_storage_blocking() -> bool {
+    let Some(wtx) = WORKER_TX.get() else {
+        return false;
+    };
+    let (reply, answer) = std::sync::mpsc::sync_channel(1);
+    if wtx.send(WorkerCmd::FlushStorage { reply }).is_err() {
+        return false;
+    }
+    answer.recv_timeout(Duration::from_secs(3)).is_ok()
+}
 
 /// The proxy applied to the live session (`Some(None)` = direct), asked from the worker.
 /// `None` when the worker does not answer in time: the caller must then not connect at all.
@@ -4238,6 +4254,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 op,
                             });
                         }
+                        WorkerCmd::FlushStorage { reply } => {
+                            if let Err(err) = flush_storage_writer(&persist_tx).await {
+                                crate::logger::log_error("storage::exit_flush", err);
+                            }
+                            let _ = reply.send(());
+                        }
                         WorkerCmd::Logout => {
                             if let Some(operation) = backup_operation.take() {
                                 operation.cancel();
@@ -5220,6 +5242,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                         ex.avatar = gt.avatar;
                                                                     }
                                                                     ex.presentation.posting_restricted = gt.presentation.posting_restricted;
+                                                                    ex.presentation.group_exit_reason = None;
+                                                                    ex.presentation.group_membership_active = true;
                                                                     ex.is_group = true;
                                                                 } else {
                                                                     list.push(gt);
@@ -5537,6 +5561,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         ex.avatar = gt.avatar;
                                                     }
                                                     ex.presentation.posting_restricted = gt.presentation.posting_restricted;
+                                                    ex.presentation.group_exit_reason = None;
+                                                    ex.presentation.group_membership_active = true;
                                                     ex.is_group = true;
                                                 } else {
                                                     list.push(gt);
@@ -9129,6 +9155,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                 ex.avatar = gt.avatar;
                                                             }
                                                             ex.presentation.posting_restricted = gt.presentation.posting_restricted;
+                                                            ex.presentation.group_exit_reason = None;
+                                                            ex.presentation.group_membership_active = true;
                                                             ex.is_group = true;
                                                         } else {
                                                             list.push(gt);
@@ -10333,9 +10361,35 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         }
                         WorkerCmd::SendSeen { target } => {
                             let session_clone = session.clone();
+                            let gui_tx_seen = gui_tx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let _ = crate::chat::send_seen_v2_target(&s, &target).await;
+                                let final_err = match crate::chat::send_seen_v2_target(&s, &target).await {
+                                    Ok(_) => None,
+                                    Err(err1) => {
+                                        crate::logger::log_sync(&format!(
+                                            "seenv2 retry tid={} is_group={}: {}",
+                                            crate::session::redact_secret(&target.thread_id),
+                                            target.is_group,
+                                            crate::session::redact_urls_in_text(&err1.to_string()),
+                                        ));
+                                        tokio::time::sleep(Duration::from_millis(400)).await;
+                                        let s2 = session_clone.lock().await.clone();
+                                        crate::chat::send_seen_v2_target(&s2, &target).await.err()
+                                    }
+                                };
+                                if let Some(err) = final_err {
+                                    crate::logger::log_sync(&format!(
+                                        "seenv2 failed tid={} is_group={}: {}",
+                                        crate::session::redact_secret(&target.thread_id),
+                                        target.is_group,
+                                        crate::session::redact_urls_in_text(&err.to_string()),
+                                    ));
+                                    let _ = gui_tx_seen.send(GuiEvent::SendSeenFailed {
+                                        thread_id: target.thread_id,
+                                        gmi: target.gmi,
+                                    });
+                                }
                             });
                         }
                         WorkerCmd::SendActivePing { status } => {

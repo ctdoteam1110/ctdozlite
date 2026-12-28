@@ -7716,7 +7716,18 @@ impl ZaloGuiApp {
                                         );
                                     }
 
-                                    if !is_cloud_thread && !is_system_thread && !is_self_thread {
+                                    let group_exited = is_group
+                                        && self
+                                            .threads
+                                            .get(self.selected_thread_index)
+                                            .is_some_and(|t| {
+                                                t.presentation.group_exit_reason.is_some()
+                                            });
+                                    if !is_cloud_thread
+                                        && !is_system_thread
+                                        && !is_self_thread
+                                        && !group_exited
+                                    {
                                     let vid_btn_w = if is_group && !header_narrow { 96.0 } else { btn_sz };
                                     let (vid_rect, vid_resp) = ui.allocate_exact_size(
                                         Vec2::new(vid_btn_w, if header_narrow { btn_sz } else { 32.0 }),
@@ -9118,6 +9129,10 @@ impl ZaloGuiApp {
 
                     let posting_restricted = self.threads.get(self.selected_thread_index)
                         .is_some_and(|thread| thread.is_group && thread.presentation.posting_restricted == Some(true));
+                    let group_exit_reason = self.threads.get(self.selected_thread_index)
+                        .filter(|thread| thread.is_group)
+                        .and_then(|thread| thread.presentation.group_exit_reason);
+                    let composer_locked = posting_restricted || group_exit_reason.is_some();
 
                     let composer_id = Id::new(("chat_composer_input", &thread_id));
                     let mut composer_cursor_char =
@@ -9215,7 +9230,7 @@ impl ZaloGuiApp {
                         self.composer_focus_pending = true;
                     }
 
-                    let contextual_stickers = if posting_restricted
+                    let contextual_stickers = if composer_locked
                         || !mention_candidates.is_empty()
                         || !emoji_candidates.is_empty()
                     {
@@ -9226,7 +9241,7 @@ impl ZaloGuiApp {
                     } else {
                         self.resolve_contextual_sticker_suggestions(ctx)
                     };
-                    let composer_link_preview = if posting_restricted {
+                    let composer_link_preview = if composer_locked {
                         None
                     } else {
                         self.resolve_composer_link_preview(ctx)
@@ -9244,7 +9259,7 @@ impl ZaloGuiApp {
                         .scheduled_items
                         .iter()
                         .any(|s| s.thread_id == thread_id);
-                    let picker_reserve = if posting_restricted {
+                    let picker_reserve = if composer_locked {
                         0.0
                     } else {
                         (if self.replying_to.is_some() { 52.0 } else { 0.0 })
@@ -9335,9 +9350,9 @@ impl ZaloGuiApp {
                         .map(|seg| seg.chars().count().div_ceil(approx_chars_per_line).max(1))
                         .sum::<usize>()
                         .clamp(1, 5);
-                    let composer_extra_h = if posting_restricted { 0.0 } else { (composer_lines.saturating_sub(1) as f32) * 20.0 };
-                    let base_composer_h = if posting_restricted { 64.0 } else { COMPOSER_BASE_HEIGHT };
-                    let toolbar_extra_h = if posting_restricted {
+                    let composer_extra_h = if composer_locked { 0.0 } else { (composer_lines.saturating_sub(1) as f32) * 20.0 };
+                    let base_composer_h = if composer_locked { 64.0 } else { COMPOSER_BASE_HEIGHT };
+                    let toolbar_extra_h = if composer_locked {
                         0.0
                     } else {
                         compute_composer_toolbar_extra_height(
@@ -10635,7 +10650,7 @@ impl ZaloGuiApp {
                         }
                     }
 
-                    if posting_restricted {
+                    if composer_locked {
                         self.composer_focus_pending = false;
                         let restricted_w = (central_rect.width() - 28.0).max(0.0);
                         egui::Frame::NONE
@@ -10646,10 +10661,43 @@ impl ZaloGuiApp {
                                 ui.set_width(restricted_w);
                                 ui.set_max_width(restricted_w);
                                 ui.vertical_centered(|ui| {
-                                    let notice = if self.settings.language == "English" {
-                                        "Only group owners and deputies can send messages to this group"
-                                    } else {
-                                        "Chỉ trưởng/phó nhóm được gửi tin nhắn vào nhóm"
+                                    let is_en = self.settings.language == "English";
+                                    let notice = match group_exit_reason {
+                                        Some(crate::chat::GroupExitReason::Disbanded) => {
+                                            if is_en {
+                                                "This group has been disbanded. You can no longer send messages."
+                                            } else {
+                                                "Nhóm đã được giải tán. Bạn không thể gửi tin nhắn vào nhóm này."
+                                            }
+                                        }
+                                        Some(crate::chat::GroupExitReason::Removed) => {
+                                            if is_en {
+                                                "You were removed from this group and can no longer send messages."
+                                            } else {
+                                                "Bạn đã bị xóa khỏi nhóm và không thể gửi tin nhắn."
+                                            }
+                                        }
+                                        Some(crate::chat::GroupExitReason::Blocked) => {
+                                            if is_en {
+                                                "You were blocked from this group and can no longer send messages."
+                                            } else {
+                                                "Bạn đã bị chặn khỏi nhóm và không thể gửi tin nhắn."
+                                            }
+                                        }
+                                        Some(crate::chat::GroupExitReason::Left) => {
+                                            if is_en {
+                                                "You left this group and can no longer send messages."
+                                            } else {
+                                                "Bạn đã rời khỏi nhóm và không thể gửi tin nhắn."
+                                            }
+                                        }
+                                        None => {
+                                            if is_en {
+                                                "Only group owners and deputies can send messages to this group"
+                                            } else {
+                                                "Chỉ trưởng/phó nhóm được gửi tin nhắn vào nhóm"
+                                            }
+                                        }
                                     };
                                     ui.label(RichText::new(notice).color(pal.text_secondary).size(14.0));
                                 });
