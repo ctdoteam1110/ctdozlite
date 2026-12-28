@@ -7877,6 +7877,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::FetchStickerImage { key, url } => {
+                            let account_epoch = crate::account_manager::account_epoch();
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
@@ -7918,9 +7919,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 } else {
                                     crate::account_manager::ensure_media_cache_dir()
                                 };
-                                let cache_path = cache_dir.join(format!("{key}.png"));
+                                let cache_path =
+                                    cache_dir.join(format!("{}.png", preview_cache_key(&key)));
 
-                                let local_photo = key.starts_with("thumb_")
+                                let local_photo = preview_cache_key(&key).starts_with("thumb_")
                                     && !url.starts_with("http://")
                                     && !url.starts_with("https://");
                                 let cache_read_path = cache_path.clone();
@@ -8065,12 +8067,19 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         ctx_clone.request_repaint();
                                         return;
                                     }
-                                    let decoded = decode_image_with_fallback(&bytes, &decode_hint);
+                                    let decoded = decode_image_with_fallback(&bytes, &decode_hint)
+                                        .or_else(|| {
+                                            // The original was damaged after sending.
+                                            let copy = local_photo
+                                                .then(|| std::fs::read(&cache_path).ok())
+                                                .flatten()?;
+                                            decode_image_with_fallback(&copy, "")
+                                        });
                                     let Some((mut dyn_img, transcoded_png)) = decoded else {
                                         if key.starts_with("thumb_") {
                                             crate::logger::log_sync("image preview decode failed");
                                         }
-                                        if !from_network {
+                                        if !from_network && !local_photo {
                                             let _ = std::fs::remove_file(&cache_path);
                                         }
                                         // Decode failures stay transient: the photo selector
@@ -8090,13 +8099,23 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         write_cache_bytes_atomically(&cache_path, png_bytes);
                                     }
                                     let max_dim = target_decode_max_dim(&key);
-                                    if !key.starts_with("ava_")
-                                        && (dyn_img.width() > max_dim || dyn_img.height() > max_dim)
-                                    {
+                                    let oversized =
+                                        dyn_img.width() > max_dim || dyn_img.height() > max_dim;
+                                    if key.starts_with("thumb_") {
+                                        if local_photo
+                                            && account_epoch == crate::account_manager::account_epoch()
+                                        {
+                                            let copy = if oversized {
+                                                dyn_img.thumbnail(max_dim, max_dim)
+                                            } else {
+                                                dyn_img.clone()
+                                            };
+                                            keep_local_photo_copy(&cache_path, &copy);
+                                        }
+                                        dyn_img =
+                                            fit_chat_preview(dyn_img, ctx_clone.pixels_per_point());
+                                    } else if oversized && !key.starts_with("ava_") {
                                         dyn_img = dyn_img.thumbnail(max_dim, max_dim);
-                                    }
-                                    if local_photo {
-                                        keep_local_photo_copy(&cache_path, &dyn_img);
                                     }
                                     {
                                         let mut rgba = dyn_img.to_rgba8();
@@ -11239,11 +11258,57 @@ async fn download_preview_bytes(
     Ok(buf)
 }
 
+/// Largest boxes, in points, that chat previews are drawn in: a single photo is fitted into the
+/// first (`photo_display_size`), an album banner is covered by the second.
+const PREVIEW_FIT_BOX: (f32, f32) = (360.0, 340.0);
+const PREVIEW_COVER_BOX: (f32, f32) = (360.0, 224.0);
+const PREVIEW_MAX_SIDE: f32 = 720.0;
+
+/// Pixel size to decode a `w`×`h` chat preview at, so it is as sharp as the screen can show it
+/// at `pixels_per_point` without holding pixels that are never displayed. Never upscales.
+pub fn chat_preview_size(w: u32, h: u32, pixels_per_point: f32) -> (u32, u32) {
+    let (wf, hf) = (w.max(1) as f32, h.max(1) as f32);
+    let fit = (PREVIEW_FIT_BOX.0 / wf).min(PREVIEW_FIT_BOX.1 / hf);
+    let cover = (PREVIEW_COVER_BOX.0 / wf).max(PREVIEW_COVER_BOX.1 / hf);
+    let scale = (fit.max(cover) * pixels_per_point.max(1.0))
+        .min(PREVIEW_MAX_SIDE / wf.max(hf))
+        .min(1.0);
+    let side = |v: f32| (v * scale).ceil().max(1.0) as u32;
+    (side(wf).min(w.max(1)), side(hf).min(h.max(1)))
+}
+
+/// Downscale a decoded photo to [`chat_preview_size`].
+pub fn fit_chat_preview(img: image::DynamicImage, pixels_per_point: f32) -> image::DynamicImage {
+    let (w, h) = chat_preview_size(img.width(), img.height(), pixels_per_point);
+    if (w, h) == (img.width(), img.height()) {
+        return img;
+    }
+    // The sharp filter is slow on camera-sized photos, so those are first halved down cheaply.
+    let img = if img.width() > w * 4 {
+        img.thumbnail_exact(w * 2, h * 2)
+    } else {
+        img
+    };
+    img.resize_exact(w, h, image::imageops::FilterType::CatmullRom)
+}
+
+const VIEWER_PREVIEW_PREFIX: &str = "view_";
+
+/// Texture key of the full-size preview shown in the image viewer when the HD file is gone.
+pub fn viewer_preview_key(thumb_key: &str) -> String {
+    format!("{VIEWER_PREVIEW_PREFIX}{thumb_key}")
+}
+
+/// Name of the disk cache entry behind a texture key: both sizes of a preview share one file.
+pub fn preview_cache_key(key: &str) -> &str {
+    key.strip_prefix(VIEWER_PREVIEW_PREFIX).unwrap_or(key)
+}
+
 /// Maximum pixel dimension for decoded GUI textures by key prefix.
 pub(crate) fn target_decode_max_dim(key: &str) -> u32 {
     if key.starts_with("avt_") || key.starts_with("ava_") {
         128
-    } else if key.starts_with("hd_") {
+    } else if key.starts_with("hd_") || key.starts_with(VIEWER_PREVIEW_PREFIX) {
         2048
     } else {
         720

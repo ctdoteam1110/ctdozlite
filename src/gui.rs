@@ -44,7 +44,10 @@ pub(crate) mod worker;
 pub(crate) mod workspace;
 
 pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
-pub use worker::{decode_image_with_fallback, keep_local_photo_copy, read_local_photo};
+pub use worker::{
+    chat_preview_size, decode_image_with_fallback, fit_chat_preview, keep_local_photo_copy,
+    preview_cache_key, read_local_photo, viewer_preview_key,
+};
 pub use workspace::{
     compute_chat_folder_entry_layout, extract_active_mention_query,
     filter_quick_message_candidates, format_sidebar_time, insert_newline_replacing_selection,
@@ -4030,6 +4033,8 @@ pub struct ZaloGuiApp {
     chat_render_window: (String, usize),
     /// Heights of chat rows taller than [`CHAT_ROW_HEIGHT_ALLOWANCE_PX`], by first message id.
     tall_chat_rows: HashMap<String, f32>,
+    /// Screen density the cached chat previews were decoded for.
+    preview_pixels_per_point: f32,
     local_history_request: Option<LocalHistoryRequest>,
     local_history_sequence: u64,
     local_history_failed: bool,
@@ -4928,6 +4933,7 @@ impl ZaloGuiApp {
             egui_ctx: cc.egui_ctx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
             tall_chat_rows: HashMap::new(),
+            preview_pixels_per_point: 0.0,
             local_history_request: None,
             local_history_sequence: 0,
             local_history_failed: false,
@@ -6710,6 +6716,7 @@ impl ZaloGuiApp {
         self.filter_starred_only = false;
         self.force_scroll_to_bottom = true;
         self.chat_render_window = (new_tid, CHAT_RENDER_STEP);
+        self.tall_chat_rows.clear();
         self.compact_session_memory();
         true
     }
@@ -6754,6 +6761,29 @@ impl ZaloGuiApp {
         self.notified_msg_ids.trim_to(2048);
         crate::zproto_host::release_compiled_cache();
         crate::mem_compact::trim_process_memory(false);
+    }
+
+    /// Reload chat previews when the window moves to a denser screen or the UI is zoomed in, since
+    /// they were decoded for the old density and would look blurry.
+    fn refresh_previews_for_density(&mut self, pixels_per_point: f32) {
+        let previous = std::mem::replace(&mut self.preview_pixels_per_point, pixels_per_point);
+        if previous <= 0.0 || pixels_per_point <= previous * 1.01 {
+            return;
+        }
+        let stale: Vec<String> = self
+            .sticker_textures
+            .keys()
+            .filter(|key| key.starts_with("thumb_"))
+            .cloned()
+            .collect();
+        for key in stale {
+            remove_cached_texture(
+                &mut self.sticker_textures,
+                &mut self.texture_lru,
+                &mut self.last_frame_textures,
+                &key,
+            );
+        }
     }
 
     /// Evict unprotected cached textures down to `target_budget` bytes when idle or locked.
@@ -12905,6 +12935,7 @@ impl ZaloGuiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
         }
+        self.refresh_previews_for_density(ctx.pixels_per_point());
         self.memory_compact_ticks = self.memory_compact_ticks.wrapping_add(1);
         if self.memory_compact_ticks == 16 || self.memory_compact_ticks % 128 == 0 {
             self.compact_session_memory();

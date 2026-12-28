@@ -7,7 +7,9 @@ use zalo_rust::gui::texture_sizes::{
 };
 use zalo_rust::gui::{
     drain_frame_touched_textures, is_row_near_viewport, is_row_span_near_viewport,
-    keep_local_photo_copy, mark_texture_used, read_local_photo, with_media_fetch_allowed, CHAT_MEDIA_PREFETCH_MARGIN_PX,
+    chat_preview_size, compute_oa_banner_size, fit_chat_preview, keep_local_photo_copy,
+    mark_texture_used, photo_display_size, preview_cache_key, read_local_photo,
+    viewer_preview_key, with_media_fetch_allowed, CHAT_MEDIA_PREFETCH_MARGIN_PX,
     TEXTURE_LRU_BUDGET_BYTES,
 };
 use zalo_rust::media_resources::ResourceLru;
@@ -127,4 +129,55 @@ fn an_evicted_photo_is_requested_again_when_it_comes_back() {
     painted.clear();
     let gone = lru.insert_until_painted("thumb_0".to_owned(), THUMB_BYTES, &mut painted);
     assert!(!gone.contains(&"thumb_0".to_owned()), "the photo on screen is never evicted");
+}
+
+#[test]
+fn chat_previews_are_never_blurrier_than_the_box_they_fill() {
+    use zalo_rust::photo_album_layout::{album_grid_width, album_row_plan, album_columns, row_height, row_tile_widths};
+    // Widest text area of a bubble.
+    const TEXT_W: f32 = 496.0;
+    for (w, h) in [(4000, 3000), (3000, 4000), (1920, 1080), (1080, 1920), (900, 900), (3000, 1000)] {
+        for ppp in [1.0f32, 1.25, 1.5] {
+            let (pw, ph) = chat_preview_size(w, h, ppp);
+            assert!(pw <= 720 && ph <= 720);
+            let capped = pw.max(ph) == 720;
+            let shown = photo_display_size(eframe::egui::vec2(w as f32, h as f32), TEXT_W);
+            let sharp = |bw: f32, bh: f32| pw as f32 >= bw * ppp - 1.5 && ph as f32 >= bh * ppp - 1.5;
+            let scale = (shown.x / w as f32).min(shown.y / h as f32);
+            assert!(
+                capped || sharp(w as f32 * scale, h as f32 * scale),
+                "{w}x{h} at {ppp}: {pw}x{ph} for a photo of {shown:?}"
+            );
+            for count in 2..=20 {
+                let grid = album_grid_width(count, TEXT_W);
+                for cols in album_row_plan(count, album_columns(count)) {
+                    for tile_w in row_tile_widths(cols, grid) {
+                        assert!(
+                            capped || sharp(tile_w, row_height(cols, grid)),
+                            "{w}x{h} at {ppp}: {pw}x{ph} in a row of {cols}"
+                        );
+                    }
+                }
+            }
+            let (bw, bh) = compute_oa_banner_size(w as usize, h as usize, 340.0);
+            assert!(capped || sharp(bw, bh), "{w}x{h} at {ppp} as a banner");
+        }
+    }
+}
+
+#[test]
+fn chat_previews_keep_their_shape_and_are_not_upscaled() {
+    assert_eq!(chat_preview_size(200, 100, 2.0), (200, 100));
+    assert_eq!(chat_preview_size(1440, 1080, 1.25), (450, 338));
+    assert_eq!(chat_preview_size(1440, 1080, 3.0), (720, 540));
+    assert_eq!(chat_preview_size(1440, 1080, 0.5), chat_preview_size(1440, 1080, 1.0));
+    let fitted = fit_chat_preview(image::DynamicImage::new_rgb8(2880, 2160), 1.25);
+    assert_eq!((fitted.width(), fitted.height()), (450, 338));
+}
+
+#[test]
+fn the_viewer_preview_reads_the_same_file_as_the_chat_preview() {
+    let key = viewer_preview_key("thumb_abc");
+    assert_ne!(key, "thumb_abc");
+    assert_eq!(preview_cache_key(&key), preview_cache_key("thumb_abc"));
 }

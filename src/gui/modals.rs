@@ -14668,6 +14668,9 @@ impl ZaloGuiApp {
                 self.sticker_textures.remove(hk);
                 self.texture_lru.remove(hk);
             }
+            let preview_key = crate::gui::viewer_preview_key(&viewer.tex_key);
+            self.sticker_textures.remove(&preview_key);
+            self.texture_lru.remove(&preview_key);
             self.image_viewer = None;
             return;
         }
@@ -14762,10 +14765,29 @@ impl ZaloGuiApp {
         );
         let mut should_close = false;
 
+        // Without an HD file (expired link, unsupported host) show the saved preview at full
+        // size: the chat texture is only as large as the bubble.
+        let preview_key = crate::gui::viewer_preview_key(&viewer.tex_key);
+        let hd_failed = viewer
+            .hd_tex_key
+            .as_ref()
+            .is_none_or(|hk| self.failed_stickers.contains_key(hk));
+        if hd_failed {
+            if let Some(url) = viewer
+                .gallery
+                .get(viewer.gallery_index)
+                .filter(|g| g.tex_key == viewer.tex_key)
+                .map(|g| g.thumb_url.clone())
+            {
+                self.request_sticker_image(preview_key.clone(), url);
+            }
+        }
         let active_tex = if let Some(tex) = viewer
             .hd_tex_key
             .as_ref()
-            .and_then(|hk| self.sticker_textures.get(hk).map(|t| (hk.as_str(), t)))
+            .into_iter()
+            .chain(std::iter::once(&preview_key))
+            .find_map(|key| self.sticker_textures.get(key).map(|t| (key.as_str(), t)))
         {
             crate::gui::mark_texture_used(tex.0);
             Some(tex.1.clone())
@@ -15349,6 +15371,9 @@ impl ZaloGuiApp {
                 self.sticker_textures.remove(hk);
                 self.texture_lru.remove(hk);
             }
+            let preview_key = crate::gui::viewer_preview_key(&viewer.tex_key);
+            self.sticker_textures.remove(&preview_key);
+            self.texture_lru.remove(&preview_key);
             self.image_viewer = None;
         } else {
             self.image_viewer = Some(viewer);
