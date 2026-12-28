@@ -324,8 +324,12 @@ fn issue432_jxl_bytes_decode_natively_without_ffmpeg_and_cache_as_png() {
     // a tiny budget must still be rejected by the decoder.
     assert!(zalo_rust::backup::decode_jxl_with_alloc_limit(jxl_bytes, 1024).is_err());
 
-    // Phone-size lossy photos: the 512 MiB GUI budget must decode 12 MP and
-    // 16 MP VarDCT frames that the tighter backup-preview budget rejects.
+    // Phone-size lossy photos: the 512 MiB GUI budget must decode 8 MP, 12 MP
+    // and 16 MP VarDCT frames; the tighter backup-preview budget rejects 12 MP.
+    let img8 =
+        zalo_rust::backup::decode_jxl_with_alloc_limit(include_bytes!("fixtures/8mp_lossy.jxl"), 512 * 1024 * 1024)
+            .expect("8 MP lossy JXL must decode within the GUI allocation budget");
+    assert_eq!((img8.width(), img8.height()), (4000, 2000));
     let bulk12 = include_bytes!("fixtures/12mp_lossy.jxl");
     assert!(zalo_rust::backup::decode_backup_image(bulk12).is_err());
     let img12 = zalo_rust::backup::decode_jxl_with_alloc_limit(bulk12, 512 * 1024 * 1024)

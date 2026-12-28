@@ -83,9 +83,7 @@ pub use theme::{
     clickable_row_with_bg, emoji_to_tex_key, load_app_icon, load_app_icon_with_badge, lucide,
     render_tray_icon_with_badge, REACTION_LIST,
 };
-pub use worker::{
-    decode_image_with_fallback, decode_jxl_image, execute_edit_commit, EditCommitOutcome, WorkerCmd,
-};
+pub use worker::{decode_jxl_image, execute_edit_commit, EditCommitOutcome, WorkerCmd};
 #[cfg(windows)]
 pub use worker::{
     flush_app_settings_with, save_app_settings_with, start_settings_writer_with,

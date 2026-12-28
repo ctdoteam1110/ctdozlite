@@ -23,10 +23,8 @@ fn jxl_decodes_in_pure_rust_without_ffmpeg_transcoding() {
     let (img, transcoded_png) = decoded.expect("pure-Rust jxl-oxide must decode valid JXL");
     assert_eq!(img.width(), 3);
     assert_eq!(img.height(), 3);
-    assert!(
-        transcoded_png.is_none(),
-        "pure-Rust JXL decode should not invoke ffmpeg transcoding"
-    );
+    let png = transcoded_png.expect("native JXL decode returns a PNG re-encode for the disk cache");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "cache payload must be PNG, not ffmpeg output");
 }
 
 #[test]
@@ -36,7 +34,8 @@ fn jxl_decodes_by_magic_even_without_extension_hint() {
         decode_image_with_fallback(jxl_bytes, "https://example.invalid/media/opaque-id")
             .expect("JXL magic bytes must trigger jxl-oxide without .jxl URL suffix");
     assert_eq!((img.width(), img.height()), (3, 3));
-    assert!(transcoded_png.is_none());
+    let png = transcoded_png.expect("native JXL decode returns a PNG re-encode for the disk cache");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
 }
 
 #[test]
