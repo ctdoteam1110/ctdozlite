@@ -2727,8 +2727,10 @@ mod system_font_tests {
     use eframe::egui;
 
     /// Checks whichever of these fonts the machine has; both are first in their candidate list.
+    /// GitHub runners make /usr/share world-writable, so there the fonts must be copied.
     #[test]
-    fn build_fonts_maps_installed_system_fonts() {
+    fn build_fonts_maps_only_root_only_system_fonts() {
+        use std::os::unix::fs::MetadataExt;
         let ctx = egui::Context::default();
         super::build_fonts(&ctx, "default", true);
         let maps = std::fs::read_to_string("/proc/self/maps").expect("read memory maps");
@@ -2736,9 +2738,14 @@ mod system_font_tests {
             "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         ] {
-            assert!(
-                !std::path::Path::new(path).exists() || maps.contains(path),
-                "{path} was copied to the heap; load system fonts with load_system_font()"
+            let Ok(meta) = std::fs::metadata(path) else {
+                continue;
+            };
+            let root_only = meta.uid() == 0 && meta.mode() & 0o022 == 0;
+            assert_eq!(
+                maps.contains(path),
+                root_only,
+                "{path}: map it only if root alone can write to it; use load_system_font()"
             );
         }
     }
