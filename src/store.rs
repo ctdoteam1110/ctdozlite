@@ -4541,6 +4541,50 @@ impl MessageStore {
         self.hydrate_single_thread(thread, limit)
     }
 
+    /// Look up a message in `thread.id` by exact `msg_id` or `cli_msg_id` in SQLite.
+    ///
+    /// If found, hydrates the thread down to (and including) `context_before` messages preceding
+    /// the target so `unique_reference_index` can jump to it. Returns `Ok(true)` when the target
+    /// exists in SQLite and hydration succeeded, or `Ok(false)` when absent.
+    pub fn hydrate_thread_for_reference(
+        &self,
+        thread: &mut Thread,
+        reference: &str,
+        context_before: usize,
+    ) -> Result<bool> {
+        let trimmed = reference.trim();
+        if trimmed.is_empty() || thread.id.is_empty() {
+            return Ok(false);
+        }
+        let target_ts: Option<i64> = match self.conn.query_row(
+            "SELECT ts FROM messages
+             WHERE thread_id = ?1 AND (msg_id = ?2 OR cli_msg_id = ?2)
+             LIMIT 1",
+            params![&thread.id, trimmed],
+            |r| r.get(0),
+        ) {
+            Ok(ts) => Some(ts),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let Some(ts) = target_ts else {
+            return Ok(false);
+        };
+        let newer_or_equal: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND ts >= ?2",
+                params![&thread.id, ts],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let needed_limit = (newer_or_equal.max(1) as usize)
+            .saturating_add(context_before)
+            .max(Self::PRELOAD_MSGS);
+        self.hydrate_single_thread(thread, needed_limit)?;
+        Ok(true)
+    }
+
     /// Hydrate a single thread from SQLite without scanning other threads in the database.
     ///
     /// Restores persisted thread metadata (name, group flag, vanish timer, read-point) and loads

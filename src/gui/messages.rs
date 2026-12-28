@@ -7272,6 +7272,7 @@ pub(super) fn render_chat_bubble(
                                 pal,
                                 true,
                                 content_width,
+                                lang,
                                 quoted_target,
                                 Some(sticker_textures),
                                 Some(loading_stickers),
@@ -7517,6 +7518,7 @@ pub(super) fn render_chat_bubble(
                                 pal,
                                 false,
                                 content_width,
+                                lang,
                                 quoted_target,
                                 Some(sticker_textures),
                                 Some(loading_stickers),
@@ -8798,6 +8800,7 @@ pub(super) fn render_quote_block_with_media(
     pal: &ThemePalette,
     outgoing: bool,
     max_w: f32,
+    lang: UiLang,
     quoted_target: Option<&ChatMessage>,
     sticker_textures: Option<&HashMap<String, TextureHandle>>,
     mut loading_stickers: Option<&mut HashSet<String>>,
@@ -8912,37 +8915,55 @@ pub(super) fn render_quote_block_with_media(
                         .as_deref()
                         .filter(|sn| is_displayable_sender_name(sn))
                         .unwrap_or("Tin nhắn trích dẫn");
-                    ui.label(RichText::new(who).color(bar_col).size(11.5).strong());
+                    ui.add(
+                        egui::Label::new(RichText::new(who).color(bar_col).size(11.5).strong())
+                            .selectable(false),
+                    );
                     ui.add(
                         egui::Label::new(
                             RichText::new(truncate_chars(&qv.text, 84))
                                 .color(meta_col)
                                 .size(12.0),
                         )
-                        .wrap(),
+                        .wrap()
+                        .selectable(false),
                     );
                 });
             });
         });
     let reference = crate::message_navigation::message_reply_reference(msg);
-    let (clicked, hovered_quote) = ui.ctx().input(|i| {
-        let pos = i.pointer.hover_pos().or(i.pointer.interact_pos());
-        let inside = pos.is_some_and(|p| frame.response.rect.contains(p));
-        let clean_click = inside
-            && i.pointer.button_clicked(egui::PointerButton::Primary)
-            && !i.pointer.is_decidedly_dragging();
-        (clean_click, inside)
-    });
-    let has_text_selection = ui
-        .ctx()
-        .plugin_opt::<egui::text_selection::LabelSelectionState>()
-        .is_some_and(|p| p.lock().has_selection());
-    let clicked = clicked && !has_text_selection;
-    if hovered_quote && !has_text_selection {
-        frame.response.on_hover_text("Bấm để đi tới tin nhắn gốc đã tải");
+    let tooltip = match lang {
+        UiLang::Vi => "Bấm để đi tới tin nhắn gốc",
+        UiLang::En => "Click to jump to original message",
+    };
+    let resp = ui
+        .interact(
+            frame.response.rect,
+            ui.id().with(("quote_click", &msg.id, msg.ts)),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            frame.response.rect,
+            CornerRadius::same(8),
+            if pal.is_dark {
+                Color32::from_white_alpha(14)
+            } else {
+                pal.primary.linear_multiply(0.08)
+            },
+        );
+        ui.painter().rect_stroke(
+            frame.response.rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, bar_col.linear_multiply(0.65)),
+            egui::StrokeKind::Inside,
+        );
     }
     ui.add_space(5.0);
-    clicked.then(|| BubbleAction::JumpToQuoted(reference.unwrap_or_default()))
+    resp.clicked()
+        .then(|| BubbleAction::JumpToQuoted(reference.unwrap_or_default()))
 }
 
 pub(super) fn render_hover_reaction_bar(

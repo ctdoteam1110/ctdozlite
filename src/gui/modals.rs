@@ -9996,6 +9996,252 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Confirmation dialog shown before unpinning a message in a 1-1 or group chat (#434).
+    pub(super) fn render_unpin_confirm_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        #[derive(Clone, Copy)]
+        enum UnpinConfirmChoice {
+            Confirm,
+            Cancel,
+        }
+
+        let card_rect_id = Id::new("unpin_confirm_modal_card_rect");
+        let opened_frame_id = Id::new("unpin_confirm_modal_opened_frame");
+        if self.pending_unpin_confirm.is_none() {
+            ctx.data_mut(|d| {
+                d.remove::<Rect>(card_rect_id);
+                d.remove::<u64>(opened_frame_id);
+            });
+            return;
+        }
+
+        let current_frame = ctx.cumulative_frame_nr();
+        let opened_frame = ctx.data_mut(|d| {
+            if let Some(f) = d.get_temp::<u64>(opened_frame_id) {
+                f
+            } else {
+                d.insert_temp(opened_frame_id, current_frame);
+                current_frame
+            }
+        });
+
+        let mut choice: Option<UnpinConfirmChoice> = None;
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            choice = Some(UnpinConfirmChoice::Cancel);
+        }
+
+        let Some(ref pending) = self.pending_unpin_confirm else {
+            return;
+        };
+        let preview_text = truncate_chars(&pending.preview, 140).into_owned();
+        let subtitle = if pending.is_group {
+            "Tin nhắn sẽ bị gỡ khỏi bảng ghim của nhóm cho mọi thành viên."
+        } else {
+            "Tin nhắn sẽ bị gỡ khỏi danh sách ghim của cuộc trò chuyện này."
+        };
+
+        let screen = ctx.content_rect();
+        let card_w = (screen.width() - 32.0).max(280.0).min(420.0);
+        let last_card_rect: Option<Rect> = ctx.data(|d| d.get_temp(card_rect_id));
+
+        egui::Area::new(Id::new("unpin_confirm_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(145),
+                );
+                if current_frame > opened_frame && resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        if last_card_rect.is_some_and(|r| !r.contains(pos)) {
+                            choice = Some(UnpinConfirmChoice::Cancel);
+                        }
+                    }
+                }
+            });
+
+        let card_resp = egui::Area::new(Id::new("unpin_confirm_modal_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(14))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(95),
+                    })
+                    .inner_margin(egui::Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_width((card_w - 36.0).max(220.0));
+                        let inner_w = ui.available_width();
+
+                        ui.horizontal(|ui| {
+                            let (badge_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                badge_rect,
+                                CornerRadius::same(8),
+                                pal.soft_tint(pal.danger),
+                            );
+                            draw_lucide_icon(
+                                ui.painter(),
+                                badge_rect.center(),
+                                lucide::PIN,
+                                15.0,
+                                pal.danger,
+                            );
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    egui::RichText::new("Bỏ ghim tin nhắn?")
+                                        .size(15.0)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(subtitle)
+                                            .size(11.5)
+                                            .color(pal.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let (x_rect, x_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                    if x_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            x_rect,
+                                            CornerRadius::same(8),
+                                            pal.bg_hover,
+                                        );
+                                    }
+                                    draw_lucide_icon(
+                                        ui.painter(),
+                                        x_rect.center(),
+                                        lucide::X,
+                                        15.0,
+                                        pal.text_secondary,
+                                    );
+                                    if x_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        choice = Some(UnpinConfirmChoice::Cancel);
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(12.0);
+                        egui::Frame::NONE
+                            .fill(pal.bg_sidebar)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 24.0).max(160.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(preview_text)
+                                            .size(12.5)
+                                            .color(pal.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+
+                        ui.add_space(14.0);
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if settings_btn_danger(ui, "Bỏ ghim", pal).clicked() {
+                                    choice = Some(UnpinConfirmChoice::Confirm);
+                                }
+                                if settings_btn_secondary(ui, "Hủy", pal).clicked() {
+                                    choice = Some(UnpinConfirmChoice::Cancel);
+                                }
+                            },
+                        );
+                    });
+            });
+        ctx.data_mut(|d| d.insert_temp(card_rect_id, card_resp.response.rect));
+
+        if let Some(selected) = choice {
+            match selected {
+                UnpinConfirmChoice::Cancel => {
+                    self.pending_unpin_confirm = None;
+                }
+                UnpinConfirmChoice::Confirm => {
+                    if let Some(pending) = self.pending_unpin_confirm.take() {
+                        let mut unpin_msg = pending.msg;
+                        let mut delta = None;
+                        if let Some(t) =
+                            self.threads.iter_mut().find(|t| t.id == pending.thread_id)
+                        {
+                            let updated = t
+                                .messages
+                                .iter_mut()
+                                .find(|real| {
+                                    (!unpin_msg.id.is_empty() && real.id == unpin_msg.id)
+                                        || (!unpin_msg.client_message_id.is_empty()
+                                            && real.client_message_id
+                                                == unpin_msg.client_message_id)
+                                        || (!pending.topic_id.is_empty()
+                                            && real.board_topic_id == pending.topic_id)
+                                })
+                                .map(|real| {
+                                    real.is_pinned = false;
+                                    real.clone()
+                                });
+                            if let Some(u) = updated {
+                                unpin_msg = u.clone();
+                                delta = Some(t.delta_clone(vec![u]));
+                            }
+                        }
+                        if let Some(list) =
+                            self.board_pins_by_thread.get_mut(&pending.thread_id)
+                        {
+                            list.retain(|topic| {
+                                !((!pending.topic_id.is_empty() && topic.id == pending.topic_id)
+                                    || (!unpin_msg.id.is_empty()
+                                        && topic.msg_ids.iter().any(|id| id == &unpin_msg.id)))
+                            });
+                        }
+                        self.status_msg = "Đang bỏ ghim tin nhắn…".into();
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::PinMessage {
+                                epoch: self.active_account_epoch,
+                                thread_id: pending.thread_id,
+                                is_group: pending.is_group,
+                                msg: unpin_msg,
+                                pin: false,
+                                topic_id: pending.topic_id,
+                            });
+                        }
+                        if let Some(d) = delta {
+                            self.persist_message_delta_async(vec![d]);
+                        }
+                        self.persist_threads_async();
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn render_excel_paste_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         #[derive(Clone, Copy)]
         enum ExcelPasteChoice {

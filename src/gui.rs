@@ -3594,6 +3594,15 @@ pub(super) struct PendingMessageAction {
     pub expires_at_ui_time: f64,
 }
 
+/// Pending confirmation payload before unpinning a message in a 1-1 or group chat (#434).
+pub(super) struct PendingUnpinAction {
+    pub thread_id: String,
+    pub is_group: bool,
+    pub msg: crate::chat::ChatMessage,
+    pub topic_id: String,
+    pub preview: String,
+}
+
 pub struct ZaloGuiApp {
     dark_mode: bool,
     theme_dirty: bool,
@@ -3782,6 +3791,8 @@ pub struct ZaloGuiApp {
     pending_attachments: Vec<attachments::PendingAttachment>,
     /// Dual-format clipboard payload waiting for user choice when `excel_paste_mode == "ask"` (#401).
     pending_excel_paste: Option<PendingExcelPaste>,
+    /// Confirmation modal state before unpinning a pinned message (#434).
+    pending_unpin_confirm: Option<PendingUnpinAction>,
     unread_counts: HashMap<String, usize>,
     reaction_unread_counts: HashMap<String, usize>,
     /// Message IDs that have already triggered an unread bump/notification in this session (#146).
@@ -4579,6 +4590,7 @@ impl ZaloGuiApp {
             composer_focus_pending: false,
             pending_attachments: Vec::new(),
             pending_excel_paste: None,
+            pending_unpin_confirm: None,
             unread_counts: HashMap::new(),
             reaction_unread_counts: HashMap::new(),
             notified_msg_ids: crate::mem_compact::BoundedIdSet::new(8192),
@@ -7087,6 +7099,7 @@ impl ZaloGuiApp {
         self.invalidate_screenshot_capture();
         self.pending_attachments.clear();
         self.pending_excel_paste = None;
+        self.pending_unpin_confirm = None;
         crate::os_notify::set_app_lock_state(
             true,
             self.app_lock_config.hide_notifications_when_locked,
@@ -7413,6 +7426,7 @@ impl ZaloGuiApp {
         self.invalidate_screenshot_capture();
         self.pending_attachments.clear();
         self.pending_excel_paste = None;
+        self.pending_unpin_confirm = None;
         self.reset_backup_ui();
         self.phone_sync_progress = 0.0;
         self.phone_sync_status.clear();
@@ -13031,6 +13045,7 @@ impl ZaloGuiApp {
             self.mark_active_thread_read_if_focused(ctx);
             self.render_app_lock_setup_modal(ctx, &pal);
             self.render_chat_workspace(ui, &pal);
+            self.render_unpin_confirm_modal(ctx, &pal);
         }
 
         // Auto-notification modal for new GitHub Releases (works on both Login & Chat screens)
