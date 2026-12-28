@@ -1892,12 +1892,17 @@ impl MessageStore {
                 msg_id TEXT NOT NULL DEFAULT '',
                 due_at INTEGER NOT NULL DEFAULT 0,
                 text_preview TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL DEFAULT 0
+                created_at INTEGER NOT NULL DEFAULT 0,
+                notified_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_reminders_due ON message_reminders(due_at);",
         )?;
         let _ = conn.execute(
             "ALTER TABLE drafts ADD COLUMN mentions_json TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE message_reminders ADD COLUMN notified_at INTEGER NOT NULL DEFAULT 0",
             [],
         );
         Ok(())
@@ -1972,7 +1977,7 @@ impl MessageStore {
     }
 
 
-    /// Lưu 1 bản cũ trước khi thay text mới. `edited_at`: epoch ms.
+    /// Lưu 1 bản cũ trước khi thay text mới. `edited_at`: epoch ms (chấp nhận cả epoch giây).
     pub fn save_message_edit(
         &mut self,
         msg_id: &str,
@@ -1980,15 +1985,78 @@ impl MessageStore {
         old_text: &str,
         edited_at: i64,
     ) -> Result<()> {
-        if msg_id.is_empty() {
+        self.record_message_edit("", msg_id, thread_id, old_text, edited_at)
+    }
+
+    /// Ghi nhận 1 lần sửa tin thay `old_msg_id` bằng `new_msg_id`: di chuyển toàn bộ lịch sử
+    /// trước đó sang `new_msg_id` rồi lưu thêm bản `old_text` dưới `new_msg_id`.
+    pub fn record_message_edit(
+        &mut self,
+        old_msg_id: &str,
+        new_msg_id: &str,
+        thread_id: &str,
+        old_text: &str,
+        edited_at: i64,
+    ) -> Result<()> {
+        let target_id = if !new_msg_id.is_empty() {
+            new_msg_id
+        } else {
+            old_msg_id
+        };
+        if target_id.is_empty() {
             return Ok(());
         }
         let _ = Self::ensure_edit_history_schema(&self.conn);
-        self.conn.execute(
-            "INSERT OR IGNORE INTO message_edits (msg_id, thread_id, old_text, edited_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![msg_id, thread_id, old_text, edited_at],
-        )?;
+        let tx = self.conn.transaction()?;
+        if !old_msg_id.is_empty() && old_msg_id != target_id {
+            tx.execute(
+                "INSERT OR IGNORE INTO message_edits (msg_id, thread_id, old_text, edited_at)
+                 SELECT ?2, thread_id, old_text, edited_at
+                 FROM message_edits
+                 WHERE msg_id = ?1",
+                params![old_msg_id, target_id],
+            )?;
+            tx.execute(
+                "DELETE FROM message_edits WHERE msg_id = ?1",
+                params![old_msg_id],
+            )?;
+        }
+        let mut ts_ms = crate::clock::normalize_ts_ms(edited_at);
+        let already_exact: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM message_edits
+                    WHERE msg_id = ?1
+                      AND old_text = ?2
+                      AND (CASE WHEN edited_at > 0 AND edited_at < 10000000000 THEN edited_at * 1000 ELSE edited_at END) = ?3
+                )",
+                params![target_id, old_text, ts_ms],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !already_exact {
+            let max_existing: Option<i64> = tx
+                .query_row(
+                    "SELECT MAX(CASE WHEN edited_at > 0 AND edited_at < 10000000000 THEN edited_at * 1000 ELSE edited_at END)
+                     FROM message_edits
+                     WHERE msg_id = ?1",
+                    params![target_id],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            if let Some(prev_max_ms) = max_existing {
+                if ts_ms > 0 && ts_ms <= prev_max_ms {
+                    ts_ms = prev_max_ms.saturating_add(1);
+                }
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO message_edits (msg_id, thread_id, old_text, edited_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![target_id, thread_id, old_text, ts_ms],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1999,7 +2067,11 @@ impl MessageStore {
         }
         let mut stmt = match self.conn.prepare(
             "SELECT msg_id, thread_id, old_text, edited_at FROM message_edits
-             WHERE msg_id = ?1 ORDER BY edited_at ASC",
+             WHERE msg_id = ?1
+             ORDER BY CASE
+                 WHEN edited_at > 0 AND edited_at < 10000000000 THEN edited_at * 1000
+                 ELSE edited_at
+             END ASC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -2616,11 +2688,16 @@ impl MessageStore {
         .unwrap_or_default()
     }
 
-    /// Claim + xoá atomically các reminder tới hạn (`due_at <= now`) để worker bắn toast đúng 1 lần.
+    /// Claim các reminder tới hạn (`due_at <= now` và chưa bắn thông báo) để worker bắn toast
+    /// đúng 1 lần, nhưng GIỮ nguyên dòng trong SQLite (`notified_at = now_sec`) để không mất mục
+    /// khi người dùng bấm "Để sau" hoặc chưa tải kịp tin nhắn gốc (#394).
     pub fn claim_due_reminders(&mut self, now_sec: i64) -> Vec<ReminderItem> {
+        let _ = Self::ensure_draft_reminder_schema(&self.conn);
         let mut stmt = match self.conn.prepare(
             "SELECT id, thread_id, msg_id, due_at, text_preview, created_at
-             FROM message_reminders WHERE due_at > 0 AND due_at <= ?1 ORDER BY due_at ASC",
+             FROM message_reminders
+             WHERE due_at > 0 AND due_at <= ?1 AND notified_at = 0
+             ORDER BY due_at ASC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -2643,13 +2720,53 @@ impl MessageStore {
             return due;
         }
         let ids: Vec<i64> = due.iter().map(|r| r.id).collect();
-        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("DELETE FROM message_reminders WHERE id IN ({placeholders})");
-        let _ = self.conn.execute(
-            &sql,
-            rusqlite::params_from_iter(ids.iter()),
+        let placeholders = (0..ids.len())
+            .map(|idx| format!("?{}", idx + 2))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "UPDATE message_reminders SET notified_at = ?1 WHERE id IN ({placeholders})"
         );
+        let mut bind_vals: Vec<i64> = Vec::with_capacity(ids.len() + 1);
+        bind_vals.push(now_sec.max(1));
+        bind_vals.extend(ids);
+        let _ = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(bind_vals.iter()));
         due
+    }
+
+    /// Hoãn các reminder đã chọn sang mốc `new_due_at` mới và đặt lại `notified_at = 0`
+    /// để worker nhắc lại khi đến hạn (#394).
+    pub fn snooze_reminders(&mut self, ids: &[i64], new_due_at: i64) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let _ = Self::ensure_draft_reminder_schema(&self.conn);
+        let placeholders = (0..ids.len())
+            .map(|idx| format!("?{}", idx + 2))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "UPDATE message_reminders SET due_at = ?1, notified_at = 0 WHERE id IN ({placeholders})"
+        );
+        let mut bind_vals: Vec<i64> = Vec::with_capacity(ids.len() + 1);
+        bind_vals.push(new_due_at);
+        bind_vals.extend_from_slice(ids);
+        let updated = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(bind_vals.iter()))?;
+        Ok(updated)
+    }
+
+    /// Xoá các reminder đã tới hạn ứng với `(thread_id, msg_id)` sau khi người dùng nhảy tới tin thành công.
+    pub fn complete_due_reminder_target(&mut self, thread_id: &str, msg_id: &str) -> Result<usize> {
+        let _ = Self::ensure_draft_reminder_schema(&self.conn);
+        let rows = self.conn.execute(
+            "DELETE FROM message_reminders WHERE thread_id = ?1 AND msg_id = ?2 AND notified_at > 0",
+            params![thread_id, msg_id],
+        )?;
+        Ok(rows)
     }
 
     /// Xoá 1 reminder theo id. Trả `true` nếu có row bị xoá.

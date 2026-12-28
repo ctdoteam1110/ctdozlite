@@ -692,14 +692,96 @@ pub const IMAGE_VIEWER_WHEEL_ZOOM_STEP: f32 = 0.25;
 /// the returned accumulator until they add up to a notch (resetting at the clamp bounds).
 pub fn image_viewer_wheel_zoom(zoom: f32, accum: f32, scroll_y: f32, notch: f32) -> (f32, f32) {
     let total = accum + scroll_y / notch.max(1.0);
-    let steps = total.trunc();
+    let steps = if total.abs() >= 1.0 - 1e-3 {
+        (total + total.signum() * 1e-3).trunc()
+    } else {
+        0.0
+    };
     let new_zoom = (zoom + steps * IMAGE_VIEWER_WHEEL_ZOOM_STEP).clamp(0.25, 8.0);
-    let next_accum = if (new_zoom <= 0.25 && total < 0.0) || (new_zoom >= 8.0 && total > 0.0) {
+    let rem = total - steps;
+    let next_accum = if (new_zoom <= 0.25 && total < 0.0)
+        || (new_zoom >= 8.0 && total > 0.0)
+        || rem.abs() <= 1e-3
+    {
         0.0
     } else {
-        total - steps
+        rem
     };
     (new_zoom, next_accum)
+}
+
+/// Computes the 100%-zoom base size that fits a `tex_w x tex_h` texture inside
+/// `max_stage_w x max_stage_h` (up to 1.5x upscale) while preserving aspect ratio.
+pub fn image_viewer_fit_base_size(
+    tex_w: usize,
+    tex_h: usize,
+    max_stage_w: f32,
+    max_stage_h: f32,
+) -> (f32, f32) {
+    let tw_f = tex_w.max(1) as f32;
+    let th_f = tex_h.max(1) as f32;
+    let stage_w = max_stage_w.max(1.0);
+    let stage_h = max_stage_h.max(1.0);
+    let fit_scale = (stage_w / tw_f).min(stage_h / th_f).min(1.5);
+    (tw_f * fit_scale, th_f * fit_scale)
+}
+
+/// Computes the aspect-ratio-preserving display size for the image viewer.
+///
+/// Scales `(base_w, base_h)` by `zoom` uniformly. If the larger side would fall
+/// below `48.0` points, both dimensions are scaled up by the same factor so the
+/// image remains visible without stretching either axis.
+pub fn image_viewer_display_size(base_w: f32, base_h: f32, zoom: f32) -> (f32, f32) {
+    if !base_w.is_finite() || !base_h.is_finite() || base_w <= 0.0 || base_h <= 0.0 {
+        return (48.0, 48.0);
+    }
+    let z = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        0.25
+    };
+    let raw_w = base_w * z;
+    let raw_h = base_h * z;
+    let max_side = raw_w.max(raw_h);
+    if max_side < 48.0 && max_side > 0.0 {
+        let lift = 48.0 / max_side;
+        (raw_w * lift, raw_h * lift)
+    } else {
+        (raw_w, raw_h)
+    }
+}
+
+/// Parses an optional due-date edit string for a saved message.
+///
+/// Empty or whitespace-only input returns `Ok(None)` (clear due date).
+/// Resolves the recipient `(thread_id, thread_name, is_group)` shown in the schedule modal.
+/// When editing an existing scheduled message (`editing_id == Some(id)`), always shows that
+/// scheduled item's own recipient instead of the currently open chat (#386).
+pub fn resolve_schedule_modal_target(
+    editing_id: Option<i64>,
+    scheduled_items: &[crate::scheduler::ScheduledMessage],
+    current_thread: Option<&(String, String, bool)>,
+) -> Option<(String, String, bool)> {
+    if let Some(id) = editing_id {
+        if let Some(item) = scheduled_items.iter().find(|it| it.id == id) {
+            return Some((
+                item.thread_id.clone(),
+                item.thread_name.clone(),
+                item.is_group,
+            ));
+        }
+    }
+    current_thread.cloned()
+}
+
+/// Valid schedule input returns `Ok(Some(ts))`.
+/// Non-empty invalid input returns `Err(msg)`.
+pub fn parse_saved_due_edit(raw: &str, now_ts: i64) -> Result<Option<i64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    crate::scheduler::parse_custom_schedule_input(trimmed, now_ts).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6415,14 +6497,18 @@ impl ZaloGuiApp {
                                             settings_card_frame(pal).show(ui, |ui| {
                                                 ui.set_min_width(card_w);
                                                 ui.set_max_width(card_w);
-                                                settings_toggle_row(
+                                                if settings_toggle_row(
                                                     ui,
                                                     card_w,
                                                     "Dùng ảnh đại diện làm hình nền trò chuyện",
                                                     None,
                                                     &mut self.settings.use_avatar_as_wallpaper,
                                                     pal,
-                                                );
+                                                )
+                                                .changed()
+                                                {
+                                                    self.settings.save();
+                                                }
                                             });
                                             ui.add_space(16.0);
 
@@ -6770,7 +6856,7 @@ impl ZaloGuiApp {
                                             settings_card_frame(pal).show(ui, |ui| {
                                                 ui.set_min_width(card_w);
                                                 ui.set_max_width(card_w);
-                                                settings_toggle_row(
+                                                if settings_toggle_row(
                                                     ui,
                                                     card_w,
                                                     lang.pick("Tin nhắn nhanh", "Quick messages"),
@@ -6780,7 +6866,11 @@ impl ZaloGuiApp {
                                                     )),
                                                     &mut self.settings.quick_messages_enabled,
                                                     pal,
-                                                );
+                                                )
+                                                .changed()
+                                                {
+                                                    self.settings.save();
+                                                }
                                                 settings_row_divider(ui, card_w, pal);
                                                 if settings_toggle_row(
                                                     ui,
@@ -7277,7 +7367,14 @@ impl ZaloGuiApp {
                                                         );
                                                     });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.enable_gif_search, pal);
+                                                        if render_toggle_switch(ui, &mut self.settings.enable_gif_search, pal).changed() {
+                                                            if !self.settings.enable_gif_search
+                                                                && self.sticker_tab == StickerTab::Gif
+                                                            {
+                                                                self.sticker_tab = StickerTab::Popular;
+                                                            }
+                                                            self.settings.save();
+                                                        }
                                                     });
                                                 });
                                                 settings_row_divider(ui, card_w, pal);
@@ -8802,12 +8899,24 @@ impl ZaloGuiApp {
 
     pub(super) fn render_schedule_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.schedule_modal_open {
+            self.schedule_draft_seeded = false;
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.schedule_modal_open = false;
             self.schedule_editing_id = None;
+            self.schedule_draft_text.clear();
+            self.schedule_draft_seeded = false;
             return;
+        }
+        if !self.schedule_draft_seeded {
+            self.schedule_draft_seeded = true;
+            if self.schedule_editing_id.is_none()
+                && self.schedule_draft_text.trim().is_empty()
+                && !self.input_message.trim().is_empty()
+            {
+                self.schedule_draft_text = self.input_message.clone();
+            }
         }
 
         let mut open = true;
@@ -8815,6 +8924,11 @@ impl ZaloGuiApp {
             .threads
             .get(self.selected_thread_index)
             .map(|t| (t.id.clone(), t.name.clone(), t.is_group));
+        let modal_target = resolve_schedule_modal_target(
+            self.schedule_editing_id,
+            &self.scheduled_items,
+            cur_thread.as_ref(),
+        );
         let now_ts = crate::login::unix_now() as i64;
         let mut schedule_at: Option<i64> = None;
         let mut action_send_now: Option<crate::scheduler::ScheduledMessage> = None;
@@ -8935,7 +9049,7 @@ impl ZaloGuiApp {
                             });
                         ui.add_space(8.0);
 
-                        if let Some((_, ref tname, is_grp)) = cur_thread {
+                        if let Some((_, ref tname, is_grp)) = modal_target {
                             egui::Frame::NONE
                                 .fill(pal.bg_input)
                                 .stroke(Stroke::new(1.0_f32, pal.border))
@@ -8959,6 +9073,13 @@ impl ZaloGuiApp {
                                                 .color(pal.primary_hover)
                                                 .strong(),
                                         );
+                                        if self.schedule_editing_id.is_some() {
+                                            ui.label(
+                                                RichText::new("(đang sửa lịch)")
+                                                    .size(11.0)
+                                                    .color(pal.text_muted),
+                                            );
+                                        }
                                     });
                                 });
                             ui.add_space(10.0);
@@ -8978,7 +9099,7 @@ impl ZaloGuiApp {
                             .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.add(
-                                    egui::TextEdit::multiline(&mut self.input_message)
+                                    egui::TextEdit::multiline(&mut self.schedule_draft_text)
                                         .desired_rows(3)
                                         .frame(egui::Frame::NONE)
                                         .desired_width(inner_w - 20.0)
@@ -8999,18 +9120,14 @@ impl ZaloGuiApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let btn_w = (inner_w - 18.0) / 4.0;
-                            for (preset, short_lbl) in [
-                                (crate::scheduler::SchedulePreset::In15Minutes, "⚡ +15 phút"),
-                                (crate::scheduler::SchedulePreset::In1Hour, "⏱ +1 giờ"),
-                                (
-                                    crate::scheduler::SchedulePreset::Today18h,
-                                    "🌆 Tối nay 18:00",
-                                ),
-                                (
-                                    crate::scheduler::SchedulePreset::Tomorrow08h,
-                                    "🌅 Mai 08:00",
-                                ),
+                            for preset in [
+                                crate::scheduler::SchedulePreset::In15Minutes,
+                                crate::scheduler::SchedulePreset::In1Hour,
+                                crate::scheduler::SchedulePreset::Today18h,
+                                crate::scheduler::SchedulePreset::Tomorrow08h,
                             ] {
+                                let short_lbl = preset.short_label_at(now_ts);
+                                let hover_lbl = preset.label_at(now_ts);
                                 let btn = egui::Button::new(
                                     RichText::new(short_lbl)
                                         .size(12.0)
@@ -9024,7 +9141,7 @@ impl ZaloGuiApp {
                                 if ui
                                     .add(btn)
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(preset.label())
+                                    .on_hover_text(hover_lbl)
                                     .clicked()
                                 {
                                     schedule_at = Some(preset.resolve_unix_ts(now_ts));
@@ -9081,74 +9198,200 @@ impl ZaloGuiApp {
                         });
 
                         if !self.scheduled_items.is_empty() {
+                            let failed_items: Vec<&crate::scheduler::ScheduledMessage> = self
+                                .scheduled_items
+                                .iter()
+                                .filter(|it| it.status == "failed")
+                                .collect();
+                            let active_items: Vec<&crate::scheduler::ScheduledMessage> = self
+                                .scheduled_items
+                                .iter()
+                                .filter(|it| it.status != "failed")
+                                .collect();
+                            let err_color = Color32::from_rgb(239, 68, 68);
                             ui.add_space(12.0);
                             ui.separator();
                             ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Danh sách tin nhắn đang chờ gửi ({})",
-                                    self.scheduled_items.len()
-                                ))
-                                .size(12.5)
-                                .color(pal.text_primary)
-                                .strong(),
-                            );
-                            ui.add_space(4.0);
                             egui::ScrollArea::vertical()
-                                .max_height(150.0)
+                                .max_height(190.0)
                                 .show(ui, |ui| {
-                                    for item in &self.scheduled_items {
-                                        egui::Frame::NONE
-                                            .fill(pal.bg_input)
-                                            .stroke(Stroke::new(1.0_f32, pal.border))
-                                            .corner_radius(CornerRadius::same(8))
-                                            .inner_margin(Margin::symmetric(10, 7))
-                                            .show(ui, |ui| {
-                                                ui.set_width(inner_w - 20.0);
-                                                ui.horizontal(|ui| {
-                                                    ui.vertical(|ui| {
-                                                        ui.label(
-                                                            RichText::new(format!(
-                                                                "{} · 🕒 {}",
-                                                                truncate_chars(
-                                                                    &item.thread_name,
-                                                                    24
-                                                                ),
-                                                                crate::scheduler::format_schedule_time(
-                                                                    item.deliver_at
-                                                                )
-                                                            ))
-                                                            .size(11.5)
-                                                            .color(pal.primary_hover)
-                                                            .strong(),
-                                                        );
-                                                        ui.label(
-                                                            RichText::new(truncate_chars(
-                                                                &item.text, 42,
-                                                            ))
-                                                            .size(12.0)
-                                                            .color(pal.text_primary),
+                                    if !failed_items.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "⚠ Gửi thất bại ({})",
+                                                failed_items.len()
+                                            ))
+                                            .size(12.5)
+                                            .color(err_color)
+                                            .strong(),
+                                        );
+                                        ui.add_space(4.0);
+                                        for item in &failed_items {
+                                            egui::Frame::NONE
+                                                .fill(pal.bg_input)
+                                                .stroke(Stroke::new(1.0_f32, err_color))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(10, 7))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(inner_w - 20.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{} · ⚠ Thất bại ({})",
+                                                                    truncate_chars(
+                                                                        &item.thread_name,
+                                                                        22
+                                                                    ),
+                                                                    crate::scheduler::format_schedule_time(
+                                                                        item.deliver_at
+                                                                    )
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(err_color)
+                                                                .strong(),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(truncate_chars(
+                                                                    &item.text, 42,
+                                                                ))
+                                                                .size(12.0)
+                                                                .color(pal.text_primary),
+                                                            );
+                                                            let reason =
+                                                                if item.error_msg.trim().is_empty()
+                                                                {
+                                                                    "Không gửi được tin nhắn"
+                                                                } else {
+                                                                    item.error_msg.trim()
+                                                                };
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "Lý do: {}",
+                                                                    truncate_chars(reason, 60)
+                                                                ))
+                                                                .size(11.2)
+                                                                .color(err_color),
+                                                            );
+                                                        });
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                if ui.small_button("Hủy").clicked()
+                                                                {
+                                                                    action_cancel = Some(item.id);
+                                                                }
+                                                                if ui.small_button("Sửa").clicked()
+                                                                {
+                                                                    action_edit =
+                                                                        Some((*item).clone());
+                                                                }
+                                                                if ui
+                                                                    .small_button("Thử lại")
+                                                                    .clicked()
+                                                                {
+                                                                    action_send_now =
+                                                                        Some((*item).clone());
+                                                                }
+                                                            },
                                                         );
                                                     });
-                                                    ui.with_layout(
-                                                        Layout::right_to_left(Align::Center),
-                                                        |ui| {
-                                                            if ui.small_button("Hủy").clicked() {
-                                                                action_cancel = Some(item.id);
-                                                            }
-                                                            if ui.small_button("Sửa").clicked() {
-                                                                action_edit = Some(item.clone());
-                                                            }
-                                                            if ui.small_button("Gửi ngay").clicked()
-                                                            {
-                                                                action_send_now =
-                                                                    Some(item.clone());
-                                                            }
-                                                        },
-                                                    );
                                                 });
-                                            });
+                                            ui.add_space(4.0);
+                                        }
+                                        if !active_items.is_empty() {
+                                            ui.add_space(6.0);
+                                        }
+                                    }
+                                    if !active_items.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Danh sách tin nhắn đang chờ gửi ({})",
+                                                active_items.len()
+                                            ))
+                                            .size(12.5)
+                                            .color(pal.text_primary)
+                                            .strong(),
+                                        );
                                         ui.add_space(4.0);
+                                        for item in &active_items {
+                                            let is_sending = item.status == "sending";
+                                            egui::Frame::NONE
+                                                .fill(pal.bg_input)
+                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(10, 7))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(inner_w - 20.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.vertical(|ui| {
+                                                            let suffix = if is_sending {
+                                                                " · Đang gửi…"
+                                                            } else {
+                                                                ""
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{} · 🕒 {}{}",
+                                                                    truncate_chars(
+                                                                        &item.thread_name,
+                                                                        24
+                                                                    ),
+                                                                    crate::scheduler::format_schedule_time(
+                                                                        item.deliver_at
+                                                                    ),
+                                                                    suffix
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(pal.primary_hover)
+                                                                .strong(),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(truncate_chars(
+                                                                    &item.text, 42,
+                                                                ))
+                                                                .size(12.0)
+                                                                .color(pal.text_primary),
+                                                            );
+                                                        });
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                if is_sending {
+                                                                    ui.label(
+                                                                        RichText::new("Đang gửi…")
+                                                                            .size(11.5)
+                                                                            .color(pal.text_muted),
+                                                                    );
+                                                                } else {
+                                                                    if ui
+                                                                        .small_button("Hủy")
+                                                                        .clicked()
+                                                                    {
+                                                                        action_cancel =
+                                                                            Some(item.id);
+                                                                    }
+                                                                    if ui
+                                                                        .small_button("Sửa")
+                                                                        .clicked()
+                                                                    {
+                                                                        action_edit =
+                                                                            Some((*item).clone());
+                                                                    }
+                                                                    if ui
+                                                                        .small_button("Gửi ngay")
+                                                                        .clicked()
+                                                                    {
+                                                                        action_send_now =
+                                                                            Some((*item).clone());
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                            ui.add_space(4.0);
+                                        }
                                     }
                                 });
                         }
@@ -9161,90 +9404,87 @@ impl ZaloGuiApp {
         }
         let sched_db = crate::store::db_path_for_account(&self.user_uin);
         if let Some(target_ts) = schedule_at {
-            let text = self.input_message.trim().to_string();
+            let text = self.schedule_draft_text.trim().to_string();
             if text.is_empty() {
                 self.show_toast("Vui lòng nhập nội dung tin nhắn trước khi hẹn giờ");
-            } else if let Some((tid, tname, is_group)) = cur_thread {
-                if let Some(edit_id) = self.schedule_editing_id.take() {
-                    match crate::scheduler::update_scheduled_message(
-                        &sched_db,
-                        edit_id,
-                        &text,
-                        target_ts,
-                    ) {
-                        Ok(true) => {
-                            self.input_message.clear();
-                            self.refresh_scheduled_items();
-                            self.show_toast(format!(
-                                "✅ Đã cập nhật lịch gửi lúc {}",
-                                crate::scheduler::format_schedule_time(target_ts)
-                            ));
-                        }
-                        Ok(false) => {
-                            self.refresh_scheduled_items();
-                            self.show_toast(
-                                "⚠️ Không thể cập nhật: tin nhắn đang gửi hoặc không còn trong hàng đợi.",
-                            );
-                        }
-                        Err(e) => {
-                            self.show_toast(format!("⚠️ Lỗi cập nhật lịch hẹn: {e}"));
-                        }
+            } else if let Some(edit_id) = self.schedule_editing_id.take() {
+                match crate::scheduler::update_scheduled_message(
+                    &sched_db,
+                    edit_id,
+                    &text,
+                    target_ts,
+                ) {
+                    Ok(true) => {
+                        self.schedule_draft_text.clear();
+                        self.refresh_scheduled_items();
+                        self.show_toast(format!(
+                            "✅ Đã cập nhật lịch gửi lúc {}",
+                            crate::scheduler::format_schedule_time(target_ts)
+                        ));
                     }
-                } else {
-                    match crate::scheduler::schedule_message(
-                        &sched_db,
-                        &tid,
-                        &tname,
-                        is_group,
-                        &text,
-                        target_ts,
-                        now_ts,
-                    ) {
-                        Ok(_) => {
+                    Ok(false) => {
+                        self.refresh_scheduled_items();
+                        self.show_toast(
+                            "⚠️ Không thể cập nhật: tin nhắn đang gửi hoặc không còn trong hàng đợi.",
+                        );
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("⚠️ Lỗi cập nhật lịch hẹn: {e}"));
+                    }
+                }
+            } else if let Some((tid, tname, is_group)) = modal_target {
+                match crate::scheduler::schedule_message(
+                    &sched_db,
+                    &tid,
+                    &tname,
+                    is_group,
+                    &text,
+                    target_ts,
+                    now_ts,
+                ) {
+                    Ok(_) => {
+                        self.schedule_draft_text.clear();
+                        if self.input_message.trim() == text {
                             self.input_message.clear();
-                            self.refresh_scheduled_items();
-                            self.show_toast(format!(
-                                "✅ Đã hẹn giờ gửi tới {tname} lúc {}",
-                                crate::scheduler::format_schedule_time(target_ts)
-                            ));
                         }
-                        Err(e) => {
-                            self.show_toast(format!("⚠️ Lỗi đặt lịch hẹn giờ: {e}"));
-                        }
+                        self.refresh_scheduled_items();
+                        self.show_toast(format!(
+                            "✅ Đã hẹn giờ gửi tới {tname} lúc {}",
+                            crate::scheduler::format_schedule_time(target_ts)
+                        ));
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("⚠️ Lỗi đặt lịch hẹn giờ: {e}"));
                     }
                 }
             }
         }
         if let Some(id) = action_cancel {
             let cancelled = crate::scheduler::cancel_scheduled_message(&sched_db, id);
+            if self.schedule_editing_id == Some(id) {
+                self.schedule_editing_id = None;
+                self.schedule_draft_text.clear();
+            }
             self.refresh_scheduled_items();
             self.show_toast(crate::scheduler::cancel_result_message(&cancelled));
         }
         if let Some(item) = action_edit {
-            self.input_message = item.text;
+            self.schedule_draft_text = item.text;
             self.schedule_editing_id = Some(item.id);
             self.schedule_custom_input = crate::scheduler::format_schedule_time(item.deliver_at);
         }
         if let Some(item) = action_send_now {
-            let taken_back = crate::scheduler::cancel_scheduled_message(&sched_db, item.id);
-            self.refresh_scheduled_items();
-            if matches!(taken_back, Ok(true)) {
-                if let Some(tx) = WORKER_TX.get() {
-                    let _ = tx.send(WorkerCmd::SendMessage {
-                        to_id: item.thread_id,
-                        text: item.text,
-                        is_group: item.is_group,
-                        mentions: Vec::new(),
-                    });
-                }
-                self.show_toast("Đang gửi ngay tin nhắn hẹn giờ…");
-            } else {
-                self.show_toast(crate::scheduler::cancel_result_message(&taken_back));
+            if self.schedule_editing_id == Some(item.id) {
+                self.schedule_editing_id = None;
+                self.schedule_draft_text.clear();
             }
+            self.trigger_send_scheduled_now(item.id);
         }
         if !open {
             self.schedule_modal_open = false;
             self.schedule_editing_id = None;
+            self.schedule_draft_text.clear();
+            self.schedule_draft_seeded = false;
         }
     }
     /// Lịch sử sửa tin (WaveA3): các bản text cũ theo thời gian + bản hiện tại.
@@ -9273,9 +9513,11 @@ impl ZaloGuiApp {
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for (i, rec) in items.iter().enumerate() {
-                            let when = crate::clock::message_time(rec.edited_at * 1000);
                             ui.label(
-                                egui::RichText::new(format!("Bản {} · {}", i + 1, when))
+                                egui::RichText::new(super::edit_history_entry_label(
+                                    i,
+                                    rec.edited_at,
+                                ))
                                     .size(11.5)
                                     .color(pal.text_muted)
                                     .strong(),
@@ -9305,167 +9547,450 @@ impl ZaloGuiApp {
 
     /// Quản lý Chat Folders (WaveA3): thêm/xóa/đổi tên + rule lọc.
     pub(super) fn render_folder_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let card_rect_id = Id::new("folder_modal_card_rect");
+        let opened_frame_id = Id::new("folder_modal_opened_frame");
         if !self.folder_modal_open {
+            ctx.data_mut(|d| {
+                d.remove::<Rect>(card_rect_id);
+                d.remove::<u64>(opened_frame_id);
+            });
             return;
         }
+        let current_frame = ctx.cumulative_frame_nr();
+        let opened_frame = ctx.data_mut(|d| {
+            if let Some(f) = d.get_temp::<u64>(opened_frame_id) {
+                f
+            } else {
+                d.insert_temp(opened_frame_id, current_frame);
+                current_frame
+            }
+        });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.folder_modal_open = false;
+            ctx.data_mut(|d| {
+                d.remove::<Rect>(card_rect_id);
+                d.remove::<u64>(opened_frame_id);
+            });
+            return;
+        }
+
         let mut open = true;
         let mut changed = false;
         let mut delete_idx: Option<usize> = None;
         let screen = ctx.content_rect();
-        egui::Window::new("Quản lý thư mục chat")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([
-                (screen.width() - 24.0).clamp(260.0, 440.0),
-                (screen.height() - 32.0).clamp(240.0, 480.0),
-            ])
+        let card_w = (screen.width() - 32.0).max(300.0).min(460.0);
+        let max_list_h = (screen.height() - 230.0).max(140.0).min(340.0);
+        let last_card_rect: Option<Rect> = ctx.data(|d| d.get_temp(card_rect_id));
+
+        egui::Area::new(Id::new("folder_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new("Nhóm hội thoại thành tab lọc kiểu Telegram.")
-                        .size(11.5)
-                        .color(pal.text_secondary),
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(145),
                 );
-                ui.add_space(6.0);
-                // Thêm folder mới.
-                ui.horizontal(|ui| {
-                    // Dùng buffer cục bộ qua egui memory để giữ text giữa các frame.
-                    let mut name = ui
-                        .ctx()
-                        .data_mut(|d| d.get_temp::<String>(Id::new("folder_new_name")))
-                        .unwrap_or_default();
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut name)
-                            .desired_width(220.0)
-                            .hint_text("Tên thư mục mới…"),
-                    );
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(Id::new("folder_new_name"), name.clone());
-                    });
-                    let name_trim = name.trim().to_string();
-                    let dup = self.settings.chat_folders.iter().any(|f| f.name == name_trim);
-                    if ui
-                        .add_enabled(!name_trim.is_empty() && !dup, egui::Button::new("＋ Thêm"))
-                        .clicked()
-                    {
-                        self.settings.chat_folders.push(ChatFolder {
-                            name: name_trim,
-                            ..Default::default()
-                        });
-                        ui.ctx().data_mut(|d| {
-                            d.insert_temp(Id::new("folder_new_name"), String::new());
-                        });
-                        changed = true;
+                if current_frame > opened_frame && resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        if last_card_rect.is_some_and(|r| !r.contains(pos)) {
+                            open = false;
+                        }
                     }
-                    let _ = resp;
-                });
-                ui.add_space(4.0);
-                ui.separator();
-                if self.settings.chat_folders.is_empty() {
-                    ui.add_space(20.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new("Chưa có thư mục nào.")
-                                .size(12.5)
-                                .color(pal.text_muted),
-                        );
-                    });
-                    return;
                 }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let folders = self.settings.chat_folders.clone();
-                    for (i, f) in folders.iter().enumerate() {
-                        egui::Frame::NONE
-                            .fill(pal.bg_input)
-                            .stroke(egui::Stroke::new(1.0_f32, pal.border))
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .outer_margin(egui::Margin::symmetric(2, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("📁 {}", f.name))
-                                            .size(13.0)
-                                            .strong()
-                                            .color(pal.text_primary),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.small_button("🗑 Xóa").clicked() {
-                                                delete_idx = Some(i);
-                                            }
+            });
+
+        let card_resp = egui::Area::new(Id::new("folder_modal_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(14))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(95),
+                    })
+                    .inner_margin(egui::Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 36.0);
+                        let inner_w = ui.available_width();
+
+                        ui.horizontal(|ui| {
+                            let (badge_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                badge_rect,
+                                CornerRadius::same(8),
+                                Color32::from_rgba_unmultiplied(
+                                    pal.primary.r(),
+                                    pal.primary.g(),
+                                    pal.primary.b(),
+                                    32,
+                                ),
+                            );
+                            draw_lucide_icon(
+                                ui.painter(),
+                                badge_rect.center(),
+                                lucide::FOLDER_OPEN,
+                                15.0,
+                                pal.primary,
+                            );
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    egui::RichText::new("Quản lý thư mục chat")
+                                        .size(15.0)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Phân nhóm hội thoại thành tab lọc nhanh trên thanh bên",
+                                    )
+                                    .size(11.5)
+                                    .color(pal.text_secondary),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let (x_rect, x_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                    if x_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            x_rect,
+                                            CornerRadius::same(8),
+                                            pal.bg_hover,
+                                        );
+                                    }
+                                    draw_lucide_icon(
+                                        ui.painter(),
+                                        x_rect.center(),
+                                        lucide::X,
+                                        15.0,
+                                        if x_resp.hovered() {
+                                            pal.text_primary
+                                        } else {
+                                            pal.text_secondary
                                         },
                                     );
-                                });
-                                ui.add_space(2.0);
-                                // Rule editors.
-                                let mut fo = f.clone();
-                                let mut fo_changed = false;
-                                ui.horizontal(|ui| {
-                                    if ui.checkbox(&mut fo.only_direct, "Chỉ 1-1").changed() {
-                                        fo_changed = true;
+                                    if x_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Đóng (Esc)")
+                                        .clicked()
+                                    {
+                                        open = false;
                                     }
-                                    if ui.checkbox(&mut fo.only_groups, "Chỉ nhóm").changed() {
-                                        fo_changed = true;
-                                    }
-                                    if ui.checkbox(&mut fo.only_unread, "Chỉ chưa đọc").changed() {
-                                        fo_changed = true;
-                                    }
-                                });
-                                // Nhãn (cách nhau bởi dấu phẩy).
-                                let mut labels_str = fo.labels.join(", ");
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Nhãn:")
-                                            .size(11.5)
-                                            .color(pal.text_secondary),
+                                },
+                            );
+                        });
+
+                        ui.add_space(12.0);
+
+                        let mut name = ui
+                            .ctx()
+                            .data_mut(|d| d.get_temp::<String>(Id::new("folder_new_name")))
+                            .unwrap_or_default();
+                        let name_trim = name.trim().to_string();
+                        let dup = !name_trim.is_empty()
+                            && self.settings.chat_folders.iter().any(|f| f.name == name_trim);
+                        let can_add = !name_trim.is_empty() && !dup;
+                        let mut submit_add = false;
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let btn_w = 88.0_f32;
+                            let input_w = (inner_w - btn_w - 8.0).max(140.0);
+                            egui::Frame::NONE
+                                .fill(pal.bg_input)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width((input_w - 20.0).max(100.0));
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut name)
+                                            .frame(egui::Frame::NONE)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("Tên thư mục mới…"),
                                     );
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut labels_str)
-                                                .desired_width(260.0)
-                                                .hint_text("vd: cong-viec, gia-dinh"),
-                                        )
-                                        .changed()
+                                    if resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(Key::Enter))
+                                        && can_add
                                     {
-                                        fo.labels = labels_str
-                                            .split(',')
-                                            .map(|s| s.trim().to_string())
-                                            .filter(|s| !s.is_empty())
-                                            .collect();
-                                        fo_changed = true;
+                                        submit_add = true;
                                     }
                                 });
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} thread gán tay · rule rỗng = hiện tất cả",
-                                        fo.thread_ids.len()
-                                    ))
-                                    .size(11.0)
-                                    .color(pal.text_muted),
-                                );
-                                if fo_changed {
-                                    if let Some(dst) =
-                                        self.settings.chat_folders.get_mut(i)
-                                    {
-                                        *dst = fo;
-                                        changed = true;
-                                    }
+                            let add_btn = egui::Button::new(
+                                egui::RichText::new("+ Thêm").size(13.0).strong().color(
+                                    if can_add {
+                                        Color32::WHITE
+                                    } else {
+                                        pal.text_muted
+                                    },
+                                ),
+                            )
+                            .fill(if can_add { pal.primary } else { pal.bg_elevated })
+                            .stroke(if can_add {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0_f32, pal.border)
+                            })
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(btn_w, 32.0));
+                            let btn_resp = ui.add_enabled(can_add, add_btn);
+                            if can_add && btn_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                            {
+                                submit_add = true;
+                            }
+                        });
+
+                        if submit_add && can_add {
+                            self.settings.chat_folders.push(ChatFolder {
+                                name: name_trim,
+                                ..Default::default()
+                            });
+                            name.clear();
+                            changed = true;
+                        }
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(Id::new("folder_new_name"), name);
+                        });
+                        if dup {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("Tên thư mục này đã tồn tại.")
+                                    .size(11.5)
+                                    .color(pal.danger),
+                            );
+                        }
+
+                        ui.add_space(12.0);
+                        let (sep_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover());
+                        ui.painter().rect_filled(sep_rect, CornerRadius::ZERO, pal.border);
+                        ui.add_space(12.0);
+
+                        if self.settings.chat_folders.is_empty() {
+                            egui::Frame::NONE
+                                .fill(pal.bg_sidebar)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(16, 22))
+                                .show(ui, |ui| {
+                                    ui.set_width((inner_w - 32.0).max(160.0));
+                                    ui.vertical_centered(|ui| {
+                                        let (ic_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(26.0),
+                                            Sense::hover(),
+                                        );
+                                        draw_lucide_icon(
+                                            ui.painter(),
+                                            ic_rect.center(),
+                                            lucide::FOLDER_OPEN,
+                                            22.0,
+                                            pal.text_muted,
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new("Chưa có thư mục nào")
+                                                .size(13.0)
+                                                .strong()
+                                                .color(pal.text_secondary),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Nhập tên ở trên rồi nhấn Thêm để tạo tab lọc đầu tiên.",
+                                            )
+                                            .size(11.5)
+                                            .color(pal.text_muted),
+                                        );
+                                    });
+                                });
+                            return;
+                        }
+
+                        egui::ScrollArea::vertical()
+                            .max_height(max_list_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let folders = self.settings.chat_folders.clone();
+                                for (i, f) in folders.iter().enumerate() {
+                                    egui::Frame::NONE
+                                        .fill(pal.bg_sidebar)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(egui::Margin::symmetric(12, 10))
+                                        .outer_margin(egui::Margin {
+                                            left: 0,
+                                            right: 0,
+                                            top: 0,
+                                            bottom: 8,
+                                        })
+                                        .show(ui, |ui| {
+                                            ui.set_width((inner_w - 26.0).max(180.0));
+                                            ui.horizontal(|ui| {
+                                                let (fic, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(18.0),
+                                                    Sense::hover(),
+                                                );
+                                                draw_lucide_icon(
+                                                    ui.painter(),
+                                                    fic.center(),
+                                                    lucide::FOLDER_OPEN,
+                                                    14.0,
+                                                    pal.primary,
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&f.name)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(pal.text_primary),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "· {} hội thoại",
+                                                        f.thread_ids.len()
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(pal.text_muted),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        let (del_rect, del_resp) =
+                                                            ui.allocate_exact_size(
+                                                                Vec2::splat(26.0),
+                                                                Sense::click(),
+                                                            );
+                                                        if del_resp.hovered() {
+                                                            ui.painter().rect_filled(
+                                                                del_rect,
+                                                                CornerRadius::same(6),
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    pal.danger.r(),
+                                                                    pal.danger.g(),
+                                                                    pal.danger.b(),
+                                                                    32,
+                                                                ),
+                                                            );
+                                                        }
+                                                        draw_lucide_icon(
+                                                            ui.painter(),
+                                                            del_rect.center(),
+                                                            lucide::TRASH_2,
+                                                            13.5,
+                                                            if del_resp.hovered() {
+                                                                pal.danger
+                                                            } else {
+                                                                pal.text_muted
+                                                            },
+                                                        );
+                                                        if del_resp
+                                                            .on_hover_cursor(
+                                                                CursorIcon::PointingHand,
+                                                            )
+                                                            .on_hover_text("Xóa thư mục")
+                                                            .clicked()
+                                                        {
+                                                            delete_idx = Some(i);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(6.0);
+                                            let mut fo = f.clone();
+                                            let mut fo_changed = false;
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 12.0;
+                                                if ui
+                                                    .checkbox(&mut fo.only_direct, "Chỉ 1-1")
+                                                    .changed()
+                                                {
+                                                    fo_changed = true;
+                                                }
+                                                if ui
+                                                    .checkbox(&mut fo.only_groups, "Chỉ nhóm")
+                                                    .changed()
+                                                {
+                                                    fo_changed = true;
+                                                }
+                                                if ui
+                                                    .checkbox(&mut fo.only_unread, "Chỉ chưa đọc")
+                                                    .changed()
+                                                {
+                                                    fo_changed = true;
+                                                }
+                                            });
+                                            ui.add_space(4.0);
+                                            let mut labels_str = fo.labels.join(", ");
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Nhãn:")
+                                                        .size(11.5)
+                                                        .color(pal.text_secondary),
+                                                );
+                                                let lbl_w = (ui.available_width() - 4.0).max(120.0);
+                                                egui::Frame::NONE
+                                                    .fill(pal.bg_input)
+                                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .inner_margin(egui::Margin::symmetric(8, 4))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width((lbl_w - 16.0).max(100.0));
+                                                        if ui
+                                                            .add(
+                                                                egui::TextEdit::singleline(
+                                                                    &mut labels_str,
+                                                                )
+                                                                .frame(egui::Frame::NONE)
+                                                                .desired_width(f32::INFINITY)
+                                                                .hint_text(
+                                                                    "vd: cong-viec, gia-dinh",
+                                                                ),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            fo.labels = labels_str
+                                                                .split(',')
+                                                                .map(|s| s.trim().to_string())
+                                                                .filter(|s| !s.is_empty())
+                                                                .collect();
+                                                            fo_changed = true;
+                                                        }
+                                                    });
+                                            });
+                                            if fo_changed {
+                                                if let Some(dst) =
+                                                    self.settings.chat_folders.get_mut(i)
+                                                {
+                                                    *dst = fo;
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
                                 }
                             });
-                    }
-                });
+                    });
             });
-        if delete_idx.is_some() {
-            if let Some(i) = delete_idx {
-                if i < self.settings.chat_folders.len() {
-                    let gone = self.settings.chat_folders.remove(i);
-                    if self.settings.active_chat_folder == gone.name {
-                        self.settings.active_chat_folder.clear();
-                    }
-                    changed = true;
+        ctx.data_mut(|d| d.insert_temp(card_rect_id, card_resp.response.rect));
+
+        if let Some(i) = delete_idx {
+            if i < self.settings.chat_folders.len() {
+                let gone = self.settings.chat_folders.remove(i);
+                if self.settings.active_chat_folder == gone.name {
+                    self.settings.active_chat_folder.clear();
                 }
+                changed = true;
             }
         }
         if changed {
@@ -9473,6 +9998,293 @@ impl ZaloGuiApp {
         }
         if !open {
             self.folder_modal_open = false;
+            ctx.data_mut(|d| {
+                d.remove::<Rect>(card_rect_id);
+                d.remove::<u64>(opened_frame_id);
+            });
+        }
+    }
+
+    pub(super) fn render_excel_paste_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        #[derive(Clone, Copy)]
+        enum ExcelPasteChoice {
+            Text,
+            Image,
+            Cancel,
+        }
+
+        let card_rect_id = Id::new("excel_paste_modal_card_rect");
+        let opened_frame_id = Id::new("excel_paste_modal_opened_frame");
+        if self.pending_excel_paste.is_none() {
+            ctx.data_mut(|d| {
+                d.remove::<Rect>(card_rect_id);
+                d.remove::<u64>(opened_frame_id);
+            });
+            return;
+        }
+
+        let current_frame = ctx.cumulative_frame_nr();
+        let opened_frame = ctx.data_mut(|d| {
+            if let Some(f) = d.get_temp::<u64>(opened_frame_id) {
+                f
+            } else {
+                d.insert_temp(opened_frame_id, current_frame);
+                current_frame
+            }
+        });
+
+        let mut choice: Option<ExcelPasteChoice> = None;
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            choice = Some(ExcelPasteChoice::Cancel);
+        }
+
+        let Some(ref pending) = self.pending_excel_paste else {
+            return;
+        };
+        let line_count = pending.text.lines().count().max(1);
+        let first_line_preview =
+            truncate_chars(pending.text.lines().next().unwrap_or(""), 44).into_owned();
+        let img_w = pending.image_width;
+        let img_h = pending.image_height;
+
+        let screen = ctx.content_rect();
+        let card_w = (screen.width() - 32.0).max(280.0).min(420.0);
+        let last_card_rect: Option<Rect> = ctx.data(|d| d.get_temp(card_rect_id));
+
+        egui::Area::new(Id::new("excel_paste_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(145),
+                );
+                if current_frame > opened_frame && resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        if last_card_rect.is_some_and(|r| !r.contains(pos)) {
+                            choice = Some(ExcelPasteChoice::Cancel);
+                        }
+                    }
+                }
+            });
+
+        let card_resp = egui::Area::new(Id::new("excel_paste_modal_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(14))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(95),
+                    })
+                    .inner_margin(egui::Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_width((card_w - 36.0).max(220.0));
+                        let inner_w = ui.available_width();
+
+                        ui.horizontal(|ui| {
+                            let (badge_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                badge_rect,
+                                CornerRadius::same(8),
+                                Color32::from_rgba_unmultiplied(
+                                    pal.primary.r(),
+                                    pal.primary.g(),
+                                    pal.primary.b(),
+                                    32,
+                                ),
+                            );
+                            draw_lucide_icon(
+                                ui.painter(),
+                                badge_rect.center(),
+                                lucide::COPY,
+                                15.0,
+                                pal.primary,
+                            );
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    egui::RichText::new("Dán nội dung Excel")
+                                        .size(15.0)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Chọn định dạng muốn dán vào ô soạn tin",
+                                    )
+                                    .size(11.5)
+                                    .color(pal.text_secondary),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let (x_rect, x_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                    if x_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            x_rect,
+                                            CornerRadius::same(8),
+                                            pal.bg_hover,
+                                        );
+                                    }
+                                    draw_lucide_icon(
+                                        ui.painter(),
+                                        x_rect.center(),
+                                        lucide::X,
+                                        15.0,
+                                        pal.text_secondary,
+                                    );
+                                    if x_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        choice = Some(ExcelPasteChoice::Cancel);
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(12.0);
+                        egui::Frame::NONE
+                            .fill(pal.bg_sidebar)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 24.0).max(160.0));
+                                let text_summary = if first_line_preview.is_empty() {
+                                    format!("{} Văn bản: {} dòng", lucide::FILE_TEXT, line_count)
+                                } else {
+                                    format!(
+                                        "{} Văn bản: {} dòng ({})",
+                                        lucide::FILE_TEXT,
+                                        line_count,
+                                        first_line_preview
+                                    )
+                                };
+                                ui.label(
+                                    egui::RichText::new(text_summary)
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} Hình ảnh: {} × {} px",
+                                        lucide::IMAGE,
+                                        img_w,
+                                        img_h
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.text_secondary),
+                                );
+                            });
+
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            if settings_btn_secondary(
+                                ui,
+                                format!("{} Dán dạng văn bản", lucide::FILE_TEXT),
+                                pal,
+                            )
+                            .clicked()
+                            {
+                                choice = Some(ExcelPasteChoice::Text);
+                            }
+                            if settings_btn_primary(
+                                ui,
+                                format!("{} Dán dạng ảnh", lucide::IMAGE),
+                                pal,
+                            )
+                            .clicked()
+                            {
+                                choice = Some(ExcelPasteChoice::Image);
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if settings_btn_secondary(ui, "Hủy", pal).clicked() {
+                                        choice = Some(ExcelPasteChoice::Cancel);
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+        ctx.data_mut(|d| d.insert_temp(card_rect_id, card_resp.response.rect));
+
+        if let Some(selected) = choice {
+            if let Some(pending) = self.pending_excel_paste.take() {
+                match selected {
+                    ExcelPasteChoice::Text => {
+                        let _ = std::fs::remove_file(&pending.image_path);
+                        if let Some(ref tid) = pending.thread_id {
+                            let composer_id = Id::new(("chat_composer_input", tid));
+                            if let Some(mut st) = egui::TextEdit::load_state(ctx, composer_id) {
+                                let selection = st.cursor.char_range().map(|cr| {
+                                    let [lo, hi] = cr.sorted_cursors();
+                                    (usize::from(lo.index), usize::from(hi.index))
+                                });
+                                let next_char = insert_text_replacing_selection(
+                                    &mut self.input_message,
+                                    selection,
+                                    &pending.text,
+                                );
+                                let next_c = egui::text::CCursor::new(next_char);
+                                st.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::one(next_c),
+                                ));
+                                st.store(ctx, composer_id);
+                            } else {
+                                insert_text_replacing_selection(
+                                    &mut self.input_message,
+                                    None,
+                                    &pending.text,
+                                );
+                            }
+                        } else {
+                            insert_text_replacing_selection(
+                                &mut self.input_message,
+                                None,
+                                &pending.text,
+                            );
+                        }
+                        self.composer_last_selection = None;
+                        self.composer_focus_pending = true;
+                        ensure_cjk_font(ctx, std::iter::once(self.input_message.as_str()));
+                    }
+                    ExcelPasteChoice::Image => {
+                        self.queue_decoded_image(
+                            ctx,
+                            pending.image_path,
+                            pending.image_width,
+                            pending.image_height,
+                            pending.image_preview,
+                        );
+                        self.composer_focus_pending = true;
+                    }
+                    ExcelPasteChoice::Cancel => {
+                        let _ = std::fs::remove_file(&pending.image_path);
+                    }
+                }
+            }
+            ctx.data_mut(|d| {
+                d.remove::<Rect>(card_rect_id);
+                d.remove::<u64>(opened_frame_id);
+            });
         }
     }
 
@@ -9484,6 +10296,7 @@ impl ZaloGuiApp {
         let mut jump_to: Option<(usize, String)> = None;
         let mut unsave: Option<String> = None;
         let mut save_note: Option<(String, String, String, i64)> = None;
+        let mut due_error: Option<String> = None;
         let screen = ctx.content_rect();
         egui::Window::new("Đã lưu")
             .open(&mut open)
@@ -9572,15 +10385,35 @@ impl ZaloGuiApp {
                                         .clicked()
                                     {
                                         let note = self.saved_note_drafts.get(&item.msg_id).cloned().unwrap_or_else(|| item.note.clone());
-                                        let due_raw = self.saved_due_drafts.get(&item.msg_id).cloned().unwrap_or_default();
-                                        let due_at = if due_raw.trim().is_empty() { item.due_at } else { crate::scheduler::parse_custom_schedule_input(&due_raw, chrono::Local::now().timestamp()).unwrap_or(item.due_at) };
-                                        save_note = Some((item.msg_id.clone(), item.thread_id.clone(), note, due_at));
+                                        let due_res = match self.saved_due_drafts.get(&item.msg_id) {
+                                            Some(due_raw) => parse_saved_due_edit(
+                                                due_raw,
+                                                chrono::Local::now().timestamp(),
+                                            ),
+                                            None => Ok((item.due_at > 0).then_some(item.due_at)),
+                                        };
+                                        match due_res {
+                                            Ok(due_opt) => {
+                                                save_note = Some((
+                                                    item.msg_id.clone(),
+                                                    item.thread_id.clone(),
+                                                    note,
+                                                    due_opt.unwrap_or(0),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                due_error = Some(err);
+                                            }
+                                        }
                                     }
                                 });
                             });
                     }
                 });
             });
+        if let Some(err) = due_error {
+            self.show_toast(format!("⚠️ {err}"));
+        }
         if let Some(mid) = unsave {
             if !self.account_switch_in_flight {
                 self.persist_gui_db_write_async(super::worker::GuiDbWrite::UnsaveMessageItem {
@@ -13710,10 +14543,8 @@ impl ZaloGuiApp {
 
         let (base_w, base_h, natural_dims) = if let Some(ref tex) = active_tex {
             let [tw, th] = tex.size();
-            let tw_f = (tw.max(1)) as f32;
-            let th_f = (th.max(1)) as f32;
-            let fit_scale = (max_stage_w / tw_f).min(max_stage_h / th_f).min(1.5);
-            (tw_f * fit_scale, th_f * fit_scale, Some((tw, th)))
+            let (bw, bh) = image_viewer_fit_base_size(tw, th, max_stage_w, max_stage_h);
+            (bw, bh, Some((tw, th)))
         } else {
             (340.0_f32.min(max_stage_w), 220.0_f32.min(max_stage_h), None)
         };
@@ -13736,8 +14567,7 @@ impl ZaloGuiApp {
             viewer.zoom = new_zoom;
         }
 
-        let disp_w = (base_w * viewer.zoom).max(48.0);
-        let disp_h = (base_h * viewer.zoom).max(48.0);
+        let (disp_w, disp_h) = image_viewer_display_size(base_w, base_h, viewer.zoom);
 
         // Clamp pan so the image stays centered when <= stage size, and pans within bounds when enlarged
         let max_pan_x = ((disp_w - stage_area_rect.width() + 40.0) * 0.5).max(0.0);

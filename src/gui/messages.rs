@@ -882,6 +882,162 @@ pub(super) fn read_clipboard_image_to_png(
     }
 }
 
+/// Decision for handling a clipboard paste when `excel_paste_mode` is configured (#401).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExcelPasteAction {
+    /// Attach the clipboard image to the composer and swallow any accompanying text paste.
+    AttachImage,
+    /// Let plain text paste into the composer without attaching the clipboard image.
+    PasteText,
+    /// Prompt the user to choose between pasting as text or as an image.
+    AskUser,
+}
+
+/// Map `(excel_paste_mode, has_text, has_image)` to the concrete paste action (#401).
+///
+/// - Image-only clipboard (`!has_text && has_image`) always attaches the image regardless of mode.
+/// - Text-only or empty clipboard (`!has_image`) always preserves plain-text pasting.
+/// - Dual clipboard (`has_text && has_image`, e.g. copied Excel cells) honours
+///   `"text"` -> `PasteText`, `"ask"` -> `AskUser`, and `"image"` (or fallback) -> `AttachImage`.
+pub fn resolve_excel_paste_action(
+    excel_paste_mode: &str,
+    has_text: bool,
+    has_image: bool,
+) -> ExcelPasteAction {
+    if !has_image {
+        return ExcelPasteAction::PasteText;
+    }
+    if !has_text {
+        return ExcelPasteAction::AttachImage;
+    }
+    match excel_paste_mode.trim() {
+        "text" => ExcelPasteAction::PasteText,
+        "ask" => ExcelPasteAction::AskUser,
+        _ => ExcelPasteAction::AttachImage,
+    }
+}
+
+/// Captured dual-format clipboard payload waiting for user choice in `"ask"` mode (#401).
+pub(super) struct PendingExcelPaste {
+    pub(super) text: String,
+    pub(super) image_path: std::path::PathBuf,
+    pub(super) image_width: u32,
+    pub(super) image_height: u32,
+    pub(super) image_preview: egui::ColorImage,
+    pub(super) thread_id: Option<String>,
+}
+
+/// Extract non-empty pasted text from `egui::Event::Paste` events in the current frame.
+pub(super) fn extract_egui_paste_text(ctx: &egui::Context) -> Option<String> {
+    ctx.input(|i| {
+        let mut combined = String::new();
+        for ev in &i.events {
+            if let egui::Event::Paste(text) = ev {
+                combined.push_str(text);
+            }
+        }
+        if combined.trim().is_empty() {
+            None
+        } else {
+            Some(combined)
+        }
+    })
+}
+
+/// Read non-empty UTF-8 text from the OS clipboard when `egui::Event::Paste` is absent.
+pub(super) fn read_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        const CF_UNICODETEXT: u32 = 13;
+        const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
+        #[link(name = "user32")]
+        extern "system" {
+            fn IsClipboardFormatAvailable(format: u32) -> i32;
+            fn CloseClipboard() -> i32;
+            fn GetClipboardData(u_format: u32) -> *mut std::ffi::c_void;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalLock(h_mem: *mut std::ffi::c_void) -> *const u8;
+            fn GlobalUnlock(h_mem: *mut std::ffi::c_void) -> i32;
+            fn GlobalSize(h_mem: *mut std::ffi::c_void) -> usize;
+        }
+
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+                return None;
+            }
+            if !super::attachments::win::try_open_clipboard() {
+                return None;
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                CloseClipboard();
+                return None;
+            }
+            let byte_len = GlobalSize(handle);
+            if !(2..=MAX_CLIPBOARD_TEXT_BYTES).contains(&byte_len) {
+                CloseClipboard();
+                return None;
+            }
+            let ptr = GlobalLock(handle);
+            if ptr.is_null() {
+                CloseClipboard();
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(ptr, byte_len);
+            let mut units = Vec::with_capacity(byte_len / 2);
+            for pair in bytes.chunks_exact(2) {
+                if let [lo, hi] = *pair {
+                    let unit = u16::from_le_bytes([lo, hi]);
+                    if unit == 0 {
+                        break;
+                    }
+                    units.push(unit);
+                }
+            }
+            GlobalUnlock(handle);
+            CloseClipboard();
+            let text = String::from_utf16_lossy(&units);
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("pbpaste").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        for (prog, args) in [
+            ("wl-paste", &["--no-newline"][..]),
+            ("xclip", &["-selection", "clipboard", "-o"][..]),
+        ] {
+            if let Ok(out) = std::process::Command::new(prog).args(args).output() {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                    if !text.trim().is_empty() {
+                        return Some(text);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Format a URL for clean UI display by stripping tracking query strings (`?_r=1&utm_...`)
 /// and truncating to `max_chars`.
 pub(super) fn clean_display_url(url: &str, max_chars: usize) -> String {
@@ -2765,6 +2921,7 @@ pub(super) struct MessageBodyOpts<'a> {
     pub preview_error: Option<&'a str>,
     pub md: MdOptions,
     pub voice_playback: Option<&'a VoicePlaybackView<'a>>,
+    pub lang: UiLang,
 }
 
 pub(super) struct MessageBodyMedia<'a, 'b> {
@@ -2793,6 +2950,7 @@ pub(super) fn render_message_body(
         preview_error,
         md,
         voice_playback,
+        lang,
     } = *opts;
     let sticker_textures = media.sticker_textures;
     let loading_stickers = &mut *media.loading_stickers;
@@ -2820,7 +2978,7 @@ pub(super) fn render_message_body(
         || (msg.is_outgoing && trimmed_text.starts_with("[Đã thu hồi]"))
     {
         ui.label(
-            RichText::new(format!("{} Tin nhắn đã được thu hồi", lucide::BAN))
+            RichText::new(format!("{} {}", lucide::BAN, lang.preview_recalled()))
                 .color(meta_col)
                 .italics()
                 .size(13.8),
@@ -2863,17 +3021,21 @@ pub(super) fn render_message_body(
             .inner_margin(Margin::symmetric(8, 3))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new(format!("{} Đã thu hồi (giữ lại)", lucide::SHIELD_CHECK))
-                        .size(11.0)
-                        .color(badge_fg)
-                        .strong(),
+                    RichText::new(format!(
+                        "{} {}",
+                        lucide::SHIELD_CHECK,
+                        lang.msg_recalled_preserved()
+                    ))
+                    .size(11.0)
+                    .color(badge_fg)
+                    .strong(),
                 );
             });
         ui.add_space(4.0);
     }
 
     let sender_label = if msg.is_outgoing {
-        "Bạn".to_string()
+        lang.msg_sender_you().to_string()
     } else if !msg.sender.is_empty() && msg.sender != "0" {
         msg.sender.clone()
     } else {
@@ -6620,6 +6782,7 @@ pub(super) fn render_chat_bubble(
     preview_error: Option<&str>,
     md: MdOptions,
     voice_playback: Option<&VoicePlaybackView<'_>>,
+    lang: UiLang,
 ) -> Option<BubbleAction> {
     let raw_avail_w = (ui.available_width() - 8.0).max(0.0);
     let avail_w = raw_avail_w.max(140.0_f32.min(raw_avail_w));
@@ -7079,6 +7242,7 @@ pub(super) fn render_chat_bubble(
                                     preview_error,
                                     md,
                                     voice_playback,
+                                    lang,
                                 };
                                 let mut body_media = MessageBodyMedia {
                                     sticker_textures,
@@ -7117,11 +7281,11 @@ pub(super) fn render_chat_bubble(
                                 } else {
                                     match msg.delivery {
                                         crate::message_model::DeliveryState::Pending => (
-                                            format!("{} · Đang gửi…", msg.time),
+                                            format!("{} · {}", msg.time, lang.msg_sending()),
                                             pal.text_muted,
                                         ),
                                         crate::message_model::DeliveryState::Failed => (
-                                            format!("{} · Lỗi gửi", msg.time),
+                                            format!("{} · {}", msg.time, lang.msg_send_failed()),
                                             pal.danger_text,
                                         ),
                                         crate::message_model::DeliveryState::Read if is_latest_outgoing => {
@@ -7130,18 +7294,17 @@ pub(super) fn render_chat_bubble(
                                             } else {
                                                 pal.primary
                                             };
-                                            (format!("{} · Đã xem", msg.time), seen_col)
+                                            (format!("{} · {}", msg.time, lang.msg_seen()), seen_col)
                                         }
-                                        _ if is_latest_outgoing => {
-                                            (format!("{} · Đã nhận", msg.time), pal.bubble_out_meta)
-                                        }
+                                        _ if is_latest_outgoing => (
+                                            format!("{} · {}", msg.time, lang.msg_delivered()),
+                                            pal.bubble_out_meta,
+                                        ),
                                         _ => (msg.time.clone(), pal.bubble_out_meta),
                                     }
                                 };
-                                // Nhãn "(đã sửa)": tooltip liệt kê bản cũ; click handled
-                                // qua menu "Xem lịch sử sửa" (BubbleAction::ShowEditHistory).
                                 let status_str = if msg.edited {
-                                    format!("{status_str} · (đã sửa)")
+                                    format!("{status_str} · {}", lang.msg_edited_tag())
                                 } else {
                                     status_str
                                 };
@@ -7149,7 +7312,7 @@ pub(super) fn render_chat_bubble(
                                     RichText::new(status_str).size(11.0).color(status_col),
                                 )
                                 .on_hover_text(if msg.edited {
-                                    "Tin này đã được sửa (thu hồi + gửi lại). Mở menu chuột phải → Xem lịch sử sửa."
+                                    lang.msg_edited_tooltip()
                                 } else {
                                     ""
                                 });
@@ -7324,6 +7487,7 @@ pub(super) fn render_chat_bubble(
                                     preview_error,
                                     md,
                                     voice_playback,
+                                    lang,
                                 };
                                 let mut body_media = MessageBodyMedia {
                                     sticker_textures,
@@ -7347,7 +7511,7 @@ pub(super) fn render_chat_bubble(
                             if show_timestamp && !has_sticker && !is_frameless_photo {
                                 ui.add_space(if has_interactive_card { 8.0 } else { 3.5 });
                                 let ts = if msg.edited {
-                                    format!("{} · (đã sửa)", msg.time)
+                                    format!("{} · {}", msg.time, lang.msg_edited_tag())
                                 } else {
                                     msg.time.clone()
                                 };

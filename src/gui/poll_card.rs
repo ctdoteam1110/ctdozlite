@@ -279,14 +279,16 @@ impl ZaloGuiApp {
         let mut close_requested = false;
         let mut pending_action: Option<PollCardAction> = None;
 
-        let max_w = (ctx.content_rect().width() - 36.0).clamp(320.0, 480.0);
-        let max_h = (ctx.content_rect().height() - 64.0).clamp(280.0, 620.0);
+        let max_w = (ctx.content_rect().width() - 36.0).max(320.0).min(480.0);
+        let max_h = (ctx.content_rect().height() - 64.0).max(280.0).min(620.0);
+        let inner_w = (max_w - 32.0).max(260.0);
         egui::Window::new("Chi tiết bình chọn")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .fixed_size(Vec2::new(max_w, 0.0))
+            .max_width(max_w)
             .frame(
                 egui::Frame::NONE
                     .fill(pal.bg_elevated)
@@ -295,6 +297,8 @@ impl ZaloGuiApp {
                     .inner_margin(Margin::same(16)),
             )
             .show(ctx, |ui| {
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.set_max_height(max_h);
                 ui.horizontal(|ui| {
                     draw_poll_badge_icon(ui, pal);
@@ -416,13 +420,16 @@ impl ZaloGuiApp {
                         let max_votes = d.options.iter().map(|o| o.votes).max().unwrap_or(0).max(1);
                         let total_votes = d.vote_total().max(1);
                         let can_click = block.is_none() && !st.voting && !st.locking;
-                        let scroll_h = (max_h - 210.0).clamp(140.0, 360.0);
+                        let scroll_h = (max_h - 210.0).max(140.0).min(360.0);
 
                         egui::ScrollArea::vertical()
+                            .max_width(inner_w)
                             .max_height(scroll_h)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                let row_w = ui.available_width().max(200.0);
+                                let row_w = (inner_w - 14.0).max(200.0);
+                                ui.set_width(row_w);
+                                ui.set_max_width(row_w);
                                 for opt in &d.options {
                                     let selected = selection.contains(&opt.id);
                                     if render_option_bar(
@@ -444,36 +451,47 @@ impl ZaloGuiApp {
                                     }
                                     if !hidden && !d.is_anonymous && !opt.voters.is_empty() {
                                         ui.add_space(4.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                            for uid in &opt.voters {
-                                                let vname = resolve_voter_name(uid, &names, &my_uid);
-                                                let is_me = !my_uid.is_empty() && uid == &my_uid;
-                                                egui::Frame::NONE
-                                                    .fill(if is_me {
-                                                        pal.soft_tint(pal.primary)
-                                                    } else {
-                                                        pal.bg_input_track
-                                                    })
-                                                    .corner_radius(CornerRadius::same(10))
-                                                    .inner_margin(Margin::symmetric(7, 3))
-                                                    .show(ui, |ui| {
-                                                        ui.horizontal(|ui| {
-                                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                                            draw_mini_voter_dot(ui, uid, &vname, 14.0);
-                                                            ui.label(
-                                                                RichText::new(&vname)
-                                                                    .size(11.5)
-                                                                    .color(if is_me {
-                                                                        pal.primary_hover
-                                                                    } else {
-                                                                        pal.text_primary
-                                                                    }),
-                                                            );
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(row_w, 0.0),
+                                            Layout::left_to_right(Align::Min).with_main_wrap(true),
+                                            |ui| {
+                                                ui.set_max_width(row_w);
+                                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                                for uid in &opt.voters {
+                                                    let vname =
+                                                        resolve_voter_name(uid, &names, &my_uid);
+                                                    let is_me = !my_uid.is_empty() && uid == &my_uid;
+                                                    egui::Frame::NONE
+                                                        .fill(if is_me {
+                                                            pal.soft_tint(pal.primary)
+                                                        } else {
+                                                            pal.bg_input_track
+                                                        })
+                                                        .corner_radius(CornerRadius::same(10))
+                                                        .inner_margin(Margin::symmetric(7, 3))
+                                                        .show(ui, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                                draw_mini_voter_dot(
+                                                                    ui, uid, &vname, 14.0,
+                                                                );
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(&vname)
+                                                                            .size(11.5)
+                                                                            .color(if is_me {
+                                                                                pal.primary_hover
+                                                                            } else {
+                                                                                pal.text_primary
+                                                                            }),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                            });
                                                         });
-                                                    });
-                                            }
-                                        });
+                                                }
+                                            },
+                                        );
                                     }
                                     ui.add_space(8.0);
                                 }
