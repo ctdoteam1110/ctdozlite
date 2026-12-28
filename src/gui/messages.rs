@@ -862,18 +862,45 @@ pub(super) fn read_clipboard_image_to_png(
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        // Wayland (`wl-paste --type image/png`) or X11 (`xclip -selection clipboard -t image/png -o`)
-        for (prog, args) in [
-            ("wl-paste", &["--no-newline", "--type", "image/png"][..]),
-            (
-                "xclip",
-                &["-selection", "clipboard", "-t", "image/png", "-o"][..],
-            ),
-        ] {
-            if let Ok(out) = std::process::Command::new(prog).args(args).output() {
-                if out.status.success() && out.stdout.len() > 8 {
-                    if let Ok(dyn_img) = image::load_from_memory(&out.stdout) {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland {
+            let mut cmd = std::process::Command::new("wl-paste");
+            cmd.args(["--no-newline", "--type", "image/png"]);
+            if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                &mut cmd,
+                None,
+                crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                32 * 1024 * 1024,
+            ) {
+                if out.len() > 8 {
+                    if let Ok(dyn_img) = image::load_from_memory(&out) {
                         return finalize_clipboard_rgba_image(dyn_img.to_rgba8());
+                    }
+                }
+            }
+        }
+        let mut targets_cmd = std::process::Command::new("xclip");
+        targets_cmd.args(["-selection", "clipboard", "-o", "-t", "TARGETS"]);
+        if let Ok(targets_bytes) = crate::clipboard_dib::run_clipboard_command_bounded(
+            &mut targets_cmd,
+            None,
+            crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+            64 * 1024,
+        ) {
+            let targets = String::from_utf8_lossy(&targets_bytes);
+            if crate::clipboard_dib::x11_targets_advertise_image(&targets) {
+                let mut img_cmd = std::process::Command::new("xclip");
+                img_cmd.args(["-selection", "clipboard", "-t", "image/png", "-o"]);
+                if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                    &mut img_cmd,
+                    None,
+                    crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                    32 * 1024 * 1024,
+                ) {
+                    if out.len() > 8 {
+                        if let Ok(dyn_img) = image::load_from_memory(&out) {
+                            return finalize_clipboard_rgba_image(dyn_img.to_rgba8());
+                        }
                     }
                 }
             }
@@ -1021,13 +1048,41 @@ pub(super) fn read_clipboard_text() -> Option<String> {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        for (prog, args) in [
-            ("wl-paste", &["--no-newline"][..]),
-            ("xclip", &["-selection", "clipboard", "-o"][..]),
-        ] {
-            if let Ok(out) = std::process::Command::new(prog).args(args).output() {
-                if out.status.success() {
-                    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland {
+            let mut cmd = std::process::Command::new("wl-paste");
+            cmd.args(["--no-newline"]);
+            if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                &mut cmd,
+                None,
+                crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                4 * 1024 * 1024,
+            ) {
+                let text = String::from_utf8_lossy(&out).into_owned();
+                if !text.trim().is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        let mut targets_cmd = std::process::Command::new("xclip");
+        targets_cmd.args(["-selection", "clipboard", "-o", "-t", "TARGETS"]);
+        if let Ok(targets_bytes) = crate::clipboard_dib::run_clipboard_command_bounded(
+            &mut targets_cmd,
+            None,
+            crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+            64 * 1024,
+        ) {
+            let targets = String::from_utf8_lossy(&targets_bytes);
+            if crate::clipboard_dib::x11_targets_advertise_text(&targets) {
+                let mut text_cmd = std::process::Command::new("xclip");
+                text_cmd.args(["-selection", "clipboard", "-o"]);
+                if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                    &mut text_cmd,
+                    None,
+                    crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                    4 * 1024 * 1024,
+                ) {
+                    let text = String::from_utf8_lossy(&out).into_owned();
                     if !text.trim().is_empty() {
                         return Some(text);
                     }
@@ -6496,20 +6551,35 @@ pub(super) fn photo_effective_url<'a>(
         .as_deref()
         .filter(|url| crate::chat::is_safe_external_image_url(url));
     let primary = photo_primary_url(msg).or(original)?;
-    let mut current = primary;
+    let mut ordered: [&str; 3] = [primary, primary, primary];
+    let mut count = 1usize;
     for candidate in [msg.link_url.as_deref(), original].into_iter().flatten() {
-        let key = crate::gui::thumb_cache_key(current);
-        if !crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key) {
-            break;
-        }
-        if candidate != primary
-            && (crate::chat::is_zalo_photo_cdn_url(candidate)
+        if candidate == primary
+            || !(crate::chat::is_zalo_photo_cdn_url(candidate)
                 || crate::chat::is_safe_external_image_url(candidate))
+            || ordered[..count].contains(&candidate)
         {
-            current = candidate;
+            continue;
+        }
+        if count < ordered.len() {
+            ordered[count] = candidate;
+            count += 1;
         }
     }
-    Some(current)
+    for untried_only in [true, false] {
+        for &url in &ordered[..count] {
+            let key = crate::gui::thumb_cache_key(url);
+            let eligible = if untried_only {
+                !crate::gui::sticker_fetch_failed_once(failed_stickers, &key)
+            } else {
+                !crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key)
+            };
+            if eligible {
+                return Some(url);
+            }
+        }
+    }
+    Some(primary)
 }
 
 /// Album run length per message in display order; see
@@ -7217,6 +7287,7 @@ pub(super) fn render_chat_bubble(
                                 pal,
                                 true,
                                 content_width,
+                                lang,
                                 quoted_target,
                                 Some(sticker_textures),
                                 Some(loading_stickers),
@@ -7462,6 +7533,7 @@ pub(super) fn render_chat_bubble(
                                 pal,
                                 false,
                                 content_width,
+                                lang,
                                 quoted_target,
                                 Some(sticker_textures),
                                 Some(loading_stickers),
@@ -7755,6 +7827,7 @@ fn menu_text_item(ui: &mut egui::Ui, label: &str, text_color: Color32) -> egui::
 
 const BUBBLE_CTX_MENU_KEY: &str = "active_bubble_context_menu";
 const BUBBLE_CTX_OPEN_TIME_KEY: &str = "bubble_context_menu_open_time";
+const BUBBLE_CTX_MENU_HEIGHT_KEY: &str = "bubble_context_menu_measured_height";
 const BUBBLE_TRANSLATE_SUB_KEY: &str = "bubble_translate_submenu";
 const BUBBLE_FLYOUT_RECT_KEY: &str = "bubble_translate_flyout_rect";
 
@@ -7782,7 +7855,7 @@ fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMe
     }
     rows += 2;
     if !vanished {
-        rows += 2;
+        rows += 1;
     }
     if !vanished && is_zalo_photo_message(msg) && photo_primary_url(msg).is_some() {
         rows += 2;
@@ -7797,7 +7870,7 @@ fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMe
         ) {
             rows += 1;
         }
-        rows += 1;
+        rows += 3;
     }
     if crate::chat::can_edit_message(msg, now_ms) {
         rows += 1;
@@ -7822,13 +7895,19 @@ fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMe
     }
 }
 
-/// Clamp the context menu position within `screen` using its full outer width and height.
-fn clamp_context_menu_pos(menu_pos: Pos2, screen: Rect, outer_w: f32, outer_h: f32) -> Pos2 {
+/// Clamp the context menu position within `screen` using its full outer width and height,
+/// flipping upward above `menu_pos.y` when opening downward would overflow the bottom edge.
+pub fn clamp_context_menu_pos(menu_pos: Pos2, screen: Rect, outer_w: f32, outer_h: f32) -> Pos2 {
     let min_x = screen.left() + 8.0;
     let max_x = (screen.right() - outer_w - 8.0).max(min_x);
     let min_y = screen.top() + 8.0;
     let max_y = (screen.bottom() - outer_h - 8.0).max(min_y);
-    Pos2::new(menu_pos.x.clamp(min_x, max_x), menu_pos.y.clamp(min_y, max_y))
+    let y = if menu_pos.y + outer_h + 8.0 > screen.bottom() {
+        (menu_pos.y - outer_h).clamp(min_y, max_y)
+    } else {
+        menu_pos.y.clamp(min_y, max_y)
+    };
+    Pos2::new(menu_pos.x.clamp(min_x, max_x), y)
 }
 
 /// Compute screen-clamped position for the translate language flyout beside `outer_menu_rect`.
@@ -8016,7 +8095,14 @@ pub(super) fn bubble_context_menu(
     let metrics = compute_context_menu_metrics(msg, now_ms);
     let screen = ui.ctx().content_rect();
     let menu_w = metrics.inner_w;
-    let pos = clamp_context_menu_pos(menu_pos, screen, metrics.outer_w, metrics.outer_h);
+    let measured_h = ui
+        .ctx()
+        .data(|d| d.get_temp::<(String, f32)>(Id::new(BUBBLE_CTX_MENU_HEIGHT_KEY)))
+        .filter(|(k, _)| k == &this_key)
+        .map(|(_, h)| h)
+        .unwrap_or(0.0);
+    let effective_h = metrics.outer_h.max(measured_h);
+    let pos = clamp_context_menu_pos(menu_pos, screen, metrics.outer_w, effective_h);
 
     let mut translate_row: Option<Rect> = None;
     let mut translate_hovered = false;
@@ -8257,14 +8343,6 @@ pub(super) fn bubble_context_menu(
                         close_menu = true;
                     }
 
-                    if !vanished
-                        && menu_item(ui, lucide::BELL, "Hẹn giờ / Nhắc hẹn", pal.text_primary)
-                            .clicked()
-                    {
-                        action = Some(BubbleAction::ScheduleReminder);
-                        close_menu = true;
-                    }
-
                     if !vanished && is_zalo_photo_message(msg) {
                         if let Some(thumb_url) = photo_primary_url(msg) {
                             let photo_title = msg
@@ -8397,18 +8475,17 @@ pub(super) fn bubble_context_menu(
                         }
                     }
 
-                    ui.separator();
-
-                    // recall + gửi mới (hạn chế: bên kia thấy thu hồi + tin mới).
-                    {
-                        if crate::chat::can_edit_message(msg, now_ms)
+                    let show_edit = crate::chat::can_edit_message(msg, now_ms);
+                    let show_edit_history = msg.is_outgoing && msg.edited;
+                    if show_edit || show_edit_history {
+                        ui.separator();
+                        if show_edit
                             && menu_item(ui, lucide::SLIDERS, "Sửa", pal.text_primary).clicked()
                         {
                             action = Some(BubbleAction::EditMessage);
                             close_menu = true;
                         }
-                        if msg.is_outgoing
-                            && msg.edited
+                        if show_edit_history
                             && menu_item(
                                 ui,
                                 "🕘",
@@ -8451,6 +8528,12 @@ pub(super) fn bubble_context_menu(
             frame_resp.response.rect
         });
     let outer_menu_rect = area_resp.inner;
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            Id::new(BUBBLE_CTX_MENU_HEIGHT_KEY),
+            (this_key.clone(), outer_menu_rect.height()),
+        );
+    });
 
     let (hover_pos, interact_pos, pointer_pressed_or_clicked, esc_pressed, now_time) =
         ui.ctx().input(|i| {
@@ -8743,6 +8826,7 @@ pub(super) fn render_quote_block_with_media(
     pal: &ThemePalette,
     outgoing: bool,
     max_w: f32,
+    lang: UiLang,
     quoted_target: Option<&ChatMessage>,
     sticker_textures: Option<&HashMap<String, TextureHandle>>,
     mut loading_stickers: Option<&mut HashSet<String>>,
@@ -8857,37 +8941,55 @@ pub(super) fn render_quote_block_with_media(
                         .as_deref()
                         .filter(|sn| is_displayable_sender_name(sn))
                         .unwrap_or("Tin nhắn trích dẫn");
-                    ui.label(RichText::new(who).color(bar_col).size(11.5).strong());
+                    ui.add(
+                        egui::Label::new(RichText::new(who).color(bar_col).size(11.5).strong())
+                            .selectable(false),
+                    );
                     ui.add(
                         egui::Label::new(
                             RichText::new(truncate_chars(&qv.text, 84))
                                 .color(meta_col)
                                 .size(12.0),
                         )
-                        .wrap(),
+                        .wrap()
+                        .selectable(false),
                     );
                 });
             });
         });
     let reference = crate::message_navigation::message_reply_reference(msg);
-    let (clicked, hovered_quote) = ui.ctx().input(|i| {
-        let pos = i.pointer.hover_pos().or(i.pointer.interact_pos());
-        let inside = pos.is_some_and(|p| frame.response.rect.contains(p));
-        let clean_click = inside
-            && i.pointer.button_clicked(egui::PointerButton::Primary)
-            && !i.pointer.is_decidedly_dragging();
-        (clean_click, inside)
-    });
-    let has_text_selection = ui
-        .ctx()
-        .plugin_opt::<egui::text_selection::LabelSelectionState>()
-        .is_some_and(|p| p.lock().has_selection());
-    let clicked = clicked && !has_text_selection;
-    if hovered_quote && !has_text_selection {
-        frame.response.on_hover_text("Bấm để đi tới tin nhắn gốc đã tải");
+    let tooltip = match lang {
+        UiLang::Vi => "Bấm để đi tới tin nhắn gốc",
+        UiLang::En => "Click to jump to original message",
+    };
+    let resp = ui
+        .interact(
+            frame.response.rect,
+            ui.id().with(("quote_click", &msg.id, msg.ts)),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            frame.response.rect,
+            CornerRadius::same(8),
+            if pal.is_dark {
+                Color32::from_white_alpha(14)
+            } else {
+                pal.primary.linear_multiply(0.08)
+            },
+        );
+        ui.painter().rect_stroke(
+            frame.response.rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, bar_col.linear_multiply(0.65)),
+            egui::StrokeKind::Inside,
+        );
     }
     ui.add_space(5.0);
-    clicked.then(|| BubbleAction::JumpToQuoted(reference.unwrap_or_default()))
+    resp.clicked()
+        .then(|| BubbleAction::JumpToQuoted(reference.unwrap_or_default()))
 }
 
 pub(super) fn render_hover_reaction_bar(

@@ -998,10 +998,14 @@ pub enum WorkerCmd {
     /// Open a native picker and queue the chosen files in the composer.
     PickAttachments {
         mode: super::attachments::PickMode,
+        /// Conversation that should receive the files, captured when the picker opened.
+        thread_id: String,
     },
     /// Decode previews for already-known paths (clipboard file list, drag-and-drop).
     PrepareAttachments {
         paths: Vec<std::path::PathBuf>,
+        /// Conversation that should receive the files, captured when the prepare started.
+        thread_id: String,
     },
     /// Upload and send queued files one after another. Still photos are moved together to
     /// the first photo's position (see `attachments::album_send_order`) so they form one
@@ -1014,7 +1018,7 @@ pub enum WorkerCmd {
         caption: String,
         original_hd: bool,
     },
-    TriggerScreenshot,
+    TriggerScreenshot { thread_id: String, generation: u64 },
     SendVoice {
         to_id: String,
         is_group: bool,
@@ -1383,6 +1387,10 @@ pub enum WorkerCmd {
     SendSeen {
         target: crate::chat::SeenReceiptTarget,
     },
+    /// Flush queued SQLite writes before process exit (#433).
+    FlushStorage {
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
     SendActivePing {
         status: u8,
     },
@@ -1396,6 +1404,18 @@ static BACKUP_RUNNING: std::sync::atomic::AtomicBool =
 
 pub(super) static WORKER_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<WorkerCmd>> =
     std::sync::OnceLock::new();
+
+/// Flush all queued background SQLite writes before process exit, bounded by a short timeout (#433).
+pub(super) fn flush_storage_blocking() -> bool {
+    let Some(wtx) = WORKER_TX.get() else {
+        return false;
+    };
+    let (reply, answer) = std::sync::mpsc::sync_channel(1);
+    if wtx.send(WorkerCmd::FlushStorage { reply }).is_err() {
+        return false;
+    }
+    answer.recv_timeout(Duration::from_secs(3)).is_ok()
+}
 
 /// The proxy applied to the live session (`Some(None)` = direct), asked from the worker.
 /// `None` when the worker does not answer in time: the caller must then not connect at all.
@@ -4413,6 +4433,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 op,
                             });
                         }
+                        WorkerCmd::FlushStorage { reply } => {
+                            if let Err(err) = flush_storage_writer(&persist_tx).await {
+                                crate::logger::log_error("storage::exit_flush", err);
+                            }
+                            let _ = reply.send(());
+                        }
                         WorkerCmd::Logout => {
                             #[cfg(feature = "board-games")]
                             drain_silent_plugin_queues_with_failure(
@@ -5425,6 +5451,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                         ex.avatar = gt.avatar;
                                                                     }
                                                                     ex.presentation.posting_restricted = gt.presentation.posting_restricted;
+                                                                    ex.presentation.group_exit_reason = None;
+                                                                    ex.presentation.group_membership_active = true;
                                                                     ex.is_group = true;
                                                                 } else {
                                                                     list.push(gt);
@@ -5742,6 +5770,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         ex.avatar = gt.avatar;
                                                     }
                                                     ex.presentation.posting_restricted = gt.presentation.posting_restricted;
+                                                    ex.presentation.group_exit_reason = None;
+                                                    ex.presentation.group_membership_active = true;
                                                     ex.is_group = true;
                                                 } else {
                                                     list.push(gt);
@@ -8491,9 +8521,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             crate::logger::log_sync("image preview decode failed");
                                         }
                                         if !from_network {
-                                            // Corrupt cache entry: drop it so the next request refetches.
                                             let _ = std::fs::remove_file(&cache_path);
                                         }
+                                        // Decode failures stay transient: the photo selector
+                                        // falls back at once while bounded retries continue (#432).
                                         let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                             key,
                                             permanent: false,
@@ -8503,7 +8534,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     };
                                     if from_network {
                                         let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
-                                        let _ = std::fs::write(&cache_path, to_cache);
+                                        write_cache_bytes_atomically(&cache_path, to_cache);
+                                    } else if let Some(png_bytes) = transcoded_png.as_deref() {
+                                        // Upgrade legacy JXL cache entries to PNG (#432).
+                                        write_cache_bytes_atomically(&cache_path, png_bytes);
                                     }
                                     let max_dim = target_decode_max_dim(&key);
                                     if !key.starts_with("ava_")
@@ -8858,7 +8892,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::PickAttachments { mode } => {
+                        WorkerCmd::PickAttachments { mode, thread_id } => {
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
@@ -8866,16 +8900,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     return;
                                 };
                                 let batch = super::attachments::prepare_batch(paths);
-                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared(batch));
+                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared {
+                                    thread_id,
+                                    batch,
+                                });
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::PrepareAttachments { paths } => {
+                        WorkerCmd::PrepareAttachments { paths, thread_id } => {
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
                                 let batch = super::attachments::prepare_batch(paths);
-                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared(batch));
+                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared {
+                                    thread_id,
+                                    batch,
+                                });
                                 ctx_clone.request_repaint();
                             });
                         }
@@ -8999,11 +9039,19 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                             });
                         }
-                        WorkerCmd::TriggerScreenshot => {
+                        WorkerCmd::TriggerScreenshot {
+                            thread_id,
+                            generation,
+                        } => {
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
-                                capture_screen_interactive(gui_tx_clone, ctx_clone);
+                                capture_screen_interactive(
+                                    gui_tx_clone,
+                                    ctx_clone,
+                                    thread_id,
+                                    generation,
+                                );
                             });
                         }
                         WorkerCmd::SendVoice {
@@ -9589,6 +9637,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                 ex.avatar = gt.avatar;
                                                             }
                                                             ex.presentation.posting_restricted = gt.presentation.posting_restricted;
+                                                            ex.presentation.group_exit_reason = None;
+                                                            ex.presentation.group_membership_active = true;
                                                             ex.is_group = true;
                                                         } else {
                                                             list.push(gt);
@@ -10793,9 +10843,35 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         }
                         WorkerCmd::SendSeen { target } => {
                             let session_clone = session.clone();
+                            let gui_tx_seen = gui_tx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let _ = crate::chat::send_seen_v2_target(&s, &target).await;
+                                let final_err = match crate::chat::send_seen_v2_target(&s, &target).await {
+                                    Ok(_) => None,
+                                    Err(err1) => {
+                                        crate::logger::log_sync(&format!(
+                                            "seenv2 retry tid={} is_group={}: {}",
+                                            crate::session::redact_secret(&target.thread_id),
+                                            target.is_group,
+                                            crate::session::redact_urls_in_text(&err1.to_string()),
+                                        ));
+                                        tokio::time::sleep(Duration::from_millis(400)).await;
+                                        let s2 = session_clone.lock().await.clone();
+                                        crate::chat::send_seen_v2_target(&s2, &target).await.err()
+                                    }
+                                };
+                                if let Some(err) = final_err {
+                                    crate::logger::log_sync(&format!(
+                                        "seenv2 failed tid={} is_group={}: {}",
+                                        crate::session::redact_secret(&target.thread_id),
+                                        target.is_group,
+                                        crate::session::redact_urls_in_text(&err.to_string()),
+                                    ));
+                                    let _ = gui_tx_seen.send(GuiEvent::SendSeenFailed {
+                                        thread_id: target.thread_id,
+                                        gmi: target.gmi,
+                                    });
+                                }
                             });
                         }
                         WorkerCmd::SendActivePing { status } => {
@@ -11567,6 +11643,8 @@ fn describe_preview_download_error(err: &reqwest::Error, phase: &str) -> String 
         format!("{phase}: hết thời gian chờ kết nối")
     } else if err.is_connect() {
         format!("{phase}: không thể kết nối máy chủ")
+    } else if err.is_redirect() {
+        format!("{phase}: máy chủ chuyển hướng vòng lặp hoặc tới địa chỉ không hợp lệ")
     } else if let Some(code) = err.status() {
         format!("{phase}: máy chủ trả về mã HTTP {code}")
     } else {
@@ -11619,13 +11697,48 @@ pub(crate) fn target_decode_max_dim(key: &str) -> u32 {
     }
 }
 
-/// Extract the first video frame via the system `ffmpeg` into a downscaled RGBA thumbnail.
-/// Called on a blocking thread; returns `None` on any failure (no ffmpeg, bad bytes,
-/// decode error) so the caller can keep the fallback card.
+/// Returns `true` when `bytes` carry a JPEG XL codestream or container signature.
+pub(crate) fn is_jxl_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0x0a])
+        || bytes.starts_with(&[0, 0, 0, 12, b'J', b'X', b'L', b' ', 13, 10, 135, 10])
+}
+
+/// Decode JPEG XL bytes with the pure-Rust `jxl-oxide` decoder (via
+/// [`crate::backup::decode_jxl_with_alloc_limit`]) so Zalo CDN `.jxl` previews render
+/// without an external `ffmpeg` binary (#432). On success also returns a PNG
+/// re-encode so the caller caches PNG instead of re-decoding JXL on every hit.
+pub fn decode_jxl_image(bytes: &[u8]) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
+    const ALLOC_LIMIT: usize = 512 * 1024 * 1024;
+    let rgba = crate::backup::decode_jxl_with_alloc_limit(bytes, ALLOC_LIMIT).ok()?;
+    let img = image::DynamicImage::ImageRgba8(rgba);
+    let mut png_bytes = Vec::new();
+    let png = img
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .ok()
+        .map(|()| png_bytes);
+    Some((img, png))
+}
+
+fn write_cache_bytes_atomically(cache_path: &std::path::Path, bytes: &[u8]) {
+    static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = cache_path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    if std::fs::write(&tmp_path, bytes).is_ok()
+        && std::fs::rename(&tmp_path, cache_path).is_ok()
+    {
+        return;
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
 /// Decode an image in memory using `image::load_from_memory` (PNG/JPEG/GIF/WebP/BMP/ICO/TIFF/QOI/PNM),
-/// then extension-hinted `load_from_memory_with_format` (e.g. TGA), falling back to `ffmpeg` pipe
-/// transcoding (e.g. AVIF/HEIC/JXL) when available.
-fn decode_image_with_fallback(
+/// then extension-hinted `load_from_memory_with_format` (e.g. TGA), then pure-Rust JPEG XL for
+/// `.jxl` payloads (detected by magic bytes or hint extension, #432), falling back to `ffmpeg`
+/// pipe transcoding (e.g. AVIF/HEIC) when available.
+pub fn decode_image_with_fallback(
     bytes: &[u8],
     hint_url_or_path: &str,
 ) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
@@ -11636,6 +11749,17 @@ fn decode_image_with_fallback(
         .split(['?', '#'])
         .next()
         .unwrap_or(hint_url_or_path);
+    // JPEG XL: decode natively before `ffmpeg` so machines without `ffmpeg`
+    // still render Zalo CDN previews instead of failing every decode (#432).
+    let hint_is_jxl = std::path::Path::new(clean_hint)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"));
+    if is_jxl_bytes(bytes) || hint_is_jxl {
+        if let Some(decoded) = decode_jxl_image(bytes) {
+            return Some(decoded);
+        }
+    }
     if let Some(ext) = std::path::Path::new(clean_hint)
         .extension()
         .and_then(|e| e.to_str())
@@ -11674,6 +11798,9 @@ fn transcode_pipe_to_png_with_ffmpeg(bytes: &[u8], vf: Option<&str>) -> Option<V
     )
 }
 
+/// Extract the first video frame via the system `ffmpeg` into a downscaled RGBA thumbnail.
+/// Called on a blocking thread; returns `None` on any failure (no ffmpeg, bad bytes,
+/// decode error) so the caller can keep the fallback card.
 fn extract_first_video_frame_from_file(path: &std::path::Path) -> Option<Vec<u8>> {
     let mut cmd = crate::media::ffmpeg_command();
     cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
@@ -11698,9 +11825,15 @@ fn extract_first_video_frame_from_file(path: &std::path::Path) -> Option<Vec<u8>
 }
 
 
-pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::Context) {
+pub(crate) fn capture_screen_interactive(
+    gui_tx: crate::gui::GuiTx,
+    ctx: egui::Context,
+    thread_id: String,
+    generation: u64,
+) {
     #[cfg(target_os = "windows")]
     {
+        let _ = (&thread_id, generation);
         use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", "Start-Process ms-screenclip:"])
@@ -11714,8 +11847,13 @@ pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::C
 
     #[cfg(not(target_os = "windows"))]
     {
-        let now = crate::login::unix_now();
-        let temp_path = std::env::temp_dir().join(format!("ctdozlite_screenshot_{now}.png"));
+        static SCREENSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = SCREENSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_path = std::env::temp_dir().join(format!(
+            "ctdozlite_screenshot_{}_{}.png",
+            std::process::id(),
+            seq
+        ));
 
         #[cfg(target_os = "macos")]
         let status = std::process::Command::new("/usr/sbin/screencapture")
@@ -11758,6 +11896,8 @@ pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::C
                                 {
                                     let _ = std::fs::remove_file(&temp_path);
                                     let _ = gui_tx.send(crate::gui::GuiEvent::ScreenshotCaptured {
+                                        thread_id,
+                                        generation,
                                         path: final_path,
                                         width: w,
                                         height: h,

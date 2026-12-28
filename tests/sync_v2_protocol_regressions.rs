@@ -17,8 +17,9 @@ use zalo_rust::chat::{
     SYNC2_PRIORITY_NORMAL,
 };
 use zalo_rust::endpoints::{
-    is_trusted_zalo_cookie_host, is_trusted_zalo_download_url, service,
-    trusted_download_rejection_diagnostic, AUTH, SYNC_ACTION,
+    is_trusted_zalo_cookie_host, is_trusted_zalo_download_url, redirect_decision,
+    redirect_outside_allowlist_diagnostic, service, trusted_download_rejection_diagnostic,
+    RedirectDecision, AUTH, SYNC_ACTION,
 };
 use zalo_rust::history_sync::{dispatch_sync_v2_cmd_590_with, Cmd590DispatchResult};
 use zalo_rust::session::Session;
@@ -932,6 +933,85 @@ fn url_allowlist_diagnostic_names_host_and_category_without_leaking_url() {
             assert!(!msg.contains("secret-value"), "{msg}");
         }
     }
+}
+
+#[test]
+fn redirect_policy_follows_unknown_cdn_by_form_and_refuses_bad_hops() {
+    // (#436) The initial URL is allowlist-checked, redirect hops are decided by form:
+    // Zalo moved file-stal-17 from dlfl.vn (301) to flchat.vn, and beta3 broke on that hop.
+    let parse = |raw: &str| reqwest::Url::parse(raw).expect("test URL must parse");
+
+    for raw in [
+        // The exact beta3-failing chain, host-only.
+        "https://file-stal-17.flchat.vn/file/report.pdf",
+        "https://file-stal-17-te-vnno-ne-1.flchat.vn/file/report.pdf",
+        // Trusted suffixes keep following as before.
+        "https://file-stal-6.dlfl.vn/file/report.pdf",
+        "https://f1.zdn.vn:443/sync/batch.bin",
+        // Any other well-formed public HTTPS host: an unknown future CDN must not break downloads.
+        "https://storage-9.example.net/file/report.pdf",
+    ] {
+        assert_eq!(
+            redirect_decision(&parse(raw), 1),
+            RedirectDecision::Follow,
+            "expected follow: {raw}"
+        );
+    }
+    // Hop budget: the 6th redirect (5 previous) is refused even when well-formed.
+    assert_eq!(
+        redirect_decision(&parse("https://file-stal-17.flchat.vn/x"), 5),
+        RedirectDecision::TooManyRedirects
+    );
+    assert_eq!(
+        redirect_decision(&parse("https://file-stal-17.flchat.vn/x"), 4),
+        RedirectDecision::Follow
+    );
+
+    for raw in [
+        "http://file-stal-17.flchat.vn/file/report.pdf",
+        "https://127.0.0.1/file/report.pdf",
+        "https://[::1]/file/report.pdf",
+        "https://user:pass-secret@file-stal-17.flchat.vn/file/report.pdf",
+        "https://file-stal-17.flchat.vn:8443/file/report.pdf",
+        "ftp://file-stal-17.flchat.vn/file/report.pdf",
+    ] {
+        assert_eq!(
+            redirect_decision(&parse(raw), 1),
+            RedirectDecision::InvalidRedirect,
+            "expected refuse: {raw}"
+        );
+    }
+
+    // The audit diagnostic names only the outside-allowlist host; trusted suffixes and
+    // refused hops produce none, and no path/query/token ever leaks into it.
+    let outside = redirect_outside_allowlist_diagnostic(&parse(
+        "https://file-stal-17.flchat.vn/file/report.pdf?token=secret-value",
+    ))
+    .expect("flchat hop must be reported");
+    assert_eq!(
+        outside,
+        "host=file-stal-17.flchat.vn category=redirect-outside-allowlist"
+    );
+    assert!(!outside.contains("secret-value") && !outside.contains("report"));
+    assert_eq!(
+        redirect_outside_allowlist_diagnostic(&parse(
+            "https://file-stal-6.dlfl.vn/file/report.pdf"
+        )),
+        None
+    );
+    assert_eq!(
+        redirect_outside_allowlist_diagnostic(&parse("http://file-stal-17.flchat.vn/x")),
+        None
+    );
+
+    // Separation of duties: flchat.vn is still not a trusted *initial* URL (no cookie
+    // eligibility), only a followable redirect target from a trusted start.
+    assert!(!is_trusted_zalo_download_url(
+        "https://file-stal-17.flchat.vn/file/report.pdf"
+    ));
+    assert!(!is_trusted_zalo_cookie_host(
+        "https://file-stal-17.flchat.vn/file/report.pdf"
+    ));
 }
 
 #[test]
