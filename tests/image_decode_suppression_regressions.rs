@@ -1341,3 +1341,168 @@ async fn explicit_retry_bypasses_decode_suppression_for_thumb_and_hd_keys() {
 
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn no_bytes_fetch_failure_preserves_active_suppression_deadline_and_keeps_transient_without_one()
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let failed_cache = Arc::new(Mutex::new(FailedImageDecodeCache::new(
+        16,
+        Duration::from_secs(1800),
+    )));
+    let cache_srv = failed_cache.clone();
+    let expected_deadline = Arc::new(Mutex::new(None::<Instant>));
+    let deadline_srv = expected_deadline.clone();
+
+    let server = tokio::spawn(async move {
+        for attempt in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let resp = match attempt {
+                0 => {
+                    let (_, deadline) = cache_srv
+                        .lock()
+                        .unwrap()
+                        .record_failure_with_deadline("thumb_no_bytes_race", Instant::now());
+                    *deadline_srv.lock().unwrap() = deadline;
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                }
+                1 => {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                }
+                _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            };
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let race_out = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            format!("http://{addr}/race_503.png"),
+            "thumb_no_bytes_race",
+            dir.path().join("thumb_no_bytes_race.png"),
+            failed_cache.clone(),
+        ),
+        || {},
+    )
+    .await;
+    let transient_out = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            format!("http://{addr}/plain_503.png"),
+            "thumb_no_bytes_transient",
+            dir.path().join("thumb_no_bytes_transient.png"),
+            failed_cache.clone(),
+        ),
+        || {},
+    )
+    .await;
+    let not_found_out = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            format!("http://{addr}/plain_404.png"),
+            "thumb_no_bytes_404",
+            dir.path().join("thumb_no_bytes_404.png"),
+            failed_cache,
+        ),
+        || {},
+    )
+    .await;
+    server.await.unwrap();
+
+    let expected = expected_deadline
+        .lock()
+        .unwrap()
+        .expect("server must have installed suppression deadline");
+    assert!(matches!(
+        race_out,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(d),
+        } if d == expected
+    ));
+    assert!(matches!(
+        transient_out,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: false,
+            retry_after: None,
+        }
+    ));
+    assert!(matches!(
+        not_found_out,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: None,
+        }
+    ));
+}
+
+#[test]
+fn out_of_order_transient_gui_failure_preserves_active_suppression_deadline() {
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_secs(1800);
+    let mut loading = HashSet::from([
+        "thumb_ooo".to_string(),
+        "thumb_post_expiry".to_string(),
+    ]);
+    let mut failures = HashMap::new();
+    let mut deadlines = HashMap::new();
+
+    handle_sticker_fetch_failure_with_deadline(
+        &mut loading,
+        &mut failures,
+        &mut deadlines,
+        "thumb_ooo",
+        t0,
+        true,
+        Some(deadline),
+    );
+    handle_sticker_fetch_failure_with_deadline(
+        &mut loading,
+        &mut failures,
+        &mut deadlines,
+        "thumb_ooo",
+        t0 + Duration::from_secs(1),
+        false,
+        None,
+    );
+
+    assert_eq!(deadlines.get("thumb_ooo"), Some(&deadline));
+    assert!(failures.contains_key("thumb_ooo"));
+    assert!(loading.contains("thumb_ooo"));
+
+    assert_eq!(
+        expire_sticker_fetch_deadlines(&mut loading, &mut failures, &mut deadlines, deadline),
+        1
+    );
+    assert!(!failures.contains_key("thumb_ooo"));
+    assert!(!deadlines.contains_key("thumb_ooo"));
+    assert!(!loading.contains("thumb_ooo"));
+
+    handle_sticker_fetch_failure_with_deadline(
+        &mut loading,
+        &mut failures,
+        &mut deadlines,
+        "thumb_post_expiry",
+        t0,
+        true,
+        Some(deadline),
+    );
+    handle_sticker_fetch_failure_with_deadline(
+        &mut loading,
+        &mut failures,
+        &mut deadlines,
+        "thumb_post_expiry",
+        deadline + Duration::from_secs(1),
+        false,
+        None,
+    );
+    assert!(!deadlines.contains_key("thumb_post_expiry"));
+    assert_eq!(
+        failures.get("thumb_post_expiry").map(|&(attempts, _)| attempts),
+        Some(1)
+    );
+}
+

@@ -11439,6 +11439,29 @@ enum DiskCacheDecodeStep {
     RefetchFromNetwork,
 }
 
+/// Returns a failed preview outcome while preserving any active decode-suppression deadline
+/// concurrently recorded for `key`, keeping the failure transient when no active deadline exists.
+fn failed_preview_outcome_preserving_suppression(
+    failed_decode_cache: &std::sync::Arc<std::sync::Mutex<FailedImageDecodeCache>>,
+    key: &str,
+    permanent: bool,
+) -> ImagePreviewFetchOutcome {
+    if let Some(retry_after) = failed_decode_suppression_deadline(
+        failed_decode_cache,
+        key,
+        crate::clock::monotonic_now(),
+    ) {
+        return ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(retry_after),
+        };
+    }
+    ImagePreviewFetchOutcome::Failed {
+        permanent,
+        retry_after: None,
+    }
+}
+
 async fn fetch_and_decode_image_preview(
     ctx: ImagePreviewFetchContext,
     mut on_decode_failed: impl FnMut(),
@@ -11468,10 +11491,11 @@ async fn fetch_and_decode_image_preview(
 
     if let Some(disk_bytes) = cached_disk {
         let Ok(decode_permit) = ctx.decode_sem.clone().acquire_owned().await else {
-            return ImagePreviewFetchOutcome::Failed {
-                permanent: false,
-                retry_after: None,
-            };
+            return failed_preview_outcome_preserving_suppression(
+                &ctx.failed_decode_cache,
+                &ctx.key,
+                false,
+            );
         };
         let failed_cache = ctx.failed_decode_cache.clone();
         let key = ctx.key.clone();
@@ -11555,10 +11579,11 @@ async fn fetch_and_decode_image_preview(
             }
             Ok(DiskCacheDecodeStep::RefetchFromNetwork) => {}
             Err(_) => {
-                return ImagePreviewFetchOutcome::Failed {
-                    permanent: false,
-                    retry_after: None,
-                };
+                return failed_preview_outcome_preserving_suppression(
+                    &ctx.failed_decode_cache,
+                    &ctx.key,
+                    false,
+                );
             }
         }
     }
@@ -11582,10 +11607,11 @@ async fn fetch_and_decode_image_preview(
         )
     } else {
         let Ok(_fetch_permit) = ctx.fetch_sem.clone().acquire_owned().await else {
-            return ImagePreviewFetchOutcome::Failed {
-                permanent: false,
-                retry_after: None,
-            };
+            return failed_preview_outcome_preserving_suppression(
+                &ctx.failed_decode_cache,
+                &ctx.key,
+                false,
+            );
         };
         let client = ctx.http_client.client().await;
         let fetch_url = crate::store::jxl_to_jpg_url(&ctx.url);
@@ -11670,20 +11696,22 @@ async fn fetch_and_decode_image_preview(
     };
 
     let Some(bytes) = bytes_opt else {
-        return ImagePreviewFetchOutcome::Failed {
-            permanent: permanent_fail,
-            retry_after: None,
-        };
+        return failed_preview_outcome_preserving_suppression(
+            &ctx.failed_decode_cache,
+            &ctx.key,
+            permanent_fail,
+        );
     };
 
     let Ok(decode_permit) = ctx.decode_sem.acquire_owned().await else {
-        return ImagePreviewFetchOutcome::Failed {
-            permanent: false,
-            retry_after: None,
-        };
+        return failed_preview_outcome_preserving_suppression(
+            &ctx.failed_decode_cache,
+            &ctx.key,
+            false,
+        );
     };
-    let failed_cache = ctx.failed_decode_cache;
-    let key = ctx.key;
+    let failed_cache = ctx.failed_decode_cache.clone();
+    let key = ctx.key.clone();
     let cache_path = ctx.cache_path;
     let force_retry = ctx.force_retry;
     let photo_preview = key.starts_with("thumb_");
@@ -11714,24 +11742,8 @@ async fn fetch_and_decode_image_preview(
                     );
                 }
             }
-            if let Some(retry_after) = failed_decode_suppression_deadline(
-                &failed_cache,
-                &key,
-                crate::clock::monotonic_now(),
-            ) {
-                return (
-                    ImagePreviewFetchOutcome::Failed {
-                        permanent: true,
-                        retry_after: Some(retry_after),
-                    },
-                    false,
-                );
-            }
             return (
-                ImagePreviewFetchOutcome::Failed {
-                    permanent: false,
-                    retry_after: None,
-                },
+                failed_preview_outcome_preserving_suppression(&failed_cache, &key, false),
                 false,
             );
         }
@@ -11788,10 +11800,11 @@ async fn fetch_and_decode_image_preview(
             }
             outcome
         }
-        Err(_) => ImagePreviewFetchOutcome::Failed {
-            permanent: false,
-            retry_after: None,
-        },
+        Err(_) => failed_preview_outcome_preserving_suppression(
+            &ctx.failed_decode_cache,
+            &ctx.key,
+            false,
+        ),
     }
 }
 

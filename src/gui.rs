@@ -5189,7 +5189,13 @@ pub fn handle_sticker_fetch_failure_with_deadline(
         failures.insert(key.to_string(), (MAX_STICKER_FETCH_ATTEMPTS, now));
         return false;
     }
-    deadlines.remove(key);
+    if let Some(&existing_deadline) = deadlines.get(key) {
+        if now < existing_deadline {
+            return false;
+        }
+        deadlines.remove(key);
+        failures.remove(key);
+    }
     record_sticker_fetch_failure(failures, key, now);
     false
 }
