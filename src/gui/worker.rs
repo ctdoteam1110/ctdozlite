@@ -11107,6 +11107,8 @@ fn describe_preview_download_error(err: &reqwest::Error, phase: &str) -> String 
         format!("{phase}: hết thời gian chờ kết nối")
     } else if err.is_connect() {
         format!("{phase}: không thể kết nối máy chủ")
+    } else if err.is_redirect() {
+        format!("{phase}: máy chủ chuyển hướng vòng lặp hoặc tới địa chỉ không hợp lệ")
     } else if let Some(code) = err.status() {
         format!("{phase}: máy chủ trả về mã HTTP {code}")
     } else {
