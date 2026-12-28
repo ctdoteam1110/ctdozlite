@@ -1998,6 +1998,7 @@ pub(super) fn preload_disk_sticker_thumbnails(
                 let _ = gui_tx.send(GuiEvent::StickerImageReady {
                     key,
                     image: color_img,
+                    decoded_for: None,
                 });
                 continue;
             } else {
@@ -2050,6 +2051,7 @@ async fn prefetch_missing_sticker_thumbnails(
                             let _ = tx.send(GuiEvent::StickerImageReady {
                                 key,
                                 image: color_img,
+                                decoded_for: None,
                             });
                             ctx.request_repaint();
                         }
@@ -7697,6 +7699,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 .send(GuiEvent::StickerImageReady {
                                                     key,
                                                     image: color_img,
+                                                    decoded_for: None,
                                                 });
                                         }
                                         let s = session_clone.lock().await.clone();
@@ -7904,6 +7907,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             let _ = gui_tx.send(GuiEvent::StickerImageReady {
                                                 key,
                                                 image: color_img,
+                                                decoded_for: None,
                                             });
                                             egui_ctx.request_repaint();
                                         }
@@ -8101,6 +8105,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         // Upgrade legacy JXL cache entries to PNG (#432).
                                         write_cache_bytes_atomically(&cache_path, png_bytes);
                                     }
+                                    let density = ctx_clone.pixels_per_point();
                                     let max_dim = target_decode_max_dim(&key);
                                     let oversized =
                                         dyn_img.width() > max_dim || dyn_img.height() > max_dim;
@@ -8114,7 +8119,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             keep_local_photo_copy(&cache_path, &copy, account_epoch);
                                         }
                                         dyn_img =
-                                            fit_chat_preview(dyn_img, ctx_clone.pixels_per_point());
+                                            fit_chat_preview(dyn_img, density);
                                     } else if oversized && !key.starts_with("ava_") {
                                         dyn_img = dyn_img.thumbnail(max_dim, max_dim);
                                     }
@@ -8166,6 +8171,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
                                             key,
                                             image: color_img,
+                                            decoded_for: Some(density),
                                         });
                                         ctx_clone.request_repaint();
                                     }
@@ -10260,6 +10266,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
                                         key,
                                         image: color_img,
+                                        decoded_for: None,
                                     });
                                     ctx_clone.request_repaint();
                                     return;
@@ -10400,6 +10407,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
                                     key,
                                     image: color_img,
+                                    decoded_for: None,
                                 });
                                 ctx_clone.request_repaint();
                             });

@@ -1544,6 +1544,8 @@ pub enum GuiEvent {
     StickerImageReady {
         key: String,
         image: egui::ColorImage,
+        /// Screen density the image was sized for, when it was sized for one.
+        decoded_for: Option<f32>,
     },
     /// Wake the GUI to drain the latest call video frames.
     VideoFramesReady(std::sync::Arc<VideoFrameMailbox>),
@@ -4035,8 +4037,6 @@ pub struct ZaloGuiApp {
     tall_chat_rows: HashMap<String, f32>,
     /// Screen density the cached chat previews were decoded for.
     preview_pixels_per_point: f32,
-    /// Previews requested before the density went up; their results are dropped and reloaded.
-    outdated_previews: HashSet<String>,
     local_history_request: Option<LocalHistoryRequest>,
     local_history_sequence: u64,
     local_history_failed: bool,
@@ -4936,7 +4936,6 @@ impl ZaloGuiApp {
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
             tall_chat_rows: HashMap::new(),
             preview_pixels_per_point: 0.0,
-            outdated_previews: HashSet::new(),
             local_history_request: None,
             local_history_sequence: 0,
             local_history_failed: false,
@@ -5431,6 +5430,9 @@ pub const TEXTURE_LRU_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 thread_local! {
     static FRAME_TOUCHED_TEXTURES: std::cell::RefCell<HashSet<String>> =
         std::cell::RefCell::new(HashSet::new());
+    /// Epoch of the account whose chats are on screen. During a switch the global epoch already
+    /// belongs to the next account while the previous one is still drawn.
+    static UI_ACCOUNT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static MEDIA_FETCH_SUPPRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BACKUP_MEDIA_SCOPE: std::cell::RefCell<std::sync::Arc<BackupMediaScope>> =
         std::cell::RefCell::new(std::sync::Arc::new(BackupMediaScope {
@@ -5486,9 +5488,9 @@ fn depends_on_density(key: &str) -> bool {
     key.starts_with("thumb_") && !key.starts_with("thumb_backup_")
 }
 
-/// Previews whose result may still arrive decoded for the current density, retries included.
-pub fn previews_in_flight(loading: &HashSet<String>) -> HashSet<String> {
-    loading.iter().filter(|key| depends_on_density(key)).cloned().collect()
+/// True when a preview decoded for `decoded_for` would look blurry at the `current` density.
+pub fn is_outdated_preview(key: &str, decoded_for: f32, current: f32) -> bool {
+    depends_on_density(key) && current > decoded_for * 1.01
 }
 
 pub(super) const CALL_REMOTE_VIDEO_KEYS: [&str; 6] = [
@@ -5650,7 +5652,7 @@ pub(crate) fn queue_sticker_fetch(
         WorkerCmd::FetchStickerImage {
             key: key.clone(),
             url,
-            account_epoch: crate::account_manager::account_epoch(),
+            account_epoch: UI_ACCOUNT_EPOCH.with(std::cell::Cell::get),
         }
     };
     enqueue_fetch_cmd(loading_stickers, failed_stickers, key, cmd);
@@ -6794,7 +6796,6 @@ impl ZaloGuiApp {
             }
             !outdated
         });
-        self.outdated_previews = previews_in_flight(&self.loading_stickers);
         let stale: Vec<String> = self
             .sticker_textures
             .keys()
@@ -10721,14 +10722,14 @@ impl ZaloGuiApp {
                         self.upload_decoded_texture(ctx, key, image);
                     }
                 }
-                GuiEvent::StickerImageReady { key, .. }
-                    if self.outdated_previews.remove(&key) =>
+                GuiEvent::StickerImageReady { key, decoded_for: Some(density), .. }
+                    if is_outdated_preview(&key, density, self.preview_pixels_per_point) =>
                 {
                     self.loading_stickers.remove(&key);
                     self.failed_stickers.remove(&key);
                     ctx.request_repaint();
                 }
-                GuiEvent::StickerImageReady { key, image } => {
+                GuiEvent::StickerImageReady { key, image, .. } => {
                     self.failed_stickers.remove(&key);
                     if is_call_texture_key(&key) {
                         self.upload_decoded_texture(ctx, key, image);
@@ -10808,7 +10809,6 @@ impl ZaloGuiApp {
                     self.show_toast(error);
                 }
                 GuiEvent::StickerImageFailed { key, permanent } => {
-                    self.outdated_previews.remove(&key);
                     let remove_tex = handle_sticker_fetch_failure_ex(
                         &mut self.loading_stickers,
                         &mut self.failed_stickers,
@@ -13089,6 +13089,7 @@ impl ZaloGuiApp {
         );
 
         self.check_events(ctx);
+        UI_ACCOUNT_EPOCH.with(|cell| cell.set(self.active_account_epoch));
         // After the events, so a parked window shows the message that woke this pass.
         #[cfg(target_os = "windows")]
         {

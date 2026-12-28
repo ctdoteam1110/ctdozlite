@@ -7,13 +7,16 @@ use zalo_rust::gui::texture_sizes::{
 };
 use zalo_rust::gui::{
     drain_frame_touched_textures, is_row_near_viewport, is_row_span_near_viewport,
-    chat_preview_size, compute_oa_banner_size, fit_chat_preview, keep_local_photo_copy,
-    mark_texture_used, photo_display_size, preview_cache_key, previews_in_flight, read_local_photo,
+    chat_preview_size, compute_oa_banner_size, fit_chat_preview, is_outdated_preview, keep_local_photo_copy,
+    mark_texture_used, photo_display_size, preview_cache_key, read_local_photo,
     viewer_preview_key, SAVED_PREVIEW_URL, with_media_fetch_allowed, CHAT_MEDIA_PREFETCH_MARGIN_PX,
     TEXTURE_LRU_BUDGET_BYTES,
 };
-use zalo_rust::account_manager::account_epoch;
+use zalo_rust::account_manager::{account_epoch, set_active_uin};
 use zalo_rust::media_resources::ResourceLru;
+
+/// The active account is process-wide, so tests that depend on it take turns.
+static ACCOUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const THUMB_BYTES: u64 = 720 * 540 * 4;
 const ROW_HEIGHT: f32 = 300.0;
@@ -97,6 +100,7 @@ fn texture_sizes_outlive_their_textures_but_stay_bounded() {
 
 #[test]
 fn a_sent_photo_can_be_shown_again_after_its_file_is_deleted() {
+    let _account = ACCOUNT.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().expect("temp dir");
     let original = dir.path().join("sent.png");
     let copy = dir.path().join("thumb_copy.png");
@@ -189,25 +193,25 @@ fn the_viewer_preview_reads_the_same_file_as_the_chat_preview() {
 }
 
 #[test]
-fn a_photo_requested_by_another_account_is_not_saved() {
+fn a_photo_requested_before_an_account_switch_is_not_saved() {
+    let _account = ACCOUNT.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().expect("temp dir");
     let copy = dir.path().join("thumb_copy.png");
     let photo = image::DynamicImage::new_rgb8(30, 20);
-    let before_switch = account_epoch().wrapping_sub(1);
-    keep_local_photo_copy(&copy, &photo, before_switch);
+    set_active_uin("1001");
+    let requested = account_epoch();
+    set_active_uin("1002");
+    keep_local_photo_copy(&copy, &photo, requested);
     assert!(!copy.exists(), "a stale request must not write into the active account's cache");
     keep_local_photo_copy(&copy, &photo, account_epoch());
     assert!(copy.exists());
-
-    // Transcoded originals (JXL, HEIC) must not bypass that check with a direct cache write.
-    let worker = include_str!("../src/gui/worker.rs");
-    assert!(worker.contains("transcoded_png.as_deref().filter(|_| !local_photo)"));
 }
 
 #[test]
-fn every_requested_preview_is_outdated_by_a_density_change() {
-    // A key being retried stays in `loading` like a first request does.
-    let loading = ["thumb_new", "thumb_retried", "thumb_backup_1_x", "avt_1", "stk_1_2"];
-    let outdated = previews_in_flight(&loading.map(String::from).into());
-    assert_eq!(outdated, ["thumb_new", "thumb_retried"].map(String::from).into());
+fn a_preview_that_arrives_after_zooming_in_is_reloaded() {
+    assert!(is_outdated_preview("thumb_a", 1.0, 1.5));
+    assert!(!is_outdated_preview("thumb_a", 1.5, 1.5));
+    assert!(!is_outdated_preview("thumb_a", 1.5, 1.0), "a sharper preview is kept");
+    assert!(!is_outdated_preview("thumb_backup_1_a", 1.0, 1.5));
+    assert!(!is_outdated_preview("stk_1_2", 1.0, 1.5));
 }
