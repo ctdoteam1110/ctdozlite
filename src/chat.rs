@@ -1647,12 +1647,28 @@ pub struct Thread {
     pub vanish: Option<VanishSetting>,
 }
 
+/// Reason why the current user is no longer an active member of a group (#422).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupExitReason {
+    Left,
+    Removed,
+    Blocked,
+    Disbanded,
+}
+
 /// Durable sidebar metadata, including metadata-only startup snapshots.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SidebarPresentation {
     /// Whether the current user is restricted from posting in this group.
     pub posting_restricted: Option<bool>,
+    /// Persisted self-exit reason when the user left, was removed/blocked, or the group disbanded (#422).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_exit_reason: Option<GroupExitReason>,
+    /// Ephemeral marker set by `get_groups` so merging an active group snapshot clears `group_exit_reason`.
+    #[serde(skip)]
+    pub group_membership_active: bool,
     pub members: Vec<SidebarMember>,
     /// Server totalMember only; never inferred from message senders or avatar samples.
     pub member_count: Option<u64>,
@@ -2493,6 +2509,16 @@ pub fn merge_thread_into(
     let same_thread = !target.id.is_empty() && target.id == incoming.id;
     if incoming.presentation.posting_restricted.is_some() {
         target.presentation.posting_restricted = incoming.presentation.posting_restricted;
+    }
+    if incoming.presentation.group_membership_active {
+        target.presentation.group_exit_reason = None;
+    } else if let Some(next_reason) = incoming.presentation.group_exit_reason {
+        let keep_disbanded = target.presentation.group_exit_reason
+            == Some(GroupExitReason::Disbanded)
+            && next_reason == GroupExitReason::Left;
+        if !keep_disbanded {
+            target.presentation.group_exit_reason = Some(next_reason);
+        }
     }
     if incoming_id_is_authoritative && !incoming.id.is_empty() && incoming.id != "0" {
         target.id = incoming.id;
@@ -8431,6 +8457,9 @@ pub fn icon_to_emoji(icon: &str) -> &'static str {
 /// Replace Zalo classic emoticon tokens (`/-strong`, `:B`, `:D`, `:)`, etc.) in message text
 /// with Unicode emoji for display. Only whole whitespace-separated tokens with a known code are
 /// replaced; URLs, timestamps, code blocks, and unknown codes stay verbatim.
+///
+/// Each emoji follows the meaning of Zalo's own icon for the code. Codes whose icon has no
+/// Unicode equivalent (`:v`, `:3`, `:+`, `;-/`, `:-dig`) are left out so they stay as text.
 pub fn text_emoticons_to_emoji(text: &str) -> std::borrow::Cow<'_, str> {
     fn emoji_for(token: &str) -> Option<&'static str> {
         if token.len() < 2 || token.len() > 12 || !token.is_ascii() {
@@ -8449,8 +8478,8 @@ pub fn text_emoticons_to_emoji(text: &str) -> std::borrow::Cow<'_, str> {
             "/-showlove" => "🥰",
             "/-beer" => "🍺",
             "/-coffee" => "☕",
-            "/-bd" => "🎂",
-            "/-cake" => "🍰",
+            "/-bd" => "🔪",
+            "/-cake" => "🎂",
             "/-bome" => "💣",
             "/-shit" => "💩",
             "/-li" => "⚡",
@@ -8459,62 +8488,61 @@ pub fn text_emoticons_to_emoji(text: &str) -> std::borrow::Cow<'_, str> {
             "/-share" => "🤝",
             "/-no" => "🙅",
             "/-loveu" => "🤟",
-            "/-flag" => "🚩",
+            "/-flag" => "🇻🇳",
             ":)" => "🙂",
             ":))" | ":')" => "😂",
             ":d" => "😀",
             ":>" => "😆",
-            ":3" => "😗",
             ":-*" => "😘",
             ":*" => "😙",
-            ":b" | ";8" => "🤓",
-            ";d" => "😄",
-            ";-d" => "😁",
+            ":b" => "😍",
+            ";d" | ";?" => "🤔",
+            ";-d" => "😊",
             ";-)" => "😉",
             ":p" => "😛",
-            ";p" => "😜",
+            ";p" => "🤭",
             ":$" => "😳",
-            ":~" | ":v" => "😏",
-            ":o" | ";o" => "😮",
-            ":-o" => "😲",
+            ":~" => "😟",
+            ":o" => "😮",
+            ":-o" => "🥱",
             ":(" => "🙁",
             ":((" => "😭",
             ":-((" => "😢",
             ":-h" => "😠",
             "--b" => "😓",
-            "x-)" => "😍",
-            "8-)" | "b-)" => "😎",
-            ":q" => "🙄",
-            ";?" => "🤔",
-            ":|" | ":-|" => "😐",
+            "x-)" => "😏",
+            "8-)" => "😎",
+            "b-)" => "😁",
+            ":q" | ";8" => "😫",
+            ";o" => "🙄",
+            ":|" => "😐",
+            ":-|" => "😰",
             ";xx" => "😵",
-            ":--|" => "😑",
-            ";g" | ":;" => "😬",
+            ":--|" => "😔",
+            ";g" => "😋",
+            ":;" => "😎🚬",
             ":z" => "😴",
             ":l" => "😒",
-            "p-(" => "😩",
+            "p-(" | "8*" => "🥺",
             ":-bye" => "👋",
             ":x" => "🤐",
             "|-)" => "😪",
-            ":wipe" => "😅",
+            ":wipe" | "&-(" => "😅",
             ":!" => "😱",
-            "8*" | "8*)" => "🤩",
-            ":-dig" => "🤧",
-            ":t" => "🤢",
-            "&-(" => "🤕",
+            "8*)" => "🤩",
+            ":t" => "🤮",
             ":handclap" => "👏",
             ">-|" | ":-l" => "😤",
-            ":-f" => "😡",
+            ":-f" => "😵‍💫",
             ":-r" => "😖",
-            ";-/" => "😕",
-            ";-x" => "😶",
-            ";-s" => "😰",
-            ";!" | ";-!" => "😨",
-            ";f" => "😈",
-            ";-a" => "😇",
+            ";-x" => "🤫",
+            ";-s" => "😡",
+            ";!" => "😨",
+            ";-!" => "💀",
+            ";f" => "💪",
+            ";-a" => "😲",
             ":-<" => "😞",
             "$-)" => "🤑",
-            ":+" => "🥴",
             _ => return None,
         })
     }
@@ -9527,12 +9555,15 @@ pub async fn get_groups(s: &Session) -> Result<Vec<Thread>> {
     if let Some(map) = data_node.get("gridVerMap").and_then(Value::as_object) {
         for (grid, _ver) in map {
             groups.push(Thread {
-                presentation: Default::default(),
+                presentation: SidebarPresentation {
+                    group_membership_active: true,
+                    ..Default::default()
+                },
                 unread: Default::default(),
                 id: grid.clone(),
                 name: format!("Nhóm {}", grid),
                 preview: String::new(),
-                time: crate::ui::clock(),
+                time: String::new(),
                 avatar: None,
                 is_group: true,
                 messages: Vec::new(),
@@ -17500,6 +17531,10 @@ pub struct GroupControlEvent {
     pub update_members: Vec<GroupEventMember>,
     /// Event timestamp in epoch milliseconds (`0` when absent).
     pub ts_ms: i64,
+    /// Whether `extraData` carried a `featureId` key (self-initiated leave).
+    pub extra_has_feature_id: bool,
+    /// Whether `extraData` carried a `prjName` key (group disband when `featureId` is absent).
+    pub extra_has_prj_name: bool,
 }
 
 fn json_id_string(val: Option<&Value>) -> String {
@@ -17608,6 +17643,20 @@ pub fn extract_group_control_events(data_node: &Value) -> Vec<GroupControlEvent>
                 }
             }
         }
+        let extra = d
+            .get("extraData")
+            .or_else(|| d.get("extra_data"))
+            .or_else(|| c.get("extraData"))
+            .or_else(|| c.get("extra_data"))
+            .and_then(parse_json_object_or_str);
+        let extra_has_feature_id = extra
+            .as_ref()
+            .and_then(|e| e.get("featureId").or_else(|| e.get("feature_id")))
+            .is_some_and(|v| !v.is_null());
+        let extra_has_prj_name = extra
+            .as_ref()
+            .and_then(|e| e.get("prjName").or_else(|| e.get("prj_name")))
+            .is_some_and(|v| !v.is_null());
         out.push(GroupControlEvent {
             group_id,
             act,
@@ -17616,14 +17665,107 @@ pub fn extract_group_control_events(data_node: &Value) -> Vec<GroupControlEvent>
             group_name,
             update_members,
             ts_ms,
+            extra_has_feature_id,
+            extra_has_prj_name,
         });
     }
     out
 }
 
+/// Returns `true` when `ev` represents a group disband event (`prjName` without `featureId`,
+/// or explicit `destroy`/`disband` action).
+pub fn is_group_disband_event(ev: &GroupControlEvent) -> bool {
+    matches!(ev.act.as_str(), "destroy" | "disband")
+        || (ev.act == "leave" && ev.extra_has_prj_name && !ev.extra_has_feature_id)
+}
+
+/// Classify whether `ev` causes the current user (`my_uid`) to exit the group and why (#422).
+pub fn classify_self_group_exit_reason(
+    ev: &GroupControlEvent,
+    my_uid: &str,
+) -> Option<GroupExitReason> {
+    if is_group_disband_event(ev) {
+        return Some(GroupExitReason::Disbanded);
+    }
+    if my_uid.is_empty() {
+        return None;
+    }
+    let targets_self = ev.update_members.iter().any(|m| m.id == my_uid)
+        || (ev.update_members.is_empty() && (ev.source_id == my_uid || ev.source_id.is_empty()));
+    if !targets_self {
+        return None;
+    }
+    match ev.act.as_str() {
+        "remove_member" => Some(GroupExitReason::Removed),
+        "block_member" => Some(GroupExitReason::Blocked),
+        "leave" => {
+            if ev.extra_has_feature_id {
+                Some(GroupExitReason::Left)
+            } else if !ev.source_id.is_empty() && ev.source_id != my_uid {
+                Some(GroupExitReason::Removed)
+            } else {
+                Some(GroupExitReason::Left)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Update `presentation.group_exit_reason` from a [`GroupControlEvent`] for `my_uid` (#422).
+///
+/// Clears `group_exit_reason` on self `join`, sets it on self exit, and prevents a replayed
+/// `Left` event from overwriting an active `Disbanded` state. Returns `true` if changed.
+pub fn apply_group_exit_reason_for_event(
+    presentation: &mut SidebarPresentation,
+    ev: &GroupControlEvent,
+    my_uid: &str,
+) -> bool {
+    if ev.act == "join" && !my_uid.is_empty() {
+        let self_joined = ev.update_members.iter().any(|m| m.id == my_uid)
+            || (ev.update_members.is_empty() && ev.source_id == my_uid);
+        if self_joined && presentation.group_exit_reason.is_some() {
+            presentation.group_exit_reason = None;
+            return true;
+        }
+        return false;
+    }
+    let Some(reason) = classify_self_group_exit_reason(ev, my_uid) else {
+        return false;
+    };
+    if presentation.group_exit_reason == Some(GroupExitReason::Disbanded)
+        && reason != GroupExitReason::Disbanded
+    {
+        return false;
+    }
+    if presentation.group_exit_reason == Some(reason) {
+        return false;
+    }
+    presentation.group_exit_reason = Some(reason);
+    true
+}
+
 /// Deterministic message ID for a [`GroupControlEvent`] so duplicate deliveries
 /// across WebSocket and `lp_control` collapse into one stored system notice.
+///
+/// Disband events hash only `group_id` + `"disband"` + timestamp (ignoring `source_id`
+/// and member list) so replayed disband notifications with a different `sourceId` still
+/// deduplicate to a single notice (#422).
 pub fn group_control_event_msg_id(ev: &GroupControlEvent) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    let mut feed = |s: &str| {
+        for &b in s.as_bytes() {
+            hash ^= u32::from(b);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0193);
+    };
+    let ts_part = if ev.ts_ms > 0 { ev.ts_ms } else { 0 };
+    if is_group_disband_event(ev) {
+        feed(&ev.group_id);
+        feed("disband");
+        return format!("sys_grp_disband_{ts_part}_{hash:08x}");
+    }
     let mut member_keys: Vec<&str> = ev
         .update_members
         .iter()
@@ -17636,15 +17778,6 @@ pub fn group_control_event_msg_id(ev: &GroupControlEvent) -> String {
         })
         .collect();
     member_keys.sort_unstable();
-    let mut hash: u32 = 0x811c_9dc5;
-    let mut feed = |s: &str| {
-        for &b in s.as_bytes() {
-            hash ^= u32::from(b);
-            hash = hash.wrapping_mul(0x0100_0193);
-        }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(0x0100_0193);
-    };
     feed(&ev.group_id);
     feed(&ev.act);
     feed(&ev.source_id);
@@ -17652,7 +17785,6 @@ pub fn group_control_event_msg_id(ev: &GroupControlEvent) -> String {
     for key in member_keys {
         feed(key);
     }
-    let ts_part = if ev.ts_ms > 0 { ev.ts_ms } else { 0 };
     format!("sys_grp_{}_{}_{:08x}", ev.act, ts_part, hash)
 }
 
@@ -17799,6 +17931,26 @@ pub fn format_group_control_event_notice(
             }
         }
         "leave" => {
+            if let Some(reason) = classify_self_group_exit_reason(ev, my_uid) {
+                return match reason {
+                    GroupExitReason::Disbanded => Some("Nhóm đã được giải tán.".to_string()),
+                    GroupExitReason::Left => Some("Bạn đã rời khỏi nhóm.".to_string()),
+                    GroupExitReason::Removed => {
+                        if let Some(actor_name) = actor {
+                            Some(format!("{actor_name} đã xóa bạn khỏi nhóm."))
+                        } else {
+                            Some("Bạn đã bị xóa khỏi nhóm.".to_string())
+                        }
+                    }
+                    GroupExitReason::Blocked => {
+                        if let Some(actor_name) = actor {
+                            Some(format!("{actor_name} đã chặn bạn khỏi nhóm."))
+                        } else {
+                            Some("Bạn đã bị chặn khỏi nhóm.".to_string())
+                        }
+                    }
+                };
+            }
             let mut names = collect_unique_member_names(
                 &ev.update_members,
                 None,
@@ -17816,6 +17968,7 @@ pub fn format_group_control_event_notice(
             }
             Some(format!("{} đã rời khỏi nhóm.", names.join(", ")))
         }
+        "destroy" | "disband" => Some("Nhóm đã được giải tán.".to_string()),
         "remove_member" => {
             let obj_targets = collect_unique_member_names(
                 &ev.update_members,
@@ -17969,7 +18122,8 @@ pub fn is_group_system_notice_text(text: &str) -> bool {
         return false;
     }
     let core = t.strip_suffix('.').map(str::trim_end).unwrap_or(t);
-    core.ends_with(" đã rời khỏi nhóm")
+    core == "Nhóm đã được giải tán"
+        || core.ends_with(" đã rời khỏi nhóm")
         || core.ends_with(" rời khỏi nhóm")
         || core.ends_with(" đã tham gia nhóm")
         || core.ends_with(" tham gia nhóm")

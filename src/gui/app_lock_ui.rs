@@ -690,33 +690,38 @@ fn render_passcode_field(
     let frame_border_focus = had_focus || request_focus;
 
     styled_input_frame(pal, frame_border_focus).show(ui, |ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let toggle_clicked = render_show_toggle_button(ui, pal, show_passcode);
-            let input_w = ui.available_width().max(64.0);
-            let r = ui.add(
-                egui::TextEdit::singleline(buf)
-                    .id(field_id)
-                    .frame(egui::Frame::NONE)
-                    .password(!*show_passcode)
-                    .hint_text(hint)
-                    .desired_width(input_w),
-            );
-            if request_focus {
-                r.request_focus();
-            }
-            if r.changed() {
-                let cleaned = sanitize_passcode_draft(mode, buf);
-                if cleaned != *buf {
-                    *buf = cleaned;
+        let row_w = ui.available_width().max(120.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, 28.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                let toggle_clicked = render_show_toggle_button(ui, pal, show_passcode);
+                let input_w = ui.available_width().max(64.0);
+                let r = ui.add(
+                    egui::TextEdit::singleline(buf)
+                        .id(field_id)
+                        .frame(egui::Frame::NONE)
+                        .password(!*show_passcode)
+                        .hint_text(hint)
+                        .desired_width(input_w),
+                );
+                if request_focus {
+                    r.request_focus();
                 }
-                out.changed = true;
-            }
-            if r.lost_focus() && enter_in_frame {
-                out.enter_pressed = true;
-            }
-            out.toggle_clicked = toggle_clicked;
-            out.has_focus = r.has_focus() || request_focus;
-        });
+                if r.changed() {
+                    let cleaned = sanitize_passcode_draft(mode, buf);
+                    if cleaned != *buf {
+                        *buf = cleaned;
+                    }
+                    out.changed = true;
+                }
+                if r.lost_focus() && enter_in_frame {
+                    out.enter_pressed = true;
+                }
+                out.toggle_clicked = toggle_clicked;
+                out.has_focus = r.has_focus() || request_focus;
+            },
+        );
     });
 
     out

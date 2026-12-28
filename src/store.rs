@@ -3658,6 +3658,13 @@ impl MessageStore {
             // Sentinel: negative keeps the CASE on the stored value.
             (-1, -1)
         };
+        let incoming_read = if !t.last_read_msg_id.is_empty()
+            && t.last_read_msg_id.bytes().all(|b| b.is_ascii_digit())
+        {
+            t.last_read_msg_id.as_str()
+        } else {
+            ""
+        };
         conn.execute(
             "INSERT INTO threads (thread_id, name, is_group, last_ts, vanish_duration_sec, vanish_started_at_sec, last_read_msg_id, contact_name)
              VALUES (?1, ?2, ?3, ?4, CASE WHEN ?5 < 0 THEN 0 ELSE ?5 END, CASE WHEN ?6 < 0 THEN 0 ELSE ?6 END, ?7, ?8)
@@ -3707,7 +3714,19 @@ impl MessageStore {
                      ELSE excluded.vanish_started_at_sec
                  END,
                  last_read_msg_id = CASE
-                     WHEN excluded.last_read_msg_id IS NOT NULL AND excluded.last_read_msg_id != ''
+                     WHEN excluded.last_read_msg_id IS NOT NULL
+                          AND excluded.last_read_msg_id != ''
+                          AND excluded.last_read_msg_id NOT GLOB '*[^0-9]*'
+                          AND (
+                              threads.last_read_msg_id IS NULL
+                              OR threads.last_read_msg_id = ''
+                              OR threads.last_read_msg_id GLOB '*[^0-9]*'
+                              OR length(ltrim(excluded.last_read_msg_id, '0')) > length(ltrim(threads.last_read_msg_id, '0'))
+                              OR (
+                                  length(ltrim(excluded.last_read_msg_id, '0')) = length(ltrim(threads.last_read_msg_id, '0'))
+                                  AND ltrim(excluded.last_read_msg_id, '0') > ltrim(threads.last_read_msg_id, '0')
+                              )
+                          )
                      THEN excluded.last_read_msg_id
                      ELSE threads.last_read_msg_id
                  END",
@@ -3718,7 +3737,7 @@ impl MessageStore {
                 t.last_ts,
                 vanish_dur,
                 vanish_start,
-                t.last_read_msg_id,
+                incoming_read,
                 if contact_name { 1i64 } else { 0i64 },
             ],
         )?;
@@ -3733,14 +3752,43 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Lưu read-point (id tin cuối đã đọc) của 1 thread (#119). Upsert an toàn
-    /// kể cả khi thread chưa có row.
+    /// Lưu read-point (id tin cuối đã đọc) của 1 thread (#119, #433). Upsert an toàn
+    /// kể cả khi thread chưa có row, chỉ cập nhật đơn điệu tăng theo ID số.
     pub fn set_thread_read(&mut self, thread_id: &str, last_msg_id: &str) -> Result<()> {
+        let trimmed_tid = thread_id.trim();
+        let trimmed_msg = last_msg_id.trim();
+        if trimmed_tid.is_empty()
+            || trimmed_msg.is_empty()
+            || !trimmed_msg.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Ok(());
+        }
+        let canonical_group = Self::prefixed_numeric_group_id(trimmed_tid);
+        let is_group_flag = if canonical_group.is_some() { 1i64 } else { 0i64 };
+        let canonical_tid = canonical_group.unwrap_or_else(|| trimmed_tid.to_string());
         self.conn.execute(
-            "INSERT INTO threads (thread_id, last_read_msg_id)
-             VALUES (?1, ?2)
-             ON CONFLICT(thread_id) DO UPDATE SET last_read_msg_id = excluded.last_read_msg_id",
-            params![thread_id, last_msg_id],
+            "INSERT INTO threads (thread_id, is_group, last_read_msg_id)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                 is_group = MAX(COALESCE(threads.is_group, 0), excluded.is_group),
+                 last_read_msg_id = CASE
+                     WHEN excluded.last_read_msg_id IS NOT NULL
+                          AND excluded.last_read_msg_id != ''
+                          AND excluded.last_read_msg_id NOT GLOB '*[^0-9]*'
+                          AND (
+                              threads.last_read_msg_id IS NULL
+                              OR threads.last_read_msg_id = ''
+                              OR threads.last_read_msg_id GLOB '*[^0-9]*'
+                              OR length(ltrim(excluded.last_read_msg_id, '0')) > length(ltrim(threads.last_read_msg_id, '0'))
+                              OR (
+                                  length(ltrim(excluded.last_read_msg_id, '0')) = length(ltrim(threads.last_read_msg_id, '0'))
+                                  AND ltrim(excluded.last_read_msg_id, '0') > ltrim(threads.last_read_msg_id, '0')
+                              )
+                          )
+                     THEN excluded.last_read_msg_id
+                     ELSE threads.last_read_msg_id
+                 END",
+            params![canonical_tid, is_group_flag, trimmed_msg],
         )?;
         Ok(())
     }
@@ -4491,6 +4539,50 @@ impl MessageStore {
     /// Hydrate a bounded page for exactly one conversation.
     pub fn hydrate_thread_page(&self, thread: &mut Thread, limit: usize) -> Result<usize> {
         self.hydrate_single_thread(thread, limit)
+    }
+
+    /// Look up a message in `thread.id` by exact `msg_id` or `cli_msg_id` in SQLite.
+    ///
+    /// If found, hydrates the thread down to (and including) `context_before` messages preceding
+    /// the target so `unique_reference_index` can jump to it. Returns `Ok(true)` when the target
+    /// exists in SQLite and hydration succeeded, or `Ok(false)` when absent.
+    pub fn hydrate_thread_for_reference(
+        &self,
+        thread: &mut Thread,
+        reference: &str,
+        context_before: usize,
+    ) -> Result<bool> {
+        let trimmed = reference.trim();
+        if trimmed.is_empty() || thread.id.is_empty() {
+            return Ok(false);
+        }
+        let target_ts: Option<i64> = match self.conn.query_row(
+            "SELECT ts FROM messages
+             WHERE thread_id = ?1 AND (msg_id = ?2 OR cli_msg_id = ?2)
+             LIMIT 1",
+            params![&thread.id, trimmed],
+            |r| r.get(0),
+        ) {
+            Ok(ts) => Some(ts),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let Some(ts) = target_ts else {
+            return Ok(false);
+        };
+        let newer_or_equal: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND ts >= ?2",
+                params![&thread.id, ts],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let needed_limit = (newer_or_equal.max(1) as usize)
+            .saturating_add(context_before)
+            .max(Self::PRELOAD_MSGS);
+        self.hydrate_single_thread(thread, needed_limit)?;
+        Ok(true)
     }
 
     /// Hydrate a single thread from SQLite without scanning other threads in the database.
