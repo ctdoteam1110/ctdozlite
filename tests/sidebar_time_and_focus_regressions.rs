@@ -167,7 +167,7 @@ fn issue421_sidebar_click_and_notification_focus_composer_without_stealing_in_sw
     let restricted_slice =
         &workspace_src[restricted_end.saturating_sub(140)..restricted_end];
     assert!(
-        restricted_slice.contains("if posting_restricted {")
+        restricted_slice.contains("if composer_locked {")
             && restricted_slice.contains("self.composer_focus_pending = false;"),
         "Posting-restricted groups must safely clear composer_focus_pending"
     );
