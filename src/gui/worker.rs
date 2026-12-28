@@ -8059,22 +8059,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         if !from_network {
                                             let _ = std::fs::remove_file(&cache_path);
                                         }
-                                        // Network bytes no decoder accepts fail deterministically:
-                                        // permanent so the UI uses the fallback URL at once (#432).
-                                        // Corrupt disk-cache entries stay transient to refetch.
+                                        // Photo network failures fail permanently so the UI uses
+                                        // the fallback URL at once (#432); avatar/sticker keys
+                                        // keep bounded retries, and corrupt cache entries refetch.
+                                        let permanent = from_network
+                                            && (key.starts_with("thumb_") || key.starts_with("hd_"));
                                         let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                             key,
-                                            permanent: from_network,
+                                            permanent,
                                         });
                                         ctx_clone.request_repaint();
                                         return;
                                     };
                                     if from_network {
                                         let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
-                                        let _ = std::fs::write(&cache_path, to_cache);
+                                        write_cache_bytes_atomically(&cache_path, to_cache);
                                     } else if let Some(png_bytes) = transcoded_png.as_deref() {
                                         // Upgrade legacy JXL cache entries to PNG (#432).
-                                        let _ = std::fs::write(&cache_path, png_bytes);
+                                        write_cache_bytes_atomically(&cache_path, png_bytes);
                                     }
                                     let max_dim = target_decode_max_dim(&key);
                                     if !key.starts_with("ava_")
@@ -11227,11 +11229,12 @@ pub(crate) fn is_jxl_bytes(bytes: &[u8]) -> bool {
 }
 
 /// Decode JPEG XL bytes with the pure-Rust `jxl-oxide` decoder (via
-/// [`crate::backup::decode_backup_image`]) so Zalo CDN `.jxl` previews render
+/// [`crate::backup::decode_jxl_with_alloc_limit`]) so Zalo CDN `.jxl` previews render
 /// without an external `ffmpeg` binary (#432). On success also returns a PNG
 /// re-encode so the caller caches PNG instead of re-decoding JXL on every hit.
-fn decode_jxl_image(bytes: &[u8]) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
-    let rgba = crate::backup::decode_backup_image(bytes).ok()?;
+pub fn decode_jxl_image(bytes: &[u8]) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
+    const ALLOC_LIMIT: usize = 512 * 1024 * 1024;
+    let rgba = crate::backup::decode_jxl_with_alloc_limit(bytes, ALLOC_LIMIT).ok()?;
     let img = image::DynamicImage::ImageRgba8(rgba);
     let mut png_bytes = Vec::new();
     let png = img
@@ -11242,6 +11245,16 @@ fn decode_jxl_image(bytes: &[u8]) -> Option<(image::DynamicImage, Option<Vec<u8>
         .ok()
         .map(|()| png_bytes);
     Some((img, png))
+}
+
+fn write_cache_bytes_atomically(cache_path: &std::path::Path, bytes: &[u8]) {
+    let tmp_path = cache_path.with_extension("tmp");
+    if std::fs::write(&tmp_path, bytes).is_ok()
+        && std::fs::rename(&tmp_path, cache_path).is_ok()
+    {
+        return;
+    }
+    let _ = std::fs::remove_file(&tmp_path);
 }
 
 /// Decode an image in memory using `image::load_from_memory` (PNG/JPEG/GIF/WebP/BMP/ICO/TIFF/QOI/PNM),

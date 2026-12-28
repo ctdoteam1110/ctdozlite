@@ -3,9 +3,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use zalo_rust::gui::{
-    clamp_progress_fraction, clickable_row_with_bg, decode_image_with_fallback, hd_cache_key,
-    image_viewer_fetch_exhausted, image_viewer_wheel_zoom, load_app_icon, load_app_icon_with_badge,
-    run_bounded_pipe_command,
+    clamp_progress_fraction, clickable_row_with_bg, decode_image_with_fallback, decode_jxl_image,
+    hd_cache_key, image_viewer_fetch_exhausted, image_viewer_wheel_zoom, load_app_icon,
+    load_app_icon_with_badge, run_bounded_pipe_command,
     toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
 
@@ -312,6 +312,17 @@ fn app_icon_and_unread_badge_rasterize_from_svg_while_png_remains_intact() {
 fn issue432_jxl_bytes_decode_natively_without_ffmpeg_and_cache_as_png() {
     let jxl_bytes = include_bytes!("fixtures/3x3_srgb_lossy.jxl");
 
+    // Native entry point only: no `ffmpeg` fallback can satisfy this assertion,
+    // even on machines whose `ffmpeg` understands JPEG XL.
+    let (native_img, native_png) =
+        decode_jxl_image(jxl_bytes).expect("native JXL decoder must decode the fixture");
+    assert_eq!((native_img.width(), native_img.height()), (3, 3));
+    let native_png = native_png.expect("native decode must return a PNG re-encode");
+    assert_eq!(&native_png[..8], b"\x89PNG\r\n\x1a\n");
+    // The GUI route raises the allocation budget above the backup default;
+    // a tiny budget must still be rejected by the decoder.
+    assert!(zalo_rust::backup::decode_jxl_with_alloc_limit(jxl_bytes, 1024).is_err());
+
     // Hint says `.jxl`: pure-Rust `jxl-oxide` must decode even when no `ffmpeg`
     // binary exists on the machine (#432).
     let (img, transcoded_png) = decode_image_with_fallback(
@@ -345,8 +356,12 @@ fn issue432_jxl_bytes_decode_natively_without_ffmpeg_and_cache_as_png() {
         "worker decode path must try the native JXL decoder (#432)"
     );
     assert!(
-        worker_src.contains("permanent: from_network"),
-        "network decode failures must fail permanently so the UI uses the fallback URL (#432)"
+        worker_src.contains("let permanent = from_network"),
+        "photo network decode failures must fail permanently so the UI uses the fallback URL (#432)"
+    );
+    assert!(
+        worker_src.contains("write_cache_bytes_atomically(&cache_path, png_bytes)"),
+        "cache upgrade must not truncate a valid entry on a failed write (#432)"
     );
 }
 
