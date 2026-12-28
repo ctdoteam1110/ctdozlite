@@ -64,7 +64,6 @@ resvg = { version = "0.51.0", default-features = false, features = ["svgz", "ras
 ctdozlite-native-video-codec = { path = "crates/native-video-codec" }
 ctdozlite-native-video-ingress = { path = "crates/native-video-ingress" }
 emojis = "0.9"
-memmap2 = "0.9"
 ctdozlite-native-video-capture = { path = "crates/native-video-capture" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -91,6 +90,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSS
 [target.'cfg(unix)'.dependencies]
 # `flock` for the single-instance GUI lock (already in the tree via other crates).
 libc = "0.2"
+memmap2 = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

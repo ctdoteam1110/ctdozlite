@@ -2188,15 +2188,34 @@ pub(super) fn setup_custom_fonts_with_choice(ctx: &egui::Context, font_choice: &
     build_fonts(ctx, font_choice, with_cjk);
 }
 
-/// Map a system font file instead of copying it to the heap. Only the glyphs in use are loaded,
-/// the pages are shared with other programs, and the OS can drop them under memory pressure.
-///
-/// Not for user-picked font files: rewriting a mapped file in place can crash the app.
-pub fn map_system_font(path: impl AsRef<std::path::Path>) -> Option<egui::FontData> {
-    let file = std::fs::File::open(path).ok()?;
-    // SAFETY: the mapping is read-only, and OS updates replace system fonts with new files.
-    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-    Some(egui::FontData::from_blob(std::sync::Arc::new(map), 0))
+/// Load a system font, mapped instead of copied to the heap when only root can change the file.
+/// Only the glyphs in use are then loaded, the pages are shared with other programs, and the OS
+/// can drop them under memory pressure.
+pub fn load_system_font(path: impl AsRef<std::path::Path>) -> Option<egui::FontData> {
+    let mut file = std::fs::File::open(path).ok()?;
+    #[cfg(unix)]
+    if let Some(map) = map_root_only_file(&file) {
+        return Some(egui::FontData::from_blob(std::sync::Arc::new(map), 0));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+    Some(egui::FontData::from_owned(bytes))
+}
+
+/// Rewriting or truncating a mapped file in place is undefined behavior or a SIGBUS crash, so a
+/// file that this user or any other non-root user can write to is never mapped.
+#[cfg(unix)]
+fn map_root_only_file(file: &std::fs::File) -> Option<memmap2::Mmap> {
+    use std::os::unix::fs::MetadataExt;
+    const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & GROUP_OR_OTHER_WRITE != 0 {
+        return None;
+    }
+    // SAFETY: the mapping is read-only and only root can write to the file. Package managers
+    // replace fonts with a new file, which leaves this mapping intact; root rewriting the font in
+    // place while the app runs is the remaining risk, and we accept it.
+    unsafe { memmap2::Mmap::map(file) }.ok()
 }
 
 /// Build egui fonts; the bundled sans bytes are shared with `screen_capture`.
@@ -2239,7 +2258,7 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
                 "/usr/share/fonts/truetype/segoeui.ttf",
             ];
             for path in candidates {
-                if let Some(font_data) = map_system_font(path) {
+                if let Some(font_data) = load_system_font(path) {
                     fonts.font_data.insert(
                         "selected_font".to_owned(),
                         std::sync::Arc::new(font_data),
@@ -2258,7 +2277,7 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             ];
             for path in candidates {
-                if let Some(font_data) = map_system_font(path) {
+                if let Some(font_data) = load_system_font(path) {
                     fonts.font_data.insert(
                         "selected_font".to_owned(),
                         std::sync::Arc::new(font_data),
@@ -2274,7 +2293,7 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
                 "/System/Library/Fonts/Supplemental/Tahoma.ttf",
             ];
             for path in candidates {
-                if let Some(font_data) = map_system_font(path) {
+                if let Some(font_data) = load_system_font(path) {
                     fonts.font_data.insert(
                         "selected_font".to_owned(),
                         std::sync::Arc::new(font_data),
@@ -2332,7 +2351,7 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
     ];
 
     for path in font_candidates {
-        if let Some(font_data) = map_system_font(path) {
+        if let Some(font_data) = load_system_font(path) {
             fonts.font_data.insert(
                 "vietnamese_font".to_owned(),
                 std::sync::Arc::new(font_data),
@@ -2355,7 +2374,7 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
         "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
     ];
     for path in cjk_candidates.into_iter().filter(|_| with_cjk) {
-        if let Some(font_data) = map_system_font(path) {
+        if let Some(font_data) = load_system_font(path) {
             fonts
                 .font_data
                 .insert("cjk_font".to_owned(), std::sync::Arc::new(font_data));
@@ -2416,7 +2435,7 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
 
     let load_os_font_first = |fonts: &mut egui::FontDefinitions, key: &str, paths: &[&str]| {
         for p in paths {
-            if let Some(font_data) = map_system_font(p) {
+            if let Some(font_data) = load_system_font(p) {
                 fonts.font_data.insert(key.to_owned(), font_data.into());
                 return true;
             }
@@ -2703,3 +2722,24 @@ mod emoji_layout_tests {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod system_font_tests {
+    use eframe::egui;
+
+    /// Checks whichever of these fonts the machine has; both are first in their candidate list.
+    #[test]
+    fn build_fonts_maps_installed_system_fonts() {
+        let ctx = egui::Context::default();
+        super::build_fonts(&ctx, "default", true);
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read memory maps");
+        for path in [
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ] {
+            assert!(
+                !std::path::Path::new(path).exists() || maps.contains(path),
+                "{path} was copied to the heap; load system fonts with load_system_font()"
+            );
+        }
+    }
+}
