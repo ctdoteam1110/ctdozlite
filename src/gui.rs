@@ -46,7 +46,7 @@ pub(crate) mod workspace;
 pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
 pub use worker::{
     chat_preview_size, decode_image_with_fallback, fit_chat_preview, keep_local_photo_copy,
-    preview_cache_key, read_local_photo, viewer_preview_key,
+    preview_cache_key, read_local_photo, viewer_preview_key, SAVED_PREVIEW_URL,
 };
 pub use workspace::{
     compute_chat_folder_entry_layout, extract_active_mention_query,
@@ -4035,6 +4035,8 @@ pub struct ZaloGuiApp {
     tall_chat_rows: HashMap<String, f32>,
     /// Screen density the cached chat previews were decoded for.
     preview_pixels_per_point: f32,
+    /// Previews requested before the density went up; their results are dropped and reloaded.
+    outdated_previews: HashSet<String>,
     local_history_request: Option<LocalHistoryRequest>,
     local_history_sequence: u64,
     local_history_failed: bool,
@@ -4934,6 +4936,7 @@ impl ZaloGuiApp {
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
             tall_chat_rows: HashMap::new(),
             preview_pixels_per_point: 0.0,
+            outdated_previews: HashSet::new(),
             local_history_request: None,
             local_history_sequence: 0,
             local_history_failed: false,
@@ -5478,6 +5481,11 @@ pub fn drain_frame_touched_textures() -> HashSet<String> {
     })
 }
 
+/// Chat previews are decoded for the screen density; restored backup images are not.
+fn depends_on_density(key: &str) -> bool {
+    key.starts_with("thumb_") && !key.starts_with("thumb_backup_")
+}
+
 pub(super) const CALL_REMOTE_VIDEO_KEYS: [&str; 6] = [
     "call_remote_video",
     "call_remote_video_1",
@@ -5634,7 +5642,11 @@ pub(crate) fn queue_sticker_fetch(
             media_id: media_id.to_owned(),
         }
     } else {
-        WorkerCmd::FetchStickerImage { key: key.clone(), url }
+        WorkerCmd::FetchStickerImage {
+            key: key.clone(),
+            url,
+            account_epoch: crate::account_manager::account_epoch(),
+        }
     };
     enqueue_fetch_cmd(loading_stickers, failed_stickers, key, cmd);
 }
@@ -6770,10 +6782,23 @@ impl ZaloGuiApp {
         if previous <= 0.0 || pixels_per_point <= previous * 1.01 {
             return;
         }
+        self.pending_texture_uploads.retain(|(key, _)| {
+            let outdated = depends_on_density(key);
+            if outdated {
+                self.loading_stickers.remove(key);
+            }
+            !outdated
+        });
+        self.outdated_previews = self
+            .loading_stickers
+            .iter()
+            .filter(|key| depends_on_density(key) && !self.failed_stickers.contains_key(*key))
+            .cloned()
+            .collect();
         let stale: Vec<String> = self
             .sticker_textures
             .keys()
-            .filter(|key| key.starts_with("thumb_"))
+            .filter(|key| depends_on_density(key))
             .cloned()
             .collect();
         for key in stale {
@@ -10696,6 +10721,12 @@ impl ZaloGuiApp {
                         self.upload_decoded_texture(ctx, key, image);
                     }
                 }
+                GuiEvent::StickerImageReady { key, .. }
+                    if self.outdated_previews.remove(&key) =>
+                {
+                    self.loading_stickers.remove(&key);
+                    ctx.request_repaint();
+                }
                 GuiEvent::StickerImageReady { key, image } => {
                     self.failed_stickers.remove(&key);
                     if is_call_texture_key(&key) {
@@ -10776,6 +10807,7 @@ impl ZaloGuiApp {
                     self.show_toast(error);
                 }
                 GuiEvent::StickerImageFailed { key, permanent } => {
+                    self.outdated_previews.remove(&key);
                     let remove_tex = handle_sticker_fetch_failure_ex(
                         &mut self.loading_stickers,
                         &mut self.failed_stickers,

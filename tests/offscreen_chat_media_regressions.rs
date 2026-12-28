@@ -9,7 +9,7 @@ use zalo_rust::gui::{
     drain_frame_touched_textures, is_row_near_viewport, is_row_span_near_viewport,
     chat_preview_size, compute_oa_banner_size, fit_chat_preview, keep_local_photo_copy,
     mark_texture_used, photo_display_size, preview_cache_key, read_local_photo,
-    viewer_preview_key, with_media_fetch_allowed, CHAT_MEDIA_PREFETCH_MARGIN_PX,
+    viewer_preview_key, SAVED_PREVIEW_URL, with_media_fetch_allowed, CHAT_MEDIA_PREFETCH_MARGIN_PX,
     TEXTURE_LRU_BUDGET_BYTES,
 };
 use zalo_rust::media_resources::ResourceLru;
@@ -114,6 +114,10 @@ fn a_sent_photo_can_be_shown_again_after_its_file_is_deleted() {
     std::fs::remove_file(&original).expect("delete original");
     assert_eq!(size(read_local_photo(&original, Some(&copy))), (30, 20));
     assert!(read_local_photo(&original, None).is_none());
+
+    // An image file opened without a known URL still finds its saved copy.
+    let unnamed = SAVED_PREVIEW_URL.strip_prefix("local://").expect("a local source");
+    assert_eq!(size(read_local_photo(unnamed.as_ref(), Some(&copy))), (30, 20));
 }
 
 #[test]
@@ -170,6 +174,7 @@ fn chat_previews_keep_their_shape_and_are_not_upscaled() {
     assert_eq!(chat_preview_size(200, 100, 2.0), (200, 100));
     assert_eq!(chat_preview_size(1440, 1080, 1.25), (450, 338));
     assert_eq!(chat_preview_size(1440, 1080, 3.0), (720, 540));
+    assert_eq!(chat_preview_size(746, 2238, 1.0), (241, 720), "rounding stays inside the cap");
     assert_eq!(chat_preview_size(1440, 1080, 0.5), chat_preview_size(1440, 1080, 1.0));
     let fitted = fit_chat_preview(image::DynamicImage::new_rgb8(2880, 2160), 1.25);
     assert_eq!((fitted.width(), fitted.height()), (450, 338));

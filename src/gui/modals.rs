@@ -14773,14 +14773,14 @@ impl ZaloGuiApp {
             .as_ref()
             .is_none_or(|hk| self.failed_stickers.contains_key(hk));
         if hd_failed {
-            if let Some(url) = viewer
+            // Image files are not part of the gallery, so their thumbnail URL is unknown here.
+            let url = viewer
                 .gallery
                 .get(viewer.gallery_index)
-                .filter(|g| g.tex_key == viewer.tex_key)
-                .map(|g| g.thumb_url.clone())
-            {
-                self.request_sticker_image(preview_key.clone(), url);
-            }
+                .filter(|g| g.tex_key == viewer.tex_key && !g.thumb_url.is_empty())
+                .map_or(crate::gui::SAVED_PREVIEW_URL, |g| g.thumb_url.as_str())
+                .to_string();
+            self.request_sticker_image(preview_key.clone(), url);
         }
         let active_tex = if let Some(tex) = viewer
             .hd_tex_key
@@ -14936,6 +14936,8 @@ impl ZaloGuiApp {
                         if retry_resp.clicked() {
                             self.failed_stickers.remove(&viewer.tex_key);
                             self.loading_stickers.remove(&viewer.tex_key);
+                            self.failed_stickers.remove(&preview_key);
+                            self.loading_stickers.remove(&preview_key);
                             if let Some(hk) = viewer.hd_tex_key.take() {
                                 self.failed_stickers.remove(&hk);
                                 self.loading_stickers.remove(&hk);
@@ -17712,6 +17714,7 @@ impl ZaloGuiApp {
                                 let _ = tx.send(WorkerCmd::FetchStickerImage {
                                     key: ckey.clone(),
                                     url: prof.cover_url.clone(),
+                                    account_epoch: crate::account_manager::account_epoch(),
                                 });
                             }
                         }
@@ -18018,6 +18021,7 @@ impl ZaloGuiApp {
                                     let _ = tx.send(WorkerCmd::FetchStickerImage {
                                         key: mkey.clone(),
                                         url: m.thumbnail.clone(),
+                                        account_epoch: crate::account_manager::account_epoch(),
                                     });
                                 }
                             }
@@ -18127,6 +18131,7 @@ impl ZaloGuiApp {
                                                     let _ = tx.send(WorkerCmd::FetchStickerImage {
                                                         key: mkey.clone(),
                                                         url: m.thumbnail.clone(),
+                                                        account_epoch: crate::account_manager::account_epoch(),
                                                     });
                                                 }
                                             }
@@ -18386,6 +18391,7 @@ impl ZaloGuiApp {
                                 let _ = tx.send(WorkerCmd::FetchStickerImage {
                                     key: tkey.clone(),
                                     url: item.thumbnail.clone(),
+                                    account_epoch: crate::account_manager::account_epoch(),
                                 });
                             }
                         }

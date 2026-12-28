@@ -906,6 +906,8 @@ pub enum WorkerCmd {
     FetchStickerImage {
         key: String,
         url: String,
+        /// `account_epoch()` when the request was made.
+        account_epoch: u64,
     },
     /// Decode a restored image for the originating account's cache generation.
     FetchBackupImage {
@@ -7876,8 +7878,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx.request_repaint();
                             });
                         }
-                        WorkerCmd::FetchStickerImage { key, url } => {
-                            let account_epoch = crate::account_manager::account_epoch();
+                        WorkerCmd::FetchStickerImage { key, url, account_epoch } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
@@ -11273,7 +11274,8 @@ pub fn chat_preview_size(w: u32, h: u32, pixels_per_point: f32) -> (u32, u32) {
     let scale = (fit.max(cover) * pixels_per_point.max(1.0))
         .min(PREVIEW_MAX_SIDE / wf.max(hf))
         .min(1.0);
-    let side = |v: f32| (v * scale).ceil().max(1.0) as u32;
+    // Rounding can push the capped side just past the limit.
+    let side = |v: f32| (v * scale).ceil().min(PREVIEW_MAX_SIDE).max(1.0) as u32;
     (side(wf).min(w.max(1)), side(hf).min(h.max(1)))
 }
 
@@ -11293,6 +11295,10 @@ pub fn fit_chat_preview(img: image::DynamicImage, pixels_per_point: f32) -> imag
 }
 
 const VIEWER_PREVIEW_PREFIX: &str = "view_";
+
+/// Source of a viewer preview whose URL is unknown: names no file, so [`read_local_photo`]
+/// falls back to the copy saved in the disk cache and nothing is downloaded.
+pub const SAVED_PREVIEW_URL: &str = "local://";
 
 /// Texture key of the full-size preview shown in the image viewer when the HD file is gone.
 pub fn viewer_preview_key(thumb_key: &str) -> String {
