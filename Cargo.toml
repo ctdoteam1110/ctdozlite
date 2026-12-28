@@ -64,6 +64,7 @@ resvg = { version = "0.51.0", default-features = false, features = ["svgz", "ras
 ctdozlite-native-video-codec = { path = "crates/native-video-codec" }
 ctdozlite-native-video-ingress = { path = "crates/native-video-ingress" }
 emojis = "0.9"
+memmap2 = "0.9"
 ctdozlite-native-video-capture = { path = "crates/native-video-capture" }
 
 [target.'cfg(target_os = "linux")'.dependencies]

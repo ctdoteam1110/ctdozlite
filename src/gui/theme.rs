@@ -2165,8 +2165,8 @@ pub(crate) fn is_cjk(c: char) -> bool {
         | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF)
 }
 
-/// Load the CJK fallback the first time Han / Kana / Hangul text shows up. msyh.ttc alone is
-/// ~20 MB held in memory for the whole run, which a Vietnamese-only user never needs.
+/// Load the CJK fallback the first time Han / Kana / Hangul text shows up; a Vietnamese-only
+/// user never needs it.
 pub(super) fn ensure_cjk_font<'a>(ctx: &egui::Context, mut texts: impl Iterator<Item = &'a str>) {
     use std::sync::atomic::Ordering;
     if CJK_LOADED.load(Ordering::Relaxed) || !texts.any(|t| t.chars().any(is_cjk)) {
@@ -2186,6 +2186,17 @@ pub(super) fn setup_custom_fonts_with_choice(ctx: &egui::Context, font_choice: &
     }
     let with_cjk = CJK_LOADED.load(std::sync::atomic::Ordering::Relaxed);
     build_fonts(ctx, font_choice, with_cjk);
+}
+
+/// Map a system font file instead of copying it to the heap. Only the glyphs in use are loaded,
+/// the pages are shared with other programs, and the OS can drop them under memory pressure.
+///
+/// Not for user-picked font files: rewriting a mapped file in place can crash the app.
+pub fn map_system_font(path: impl AsRef<std::path::Path>) -> Option<egui::FontData> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: the mapping is read-only, and OS updates replace system fonts with new files.
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    Some(egui::FontData::from_blob(std::sync::Arc::new(map), 0))
 }
 
 /// Build egui fonts; the bundled sans bytes are shared with `screen_capture`.
@@ -2228,10 +2239,10 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
                 "/usr/share/fonts/truetype/segoeui.ttf",
             ];
             for path in candidates {
-                if let Ok(font_data) = std::fs::read(path) {
+                if let Some(font_data) = map_system_font(path) {
                     fonts.font_data.insert(
                         "selected_font".to_owned(),
-                        std::sync::Arc::new(egui::FontData::from_owned(font_data)),
+                        std::sync::Arc::new(font_data),
                     );
                     selected_font_loaded = true;
                     break;
@@ -2247,10 +2258,10 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             ];
             for path in candidates {
-                if let Ok(font_data) = std::fs::read(path) {
+                if let Some(font_data) = map_system_font(path) {
                     fonts.font_data.insert(
                         "selected_font".to_owned(),
-                        std::sync::Arc::new(egui::FontData::from_owned(font_data)),
+                        std::sync::Arc::new(font_data),
                     );
                     selected_font_loaded = true;
                     break;
@@ -2263,10 +2274,10 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
                 "/System/Library/Fonts/Supplemental/Tahoma.ttf",
             ];
             for path in candidates {
-                if let Ok(font_data) = std::fs::read(path) {
+                if let Some(font_data) = map_system_font(path) {
                     fonts.font_data.insert(
                         "selected_font".to_owned(),
-                        std::sync::Arc::new(egui::FontData::from_owned(font_data)),
+                        std::sync::Arc::new(font_data),
                     );
                     selected_font_loaded = true;
                     break;
@@ -2321,10 +2332,10 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
     ];
 
     for path in font_candidates {
-        if let Ok(font_data) = std::fs::read(path) {
+        if let Some(font_data) = map_system_font(path) {
             fonts.font_data.insert(
                 "vietnamese_font".to_owned(),
-                std::sync::Arc::new(egui::FontData::from_owned(font_data)),
+                std::sync::Arc::new(font_data),
             );
             break;
         }
@@ -2344,10 +2355,10 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
         "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
     ];
     for path in cjk_candidates.into_iter().filter(|_| with_cjk) {
-        if let Ok(font_data) = std::fs::read(path) {
+        if let Some(font_data) = map_system_font(path) {
             fonts
                 .font_data
-                .insert("cjk_font".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(font_data)));
+                .insert("cjk_font".to_owned(), std::sync::Arc::new(font_data));
             break;
         }
     }
@@ -2405,10 +2416,8 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
 
     let load_os_font_first = |fonts: &mut egui::FontDefinitions, key: &str, paths: &[&str]| {
         for p in paths {
-            if let Ok(bytes) = std::fs::read(p) {
-                fonts
-                    .font_data
-                    .insert(key.to_owned(), egui::FontData::from_owned(bytes).into());
+            if let Some(font_data) = map_system_font(p) {
+                fonts.font_data.insert(key.to_owned(), font_data.into());
                 return true;
             }
         }

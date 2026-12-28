@@ -80,7 +80,7 @@ pub use modals::{
 pub use i18n::UiLang;
 pub use theme::{
     clickable_row_with_bg, emoji_to_tex_key, load_app_icon, load_app_icon_with_badge, lucide,
-    render_tray_icon_with_badge, REACTION_LIST,
+    map_system_font, render_tray_icon_with_badge, REACTION_LIST,
 };
 pub use worker::{execute_edit_commit, EditCommitOutcome, WorkerCmd};
 #[cfg(windows)]
