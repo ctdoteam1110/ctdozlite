@@ -11379,13 +11379,14 @@ pub fn read_local_photo(
 
 /// Save the preview of a local photo, so it can be shown again after its texture was evicted
 /// even when the original file is gone. Nothing is written once the account that asked for it
-/// (`requested_epoch`) is no longer active, since `cache_path` may belong to the next one.
+/// (`requested_epoch`) is no longer active, since `cache_path` may belong to the next one. An
+/// existing copy is kept: sending a photo already stores its original there at full resolution.
 pub fn keep_local_photo_copy(
     cache_path: &std::path::Path,
     preview: &image::DynamicImage,
     requested_epoch: u64,
 ) {
-    if requested_epoch != crate::account_manager::account_epoch() {
+    if requested_epoch != crate::account_manager::account_epoch() || cache_path.exists() {
         return;
     }
     let mut png = std::io::Cursor::new(Vec::new());

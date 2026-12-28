@@ -208,6 +208,16 @@ fn a_photo_requested_before_an_account_switch_is_not_saved() {
 }
 
 #[test]
+fn the_full_size_copy_of_a_sent_photo_is_not_replaced_by_its_preview() {
+    let _account = ACCOUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("temp dir");
+    let copy = dir.path().join("thumb_copy.png");
+    image::DynamicImage::new_rgb8(1600, 1200).save(&copy).expect("full-size copy");
+    keep_local_photo_copy(&copy, &image::DynamicImage::new_rgb8(720, 540), account_epoch());
+    assert_eq!(image::image_dimensions(&copy).expect("saved copy"), (1600, 1200));
+}
+
+#[test]
 fn a_preview_that_arrives_after_zooming_in_is_reloaded() {
     assert!(is_outdated_preview("thumb_a", 1.0, 1.5));
     assert!(!is_outdated_preview("thumb_a", 1.5, 1.5));
