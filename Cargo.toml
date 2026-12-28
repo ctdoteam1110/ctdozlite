@@ -67,6 +67,8 @@ emojis = "0.9"
 ctdozlite-native-video-capture = { path = "crates/native-video-capture" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Direct X11 image clipboard ownership so large PNG copies stay alive without xclip INCR stalls (#420; already in the tree via egui-winit).
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
 ksni = "0.3"
 raw-window-handle = "0.6"

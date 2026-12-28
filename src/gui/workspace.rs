@@ -42,6 +42,26 @@ pub fn filter_quick_message_candidates(
         .collect()
 }
 
+/// Vertical prefetch margin (logical pixels) above and below the chat stream viewport
+/// within which off-screen rows may still enqueue media fetches (#432).
+pub const CHAT_MEDIA_PREFETCH_MARGIN_PX: f32 = 600.0;
+
+/// Returns `true` when a message row starting at `row_top_y` is inside or near `clip_rect`
+/// so off-screen messages in long group chats do not flood `media_decode_sem` (#432).
+pub fn is_row_near_viewport(row_top_y: f32, clip_rect: Rect, margin_px: f32) -> bool {
+    if !row_top_y.is_finite()
+        || !clip_rect.min.y.is_finite()
+        || !clip_rect.max.y.is_finite()
+        || clip_rect.height() <= 0.0
+    {
+        return true;
+    }
+    let m = margin_px.max(0.0);
+    let max_row_height_allowance = 600.0;
+    row_top_y >= clip_rect.min.y - m - max_row_height_allowance
+        && row_top_y <= clip_rect.max.y + m
+}
+
 /// Options for [`render_chat_stream_frame`].
 pub struct ChatStreamFrameOpts<'a> {
     pub central_rect: Rect,
@@ -9773,7 +9793,15 @@ impl ZaloGuiApp {
                                                     ui.add_space(10.0);
                                                 }
 
-                                                let row = ui.scope(|ui| {
+                                                let row_near_viewport = row_holds_jump
+                                                    || is_row_near_viewport(
+                                                        ui.cursor().top(),
+                                                        ui.clip_rect(),
+                                                        CHAT_MEDIA_PREFETCH_MARGIN_PX,
+                                                    );
+                                                let row = crate::gui::with_media_fetch_allowed(
+                                                    row_near_viewport,
+                                                    || ui.scope(|ui| {
                                                     if is_system_notice_message(msg) {
                                                         render_system_notice_pill(ui, msg, pal);
                                                         ui.add_space(6.0);
@@ -9938,7 +9966,7 @@ impl ZaloGuiApp {
                                                         16.0
                                                     };
                                                     ui.add_space(space);
-                                                });
+                                                }));
                                                 if row_holds_jump {
                                                     // Highlight the whole album, but scroll to the quoted photo:
                                                     // an expanded album can be taller than the view.

@@ -862,18 +862,45 @@ pub(super) fn read_clipboard_image_to_png(
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        // Wayland (`wl-paste --type image/png`) or X11 (`xclip -selection clipboard -t image/png -o`)
-        for (prog, args) in [
-            ("wl-paste", &["--no-newline", "--type", "image/png"][..]),
-            (
-                "xclip",
-                &["-selection", "clipboard", "-t", "image/png", "-o"][..],
-            ),
-        ] {
-            if let Ok(out) = std::process::Command::new(prog).args(args).output() {
-                if out.status.success() && out.stdout.len() > 8 {
-                    if let Ok(dyn_img) = image::load_from_memory(&out.stdout) {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland {
+            let mut cmd = std::process::Command::new("wl-paste");
+            cmd.args(["--no-newline", "--type", "image/png"]);
+            if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                &mut cmd,
+                None,
+                crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                32 * 1024 * 1024,
+            ) {
+                if out.len() > 8 {
+                    if let Ok(dyn_img) = image::load_from_memory(&out) {
                         return finalize_clipboard_rgba_image(dyn_img.to_rgba8());
+                    }
+                }
+            }
+        }
+        let mut targets_cmd = std::process::Command::new("xclip");
+        targets_cmd.args(["-selection", "clipboard", "-o", "-t", "TARGETS"]);
+        if let Ok(targets_bytes) = crate::clipboard_dib::run_clipboard_command_bounded(
+            &mut targets_cmd,
+            None,
+            crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+            64 * 1024,
+        ) {
+            let targets = String::from_utf8_lossy(&targets_bytes);
+            if crate::clipboard_dib::x11_targets_advertise_image(&targets) {
+                let mut img_cmd = std::process::Command::new("xclip");
+                img_cmd.args(["-selection", "clipboard", "-t", "image/png", "-o"]);
+                if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                    &mut img_cmd,
+                    None,
+                    crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                    32 * 1024 * 1024,
+                ) {
+                    if out.len() > 8 {
+                        if let Ok(dyn_img) = image::load_from_memory(&out) {
+                            return finalize_clipboard_rgba_image(dyn_img.to_rgba8());
+                        }
                     }
                 }
             }
@@ -1021,13 +1048,41 @@ pub(super) fn read_clipboard_text() -> Option<String> {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        for (prog, args) in [
-            ("wl-paste", &["--no-newline"][..]),
-            ("xclip", &["-selection", "clipboard", "-o"][..]),
-        ] {
-            if let Ok(out) = std::process::Command::new(prog).args(args).output() {
-                if out.status.success() {
-                    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland {
+            let mut cmd = std::process::Command::new("wl-paste");
+            cmd.args(["--no-newline"]);
+            if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                &mut cmd,
+                None,
+                crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                4 * 1024 * 1024,
+            ) {
+                let text = String::from_utf8_lossy(&out).into_owned();
+                if !text.trim().is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        let mut targets_cmd = std::process::Command::new("xclip");
+        targets_cmd.args(["-selection", "clipboard", "-o", "-t", "TARGETS"]);
+        if let Ok(targets_bytes) = crate::clipboard_dib::run_clipboard_command_bounded(
+            &mut targets_cmd,
+            None,
+            crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+            64 * 1024,
+        ) {
+            let targets = String::from_utf8_lossy(&targets_bytes);
+            if crate::clipboard_dib::x11_targets_advertise_text(&targets) {
+                let mut text_cmd = std::process::Command::new("xclip");
+                text_cmd.args(["-selection", "clipboard", "-o"]);
+                if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                    &mut text_cmd,
+                    None,
+                    crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                    4 * 1024 * 1024,
+                ) {
+                    let text = String::from_utf8_lossy(&out).into_owned();
                     if !text.trim().is_empty() {
                         return Some(text);
                     }
