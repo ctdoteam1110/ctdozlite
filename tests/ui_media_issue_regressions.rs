@@ -3,8 +3,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use zalo_rust::gui::{
-    clamp_progress_fraction, clickable_row_with_bg, hd_cache_key, image_viewer_fetch_exhausted,
-    image_viewer_wheel_zoom, load_app_icon, load_app_icon_with_badge, run_bounded_pipe_command,
+    clamp_progress_fraction, clickable_row_with_bg, decode_image_with_fallback, hd_cache_key,
+    image_viewer_fetch_exhausted, image_viewer_wheel_zoom, load_app_icon, load_app_icon_with_badge,
+    run_bounded_pipe_command,
     toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
 
@@ -252,7 +253,6 @@ fn image_viewer_wheel_zooms_one_quarter_step_per_notch() {
     assert_eq!(image_viewer_wheel_zoom(0.25, -0.3, -notch, notch), (0.25, 0.0));
     assert_eq!(image_viewer_wheel_zoom(8.0, 0.3, notch * 3.0, notch), (8.0, 0.0));
 }
-
 #[test]
 fn app_icon_and_unread_badge_rasterize_from_svg_while_png_remains_intact() {
     let icon = load_app_icon().expect("SVG app icon must rasterize cleanly");
@@ -307,3 +307,46 @@ fn app_icon_and_unread_badge_rasterize_from_svg_while_png_remains_intact() {
     let png_meta = std::fs::metadata(&png_path).expect("src/assets/app_icon.png must remain on disk");
     assert!(png_meta.len() > 0, "src/assets/app_icon.png must remain non-empty");
 }
+
+#[test]
+fn issue432_jxl_bytes_decode_natively_without_ffmpeg_and_cache_as_png() {
+    let jxl_bytes = include_bytes!("fixtures/3x3_srgb_lossy.jxl");
+
+    // Hint says `.jxl`: pure-Rust `jxl-oxide` must decode even when no `ffmpeg`
+    // binary exists on the machine (#432).
+    let (img, transcoded_png) = decode_image_with_fallback(
+        jxl_bytes,
+        "https://b-f12.zdn.vn/jxl/photo123.jxl?jxlstatus=1",
+    )
+    .expect("JXL fixture must decode via the native JXL path");
+    assert_eq!((img.width(), img.height()), (3, 3));
+
+    // The transcoded payload must be a loadable PNG so the disk cache stores
+    // PNG (fast re-decode on scroll-back) instead of re-decoding JXL each hit.
+    let png_bytes = transcoded_png.expect("JXL decode must return a PNG re-encode for caching");
+    assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let cached = image::load_from_memory(&png_bytes).expect("transcoded cache payload must be PNG");
+    assert_eq!((cached.width(), cached.height()), (3, 3));
+
+    // CDN can return JXL bytes at the converted `.jpg` URL: magic-byte
+    // detection must still route to the native decoder.
+    let (img_by_magic, _) =
+        decode_image_with_fallback(jxl_bytes, "https://b-f12.zdn.vn/jpg/photo123.jpg")
+            .expect("JXL magic bytes must decode regardless of the hint extension");
+    assert_eq!((img_by_magic.width(), img_by_magic.height()), (3, 3));
+
+    // Undecodable bytes still fail (the worker now reports those network
+    // failures as permanent instead of retrying every 30s, #432).
+    assert!(decode_image_with_fallback(b"not an image", "https://example.invalid/x.jpg").is_none());
+
+    let worker_src = include_str!("../src/gui/worker.rs");
+    assert!(
+        worker_src.contains("decode_jxl_image(bytes)"),
+        "worker decode path must try the native JXL decoder (#432)"
+    );
+    assert!(
+        worker_src.contains("permanent: from_network"),
+        "network decode failures must fail permanently so the UI uses the fallback URL (#432)"
+    );
+}
+
