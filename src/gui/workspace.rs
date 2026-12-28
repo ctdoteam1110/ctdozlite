@@ -46,6 +46,9 @@ pub fn filter_quick_message_candidates(
 /// within which off-screen rows may still enqueue media fetches (#432).
 pub const CHAT_MEDIA_PREFETCH_MARGIN_PX: f32 = 600.0;
 
+/// Row height assumed by [`is_row_near_viewport`] when only the top of a row is known.
+pub const CHAT_ROW_HEIGHT_ALLOWANCE_PX: f32 = 600.0;
+
 /// Returns `true` when a message row starting at `row_top_y` is inside or near `clip_rect`
 /// so off-screen messages in long group chats do not flood `media_decode_sem` (#432).
 pub fn is_row_near_viewport(row_top_y: f32, clip_rect: Rect, margin_px: f32) -> bool {
@@ -57,9 +60,21 @@ pub fn is_row_near_viewport(row_top_y: f32, clip_rect: Rect, margin_px: f32) -> 
         return true;
     }
     let m = margin_px.max(0.0);
-    let max_row_height_allowance = 600.0;
-    row_top_y >= clip_rect.min.y - m - max_row_height_allowance
+    row_top_y >= clip_rect.min.y - m - CHAT_ROW_HEIGHT_ALLOWANCE_PX
         && row_top_y <= clip_rect.max.y + m
+}
+
+/// Like [`is_row_near_viewport`] for a row whose height is known from the previous frame, so an
+/// expanded album or a long text keeps its media while its top is far above the viewport.
+pub fn is_row_span_near_viewport(
+    row_top_y: f32,
+    row_height: f32,
+    clip_rect: Rect,
+    margin_px: f32,
+) -> bool {
+    let m = margin_px.max(0.0);
+    is_row_near_viewport(row_top_y, clip_rect, margin_px)
+        || (row_top_y <= clip_rect.max.y + m && row_top_y + row_height >= clip_rect.min.y - m)
 }
 
 /// Options for [`render_chat_stream_frame`].
@@ -9297,6 +9312,7 @@ impl ZaloGuiApp {
                     // "Tải thêm tin nhắn cũ" widens the window before asking the server.
                     if self.chat_render_window.0 != thread_id {
                         self.chat_render_window = (thread_id.clone(), CHAT_RENDER_STEP);
+                        self.tall_chat_rows.clear();
                     }
                     let jump_index = self.quote_jump.as_ref().and_then(|jump| {
                         self.threads
@@ -9790,8 +9806,12 @@ impl ZaloGuiApp {
                                                 }
 
                                                 let row_near_viewport = row_holds_jump
-                                                    || is_row_near_viewport(
+                                                    || is_row_span_near_viewport(
                                                         ui.cursor().top(),
+                                                        self.tall_chat_rows
+                                                            .get(&msg.id)
+                                                            .copied()
+                                                            .unwrap_or(0.0),
                                                         ui.clip_rect(),
                                                         CHAT_MEDIA_PREFETCH_MARGIN_PX,
                                                     );
@@ -9963,6 +9983,12 @@ impl ZaloGuiApp {
                                                     };
                                                     ui.add_space(space);
                                                 }));
+                                                let row_height = row.response.rect.height();
+                                                if row_height > CHAT_ROW_HEIGHT_ALLOWANCE_PX {
+                                                    self.tall_chat_rows.insert(msg.id.clone(), row_height);
+                                                } else {
+                                                    self.tall_chat_rows.remove(&msg.id);
+                                                }
                                                 if row_holds_jump {
                                                     // Highlight the whole album, but scroll to the quoted photo:
                                                     // an expanded album can be taller than the view.

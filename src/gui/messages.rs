@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::gui::texture_sizes::remembered_texture_size;
+
 mod photo_album;
 pub(super) use photo_album::{prepare_album_jump, take_album_jump_tile};
 use photo_album::{album_rendered_width, render_photo_album_grid, AlbumRenderCtx};
@@ -3282,7 +3284,7 @@ pub(super) fn render_message_body(
             } else {
                 let exhausted = crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key);
                 let retrying = !exhausted && failed_stickers.contains_key(&key);
-                let disp = media_source_size(msg, None)
+                let disp = media_source_size(msg, remembered_texture_size(&key))
                     .map(|src| photo_display_size(src, max_text_width))
                     .unwrap_or_else(|| Vec2::new(photo_placeholder_width(max_text_width), 150.0));
                 let (rect, resp) = ui.allocate_exact_size(disp, Sense::click());
@@ -4360,7 +4362,9 @@ fn render_oa_rich_card(
                 }
             }
             OaBannerState::Loading => {
-                let ph_h = (card_width * 0.44_f32).min(128.0_f32).max(64.0_f32);
+                let ph_h = remembered_texture_size(&key)
+                    .map(|[tw, th]| compute_oa_banner_size(tw, th, card_width).1)
+                    .unwrap_or_else(|| (card_width * 0.44_f32).min(128.0_f32).max(64.0_f32));
                 let (rect, resp) = ui.allocate_exact_size(
                     Vec2::new(card_width, ph_h),
                     if primary_url.is_some() {
@@ -4411,7 +4415,9 @@ fn render_oa_rich_card(
                 rendered_any_top = true;
             }
             OaBannerState::Retrying => {
-                let ph_h = (card_width * 0.44_f32).min(128.0_f32).max(64.0_f32);
+                let ph_h = remembered_texture_size(&key)
+                    .map(|[tw, th]| compute_oa_banner_size(tw, th, card_width).1)
+                    .unwrap_or_else(|| (card_width * 0.44_f32).min(128.0_f32).max(64.0_f32));
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(card_width, ph_h), Sense::click());
                 ui.painter()
@@ -5465,7 +5471,7 @@ pub(super) fn render_video_thumb_block(
     if tex_size.is_some_and(|[tw, th]| tw <= 2 || th <= 2) {
         return None;
     }
-    let src = media_source_size(msg, tex_size)?;
+    let src = media_source_size(msg, tex_size.or_else(|| remembered_texture_size(key)))?;
     let (thumb_w, img_h) = compute_video_thumb_size(src.x as usize, src.y as usize, max_text_width);
     let size = Vec2::new(thumb_w, img_h);
     let img_resp = match tex {
@@ -5574,7 +5580,8 @@ fn render_video_card(
         if tex.is_some() {
             crate::gui::mark_texture_used(&key);
         }
-        if tex.is_some() || (msg.media_size.is_some() && !failed_stickers.contains_key(&key)) {
+        let size_known = msg.media_size.is_some() || remembered_texture_size(&key).is_some();
+        if tex.is_some() || (size_known && !failed_stickers.contains_key(&key)) {
             return render_video_thumb_block(
                 ui,
                 tex,
@@ -5590,6 +5597,7 @@ fn render_video_card(
         let key = video_thumb_key(url);
         if !sticker_textures.contains_key(&key)
             && !failed_stickers.contains_key(&key)
+            && crate::gui::is_media_fetch_allowed()
             && loading_stickers.insert(key.clone())
         {
             if let Some(tx) = WORKER_TX.get() {
@@ -5603,9 +5611,12 @@ fn render_video_card(
         if tex.is_some() {
             crate::gui::mark_texture_used(&key);
         }
+        // An off-screen row requests nothing, but must be as tall as while it is loading.
+        let requested = loading_stickers.contains(&key) || !crate::gui::is_media_fetch_allowed();
+        let size_known = msg.media_size.is_some() || remembered_texture_size(&key).is_some();
         if tex.is_some()
-            || (msg.media_size.is_some()
-                && loading_stickers.contains(&key)
+            || (size_known
+                && requested
                 && !failed_stickers.contains_key(&key))
         {
             return render_video_thumb_block(
@@ -6994,7 +7005,7 @@ pub(super) fn render_chat_bubble(
                 let src = media_source_size(msg, Some([tw, th])).unwrap_or(Vec2::splat(1.0));
                 photo_display_size(src, max_text_width).x
             }
-        } else if let Some(src) = media_source_size(msg, None) {
+        } else if let Some(src) = media_source_size(msg, remembered_texture_size(&tkey)) {
             photo_display_size(src, max_text_width).x
         } else {
             photo_placeholder_width(max_text_width)
@@ -7067,7 +7078,9 @@ pub(super) fn render_chat_bubble(
             {
                 None
             } else {
-                media_source_size(msg, tex_size).map(|src| {
+                let known_size =
+                    tex_size.or_else(|| key.as_deref().and_then(remembered_texture_size));
+                media_source_size(msg, known_size).map(|src| {
                     compute_video_thumb_size(src.x as usize, src.y as usize, max_text_width)
                 })
             }

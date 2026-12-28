@@ -34,6 +34,7 @@ mod reactions_dialog;
 mod screenshot_helper;
 mod screenshot_overlay;
 mod stickers;
+pub mod texture_sizes;
 mod theme;
 #[cfg(target_os = "linux")]
 mod tray;
@@ -43,17 +44,18 @@ pub(crate) mod worker;
 pub(crate) mod workspace;
 
 pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
-pub use worker::decode_image_with_fallback;
+pub use worker::{decode_image_with_fallback, keep_local_photo_copy, read_local_photo};
 pub use workspace::{
     compute_chat_folder_entry_layout, extract_active_mention_query,
     filter_quick_message_candidates, format_sidebar_time, insert_newline_replacing_selection,
     insert_text_replacing_selection, is_active_mention_already_committed,
-    is_quick_messages_composer_enabled, is_row_near_viewport,
+    is_quick_messages_composer_enabled, is_row_near_viewport, is_row_span_near_viewport,
     is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, merge_sidebar_search_hits,
     message_matches_raw_query, message_matches_search_query, render_chat_stream_frame,
     render_clamped_centered_banner, replace_active_mention_in_text, resolve_avatar_wallpaper_key,
     sanitize_sidebar_preview_text, sanitize_sidebar_preview_text_for_lang,
     ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit, CHAT_MEDIA_PREFETCH_MARGIN_PX,
+    CHAT_ROW_HEIGHT_ALLOWANCE_PX,
 };
 pub use stickers::{
     is_gif_search_tab_visible, resolve_picker_gif_tab_active, search_gif_catalog,
@@ -4026,6 +4028,8 @@ pub struct ZaloGuiApp {
     egui_ctx: egui::Context,
     /// (thread id, number of newest bubbles rendered) — see `CHAT_RENDER_STEP`.
     chat_render_window: (String, usize),
+    /// Heights of chat rows taller than [`CHAT_ROW_HEIGHT_ALLOWANCE_PX`], by first message id.
+    tall_chat_rows: HashMap<String, f32>,
     local_history_request: Option<LocalHistoryRequest>,
     local_history_sequence: u64,
     local_history_failed: bool,
@@ -4923,6 +4927,7 @@ impl ZaloGuiApp {
             event_tx: tx.clone(),
             egui_ctx: cc.egui_ctx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
+            tall_chat_rows: HashMap::new(),
             local_history_request: None,
             local_history_sequence: 0,
             local_history_failed: false,
@@ -5427,8 +5432,9 @@ thread_local! {
 }
 
 /// Temporarily allow or suppress background media fetch queueing for the current UI thread
-/// scope (used to skip off-screen rows in long chat streams, #432).
-pub(crate) fn with_media_fetch_allowed<R>(allowed: bool, f: impl FnOnce() -> R) -> R {
+/// scope (used to skip off-screen rows in long chat streams, #432). Textures drawn while
+/// suppressed are not marked as used either, so the LRU can evict them.
+pub fn with_media_fetch_allowed<R>(allowed: bool, f: impl FnOnce() -> R) -> R {
     struct Reset(bool);
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -5440,11 +5446,17 @@ pub(crate) fn with_media_fetch_allowed<R>(allowed: bool, f: impl FnOnce() -> R) 
     f()
 }
 
-fn is_media_fetch_allowed() -> bool {
+pub(crate) fn is_media_fetch_allowed() -> bool {
     MEDIA_FETCH_SUPPRESSED.with(|c| !c.get())
 }
 
-pub(crate) fn mark_texture_used(key: &str) {
+/// Protects a texture drawn in this frame from LRU eviction. Rows far outside the viewport are
+/// still laid out every frame, so without the check every image of the conversation stays in
+/// memory for as long as it is open.
+pub fn mark_texture_used(key: &str) {
+    if !is_media_fetch_allowed() {
+        return;
+    }
     FRAME_TOUCHED_TEXTURES.with(|cell| {
         if let Ok(mut set) = cell.try_borrow_mut() {
             set.insert(key.to_owned());
@@ -5452,7 +5464,7 @@ pub(crate) fn mark_texture_used(key: &str) {
     });
 }
 
-fn drain_frame_touched_textures() -> HashSet<String> {
+pub fn drain_frame_touched_textures() -> HashSet<String> {
     FRAME_TOUCHED_TEXTURES.with(|cell| {
         cell.try_borrow_mut()
             .map(|mut set| std::mem::take(&mut *set))
@@ -7988,6 +8000,7 @@ impl ZaloGuiApp {
         let bytes = (image.size()[0] as u64)
             .saturating_mul(image.size()[1] as u64)
             .saturating_mul(4);
+        texture_sizes::remember_texture_size(&key, image.size());
         let tex = ctx.load_texture(&key, image, options);
         install_uploaded_texture(
             &mut self.sticker_textures,

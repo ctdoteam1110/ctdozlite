@@ -7920,8 +7920,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 };
                                 let cache_path = cache_dir.join(format!("{key}.png"));
 
+                                let local_photo = key.starts_with("thumb_")
+                                    && !url.starts_with("http://")
+                                    && !url.starts_with("https://");
                                 let cache_read_path = cache_path.clone();
                                 let cached_disk = tokio::task::spawn_blocking(move || {
+                                    if local_photo {
+                                        return None;
+                                    }
                                     std::fs::read(&cache_read_path).ok()
                                 })
                                 .await
@@ -7937,8 +7943,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             .strip_prefix("local://")
                                             .unwrap_or(&url)
                                             .to_string();
+                                        let local_copy = local_photo.then(|| cache_path.clone());
                                         let local_bytes = tokio::task::spawn_blocking(move || {
-                                            std::fs::read(&file_path).ok()
+                                            read_local_photo(
+                                                std::path::Path::new(&file_path),
+                                                local_copy.as_deref(),
+                                            )
                                         })
                                         .await
                                         .ok()
@@ -8084,6 +8094,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         && (dyn_img.width() > max_dim || dyn_img.height() > max_dim)
                                     {
                                         dyn_img = dyn_img.thumbnail(max_dim, max_dim);
+                                    }
+                                    if local_photo {
+                                        keep_local_photo_copy(&cache_path, &dyn_img);
                                     }
                                     {
                                         let mut rgba = dyn_img.to_rgba8();
@@ -11272,6 +11285,26 @@ fn write_cache_bytes_atomically(cache_path: &std::path::Path, bytes: &[u8]) {
         return;
     }
     let _ = std::fs::remove_file(&tmp_path);
+}
+
+/// Read a photo sent from this computer. The original file comes first because its path can be
+/// reused for another image; `saved_copy` covers originals that were moved or deleted.
+pub fn read_local_photo(
+    original: &std::path::Path,
+    saved_copy: Option<&std::path::Path>,
+) -> Option<Vec<u8>> {
+    std::fs::read(original)
+        .ok()
+        .or_else(|| std::fs::read(saved_copy?).ok())
+}
+
+/// Save the preview of a local photo, so it can be shown again after its texture was evicted
+/// even when the original file is gone.
+pub fn keep_local_photo_copy(cache_path: &std::path::Path, preview: &image::DynamicImage) {
+    let mut png = std::io::Cursor::new(Vec::new());
+    if preview.write_to(&mut png, image::ImageFormat::Png).is_ok() {
+        write_cache_bytes_atomically(cache_path, png.get_ref());
+    }
 }
 
 /// Decode an image in memory using `image::load_from_memory` (PNG/JPEG/GIF/WebP/BMP/ICO/TIFF/QOI/PNM),
