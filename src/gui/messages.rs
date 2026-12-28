@@ -6551,20 +6551,27 @@ pub(super) fn photo_effective_url<'a>(
         .as_deref()
         .filter(|url| crate::chat::is_safe_external_image_url(url));
     let primary = photo_primary_url(msg).or(original)?;
-    let mut current = primary;
+    if !crate::gui::sticker_fetch_failed_once(
+        failed_stickers,
+        &crate::gui::thumb_cache_key(primary),
+    ) {
+        return Some(primary);
+    }
     for candidate in [msg.link_url.as_deref(), original].into_iter().flatten() {
-        let key = crate::gui::thumb_cache_key(current);
-        if !crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key) {
-            break;
-        }
-        if candidate != primary
-            && (crate::chat::is_zalo_photo_cdn_url(candidate)
+        if candidate == primary
+            || !(crate::chat::is_zalo_photo_cdn_url(candidate)
                 || crate::chat::is_safe_external_image_url(candidate))
         {
-            current = candidate;
+            continue;
+        }
+        if !crate::gui::sticker_fetch_failed_once(
+            failed_stickers,
+            &crate::gui::thumb_cache_key(candidate),
+        ) {
+            return Some(candidate);
         }
     }
-    Some(current)
+    Some(primary)
 }
 
 /// Album run length per message in display order; see

@@ -8059,14 +8059,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         if !from_network {
                                             let _ = std::fs::remove_file(&cache_path);
                                         }
-                                        // Photo network failures fail permanently so the UI uses
-                                        // the fallback URL at once (#432); avatar/sticker keys
-                                        // keep bounded retries, and corrupt cache entries refetch.
-                                        let permanent = from_network
-                                            && (key.starts_with("thumb_") || key.starts_with("hd_"));
+                                        // Decode failures stay transient: the photo selector
+                                        // falls back at once while bounded retries continue (#432).
                                         let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                             key,
-                                            permanent,
+                                            permanent: false,
                                         });
                                         ctx_clone.request_repaint();
                                         return;
@@ -11248,7 +11245,9 @@ pub fn decode_jxl_image(bytes: &[u8]) -> Option<(image::DynamicImage, Option<Vec
 }
 
 fn write_cache_bytes_atomically(cache_path: &std::path::Path, bytes: &[u8]) {
-    let tmp_path = cache_path.with_extension("tmp");
+    static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = cache_path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
     if std::fs::write(&tmp_path, bytes).is_ok()
         && std::fs::rename(&tmp_path, cache_path).is_ok()
     {

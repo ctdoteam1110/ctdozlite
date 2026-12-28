@@ -5096,6 +5096,13 @@ pub(crate) fn is_sticker_fetch_exhausted(
         .is_some_and(|&(attempts, _)| attempts >= MAX_STICKER_FETCH_ATTEMPTS)
 }
 
+pub fn sticker_fetch_failed_once(
+    failures: &HashMap<String, (u8, std::time::Instant)>,
+    key: &str,
+) -> bool {
+    failures.get(key).is_some_and(|&(attempts, _)| attempts >= 1)
+}
+
 /// Records a sticker/image fetch failure with timestamp and capped attempt count.
 pub(crate) fn record_sticker_fetch_failure(
     failures: &mut HashMap<String, (u8, std::time::Instant)>,

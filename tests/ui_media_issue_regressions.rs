@@ -5,6 +5,7 @@ use eframe::egui;
 use zalo_rust::gui::{
     clamp_progress_fraction, clickable_row_with_bg, decode_image_with_fallback, decode_jxl_image,
     hd_cache_key, image_viewer_fetch_exhausted, image_viewer_wheel_zoom, load_app_icon,
+    sticker_fetch_failed_once,
     load_app_icon_with_badge, run_bounded_pipe_command,
     toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
@@ -323,6 +324,18 @@ fn issue432_jxl_bytes_decode_natively_without_ffmpeg_and_cache_as_png() {
     // a tiny budget must still be rejected by the decoder.
     assert!(zalo_rust::backup::decode_jxl_with_alloc_limit(jxl_bytes, 1024).is_err());
 
+    // Phone-size lossy photos: the 512 MiB GUI budget must decode 12 MP and
+    // 16 MP VarDCT frames that the tighter backup-preview budget rejects.
+    let bulk12 = include_bytes!("fixtures/12mp_lossy.jxl");
+    assert!(zalo_rust::backup::decode_backup_image(bulk12).is_err());
+    let img12 = zalo_rust::backup::decode_jxl_with_alloc_limit(bulk12, 512 * 1024 * 1024)
+        .expect("12 MP lossy JXL must decode within the GUI allocation budget");
+    assert_eq!((img12.width(), img12.height()), (4000, 3000));
+    let img16 =
+        zalo_rust::backup::decode_jxl_with_alloc_limit(include_bytes!("fixtures/16mp_lossy.jxl"), 512 * 1024 * 1024)
+            .expect("16 MP lossy JXL must decode within the GUI allocation budget");
+    assert_eq!((img16.width(), img16.height()), (4000, 4000));
+
     // Hint says `.jxl`: pure-Rust `jxl-oxide` must decode even when no `ffmpeg`
     // binary exists on the machine (#432).
     let (img, transcoded_png) = decode_image_with_fallback(
@@ -346,9 +359,16 @@ fn issue432_jxl_bytes_decode_natively_without_ffmpeg_and_cache_as_png() {
             .expect("JXL magic bytes must decode regardless of the hint extension");
     assert_eq!((img_by_magic.width(), img_by_magic.height()), (3, 3));
 
-    // Undecodable bytes still fail (the worker now reports those network
-    // failures as permanent instead of retrying every 30s, #432).
+    // Undecodable bytes still fail.
     assert!(decode_image_with_fallback(b"not an image", "https://example.invalid/x.jpg").is_none());
+
+    // Fallback selection is separate from retry exhaustion: one failure is
+    // enough to move the photo selector to another URL, while the failed key
+    // keeps its bounded retries instead of being exhausted immediately.
+    let mut failures = HashMap::new();
+    assert!(!sticker_fetch_failed_once(&failures, "thumb_x"));
+    failures.insert("thumb_x".to_string(), (1, Instant::now()));
+    assert!(sticker_fetch_failed_once(&failures, "thumb_x"));
 
     let worker_src = include_str!("../src/gui/worker.rs");
     assert!(
@@ -356,8 +376,13 @@ fn issue432_jxl_bytes_decode_natively_without_ffmpeg_and_cache_as_png() {
         "worker decode path must try the native JXL decoder (#432)"
     );
     assert!(
-        worker_src.contains("let permanent = from_network"),
-        "photo network decode failures must fail permanently so the UI uses the fallback URL (#432)"
+        !worker_src.contains("let permanent = from_network"),
+        "decode failures must stay retryable; fallback selection lives in the selector (#432)"
+    );
+    let messages_src = include_str!("../src/gui/messages.rs");
+    assert!(
+        messages_src.contains("sticker_fetch_failed_once("),
+        "photo selector must fall back on the first failure without exhausting retries (#432)"
     );
     assert!(
         worker_src.contains("write_cache_bytes_atomically(&cache_path, png_bytes)"),
