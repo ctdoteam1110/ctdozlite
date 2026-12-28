@@ -11,7 +11,7 @@ default-run = "ctdozlite"
 
 [dependencies]
 aes = "0.8"
-cbc = "0.1"
+cbc = "0.2"
 cipher = "0.4"
 md-5 = "0.10"
 sha2 = "0.10"
