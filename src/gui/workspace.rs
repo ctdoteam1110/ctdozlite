@@ -329,29 +329,12 @@ pub(crate) fn compute_thread_row_reserved_right(
     9.0 + time_w + 10.0 + pin_w + mute_w + 6.0
 }
 
-fn trim_hhmmss_fallback(fallback: &str) -> &str {
-    let b = fallback.as_bytes();
-    if b.len() == 8
-        && b[2] == b':'
-        && b[5] == b':'
-        && b[0].is_ascii_digit()
-        && b[1].is_ascii_digit()
-        && b[3].is_ascii_digit()
-        && b[4].is_ascii_digit()
-        && b[6].is_ascii_digit()
-        && b[7].is_ascii_digit()
-    {
-        &fallback[..5]
-    } else {
-        fallback
-    }
-}
-
-pub(crate) fn format_sidebar_time(ts_raw: i64, now_unix_secs: i64, fallback: &str) -> String {
+/// Format a sidebar thread activity timestamp relative to `now_unix_secs`.
+/// Returns an empty string when `ts_raw <= 0` so stale group-fetch clock strings are hidden.
+pub fn format_sidebar_time(ts_raw: i64, now_unix_secs: i64, _fallback: &str) -> String {
     use chrono::{Datelike, Timelike};
-    let clean_fb = trim_hhmmss_fallback(fallback);
     if ts_raw <= 0 {
-        return clean_fb.to_string();
+        return String::new();
     }
     let secs = if ts_raw > 10_000_000_000 {
         ts_raw / 1000
@@ -362,7 +345,7 @@ pub(crate) fn format_sidebar_time(ts_raw: i64, now_unix_secs: i64, fallback: &st
         chrono::DateTime::from_timestamp(secs, 0),
         chrono::DateTime::from_timestamp(now_unix_secs, 0),
     ) else {
-        return clean_fb.to_string();
+        return String::new();
     };
     let dt = utc_dt.with_timezone(&chrono::Local);
     let now_dt = now_utc.with_timezone(&chrono::Local);
@@ -2533,12 +2516,7 @@ impl ZaloGuiApp {
                                     t.is_group,
                                     &self.settings.pinned_threads,
                                 );
-                            let latest_ts = t
-                                .messages
-                                .iter()
-                                .map(|m| normalize_ts_ms(m.ts))
-                                .max()
-                                .unwrap_or(0);
+                            let latest_ts = t.sidebar_activity_ts();
                             (idx, is_pinned, latest_ts)
                         })
                         .collect();
@@ -2857,7 +2835,7 @@ impl ZaloGuiApp {
                                     text_left
                                 };
                                 let row_time = format_sidebar_time(
-                                    t.messages.last().map(|m| m.ts).unwrap_or(0),
+                                    t.sidebar_activity_ts(),
                                     now_unix,
                                     &t.time,
                                 );
@@ -3719,6 +3697,7 @@ impl ZaloGuiApp {
                         if switched_thread {
                             self.switch_thread_with_draft(resolved_idx);
                         }
+                        self.composer_focus_pending = true;
                         self.user_engaged_active_thread = true;
                         self.reaction_unread_counts.remove(&tid);
                         if self.unread_counts.remove(&tid).is_some() {
@@ -10657,6 +10636,7 @@ impl ZaloGuiApp {
                     }
 
                     if posting_restricted {
+                        self.composer_focus_pending = false;
                         let restricted_w = (central_rect.width() - 28.0).max(0.0);
                         egui::Frame::NONE
                             .fill(pal.bg_sidebar)

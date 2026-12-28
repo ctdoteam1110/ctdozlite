@@ -45,7 +45,7 @@ pub(crate) mod workspace;
 pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
 pub use workspace::{
     compute_chat_folder_entry_layout, extract_active_mention_query,
-    filter_quick_message_candidates, insert_newline_replacing_selection,
+    filter_quick_message_candidates, format_sidebar_time, insert_newline_replacing_selection,
     insert_text_replacing_selection, is_active_mention_already_committed,
     is_quick_messages_composer_enabled,
     is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, merge_sidebar_search_hits,
@@ -7547,6 +7547,7 @@ impl ZaloGuiApp {
                     }
                     if let Some(idx) = self.threads.iter().position(|t| t.id == thread_id) {
                         self.switch_thread_with_draft(idx);
+                        self.composer_focus_pending = true;
                         self.user_engaged_active_thread = true;
                         self.unread_counts.remove(&thread_id);
                         self.reaction_unread_counts.remove(&thread_id);

@@ -9534,7 +9534,7 @@ pub async fn get_groups(s: &Session) -> Result<Vec<Thread>> {
                 id: grid.clone(),
                 name: format!("Nhóm {}", grid),
                 preview: String::new(),
-                time: crate::ui::clock(),
+                time: String::new(),
                 avatar: None,
                 is_group: true,
                 messages: Vec::new(),
