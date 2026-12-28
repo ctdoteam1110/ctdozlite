@@ -8,10 +8,11 @@ use zalo_rust::gui::texture_sizes::{
 use zalo_rust::gui::{
     drain_frame_touched_textures, is_row_near_viewport, is_row_span_near_viewport,
     chat_preview_size, compute_oa_banner_size, fit_chat_preview, keep_local_photo_copy,
-    mark_texture_used, photo_display_size, preview_cache_key, read_local_photo,
+    mark_texture_used, photo_display_size, preview_cache_key, previews_in_flight, read_local_photo,
     viewer_preview_key, SAVED_PREVIEW_URL, with_media_fetch_allowed, CHAT_MEDIA_PREFETCH_MARGIN_PX,
     TEXTURE_LRU_BUDGET_BYTES,
 };
+use zalo_rust::account_manager::account_epoch;
 use zalo_rust::media_resources::ResourceLru;
 
 const THUMB_BYTES: u64 = 720 * 540 * 4;
@@ -101,7 +102,7 @@ fn a_sent_photo_can_be_shown_again_after_its_file_is_deleted() {
     let copy = dir.path().join("thumb_copy.png");
     let photo = |w, h| image::DynamicImage::new_rgb8(w, h);
     photo(30, 20).save(&original).expect("write original");
-    keep_local_photo_copy(&copy, &photo(30, 20));
+    keep_local_photo_copy(&copy, &photo(30, 20), account_epoch());
 
     // The path is reused for another picture: the copy must not hide it.
     photo(8, 9).save(&original).expect("replace original");
@@ -185,4 +186,28 @@ fn the_viewer_preview_reads_the_same_file_as_the_chat_preview() {
     let key = viewer_preview_key("thumb_abc");
     assert_ne!(key, "thumb_abc");
     assert_eq!(preview_cache_key(&key), preview_cache_key("thumb_abc"));
+}
+
+#[test]
+fn a_photo_requested_by_another_account_is_not_saved() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let copy = dir.path().join("thumb_copy.png");
+    let photo = image::DynamicImage::new_rgb8(30, 20);
+    let before_switch = account_epoch().wrapping_sub(1);
+    keep_local_photo_copy(&copy, &photo, before_switch);
+    assert!(!copy.exists(), "a stale request must not write into the active account's cache");
+    keep_local_photo_copy(&copy, &photo, account_epoch());
+    assert!(copy.exists());
+
+    // Transcoded originals (JXL, HEIC) must not bypass that check with a direct cache write.
+    let worker = include_str!("../src/gui/worker.rs");
+    assert!(worker.contains("transcoded_png.as_deref().filter(|_| !local_photo)"));
+}
+
+#[test]
+fn every_requested_preview_is_outdated_by_a_density_change() {
+    // A key being retried stays in `loading` like a first request does.
+    let loading = ["thumb_new", "thumb_retried", "thumb_backup_1_x", "avt_1", "stk_1_2"];
+    let outdated = previews_in_flight(&loading.map(String::from).into());
+    assert_eq!(outdated, ["thumb_new", "thumb_retried"].map(String::from).into());
 }

@@ -5486,6 +5486,11 @@ fn depends_on_density(key: &str) -> bool {
     key.starts_with("thumb_") && !key.starts_with("thumb_backup_")
 }
 
+/// Previews whose result may still arrive decoded for the current density, retries included.
+pub fn previews_in_flight(loading: &HashSet<String>) -> HashSet<String> {
+    loading.iter().filter(|key| depends_on_density(key)).cloned().collect()
+}
+
 pub(super) const CALL_REMOTE_VIDEO_KEYS: [&str; 6] = [
     "call_remote_video",
     "call_remote_video_1",
@@ -6789,12 +6794,7 @@ impl ZaloGuiApp {
             }
             !outdated
         });
-        self.outdated_previews = self
-            .loading_stickers
-            .iter()
-            .filter(|key| depends_on_density(key) && !self.failed_stickers.contains_key(*key))
-            .cloned()
-            .collect();
+        self.outdated_previews = previews_in_flight(&self.loading_stickers);
         let stale: Vec<String> = self
             .sticker_textures
             .keys()
@@ -10725,6 +10725,7 @@ impl ZaloGuiApp {
                     if self.outdated_previews.remove(&key) =>
                 {
                     self.loading_stickers.remove(&key);
+                    self.failed_stickers.remove(&key);
                     ctx.request_repaint();
                 }
                 GuiEvent::StickerImageReady { key, image } => {

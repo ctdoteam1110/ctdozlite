@@ -8095,7 +8095,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     if from_network {
                                         let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
                                         write_cache_bytes_atomically(&cache_path, to_cache);
-                                    } else if let Some(png_bytes) = transcoded_png.as_deref() {
+                                    } else if let Some(png_bytes) =
+                                        transcoded_png.as_deref().filter(|_| !local_photo)
+                                    {
                                         // Upgrade legacy JXL cache entries to PNG (#432).
                                         write_cache_bytes_atomically(&cache_path, png_bytes);
                                     }
@@ -8103,15 +8105,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let oversized =
                                         dyn_img.width() > max_dim || dyn_img.height() > max_dim;
                                     if key.starts_with("thumb_") {
-                                        if local_photo
-                                            && account_epoch == crate::account_manager::account_epoch()
-                                        {
+                                        if local_photo {
                                             let copy = if oversized {
                                                 dyn_img.thumbnail(max_dim, max_dim)
                                             } else {
                                                 dyn_img.clone()
                                             };
-                                            keep_local_photo_copy(&cache_path, &copy);
+                                            keep_local_photo_copy(&cache_path, &copy, account_epoch);
                                         }
                                         dyn_img =
                                             fit_chat_preview(dyn_img, ctx_clone.pixels_per_point());
@@ -11370,8 +11370,16 @@ pub fn read_local_photo(
 }
 
 /// Save the preview of a local photo, so it can be shown again after its texture was evicted
-/// even when the original file is gone.
-pub fn keep_local_photo_copy(cache_path: &std::path::Path, preview: &image::DynamicImage) {
+/// even when the original file is gone. Nothing is written once the account that asked for it
+/// (`requested_epoch`) is no longer active, since `cache_path` may belong to the next one.
+pub fn keep_local_photo_copy(
+    cache_path: &std::path::Path,
+    preview: &image::DynamicImage,
+    requested_epoch: u64,
+) {
+    if requested_epoch != crate::account_manager::account_epoch() {
+        return;
+    }
     let mut png = std::io::Cursor::new(Vec::new());
     if preview.write_to(&mut png, image::ImageFormat::Png).is_ok() {
         write_cache_bytes_atomically(cache_path, png.get_ref());
