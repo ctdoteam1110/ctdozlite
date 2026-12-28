@@ -9,6 +9,8 @@ on:
       - "book.toml"
       - "scripts/gen-known-issues.sh"
       - ".github/workflows/pages.yml"
+  release:
+    types: [published, edited]
   workflow_dispatch:
 
 permissions:
