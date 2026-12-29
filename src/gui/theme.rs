@@ -1282,7 +1282,7 @@ fn circular_image_mesh(
 }
 
 
-fn paint_single_circle_avatar(
+pub(super) fn paint_single_circle_avatar(
     painter: &egui::Painter,
     center: Pos2,
     radius: f32,

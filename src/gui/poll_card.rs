@@ -120,6 +120,55 @@ pub(crate) enum PollCardAction {
     CancelLock,
 }
 
+/// Member display names, avatar URLs, and texture cache used when painting poll voters.
+pub(super) struct PollVoterMedia<'a> {
+    pub names: &'a HashMap<String, String>,
+    pub avatars: &'a HashMap<String, String>,
+    pub textures: &'a HashMap<String, TextureHandle>,
+    pub loading: &'a mut HashSet<String>,
+}
+
+/// Pack voter pill widths into wrapped rows within `max_row_width` without shrinking full names.
+pub fn pack_voter_pill_rows(
+    pill_widths: &[f32],
+    max_row_width: f32,
+    gap_x: f32,
+) -> Vec<Vec<usize>> {
+    let limit = max_row_width.max(1.0);
+    let gap = gap_x.max(0.0);
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut used = 0.0_f32;
+    for (idx, &raw_w) in pill_widths.iter().enumerate() {
+        let w = raw_w.max(0.0).min(limit);
+        let need = if current.is_empty() { w } else { gap + w };
+        if !current.is_empty() && used + need > limit + 0.5 {
+            rows.push(std::mem::take(&mut current));
+            used = 0.0;
+        }
+        if current.is_empty() {
+            used = w;
+        } else {
+            used += gap + w;
+        }
+        current.push(idx);
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    rows
+}
+
+fn insert_member_avatar(map: &mut HashMap<String, String>, uid: &str, avatar: Option<&str>) {
+    let Some(raw) = avatar.map(str::trim) else {
+        return;
+    };
+    if uid.is_empty() || raw.is_empty() || raw.starts_with("multi:") {
+        return;
+    }
+    map.entry(uid.to_string()).or_insert_with(|| raw.to_string());
+}
+
 impl ZaloGuiApp {
     /// Apply one frame's poll card fetches and clicks: update state, then send the worker
     /// commands. `fetches` carries the newest event timestamp each fetch will reflect.
@@ -254,6 +303,28 @@ impl ZaloGuiApp {
         names
     }
 
+    /// Build a `uid -> avatar_url` map for a group thread from all known member sources.
+    pub(super) fn member_avatar_map_for_thread(&self, thread_id: &str) -> HashMap<String, String> {
+        let mut avatars: HashMap<String, String> = HashMap::new();
+        if let Some(members) = self.group_members_map.get(thread_id) {
+            for m in members {
+                insert_member_avatar(&mut avatars, &m.id, m.avatar.as_deref());
+            }
+        }
+        if let Some(t) = self.threads.iter().find(|t| t.id == thread_id) {
+            for m in &t.presentation.members {
+                insert_member_avatar(&mut avatars, &m.id, m.avatar.as_deref());
+            }
+        }
+        for t in &self.threads {
+            if !t.is_group {
+                insert_member_avatar(&mut avatars, &t.id, t.avatar.as_deref());
+            }
+        }
+        insert_member_avatar(&mut avatars, &self.user_uin, self.user_avatar.as_deref());
+        avatars
+    }
+
     /// Render the Zalo-style "Chi tiết bình chọn" modal showing full voter breakdowns,
     /// voting controls, adding new options, and creator lock action.
     pub(super) fn render_poll_detail_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
@@ -274,6 +345,7 @@ impl ZaloGuiApp {
             }
         }
         let names = self.member_name_map_for_thread(&thread_id);
+        let avatars = self.member_avatar_map_for_thread(&thread_id);
         let my_uid = self.user_uin.clone();
         let now_ms = crate::login::unix_now().saturating_mul(1000);
         let mut close_requested = false;
@@ -292,7 +364,7 @@ impl ZaloGuiApp {
             .frame(
                 egui::Frame::NONE
                     .fill(pal.bg_elevated)
-                    .corner_radius(CornerRadius::same(14))
+                    .corner_radius(CornerRadius::same(12))
                     .stroke(Stroke::new(1.0_f32, pal.border))
                     .inner_margin(Margin::same(16)),
             )
@@ -422,6 +494,12 @@ impl ZaloGuiApp {
                         let can_click = block.is_none() && !st.voting && !st.locking;
                         let scroll_h = (max_h - 210.0).max(140.0).min(360.0);
 
+                        let mut voter_media = PollVoterMedia {
+                            names: &names,
+                            avatars: &avatars,
+                            textures: &self.sticker_textures,
+                            loading: &mut self.loading_stickers,
+                        };
                         egui::ScrollArea::vertical()
                             .max_width(inner_w)
                             .max_height(scroll_h)
@@ -444,53 +522,20 @@ impl ZaloGuiApp {
                                         total_votes,
                                         row_w,
                                         &my_uid,
-                                        &names,
+                                        &mut voter_media,
                                         pal,
                                     ) {
                                         pending_action = Some(PollCardAction::Toggle(opt.id));
                                     }
                                     if !hidden && !d.is_anonymous && !opt.voters.is_empty() {
-                                        ui.add_space(4.0);
-                                        ui.allocate_ui_with_layout(
-                                            Vec2::new(row_w, 0.0),
-                                            Layout::left_to_right(Align::Min).with_main_wrap(true),
-                                            |ui| {
-                                                ui.set_max_width(row_w);
-                                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                                for uid in &opt.voters {
-                                                    let vname =
-                                                        resolve_voter_name(uid, &names, &my_uid);
-                                                    let is_me = !my_uid.is_empty() && uid == &my_uid;
-                                                    egui::Frame::NONE
-                                                        .fill(if is_me {
-                                                            pal.soft_tint(pal.primary)
-                                                        } else {
-                                                            pal.bg_input_track
-                                                        })
-                                                        .corner_radius(CornerRadius::same(10))
-                                                        .inner_margin(Margin::symmetric(7, 3))
-                                                        .show(ui, |ui| {
-                                                            ui.horizontal(|ui| {
-                                                                ui.spacing_mut().item_spacing.x = 5.0;
-                                                                draw_mini_voter_dot(
-                                                                    ui, uid, &vname, 14.0,
-                                                                );
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        RichText::new(&vname)
-                                                                            .size(11.5)
-                                                                            .color(if is_me {
-                                                                                pal.primary_hover
-                                                                            } else {
-                                                                                pal.text_primary
-                                                                            }),
-                                                                    )
-                                                                    .truncate(),
-                                                                );
-                                                            });
-                                                        });
-                                                }
-                                            },
+                                        ui.add_space(5.0);
+                                        render_wrapped_voter_pills(
+                                            ui,
+                                            &opt.voters,
+                                            row_w,
+                                            &my_uid,
+                                            &mut voter_media,
+                                            pal,
                                         );
                                     }
                                     ui.add_space(8.0);
@@ -997,40 +1042,122 @@ fn voter_line(uids: &[String], names: &HashMap<String, String>, my_uid: &str) ->
     }
 }
 
-fn voter_color(uid: &str) -> Color32 {
-    const PALETTE: &[Color32] = &[
-        Color32::from_rgb(0x25, 0x63, 0xeb),
-        Color32::from_rgb(0x05, 0x96, 0x69),
-        Color32::from_rgb(0xd9, 0x77, 0x06),
-        Color32::from_rgb(0x7c, 0x3a, 0xed),
-        Color32::from_rgb(0xdb, 0x27, 0x77),
-        Color32::from_rgb(0x08, 0x91, 0xb2),
-    ];
-    let hash = uid
-        .bytes()
-        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
-    PALETTE[hash % PALETTE.len()]
-}
-
-fn initial_letter(name: &str) -> String {
-    name.split_whitespace()
-        .last()
-        .and_then(|w| w.chars().next())
-        .or_else(|| name.chars().next())
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".to_string())
-}
-
-fn draw_mini_voter_dot(ui: &mut egui::Ui, uid: &str, name: &str, size: f32) {
-    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    ui.painter().circle_filled(r.center(), size * 0.5, voter_color(uid));
-    ui.painter().text(
-        r.center(),
-        egui::Align2::CENTER_CENTER,
-        initial_letter(name),
-        FontId::proportional((size * 0.56).max(8.0)),
-        Color32::WHITE,
-    );
+/// Paint full-name voter pills packed into wrapped rows without shrinking names to ellipses.
+fn render_wrapped_voter_pills(
+    ui: &mut egui::Ui,
+    voters: &[String],
+    row_w: f32,
+    my_uid: &str,
+    media: &mut PollVoterMedia<'_>,
+    pal: &ThemePalette,
+) {
+    let pill_h = 24.0_f32;
+    let avatar_r = 8.5_f32;
+    let pad_l = 4.0_f32;
+    let pad_r = 9.0_f32;
+    let inner_gap = 6.0_f32;
+    let gap_x = 6.0_f32;
+    let gap_y = 5.0_f32;
+    let font = FontId::proportional(11.5);
+    let mut items: Vec<(&str, String, bool, f32, f32)> = Vec::with_capacity(voters.len());
+    let mut widths: Vec<f32> = Vec::with_capacity(voters.len());
+    for uid in voters {
+        let vname = resolve_voter_name(uid, media.names, my_uid);
+        let is_me = !my_uid.is_empty() && uid == my_uid;
+        let text_w = ui.fonts_mut(|f| {
+            f.layout_no_wrap(vname.clone(), font.clone(), pal.text_primary)
+                .size()
+                .x
+        });
+        let raw_w = pad_l + avatar_r * 2.0 + inner_gap + text_w + pad_r;
+        let pill_w = raw_w.min(row_w);
+        widths.push(pill_w);
+        items.push((uid.as_str(), vname, is_me, raw_w, pill_w));
+    }
+    let rows = pack_voter_pill_rows(&widths, row_w, gap_x);
+    for (row_idx, row) in rows.iter().enumerate() {
+        if row_idx > 0 {
+            ui.add_space(gap_y);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap_x;
+            for &item_idx in row {
+                let (uid, ref vname, is_me, raw_w, pill_w) = items[item_idx];
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
+                let fill = if is_me {
+                    pal.soft_tint(pal.primary)
+                } else {
+                    pal.bg_input_track
+                };
+                let stroke = if is_me {
+                    pal.soft_stroke(pal.primary)
+                } else {
+                    pal.border
+                };
+                ui.painter().rect_filled(rect, CornerRadius::same(11), fill);
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(11),
+                    Stroke::new(1.0_f32, stroke),
+                    egui::StrokeKind::Middle,
+                );
+                let ava_c = Pos2::new(rect.left() + pad_l + avatar_r, rect.center().y);
+                crate::gui::theme::paint_single_circle_avatar(
+                    ui.painter(),
+                    ava_c,
+                    avatar_r,
+                    vname,
+                    false,
+                    media.avatars.get(uid).map(String::as_str),
+                    media.textures,
+                    media.loading,
+                );
+                let text_left = rect.left() + pad_l + avatar_r * 2.0 + inner_gap;
+                let text_right = (rect.right() - pad_r).max(text_left + 8.0);
+                let text_clip = Rect::from_min_max(
+                    Pos2::new(text_left, rect.top()),
+                    Pos2::new(text_right, rect.bottom()),
+                );
+                let text_col = if is_me {
+                    pal.primary_hover
+                } else {
+                    pal.text_primary
+                };
+                let max_text_w = (text_right - text_left).max(8.0);
+                let display_name = if raw_w > row_w + 0.5 {
+                    let mut chars = vname.chars().collect::<Vec<_>>();
+                    while chars.len() > 1 {
+                        let candidate: String = chars.iter().collect();
+                        let shown = format!("{candidate}…");
+                        let w = ui.fonts_mut(|f| {
+                            f.layout_no_wrap(shown.clone(), font.clone(), text_col)
+                                .size()
+                                .x
+                        });
+                        if w <= max_text_w {
+                            break;
+                        }
+                        chars.pop();
+                    }
+                    let prefix: String = chars.iter().collect();
+                    format!("{prefix}…")
+                } else {
+                    vname.clone()
+                };
+                ui.painter().with_clip_rect(text_clip).text(
+                    Pos2::new(text_left, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    display_name,
+                    font.clone(),
+                    text_col,
+                );
+                if raw_w > row_w + 0.5 {
+                    resp.on_hover_text(vname);
+                }
+            }
+        });
+    }
 }
 
 fn draw_poll_badge_icon(ui: &mut egui::Ui, pal: &ThemePalette) {
@@ -1082,7 +1209,7 @@ fn render_option_bar(
     total_votes: i64,
     inner_w: f32,
     my_uid: &str,
-    names: &HashMap<String, String>,
+    media: &mut PollVoterMedia<'_>,
     pal: &ThemePalette,
 ) -> bool {
     let count_text = if hidden {
@@ -1136,7 +1263,7 @@ fn render_option_bar(
         },
     );
     let painter = ui.painter_at(rect);
-    let rounding = CornerRadius::same(9);
+    let rounding = CornerRadius::same(8);
     painter.rect_filled(rect, rounding, pal.bg_input_track);
     if !hidden && opt.votes > 0 {
         let frac = (opt.votes as f32 / max_votes.max(1) as f32).clamp(0.0, 1.0);
@@ -1197,15 +1324,17 @@ fn render_option_bar(
         for (idx, uid) in opt.voters.iter().take(avatar_count).enumerate() {
             let cx = right_edge - 8.0 - (idx as f32) * 11.0;
             let c = Pos2::new(cx, rect.center().y);
-            let vname = resolve_voter_name(uid, names, my_uid);
+            let vname = resolve_voter_name(uid, media.names, my_uid);
             painter.circle_filled(c, 8.5, pal.bg_elevated);
-            painter.circle_filled(c, 7.5, voter_color(uid));
-            painter.text(
+            crate::gui::theme::paint_single_circle_avatar(
+                &painter,
                 c,
-                egui::Align2::CENTER_CENTER,
-                initial_letter(&vname),
-                FontId::proportional(8.5),
-                Color32::WHITE,
+                7.5,
+                &vname,
+                false,
+                media.avatars.get(uid).map(String::as_str),
+                media.textures,
+                media.loading,
             );
         }
     }
@@ -1311,7 +1440,7 @@ pub(super) fn render_poll_card(
     question_hint: &str,
     state: Option<&PollCardState>,
     my_uid: &str,
-    names: &HashMap<String, String>,
+    media: &mut PollVoterMedia<'_>,
     pal: &ThemePalette,
     now_ms: i64,
 ) -> Option<PollCardAction> {
@@ -1325,7 +1454,7 @@ pub(super) fn render_poll_card(
         egui::Frame::NONE
             .fill(pal.bg_elevated)
             .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(CornerRadius::same(13))
+            .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(13))
             .show(ui, |ui| {
                 let inner_w = card_w - 26.0;
@@ -1396,7 +1525,7 @@ pub(super) fn render_poll_card(
                                 d,
                                 st,
                                 my_uid,
-                                names,
+                                media,
                                 pal,
                                 now_ms,
                                 inner_w,
@@ -1453,7 +1582,7 @@ fn render_poll_body(
     d: &PollDetail,
     st: &PollCardState,
     my_uid: &str,
-    names: &HashMap<String, String>,
+    media: &mut PollVoterMedia<'_>,
     pal: &ThemePalette,
     now_ms: i64,
     inner_w: f32,
@@ -1502,7 +1631,7 @@ fn render_poll_body(
             total_votes,
             inner_w,
             my_uid,
-            names,
+            media,
             pal,
         ) {
             action = Some(PollCardAction::Toggle(opt.id));
@@ -1511,7 +1640,7 @@ fn render_poll_body(
             let v_resp = ui
                 .add(
                     egui::Label::new(
-                        RichText::new(voter_line(&opt.voters, names, my_uid))
+                        RichText::new(voter_line(&opt.voters, media.names, my_uid))
                             .size(11.0)
                             .color(pal.text_muted),
                     )
