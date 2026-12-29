@@ -4509,6 +4509,7 @@ impl ZaloGuiApp {
                                                         SettingsTab::Privacy => {
                                                             lock_now_requested |=
                                                                 self.render_privacy_app_lock_section(ui, ctx, pal);
+                                                            self.render_privacy_db_encryption_section(ui, ctx, pal);
                                                             ui.add_space(16.0);
                                                             settings_section_header(
                                                                 ui,

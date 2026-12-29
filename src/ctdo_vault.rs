@@ -12,6 +12,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use zeroize::Zeroizing;
@@ -31,6 +32,7 @@ const PAYLOAD_SCHEMA_VERSION: u32 = 1;
 
 static ACCOUNT_VAULT_LOCK: Mutex<()> = Mutex::new(());
 static APP_SECRETS_LOCK: Mutex<()> = Mutex::new(());
+static DB_KEY_CACHE: Mutex<Option<HashMap<String, Zeroizing<String>>>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CtdoEnvelope {
@@ -67,6 +69,10 @@ pub struct AccountVaultPayload {
     pub sync_rsa_identity: Option<SyncRsaRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<Vec<crate::chat::Thread>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_key_hex: Option<String>,
+    #[serde(default)]
+    pub db_encrypted: bool,
 }
 
 /// Consolidated encrypted app-level secrets payload stored in `secrets.ctdo`.
@@ -557,4 +563,154 @@ pub fn load_or_migrate_llm_api_key_in(data_dir: &Path, legacy_key: &str) -> (Str
 /// Load or migrate `llm_api_key` using `secrets.ctdo` in the active data directory.
 pub fn load_or_migrate_llm_api_key(legacy_key: &str) -> (String, bool) {
     load_or_migrate_llm_api_key_in(Path::new("."), legacy_key)
+}
+
+/// Migrate legacy plaintext Sync V1/V2 identity key files into `accounts/<uin>_vault.ctdo`
+/// at startup so stale key JSONs are not left behind until a manual phone sync.
+pub fn migrate_account_sync_keys_at_startup(uin: &str) {
+    if !crate::account_manager::is_safe_uin(uin) {
+        return;
+    }
+    let _ = load_or_migrate_sync_identity(uin);
+    let _ = load_or_migrate_sync_rsa(uin);
+}
+
+/// Return `true` when `s` is a valid 64-character hex-encoded 256-bit key.
+pub fn is_valid_hex_key_256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn cache_db_key(uin: &str, key_hex: &str) {
+    let mut guard = DB_KEY_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert(uin.to_string(), Zeroizing::new(key_hex.to_ascii_lowercase()));
+}
+
+fn get_cached_db_key(uin: &str) -> Option<Zeroizing<String>> {
+    let guard = DB_KEY_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .as_ref()
+        .and_then(|map| map.get(uin))
+        .map(|k| Zeroizing::new(k.as_str().to_string()))
+}
+
+/// Clear and zeroize the cached database encryption key for `uin`.
+pub fn clear_cached_db_key(uin: &str) {
+    let mut guard = DB_KEY_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(uin);
+    }
+}
+
+/// Clear and zeroize all cached database encryption keys across accounts.
+pub fn clear_all_cached_db_keys() {
+    let mut guard = DB_KEY_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.clear();
+    }
+}
+
+/// Return the stored 64-hex SQLCipher key for `uin`, or generate, verify, and persist a new one.
+pub fn get_or_create_db_key_hex(uin: &str) -> Result<Zeroizing<String>> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        bail!("UIN không hợp lệ cho khóa cơ sở dữ liệu");
+    }
+    if let Some(cached) = get_cached_db_key(uin) {
+        if is_valid_hex_key_256(cached.as_str()) {
+            return Ok(cached);
+        }
+    }
+    let _guard = lock_guard(&ACCOUNT_VAULT_LOCK);
+    let vault_path = crate::account_manager::account_vault_path(uin);
+    let mut payload = load_account_vault_unlocked(&vault_path, uin)?.unwrap_or_default();
+    if let Some(existing) = payload.db_key_hex.as_deref() {
+        if is_valid_hex_key_256(existing) {
+            let normalized = Zeroizing::new(existing.to_ascii_lowercase());
+            drop(_guard);
+            cache_db_key(uin, normalized.as_str());
+            return Ok(normalized);
+        }
+    }
+    let mut raw_key = Zeroizing::new([0u8; KEY_LEN]);
+    fill_csprng(&mut *raw_key)?;
+    let key_hex = Zeroizing::new(encode_hex_lower(&*raw_key));
+    payload.db_key_hex = Some(key_hex.as_str().to_string());
+    save_account_vault_unlocked(&vault_path, uin, &mut payload)?;
+    drop(_guard);
+    cache_db_key(uin, key_hex.as_str());
+    Ok(key_hex)
+}
+
+/// Load the 64-hex SQLCipher key for `uin` from memory cache or `accounts/<uin>_vault.ctdo`.
+pub fn load_db_key_hex(uin: &str) -> Result<Zeroizing<String>> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        bail!("UIN không hợp lệ cho khóa cơ sở dữ liệu");
+    }
+    if let Some(cached) = get_cached_db_key(uin) {
+        if is_valid_hex_key_256(cached.as_str()) {
+            return Ok(cached);
+        }
+    }
+    let _guard = lock_guard(&ACCOUNT_VAULT_LOCK);
+    let vault_path = crate::account_manager::account_vault_path(uin);
+    let Some(payload) = load_account_vault_unlocked(&vault_path, uin)? else {
+        bail!("không tìm thấy vault khóa cơ sở dữ liệu cho tài khoản {uin}");
+    };
+    let Some(existing) = payload.db_key_hex.as_deref() else {
+        bail!("vault chưa lưu khóa cơ sở dữ liệu cho tài khoản {uin}");
+    };
+    if !is_valid_hex_key_256(existing) {
+        bail!("khóa cơ sở dữ liệu trong vault không hợp lệ cho tài khoản {uin}");
+    }
+    let normalized = Zeroizing::new(existing.to_ascii_lowercase());
+    drop(_guard);
+    cache_db_key(uin, normalized.as_str());
+    Ok(normalized)
+}
+
+/// Update the persisted `db_encrypted` state inside `accounts/<uin>_vault.ctdo`.
+pub fn set_account_db_encrypted(uin: &str, encrypted: bool) -> Result<()> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        bail!("UIN không hợp lệ khi cập nhật trạng thái mã hóa DB");
+    }
+    let _guard = lock_guard(&ACCOUNT_VAULT_LOCK);
+    let vault_path = crate::account_manager::account_vault_path(uin);
+    let mut payload = load_account_vault_unlocked(&vault_path, uin)?.unwrap_or_default();
+    payload.db_encrypted = encrypted;
+    save_account_vault_unlocked(&vault_path, uin, &mut payload)
+}
+
+/// Return `true` when `uin` uses an encrypted `accounts/<uin>_history.ctdo` database.
+pub fn is_account_db_encrypted(uin: &str) -> bool {
+    if !crate::account_manager::is_safe_uin(uin) {
+        return false;
+    }
+    let enc_path = format!("accounts/{uin}_history.ctdo");
+    if Path::new(&enc_path).exists() {
+        return true;
+    }
+    let _guard = lock_guard(&ACCOUNT_VAULT_LOCK);
+    let vault_path = crate::account_manager::account_vault_path(uin);
+    load_account_vault_unlocked(&vault_path, uin)
+        .ok()
+        .flatten()
+        .is_some_and(|p| p.db_encrypted)
 }

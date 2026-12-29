@@ -361,6 +361,7 @@ pub fn has_any_saved_credentials() -> bool {
 pub fn wipe_all_saved_session_credentials_in(data_dir: &Path) -> Result<usize> {
     let _wipe_guard = lock_credential_wipe();
     CREDENTIAL_WIPE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    crate::ctdo_vault::clear_all_cached_db_keys();
     let mut removed = 0usize;
     for target in [
         data_dir.join("session.json"),
@@ -478,7 +479,7 @@ fn any_account_history_db_exists(dir: &Path) -> bool {
         e.path()
             .file_name()
             .and_then(|s| s.to_str())
-            .is_some_and(|n| n.ends_with("_history.db"))
+            .is_some_and(|n| n.ends_with("_history.db") || n.ends_with("_history.ctdo"))
     })
 }
 
@@ -648,6 +649,8 @@ pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
         "_history.db-wal",
         "_history.db-shm",
         "_history.ctdo",
+        "_history.ctdo-wal",
+        "_history.ctdo-shm",
     ] {
         let target = dir.join(format!("{uin}{suffix}"));
         if let Err(e) = remove_file_if_exists(&target) {
@@ -660,6 +663,8 @@ pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
     if let Err(e) = remove_file_if_exists(&pending) {
         errors.push(format!("{}: {e}", pending.display()));
     }
+
+    crate::ctdo_vault::clear_cached_db_key(uin);
 
     let account_subdir = dir.join(uin);
     if let Err(e) = remove_dir_all_if_exists(&account_subdir) {

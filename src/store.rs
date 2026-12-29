@@ -312,16 +312,321 @@ pub struct MessageStore {
     pub conn: Connection,
     pub(crate) backup_account: Option<String>,
 }
-/// Returns the database path scoped to the active account UIN.
-/// If `uin` is a safe UIN: `accounts/<uin>_history.db`.
-/// Otherwise falls back to `zalo_history.db`.
-pub fn db_path_for_account(uin: &str) -> String {
+/// Returns the plaintext SQLite database path scoped to `uin` (`accounts/<uin>_history.db`).
+pub fn plain_db_path_for_account(uin: &str) -> String {
     if !crate::account_manager::is_safe_uin(uin) {
         "zalo_history.db".to_string()
     } else {
         let _ = std::fs::create_dir_all("accounts");
         format!("accounts/{uin}_history.db")
     }
+}
+
+/// Returns the encrypted SQLCipher database path scoped to `uin` (`accounts/<uin>_history.ctdo`).
+pub fn encrypted_db_path_for_account(uin: &str) -> String {
+    if !crate::account_manager::is_safe_uin(uin) {
+        "zalo_history.ctdo".to_string()
+    } else {
+        let _ = std::fs::create_dir_all("accounts");
+        format!("accounts/{uin}_history.ctdo")
+    }
+}
+
+/// Returns the active database path scoped to `uin`.
+/// Selects `accounts/<uin>_history.ctdo` when encrypted mode is active; otherwise `accounts/<uin>_history.db`.
+pub fn db_path_for_account(uin: &str) -> String {
+    if !crate::account_manager::is_safe_uin(uin) {
+        "zalo_history.db".to_string()
+    } else {
+        let _ = std::fs::create_dir_all("accounts");
+        let enc = format!("accounts/{uin}_history.ctdo");
+        if std::path::Path::new(&enc).exists() || crate::ctdo_vault::is_account_db_encrypted(uin) {
+            enc
+        } else {
+            format!("accounts/{uin}_history.db")
+        }
+    }
+}
+
+/// Row counts across core tables captured during encrypted/plaintext DB migration checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbCryptoReport {
+    pub messages: i64,
+    pub threads: i64,
+    pub drafts: i64,
+    pub saved_items: i64,
+    pub reminders: i64,
+    pub edits: i64,
+    pub group_notes: i64,
+}
+
+fn extract_encrypted_db_uin(path: &str) -> Option<String> {
+    let fname = std::path::Path::new(path).file_name()?.to_str()?;
+    let uin = fname.strip_suffix("_history.ctdo")?;
+    crate::account_manager::is_safe_uin(uin).then(|| uin.to_string())
+}
+
+fn apply_sqlcipher_key(conn: &Connection, key_hex: &str) -> Result<()> {
+    if !crate::ctdo_vault::is_valid_hex_key_256(key_hex) {
+        anyhow::bail!("khóa SQLCipher không hợp lệ (cần đúng 64 ký tự hex)");
+    }
+    let normalized = key_hex.to_ascii_lowercase();
+    conn.execute_batch(&format!(
+        "PRAGMA key = \"x'{normalized}'\"; PRAGMA secure_delete = ON;"
+    ))?;
+    Ok(())
+}
+
+fn count_table_rows(conn: &Connection, table: &str) -> Result<i64> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![table],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(0);
+    }
+    let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+        row.get(0)
+    })?;
+    Ok(count)
+}
+
+fn snapshot_table_counts(conn: &Connection) -> Result<DbCryptoReport> {
+    Ok(DbCryptoReport {
+        messages: count_table_rows(conn, "messages")?,
+        threads: count_table_rows(conn, "threads")?,
+        drafts: count_table_rows(conn, "drafts")?,
+        saved_items: count_table_rows(conn, "saved_items")?,
+        reminders: count_table_rows(conn, "message_reminders")?,
+        edits: count_table_rows(conn, "message_edits")?,
+        group_notes: count_table_rows(conn, "group_notes")?,
+    })
+}
+
+fn remove_sqlite_with_sidecars(base_path: &str) {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{base_path}{suffix}"));
+    }
+}
+
+fn bytes_contain_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn verify_integrity_ok(conn: &Connection) -> Result<()> {
+    let status: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    if !status.eq_ignore_ascii_case("ok") {
+        anyhow::bail!("kiểm tra toàn vẹn SQLite thất bại: {status}");
+    }
+    Ok(())
+}
+
+/// Migrate `accounts/<uin>_history.db` into an encrypted SQLCipher `accounts/<uin>_history.ctdo`
+/// file, verifying header, ciphertext leak resistance, wrong-key rejection, `integrity_check`,
+/// and exact table row counts before atomically committing and removing the plaintext file.
+pub fn encrypt_account_history_db(uin: &str) -> Result<DbCryptoReport> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        anyhow::bail!("UIN không hợp lệ khi mã hóa lịch sử");
+    }
+    crate::sqlcipher_provider::ensure_linked();
+    crate::chat::with_account_storage_lock(|| {
+        let plain_path = plain_db_path_for_account(uin);
+        let target_path = encrypted_db_path_for_account(uin);
+        let staging_path = format!("{target_path}.migrating");
+        let plain_exists = std::path::Path::new(&plain_path).exists();
+        let target_exists = std::path::Path::new(&target_path).exists();
+
+        if target_exists && !plain_exists {
+            let store = MessageStore::open(&target_path)?;
+            verify_integrity_ok(&store.conn)?;
+            return snapshot_table_counts(&store.conn);
+        }
+        if !plain_exists {
+            anyhow::bail!("không tìm thấy cơ sở dữ liệu lịch sử để mã hóa");
+        }
+
+        let key_hex = crate::ctdo_vault::get_or_create_db_key_hex(uin)?;
+        remove_sqlite_with_sidecars(&staging_path);
+
+        let src = Connection::open(&plain_path)?;
+        src.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let _ = src.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let src_ver: i64 = src.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let src_counts = snapshot_table_counts(&src)?;
+        let sample_text: Option<String> = src
+            .query_row(
+                "SELECT text FROM messages WHERE length(text) >= 16 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+
+        let export_res = (|| -> Result<()> {
+            src.execute(
+                "ATTACH DATABASE ?1 AS encrypted KEY ?2",
+                params![&staging_path, format!("x'{}'", key_hex.as_str())],
+            )?;
+            src.execute_batch("SELECT sqlcipher_export('encrypted');")?;
+            src.execute_batch(&format!("PRAGMA encrypted.user_version = {src_ver};"))?;
+            src.execute_batch("DETACH DATABASE encrypted;")?;
+            Ok(())
+        })();
+        drop(src);
+        if let Err(err) = export_res {
+            remove_sqlite_with_sidecars(&staging_path);
+            return Err(err);
+        }
+
+        let verify_res = (|| -> Result<()> {
+            let raw_bytes = std::fs::read(&staging_path)?;
+            if raw_bytes.starts_with(b"SQLite format 3\0") {
+                anyhow::bail!("tệp mã hóa vẫn lộ tiêu đề SQLite plaintext");
+            }
+            if let Some(ref sample) = sample_text {
+                if bytes_contain_subslice(&raw_bytes, sample.as_bytes()) {
+                    anyhow::bail!("tệp mã hóa vẫn chứa nội dung tin nhắn plaintext");
+                }
+            }
+            drop(raw_bytes);
+
+            let wrong_key = "0".repeat(64);
+            let wrong_conn = Connection::open(&staging_path)?;
+            let _ = apply_sqlcipher_key(&wrong_conn, &wrong_key);
+            let wrong_ok = wrong_conn
+                .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+                .is_ok();
+            drop(wrong_conn);
+            if wrong_ok {
+                anyhow::bail!("tệp mã hóa chấp nhận khóa sai");
+            }
+
+            let verify_store = MessageStore::open_with_raw_key(&staging_path, key_hex.as_str())?;
+            verify_integrity_ok(&verify_store.conn)?;
+            let dst_ver: i64 = verify_store
+                .conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if dst_ver != src_ver {
+                anyhow::bail!("sai lệch user_version sau khi mã hóa ({dst_ver} != {src_ver})");
+            }
+            MessageStore::ensure_fts_schema(&verify_store.conn);
+            let dst_counts = snapshot_table_counts(&verify_store.conn)?;
+            if dst_counts != src_counts {
+                anyhow::bail!("số lượng bản ghi sau khi mã hóa không khớp bản gốc");
+            }
+            let _ = verify_store
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            Ok(())
+        })();
+        if let Err(err) = verify_res {
+            remove_sqlite_with_sidecars(&staging_path);
+            return Err(err);
+        }
+
+        std::fs::rename(&staging_path, &target_path)?;
+        crate::ctdo_vault::set_account_db_encrypted(uin, true)?;
+        let final_store = MessageStore::open(&target_path)?;
+        let final_counts = snapshot_table_counts(&final_store.conn)?;
+        drop(final_store);
+        if final_counts != src_counts {
+            anyhow::bail!("kiểm chứng lần cuối trên tệp .ctdo không khớp bản gốc");
+        }
+        remove_sqlite_with_sidecars(&plain_path);
+        Ok(final_counts)
+    })
+}
+
+/// Decrypt `accounts/<uin>_history.ctdo` back into a `v0.2.1`-compatible plaintext SQLite
+/// `accounts/<uin>_history.db`, verifying header, `integrity_check`, and exact row counts
+/// before atomically committing and removing the encrypted file.
+pub fn decrypt_account_history_db(uin: &str) -> Result<DbCryptoReport> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        anyhow::bail!("UIN không hợp lệ khi giải mã lịch sử");
+    }
+    crate::sqlcipher_provider::ensure_linked();
+    crate::chat::with_account_storage_lock(|| {
+        let plain_path = plain_db_path_for_account(uin);
+        let enc_path = encrypted_db_path_for_account(uin);
+        let staging_path = format!("{plain_path}.migrating");
+        let plain_exists = std::path::Path::new(&plain_path).exists();
+        let enc_exists = std::path::Path::new(&enc_path).exists();
+
+        if plain_exists && !enc_exists {
+            let store = MessageStore::open(&plain_path)?;
+            verify_integrity_ok(&store.conn)?;
+            return snapshot_table_counts(&store.conn);
+        }
+        if !enc_exists {
+            anyhow::bail!("không tìm thấy cơ sở dữ liệu mã hóa để giải mã");
+        }
+
+        let key_hex = crate::ctdo_vault::load_db_key_hex(uin)?;
+        remove_sqlite_with_sidecars(&staging_path);
+
+        let src = Connection::open(&enc_path)?;
+        apply_sqlcipher_key(&src, key_hex.as_str())?;
+        src.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let _ = src.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let src_ver: i64 = src.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let src_counts = snapshot_table_counts(&src)?;
+
+        let export_res = (|| -> Result<()> {
+            src.execute(
+                "ATTACH DATABASE ?1 AS plaintext KEY ''",
+                params![&staging_path],
+            )?;
+            src.execute_batch("SELECT sqlcipher_export('plaintext');")?;
+            src.execute_batch(&format!("PRAGMA plaintext.user_version = {src_ver};"))?;
+            src.execute_batch("DETACH DATABASE plaintext;")?;
+            Ok(())
+        })();
+        drop(src);
+        if let Err(err) = export_res {
+            remove_sqlite_with_sidecars(&staging_path);
+            return Err(err);
+        }
+
+        let verify_res = (|| -> Result<()> {
+            let mut hdr = [0u8; 16];
+            use std::io::Read;
+            let mut f = std::fs::File::open(&staging_path)?;
+            f.read_exact(&mut hdr)?;
+            drop(f);
+            if &hdr != b"SQLite format 3\0" {
+                anyhow::bail!("tệp giải mã không có tiêu đề SQLite hợp lệ");
+            }
+
+            let verify_conn = Connection::open(&staging_path)?;
+            verify_integrity_ok(&verify_conn)?;
+            let dst_ver: i64 = verify_conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if dst_ver != src_ver {
+                anyhow::bail!("sai lệch user_version sau khi giải mã ({dst_ver} != {src_ver})");
+            }
+            MessageStore::ensure_fts_schema(&verify_conn);
+            let dst_counts = snapshot_table_counts(&verify_conn)?;
+            if dst_counts != src_counts {
+                anyhow::bail!("số lượng bản ghi sau khi giải mã không khớp bản mã hóa");
+            }
+            let _ = verify_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            Ok(())
+        })();
+        if let Err(err) = verify_res {
+            remove_sqlite_with_sidecars(&staging_path);
+            return Err(err);
+        }
+
+        std::fs::rename(&staging_path, &plain_path)?;
+        crate::ctdo_vault::set_account_db_encrypted(uin, false)?;
+        let final_store = MessageStore::open(&plain_path)?;
+        let final_counts = snapshot_table_counts(&final_store.conn)?;
+        drop(final_store);
+        if final_counts != src_counts {
+            anyhow::bail!("kiểm chứng lần cuối trên tệp .db không khớp bản mã hóa");
+        }
+        remove_sqlite_with_sidecars(&enc_path);
+        Ok(final_counts)
+    })
 }
 
 pub(crate) fn restored_message_id(thread_id: &str, original_id: &str) -> String {
@@ -650,10 +955,16 @@ impl MessageStore {
         path: &str,
         check: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<Self> {
+        crate::sqlcipher_provider::ensure_linked();
         let conn = if path == ":memory:" {
             Connection::open_in_memory()?
         } else {
-            Connection::open(path)?
+            let conn = Connection::open(path)?;
+            if let Some(uin) = extract_encrypted_db_uin(path) {
+                let key_hex = crate::ctdo_vault::load_db_key_hex(&uin)?;
+                apply_sqlcipher_key(&conn, key_hex.as_str())?;
+            }
+            conn
         };
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         check(&conn)?;
@@ -663,6 +974,25 @@ impl MessageStore {
             conn,
             backup_account: None,
         })
+    }
+
+    /// Open a SQLCipher-encrypted database at `path` using an explicit 64-hex raw key.
+    ///
+    /// # Errors
+    /// Returns an error when the key is invalid, wrong, or schema initialization fails.
+    pub fn open_with_raw_key(path: &str, key_hex: &str) -> Result<Self> {
+        crate::sqlcipher_provider::ensure_linked();
+        let conn = Connection::open(path)?;
+        apply_sqlcipher_key(&conn, key_hex)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        Self::supported_schema_version(&conn)?;
+        Self::configure_connection(&conn);
+        let store = Self {
+            conn,
+            backup_account: None,
+        };
+        store.ensure_schema()?;
+        Ok(store)
     }
 
     /// Apply per-connection SQLite PRAGMAs (`WAL`, `NORMAL`, `foreign_keys`, bounded cache).

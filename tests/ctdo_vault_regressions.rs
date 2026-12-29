@@ -17,7 +17,10 @@ use zalo_rust::ctdo_vault::{
 };
 use zalo_rust::data_dir::migrate_legacy_data;
 use zalo_rust::history_sync::{generate_sync_public_key_for, generate_sync_v2_keys_for};
-use zalo_rust::store::{db_path_for_account, MessageStore};
+use zalo_rust::store::{
+    db_path_for_account, decrypt_account_history_db, encrypt_account_history_db,
+    encrypted_db_path_for_account, persist_threads, plain_db_path_for_account, MessageStore,
+};
 use zalo_rust::sync_v2_crypto::SyncCurveKeyPair;
 
 static CWD_LOCK: Mutex<()> = Mutex::new(());
@@ -360,4 +363,209 @@ fn mcp_rejects_ctdo_delete_removes_vault_and_data_dir_migrates_ctdo() {
     assert!(migrated.is_some());
     assert!(target_root.join(APP_SECRETS_FILE).is_file());
     assert!(target_root.join("accounts").join("200000007_vault.ctdo").is_file());
+}
+
+#[test]
+fn startup_loader_migrates_legacy_sync_identity_and_rsa_keys() {
+    use base64::engine::general_purpose::STANDARD;
+    use rsa::pkcs8::EncodePrivateKey;
+    use rsa::PrivateKey;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let _cwd = CwdGuard::enter(dir.path());
+    let uin = "200000008";
+
+    let kp = SyncCurveKeyPair::generate().expect("generate curve keypair");
+    let id_path = dir.path().join("accounts").join(uin).join("sync_identity.json");
+    std::fs::create_dir_all(id_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &id_path,
+        serde_json::to_string_pretty(&json!({
+            "public_key": kp.public_key_base64(),
+            "private_key": STANDARD.encode(kp.priv_key_32),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut rng = getrandom::SysRng;
+    let rsa_priv = PrivateKey::new(&mut rng, 2048).expect("generate rsa");
+    let pem = rsa_priv
+        .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+        .unwrap();
+    let rsa_path = dir
+        .path()
+        .join("accounts")
+        .join(uin)
+        .join("sync_rsa_identity.json");
+    std::fs::write(
+        &rsa_path,
+        serde_json::to_string_pretty(&json!({ "private_pem": pem.as_str() })).unwrap(),
+    )
+    .unwrap();
+
+    let _ = load_gui_thread_summaries(uin, "").expect("startup loader");
+    assert!(!id_path.exists(), "sync_identity.json must migrate at startup");
+    assert!(!rsa_path.exists(), "sync_rsa_identity.json must migrate at startup");
+
+    let vault_raw = std::fs::read_to_string(account_vault_path_in(dir.path(), uin)).unwrap();
+    assert!(is_ctdo_envelope(&vault_raw));
+    assert!(!vault_raw.contains("BEGIN PRIVATE KEY"));
+    assert_eq!(
+        load_or_migrate_sync_identity(uin).unwrap().unwrap().public_key,
+        kp.public_key_base64()
+    );
+    assert!(load_or_migrate_sync_rsa(uin)
+        .unwrap()
+        .unwrap()
+        .private_pem
+        .contains("BEGIN PRIVATE KEY"));
+}
+
+#[test]
+fn pure_rust_sqlcipher_provider_encrypts_supports_fts5_and_rejects_wrong_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("cipher_selftest.ctdo");
+    let db_str = db_path.to_string_lossy().to_string();
+    let key_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f900f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    let wrong_hex = "f0e1d2c3b4a5968778695a4b3c2d1e0f0123456789abcdef0123456789abcdef";
+
+    let mut store = MessageStore::open_with_raw_key(&db_str, key_hex).expect("open encrypted db");
+    let sample = sample_thread(
+        "t_vn",
+        "Đỗ Thành",
+        "Kiểm thử",
+        "Xin chào Việt Nam kiểm thử mã hóa dữ liệu",
+        1_795_990_000_000,
+    );
+    persist_threads(&mut store, &[sample]).expect("persist thread");
+    store.maintenance_compact().expect("checkpoint wal");
+
+    let hits_accent = store.search_messages("kiểm thử", 10).expect("fts accented");
+    assert_eq!(hits_accent.len(), 1);
+    let hits_unaccent = store.search_messages("kiem thu ma hoa", 10).expect("fts unaccented");
+    assert_eq!(hits_unaccent.len(), 1);
+    drop(store);
+
+    let raw = std::fs::read(&db_path).expect("read raw ctdo db");
+    assert!(!raw.starts_with(b"SQLite format 3\0"));
+    let needle = "Xin chào Việt Nam kiểm thử mã hóa dữ liệu".as_bytes();
+    assert!(!raw.windows(needle.len()).any(|w| w == needle));
+
+    assert!(
+        MessageStore::open_with_raw_key(&db_str, wrong_hex).is_err(),
+        "wrong key must fail closed"
+    );
+
+    let reopened = MessageStore::open_with_raw_key(&db_str, key_hex).expect("reopen valid key");
+    assert_eq!(reopened.count_messages("t_vn").unwrap(), 1);
+}
+
+#[test]
+fn account_history_db_round_trips_encrypt_and_decrypt_without_data_loss() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let _cwd = CwdGuard::enter(dir.path());
+    let uin = "200000009";
+    let plain_path = plain_db_path_for_account(uin);
+    let enc_path = encrypted_db_path_for_account(uin);
+
+    let mut plain_store = MessageStore::open(&plain_path).expect("open plaintext db");
+    let t = sample_thread(
+        "peer_sec",
+        "Bảo Mật",
+        "Tin nhắn gốc",
+        "Đây là tin nhắn mật cần mã hóa SQLCipher đầy đủ",
+        1_796_000_000_000,
+    );
+    persist_threads(&mut plain_store, &[t]).expect("persist initial thread");
+    plain_store
+        .set_draft("peer_sec", "Bản nháp bí mật", "", 1_796_000_000)
+        .expect("draft");
+    plain_store
+        .set_group_note("peer_sec", "Ghi chú nhóm bí mật", 1_796_000_000)
+        .expect("group note");
+    plain_store
+        .set_saved_note_due("msg_1796000000000", "peer_sec", "Lưu quan trọng", 0)
+        .expect("saved");
+    plain_store
+        .add_reminder(
+            "peer_sec",
+            "msg_1796000000000",
+            1_800_000_000,
+            "Nhắc bí mật",
+            1_796_000_000,
+        )
+        .expect("reminder");
+    plain_store
+        .record_message_edit(
+            "msg_1796000000000",
+            "msg_1796000000000",
+            "peer_sec",
+            "Bản cũ",
+            1_796_000_005_000,
+        )
+        .expect("edit history");
+    drop(plain_store);
+
+    let enc_report = encrypt_account_history_db(uin).expect("encrypt db");
+    assert_eq!(enc_report.messages, 1);
+    assert_eq!(enc_report.threads, 1);
+    assert_eq!(enc_report.drafts, 1);
+    assert_eq!(enc_report.saved_items, 1);
+    assert_eq!(enc_report.reminders, 1);
+    assert_eq!(enc_report.edits, 1);
+    assert_eq!(enc_report.group_notes, 1);
+
+    assert!(!std::path::Path::new(&plain_path).exists());
+    assert!(std::path::Path::new(&enc_path).exists());
+    assert_eq!(db_path_for_account(uin), enc_path);
+
+    let raw_enc = std::fs::read(&enc_path).expect("read encrypted db");
+    assert!(!raw_enc.starts_with(b"SQLite format 3\0"));
+    let leak = "Đây là tin nhắn mật cần mã hóa SQLCipher đầy đủ".as_bytes();
+    assert!(!raw_enc.windows(leak.len()).any(|w| w == leak));
+
+    let mut active = MessageStore::open(&db_path_for_account(uin)).expect("open via db_path");
+    assert_eq!(active.search_messages("tin nhan mat", 10).unwrap().len(), 1);
+    let t2 = sample_thread(
+        "peer_sec",
+        "Bảo Mật",
+        "Tin nhắn mới",
+        "Tin nhắn ghi thêm khi đang ở chế độ mã hóa ctdo",
+        1_796_000_100_000,
+    );
+    persist_threads(&mut active, &[t2]).expect("persist extra encrypted msg");
+    drop(active);
+
+    let dec_report = decrypt_account_history_db(uin).expect("decrypt db");
+    assert_eq!(dec_report.messages, 2);
+    assert_eq!(dec_report.threads, 1);
+    assert_eq!(dec_report.drafts, 1);
+    assert_eq!(dec_report.saved_items, 1);
+    assert_eq!(dec_report.reminders, 1);
+    assert_eq!(dec_report.edits, 1);
+    assert_eq!(dec_report.group_notes, 1);
+
+    assert!(!std::path::Path::new(&enc_path).exists());
+    assert!(std::path::Path::new(&plain_path).exists());
+    assert_eq!(db_path_for_account(uin), plain_path);
+
+    let raw_dec = std::fs::read(&plain_path).expect("read decrypted db");
+    assert!(raw_dec.starts_with(b"SQLite format 3\0"));
+
+    let restored = MessageStore::open(&plain_path).expect("open restored db");
+    assert_eq!(restored.count_messages("peer_sec").unwrap(), 2);
+    assert_eq!(restored.search_messages("ghi them", 10).unwrap().len(), 1);
+    assert_eq!(restored.get_group_note("peer_sec"), "Ghi chú nhóm bí mật");
+    assert_eq!(restored.get_draft("peer_sec").unwrap().text, "Bản nháp bí mật");
+}
+
+#[test]
+fn invalid_uin_and_missing_db_fail_safely() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let _cwd = CwdGuard::enter(dir.path());
+    assert!(encrypt_account_history_db("../escape").is_err());
+    assert!(decrypt_account_history_db("../escape").is_err());
+    assert!(encrypt_account_history_db("200000099").is_err());
+    assert!(decrypt_account_history_db("200000099").is_err());
 }

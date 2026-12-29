@@ -40,7 +40,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 ab_glyph = "0.2"
 ratatui = "0.30"
 crossterm = "0.29"
-rusqlite = { version = "0.44", features = ["bundled", "blob"] }
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher", "blob"] }
 cpal = "0.15"
 opus = "0.3"
 rusty_mp3 = "1"

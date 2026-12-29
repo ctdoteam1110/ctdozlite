@@ -2933,6 +2933,7 @@ pub fn load_gui_thread_summaries(uin: &str, cloud_id: &str) -> anyhow::Result<Ve
     if !crate::account_manager::is_safe_uin(uin) {
         return Ok(Vec::new());
     }
+    crate::ctdo_vault::migrate_account_sync_keys_at_startup(uin);
 
     with_account_storage_lock(|| {
         let db_path = crate::store::db_path_for_account(uin);
