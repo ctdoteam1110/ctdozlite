@@ -15,8 +15,9 @@ use zalo_rust::chat::{
 };
 use zalo_rust::location::{
     build_map_http_client, decode_map_tile_png, fetch_and_stitch_map_preview,
-    fetch_map_tile_bounded, prune_map_tile_cache, tile_cache_path, LocationData, MapPreviewRequest,
-    MAP_TILE_MAX_BYTES, MAP_TILE_MAX_DIM, MAP_USER_AGENT, TILE_SIZE,
+    fetch_and_stitch_map_preview_with_fallbacks, fetch_map_tile_bounded, prune_map_tile_cache,
+    tile_cache_path, LocationData, MapPreviewRequest, MAP_TILE_MAX_BYTES, MAP_TILE_MAX_DIM,
+    MAP_USER_AGENT, TILE_SIZE,
 };
 use zalo_rust::media_resources::MediaError;
 use zalo_rust::message_model::MessageKind;
@@ -1465,4 +1466,86 @@ async fn fetch_map_tile_bounded_ignores_symlink_in_cache_dir() {
     );
 
     let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[tokio::test]
+async fn fetch_and_stitch_map_preview_with_fallbacks_recovers_from_failed_primary() {
+    let png = make_synthetic_png([40, 160, 90, 255]);
+    let (bad_url, _, _) = spawn_fixture_server("500 Internal Server Error", b"down".to_vec()).await;
+    let (ok_url, _, _) = spawn_fixture_server("200 OK", png).await;
+    let client = build_map_http_client().expect("build cookieless map client");
+
+    let (img, idx) = fetch_and_stitch_map_preview_with_fallbacks(
+        &client,
+        &[bad_url.as_str(), ok_url.as_str()],
+        MapPreviewRequest {
+            lat: 21.112139,
+            lon: 105.87002,
+            zoom: 15,
+            width: 300,
+            height: 170,
+        },
+        None,
+    )
+    .await
+    .expect("fallback tile mirror must recover after primary fails");
+
+    assert_eq!(idx, 1);
+    assert_eq!(img.dimensions(), (300, 170));
+}
+
+#[tokio::test]
+async fn fetch_and_stitch_map_preview_with_fallbacks_handles_empty_and_all_failed() {
+    let client = build_map_http_client().expect("build cookieless map client");
+    let req = MapPreviewRequest {
+        lat: 21.112139,
+        lon: 105.87002,
+        zoom: 15,
+        width: 300,
+        height: 170,
+    };
+    let empty_err = fetch_and_stitch_map_preview_with_fallbacks(&client, &[], req, None)
+        .await
+        .expect_err("empty provider list must return Offline");
+    assert!(matches!(empty_err, MediaError::Offline));
+
+    let (bad1, _, _) = spawn_fixture_server("503 Service Unavailable", b"busy".to_vec()).await;
+    let (bad2, _, _) = spawn_fixture_server("500 Internal Server Error", b"err".to_vec()).await;
+    let all_err = fetch_and_stitch_map_preview_with_fallbacks(
+        &client,
+        &[bad1.as_str(), bad2.as_str()],
+        req,
+        None,
+    )
+    .await
+    .expect_err("all-failed providers must return last error");
+    assert!(matches!(all_err, MediaError::Http(500)));
+}
+
+#[test]
+fn map_tile_fallback_bases_include_https_osm_and_carto() {
+    let bases = zalo_rust::endpoints::MAP_TILE_FALLBACK_BASES;
+    assert!(bases.len() >= 2);
+    assert!(bases.iter().all(|u| u.starts_with("https://")));
+    assert!(bases.contains(&zalo_rust::endpoints::OSM_TILE_BASE));
+    assert!(bases.contains(&zalo_rust::endpoints::CARTO_VOYAGER_TILE_BASE));
+}
+
+#[test]
+fn map_viewer_toolbar_truncates_and_splits_controls_into_dock() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/gui/modals.rs"))
+        .expect("read src/gui/modals.rs");
+    let start = src
+        .find("fn render_map_viewer_modal")
+        .expect("render_map_viewer_modal present");
+    let end = src[start..]
+        .find("fn render_video_player_modal")
+        .map(|off| start + off)
+        .unwrap_or(src.len());
+    let body = &src[start..end];
+    assert!(body.contains("map_viewer_toolbar"));
+    assert!(body.contains("map_viewer_dock"));
+    assert!(body.contains("set_max_size"));
+    assert!(body.contains(".truncate()"));
+    assert!(body.contains("set_clip_rect"));
 }
