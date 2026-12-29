@@ -34,6 +34,7 @@ mod reactions_dialog;
 mod screenshot_helper;
 mod screenshot_overlay;
 mod stickers;
+pub mod texture_sizes;
 mod theme;
 #[cfg(target_os = "linux")]
 mod tray;
@@ -43,7 +44,10 @@ pub(crate) mod worker;
 pub(crate) mod workspace;
 
 pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
-pub use worker::decode_image_with_fallback;
+pub use worker::{
+    chat_preview_size, decode_image_with_fallback, fit_chat_preview, keep_local_photo_copy,
+    preview_cache_key, read_local_photo, viewer_preview_key, SAVED_PREVIEW_URL,
+};
 /// Maximum number of recent thread entries kept for sidebar search focus mode.
 pub const MAX_RECENT_SEARCH_THREADS: usize = 6;
 /// Maximum number of recent keyword entries kept for sidebar search focus mode.
@@ -158,13 +162,13 @@ pub use workspace::{
     compute_chat_folder_entry_layout, compute_tab_strip_scroll, extract_active_mention_query,
     filter_quick_message_candidates, format_sidebar_time, insert_newline_replacing_selection,
     insert_text_replacing_selection, is_active_mention_already_committed,
-    is_quick_messages_composer_enabled, is_row_near_viewport,
+    is_quick_messages_composer_enabled, is_row_near_viewport, is_row_span_near_viewport,
     is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, merge_sidebar_search_hits,
     message_matches_raw_query, message_matches_search_query, render_chat_stream_frame,
     render_clamped_centered_banner, replace_active_mention_in_text, resolve_avatar_wallpaper_key,
     sanitize_sidebar_preview_text, sanitize_sidebar_preview_text_for_lang,
     ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit, TabStripScrollState,
-    CHAT_MEDIA_PREFETCH_MARGIN_PX,
+    CHAT_MEDIA_PREFETCH_MARGIN_PX, CHAT_ROW_HEIGHT_ALLOWANCE_PX,
 };
 pub use poll_card::pack_voter_pill_rows;
 pub use stickers::{
@@ -1651,6 +1655,8 @@ pub enum GuiEvent {
     StickerImageReady {
         key: String,
         image: egui::ColorImage,
+        /// Screen density the image was sized for, when it was sized for one.
+        decoded_for: Option<f32>,
     },
     /// Wake the GUI to drain the latest call video frames.
     VideoFramesReady(std::sync::Arc<VideoFrameMailbox>),
@@ -4159,6 +4165,10 @@ pub struct ZaloGuiApp {
     egui_ctx: egui::Context,
     /// (thread id, number of newest bubbles rendered) — see `CHAT_RENDER_STEP`.
     chat_render_window: (String, usize),
+    /// Heights of chat rows taller than [`CHAT_ROW_HEIGHT_ALLOWANCE_PX`], by first message id.
+    tall_chat_rows: HashMap<String, f32>,
+    /// Screen density the cached chat previews were decoded for.
+    preview_pixels_per_point: f32,
     local_history_request: Option<LocalHistoryRequest>,
     local_history_sequence: u64,
     local_history_failed: bool,
@@ -5057,6 +5067,8 @@ impl ZaloGuiApp {
             event_tx: tx.clone(),
             egui_ctx: cc.egui_ctx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
+            tall_chat_rows: HashMap::new(),
+            preview_pixels_per_point: 0.0,
             local_history_request: None,
             local_history_sequence: 0,
             local_history_failed: false,
@@ -5551,6 +5563,9 @@ pub const TEXTURE_LRU_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 thread_local! {
     static FRAME_TOUCHED_TEXTURES: std::cell::RefCell<HashSet<String>> =
         std::cell::RefCell::new(HashSet::new());
+    /// Epoch of the account whose chats are on screen. During a switch the global epoch already
+    /// belongs to the next account while the previous one is still drawn.
+    static UI_ACCOUNT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static MEDIA_FETCH_SUPPRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BACKUP_MEDIA_SCOPE: std::cell::RefCell<std::sync::Arc<BackupMediaScope>> =
         std::cell::RefCell::new(std::sync::Arc::new(BackupMediaScope {
@@ -5561,8 +5576,9 @@ thread_local! {
 }
 
 /// Temporarily allow or suppress background media fetch queueing for the current UI thread
-/// scope (used to skip off-screen rows in long chat streams, #432).
-pub(crate) fn with_media_fetch_allowed<R>(allowed: bool, f: impl FnOnce() -> R) -> R {
+/// scope (used to skip off-screen rows in long chat streams, #432). Textures drawn while
+/// suppressed are not marked as used either, so the LRU can evict them.
+pub fn with_media_fetch_allowed<R>(allowed: bool, f: impl FnOnce() -> R) -> R {
     struct Reset(bool);
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -5574,11 +5590,17 @@ pub(crate) fn with_media_fetch_allowed<R>(allowed: bool, f: impl FnOnce() -> R) 
     f()
 }
 
-fn is_media_fetch_allowed() -> bool {
+pub(crate) fn is_media_fetch_allowed() -> bool {
     MEDIA_FETCH_SUPPRESSED.with(|c| !c.get())
 }
 
-pub(crate) fn mark_texture_used(key: &str) {
+/// Protects a texture drawn in this frame from LRU eviction. Rows far outside the viewport are
+/// still laid out every frame, so without the check every image of the conversation stays in
+/// memory for as long as it is open.
+pub fn mark_texture_used(key: &str) {
+    if !is_media_fetch_allowed() {
+        return;
+    }
     FRAME_TOUCHED_TEXTURES.with(|cell| {
         if let Ok(mut set) = cell.try_borrow_mut() {
             set.insert(key.to_owned());
@@ -5586,12 +5608,22 @@ pub(crate) fn mark_texture_used(key: &str) {
     });
 }
 
-fn drain_frame_touched_textures() -> HashSet<String> {
+pub fn drain_frame_touched_textures() -> HashSet<String> {
     FRAME_TOUCHED_TEXTURES.with(|cell| {
         cell.try_borrow_mut()
             .map(|mut set| std::mem::take(&mut *set))
             .unwrap_or_default()
     })
+}
+
+/// Chat previews are decoded for the screen density; restored backup images are not.
+fn depends_on_density(key: &str) -> bool {
+    key.starts_with("thumb_") && !key.starts_with("thumb_backup_")
+}
+
+/// True when a preview decoded for `decoded_for` would look blurry at the `current` density.
+pub fn is_outdated_preview(key: &str, decoded_for: f32, current: f32) -> bool {
+    depends_on_density(key) && current > decoded_for * 1.01
 }
 
 pub(super) const CALL_REMOTE_VIDEO_KEYS: [&str; 6] = [
@@ -5750,7 +5782,11 @@ pub(crate) fn queue_sticker_fetch(
             media_id: media_id.to_owned(),
         }
     } else {
-        WorkerCmd::FetchStickerImage { key: key.clone(), url }
+        WorkerCmd::FetchStickerImage {
+            key: key.clone(),
+            url,
+            account_epoch: UI_ACCOUNT_EPOCH.with(std::cell::Cell::get),
+        }
     };
     enqueue_fetch_cmd(loading_stickers, failed_stickers, key, cmd);
 }
@@ -6832,6 +6868,7 @@ impl ZaloGuiApp {
         self.filter_starred_only = false;
         self.force_scroll_to_bottom = true;
         self.chat_render_window = (new_tid, CHAT_RENDER_STEP);
+        self.tall_chat_rows.clear();
         self.compact_session_memory();
         true
     }
@@ -6876,6 +6913,36 @@ impl ZaloGuiApp {
         self.notified_msg_ids.trim_to(2048);
         crate::zproto_host::release_compiled_cache();
         crate::mem_compact::trim_process_memory(false);
+    }
+
+    /// Reload chat previews when the window moves to a denser screen or the UI is zoomed in, since
+    /// they were decoded for the old density and would look blurry.
+    fn refresh_previews_for_density(&mut self, pixels_per_point: f32) {
+        let previous = std::mem::replace(&mut self.preview_pixels_per_point, pixels_per_point);
+        if previous <= 0.0 || pixels_per_point <= previous * 1.01 {
+            return;
+        }
+        self.pending_texture_uploads.retain(|(key, _)| {
+            let outdated = depends_on_density(key);
+            if outdated {
+                self.loading_stickers.remove(key);
+            }
+            !outdated
+        });
+        let stale: Vec<String> = self
+            .sticker_textures
+            .keys()
+            .filter(|key| depends_on_density(key))
+            .cloned()
+            .collect();
+        for key in stale {
+            remove_cached_texture(
+                &mut self.sticker_textures,
+                &mut self.texture_lru,
+                &mut self.last_frame_textures,
+                &key,
+            );
+        }
     }
 
     /// Evict unprotected cached textures down to `target_budget` bytes when idle or locked.
@@ -8123,6 +8190,7 @@ impl ZaloGuiApp {
         let bytes = (image.size()[0] as u64)
             .saturating_mul(image.size()[1] as u64)
             .saturating_mul(4);
+        texture_sizes::remember_texture_size(&key, image.size());
         let tex = ctx.load_texture(&key, image, options);
         install_uploaded_texture(
             &mut self.sticker_textures,
@@ -10789,7 +10857,14 @@ impl ZaloGuiApp {
                         self.upload_decoded_texture(ctx, key, image);
                     }
                 }
-                GuiEvent::StickerImageReady { key, image } => {
+                GuiEvent::StickerImageReady { key, decoded_for: Some(density), .. }
+                    if is_outdated_preview(&key, density, self.preview_pixels_per_point) =>
+                {
+                    self.loading_stickers.remove(&key);
+                    self.failed_stickers.remove(&key);
+                    ctx.request_repaint();
+                }
+                GuiEvent::StickerImageReady { key, image, .. } => {
                     self.failed_stickers.remove(&key);
                     if is_call_texture_key(&key) {
                         self.upload_decoded_texture(ctx, key, image);
@@ -13028,6 +13103,7 @@ impl ZaloGuiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
         }
+        self.refresh_previews_for_density(ctx.pixels_per_point());
         self.memory_compact_ticks = self.memory_compact_ticks.wrapping_add(1);
         if self.memory_compact_ticks == 16 || self.memory_compact_ticks % 128 == 0 {
             self.compact_session_memory();
@@ -13148,6 +13224,7 @@ impl ZaloGuiApp {
         );
 
         self.check_events(ctx);
+        UI_ACCOUNT_EPOCH.with(|cell| cell.set(self.active_account_epoch));
         // After the events, so a parked window shows the message that woke this pass.
         #[cfg(target_os = "windows")]
         {

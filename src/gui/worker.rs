@@ -906,6 +906,8 @@ pub enum WorkerCmd {
     FetchStickerImage {
         key: String,
         url: String,
+        /// `account_epoch()` when the request was made.
+        account_epoch: u64,
     },
     /// Decode a restored image for the originating account's cache generation.
     FetchBackupImage {
@@ -1996,6 +1998,7 @@ pub(super) fn preload_disk_sticker_thumbnails(
                 let _ = gui_tx.send(GuiEvent::StickerImageReady {
                     key,
                     image: color_img,
+                    decoded_for: None,
                 });
                 continue;
             } else {
@@ -2048,6 +2051,7 @@ async fn prefetch_missing_sticker_thumbnails(
                             let _ = tx.send(GuiEvent::StickerImageReady {
                                 key,
                                 image: color_img,
+                                decoded_for: None,
                             });
                             ctx.request_repaint();
                         }
@@ -7695,6 +7699,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 .send(GuiEvent::StickerImageReady {
                                                     key,
                                                     image: color_img,
+                                                    decoded_for: None,
                                                 });
                                         }
                                         let s = session_clone.lock().await.clone();
@@ -7876,7 +7881,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx.request_repaint();
                             });
                         }
-                        WorkerCmd::FetchStickerImage { key, url } => {
+                        WorkerCmd::FetchStickerImage { key, url, account_epoch } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
@@ -7902,6 +7907,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             let _ = gui_tx.send(GuiEvent::StickerImageReady {
                                                 key,
                                                 image: color_img,
+                                                decoded_for: None,
                                             });
                                             egui_ctx.request_repaint();
                                         }
@@ -7918,10 +7924,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 } else {
                                     crate::account_manager::ensure_media_cache_dir()
                                 };
-                                let cache_path = cache_dir.join(format!("{key}.png"));
+                                let cache_path =
+                                    cache_dir.join(format!("{}.png", preview_cache_key(&key)));
 
+                                let local_photo = preview_cache_key(&key).starts_with("thumb_")
+                                    && !url.starts_with("http://")
+                                    && !url.starts_with("https://");
                                 let cache_read_path = cache_path.clone();
                                 let cached_disk = tokio::task::spawn_blocking(move || {
+                                    if local_photo {
+                                        return None;
+                                    }
                                     std::fs::read(&cache_read_path).ok()
                                 })
                                 .await
@@ -7937,8 +7950,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             .strip_prefix("local://")
                                             .unwrap_or(&url)
                                             .to_string();
+                                        let local_copy = local_photo.then(|| cache_path.clone());
                                         let local_bytes = tokio::task::spawn_blocking(move || {
-                                            std::fs::read(&file_path).ok()
+                                            read_local_photo(
+                                                std::path::Path::new(&file_path),
+                                                local_copy.as_deref(),
+                                            )
                                         })
                                         .await
                                         .ok()
@@ -8055,12 +8072,19 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         ctx_clone.request_repaint();
                                         return;
                                     }
-                                    let decoded = decode_image_with_fallback(&bytes, &decode_hint);
+                                    let decoded = decode_image_with_fallback(&bytes, &decode_hint)
+                                        .or_else(|| {
+                                            // The original was damaged after sending.
+                                            let copy = local_photo
+                                                .then(|| std::fs::read(&cache_path).ok())
+                                                .flatten()?;
+                                            decode_image_with_fallback(&copy, "")
+                                        });
                                     let Some((mut dyn_img, transcoded_png)) = decoded else {
                                         if key.starts_with("thumb_") {
                                             crate::logger::log_sync("image preview decode failed");
                                         }
-                                        if !from_network {
+                                        if !from_network && !local_photo {
                                             let _ = std::fs::remove_file(&cache_path);
                                         }
                                         // Decode failures stay transient: the photo selector
@@ -8075,14 +8099,28 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     if from_network {
                                         let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
                                         write_cache_bytes_atomically(&cache_path, to_cache);
-                                    } else if let Some(png_bytes) = transcoded_png.as_deref() {
+                                    } else if let Some(png_bytes) =
+                                        transcoded_png.as_deref().filter(|_| !local_photo)
+                                    {
                                         // Upgrade legacy JXL cache entries to PNG (#432).
                                         write_cache_bytes_atomically(&cache_path, png_bytes);
                                     }
+                                    let density = ctx_clone.pixels_per_point();
                                     let max_dim = target_decode_max_dim(&key);
-                                    if !key.starts_with("ava_")
-                                        && (dyn_img.width() > max_dim || dyn_img.height() > max_dim)
-                                    {
+                                    let oversized =
+                                        dyn_img.width() > max_dim || dyn_img.height() > max_dim;
+                                    if key.starts_with("thumb_") {
+                                        if local_photo {
+                                            let copy = if oversized {
+                                                dyn_img.thumbnail(max_dim, max_dim)
+                                            } else {
+                                                dyn_img.clone()
+                                            };
+                                            keep_local_photo_copy(&cache_path, &copy, account_epoch);
+                                        }
+                                        dyn_img =
+                                            fit_chat_preview(dyn_img, density);
+                                    } else if oversized && !key.starts_with("ava_") {
                                         dyn_img = dyn_img.thumbnail(max_dim, max_dim);
                                     }
                                     {
@@ -8133,6 +8171,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
                                             key,
                                             image: color_img,
+                                            decoded_for: Some(density),
                                         });
                                         ctx_clone.request_repaint();
                                     }
@@ -10227,6 +10266,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
                                         key,
                                         image: color_img,
+                                        decoded_for: None,
                                     });
                                     ctx_clone.request_repaint();
                                     return;
@@ -10367,6 +10407,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
                                     key,
                                     image: color_img,
+                                    decoded_for: None,
                                 });
                                 ctx_clone.request_repaint();
                             });
@@ -11226,11 +11267,62 @@ async fn download_preview_bytes(
     Ok(buf)
 }
 
+/// Largest boxes, in points, that chat previews are drawn in: a single photo is fitted into the
+/// first (`photo_display_size`), an album banner is covered by the second.
+const PREVIEW_FIT_BOX: (f32, f32) = (360.0, 340.0);
+const PREVIEW_COVER_BOX: (f32, f32) = (360.0, 224.0);
+const PREVIEW_MAX_SIDE: f32 = 720.0;
+
+/// Pixel size to decode a `w`×`h` chat preview at, so it is as sharp as the screen can show it
+/// at `pixels_per_point` without holding pixels that are never displayed. Never upscales.
+pub fn chat_preview_size(w: u32, h: u32, pixels_per_point: f32) -> (u32, u32) {
+    let (wf, hf) = (w.max(1) as f32, h.max(1) as f32);
+    let fit = (PREVIEW_FIT_BOX.0 / wf).min(PREVIEW_FIT_BOX.1 / hf);
+    let cover = (PREVIEW_COVER_BOX.0 / wf).max(PREVIEW_COVER_BOX.1 / hf);
+    let scale = (fit.max(cover) * pixels_per_point.max(1.0))
+        .min(PREVIEW_MAX_SIDE / wf.max(hf))
+        .min(1.0);
+    // Rounding can push the capped side just past the limit.
+    let side = |v: f32| (v * scale).ceil().min(PREVIEW_MAX_SIDE).max(1.0) as u32;
+    (side(wf).min(w.max(1)), side(hf).min(h.max(1)))
+}
+
+/// Downscale a decoded photo to [`chat_preview_size`].
+pub fn fit_chat_preview(img: image::DynamicImage, pixels_per_point: f32) -> image::DynamicImage {
+    let (w, h) = chat_preview_size(img.width(), img.height(), pixels_per_point);
+    if (w, h) == (img.width(), img.height()) {
+        return img;
+    }
+    // The sharp filter is slow on camera-sized photos, so those are first halved down cheaply.
+    let img = if img.width() > w * 4 {
+        img.thumbnail_exact(w * 2, h * 2)
+    } else {
+        img
+    };
+    img.resize_exact(w, h, image::imageops::FilterType::CatmullRom)
+}
+
+const VIEWER_PREVIEW_PREFIX: &str = "view_";
+
+/// Source of a viewer preview whose URL is unknown: names no file, so [`read_local_photo`]
+/// falls back to the copy saved in the disk cache and nothing is downloaded.
+pub const SAVED_PREVIEW_URL: &str = "local://";
+
+/// Texture key of the full-size preview shown in the image viewer when the HD file is gone.
+pub fn viewer_preview_key(thumb_key: &str) -> String {
+    format!("{VIEWER_PREVIEW_PREFIX}{thumb_key}")
+}
+
+/// Name of the disk cache entry behind a texture key: both sizes of a preview share one file.
+pub fn preview_cache_key(key: &str) -> &str {
+    key.strip_prefix(VIEWER_PREVIEW_PREFIX).unwrap_or(key)
+}
+
 /// Maximum pixel dimension for decoded GUI textures by key prefix.
 pub(crate) fn target_decode_max_dim(key: &str) -> u32 {
     if key.starts_with("avt_") || key.starts_with("ava_") {
         128
-    } else if key.starts_with("hd_") {
+    } else if key.starts_with("hd_") || key.starts_with(VIEWER_PREVIEW_PREFIX) {
         2048
     } else {
         720
@@ -11272,6 +11364,35 @@ fn write_cache_bytes_atomically(cache_path: &std::path::Path, bytes: &[u8]) {
         return;
     }
     let _ = std::fs::remove_file(&tmp_path);
+}
+
+/// Read a photo sent from this computer. The original file comes first because its path can be
+/// reused for another image; `saved_copy` covers originals that were moved or deleted.
+pub fn read_local_photo(
+    original: &std::path::Path,
+    saved_copy: Option<&std::path::Path>,
+) -> Option<Vec<u8>> {
+    std::fs::read(original)
+        .ok()
+        .or_else(|| std::fs::read(saved_copy?).ok())
+}
+
+/// Save the preview of a local photo, so it can be shown again after its texture was evicted
+/// even when the original file is gone. Nothing is written once the account that asked for it
+/// (`requested_epoch`) is no longer active, since `cache_path` may belong to the next one. An
+/// existing copy is kept: sending a photo already stores its original there at full resolution.
+pub fn keep_local_photo_copy(
+    cache_path: &std::path::Path,
+    preview: &image::DynamicImage,
+    requested_epoch: u64,
+) {
+    if requested_epoch != crate::account_manager::account_epoch() || cache_path.exists() {
+        return;
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    if preview.write_to(&mut png, image::ImageFormat::Png).is_ok() {
+        write_cache_bytes_atomically(cache_path, png.get_ref());
+    }
 }
 
 /// Decode an image in memory using `image::load_from_memory` (PNG/JPEG/GIF/WebP/BMP/ICO/TIFF/QOI/PNM),
