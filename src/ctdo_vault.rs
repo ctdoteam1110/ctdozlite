@@ -543,6 +543,16 @@ pub fn load_llm_api_key() -> Option<String> {
     load_llm_api_key_in(Path::new("."))
 }
 
+/// Return `true` when `secrets.ctdo` in the active data directory stores a non-empty LLM key.
+pub fn has_vault_llm_entry() -> bool {
+    let _guard = lock_guard(&APP_SECRETS_LOCK);
+    let path = Path::new(".").join(APP_SECRETS_FILE);
+    load_app_secrets_unlocked(&path)
+        .ok()
+        .flatten()
+        .is_some_and(|payload| !payload.llm_api_key.trim().is_empty())
+}
+
 /// Save `llm_api_key` into `<data_dir>/secrets.ctdo` with read-back decryption verification.
 pub fn save_llm_api_key_in(data_dir: &Path, key: &str) -> Result<()> {
     let _guard = lock_guard(&APP_SECRETS_LOCK);
