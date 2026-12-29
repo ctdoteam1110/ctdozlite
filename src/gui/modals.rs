@@ -6880,6 +6880,28 @@ impl ZaloGuiApp {
                                                     let enabled = self.settings.split_priority_inbox;
                                                     self.on_split_priority_inbox_toggled(enabled, !enabled);
                                                 }
+                                                settings_row_divider(ui, card_w, pal);
+                                                if settings_toggle_row(
+                                                    ui,
+                                                    card_w,
+                                                    lang.pick(
+                                                        "Hiện tìm kiếm gần đây khi bấm vào ô tìm kiếm",
+                                                        "Show recent searches when focusing search",
+                                                    ),
+                                                    Some(lang.pick(
+                                                        "Tạm ẩn danh sách hội thoại để hiện liên hệ và từ khóa vừa tìm giống Zalo PC",
+                                                        "Temporarily show recent searched contacts and keywords like Zalo PC",
+                                                    )),
+                                                    &mut self.settings.show_recent_searches_on_focus,
+                                                    pal,
+                                                )
+                                                .changed()
+                                                {
+                                                    if !self.settings.show_recent_searches_on_focus {
+                                                        self.sidebar_search_mode = false;
+                                                    }
+                                                    self.settings.save();
+                                                }
                                             });
                                             ui.add_space(16.0);
 

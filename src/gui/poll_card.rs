@@ -120,6 +120,55 @@ pub(crate) enum PollCardAction {
     CancelLock,
 }
 
+/// Member display names, avatar URLs, and texture cache used when painting poll voters.
+pub(super) struct PollVoterMedia<'a> {
+    pub names: &'a HashMap<String, String>,
+    pub avatars: &'a HashMap<String, String>,
+    pub textures: &'a HashMap<String, TextureHandle>,
+    pub loading: &'a mut HashSet<String>,
+}
+
+/// Pack voter pill widths into wrapped rows within `max_row_width` without shrinking full names.
+pub fn pack_voter_pill_rows(
+    pill_widths: &[f32],
+    max_row_width: f32,
+    gap_x: f32,
+) -> Vec<Vec<usize>> {
+    let limit = max_row_width.max(1.0);
+    let gap = gap_x.max(0.0);
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut used = 0.0_f32;
+    for (idx, &raw_w) in pill_widths.iter().enumerate() {
+        let w = raw_w.max(0.0).min(limit);
+        let need = if current.is_empty() { w } else { gap + w };
+        if !current.is_empty() && used + need > limit + 0.5 {
+            rows.push(std::mem::take(&mut current));
+            used = 0.0;
+        }
+        if current.is_empty() {
+            used = w;
+        } else {
+            used += gap + w;
+        }
+        current.push(idx);
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    rows
+}
+
+fn insert_member_avatar(map: &mut HashMap<String, String>, uid: &str, avatar: Option<&str>) {
+    let Some(raw) = avatar.map(str::trim) else {
+        return;
+    };
+    if uid.is_empty() || raw.is_empty() || raw.starts_with("multi:") {
+        return;
+    }
+    map.entry(uid.to_string()).or_insert_with(|| raw.to_string());
+}
+
 impl ZaloGuiApp {
     /// Apply one frame's poll card fetches and clicks: update state, then send the worker
     /// commands. `fetches` carries the newest event timestamp each fetch will reflect.
@@ -254,6 +303,28 @@ impl ZaloGuiApp {
         names
     }
 
+    /// Build a `uid -> avatar_url` map for a group thread from all known member sources.
+    pub(super) fn member_avatar_map_for_thread(&self, thread_id: &str) -> HashMap<String, String> {
+        let mut avatars: HashMap<String, String> = HashMap::new();
+        if let Some(members) = self.group_members_map.get(thread_id) {
+            for m in members {
+                insert_member_avatar(&mut avatars, &m.id, m.avatar.as_deref());
+            }
+        }
+        if let Some(t) = self.threads.iter().find(|t| t.id == thread_id) {
+            for m in &t.presentation.members {
+                insert_member_avatar(&mut avatars, &m.id, m.avatar.as_deref());
+            }
+        }
+        for t in &self.threads {
+            if !t.is_group {
+                insert_member_avatar(&mut avatars, &t.id, t.avatar.as_deref());
+            }
+        }
+        insert_member_avatar(&mut avatars, &self.user_uin, self.user_avatar.as_deref());
+        avatars
+    }
+
     /// Render the Zalo-style "Chi tiết bình chọn" modal showing full voter breakdowns,
     /// voting controls, adding new options, and creator lock action.
     pub(super) fn render_poll_detail_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
@@ -274,15 +345,33 @@ impl ZaloGuiApp {
             }
         }
         let names = self.member_name_map_for_thread(&thread_id);
+        let avatars = self.member_avatar_map_for_thread(&thread_id);
         let my_uid = self.user_uin.clone();
         let now_ms = crate::login::unix_now().saturating_mul(1000);
         let mut close_requested = false;
         let mut pending_action: Option<PollCardAction> = None;
 
-        let max_w = (ctx.content_rect().width() - 36.0).max(320.0).min(480.0);
-        let max_h = (ctx.content_rect().height() - 64.0).max(280.0).min(620.0);
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 36.0).max(320.0).min(480.0);
+        let max_h = (screen.height() - 64.0).max(280.0).min(620.0);
         let inner_w = (max_w - 32.0).max(260.0);
+        egui::Area::new(Id::new("poll_detail_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (bg_rect, bg_resp) =
+                    ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    bg_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(if pal.is_dark { 150 } else { 95 }),
+                );
+                if bg_resp.clicked() {
+                    close_requested = true;
+                }
+            });
         egui::Window::new("Chi tiết bình chọn")
+            .order(egui::Order::Foreground)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
@@ -292,8 +381,14 @@ impl ZaloGuiApp {
             .frame(
                 egui::Frame::NONE
                     .fill(pal.bg_elevated)
-                    .corner_radius(CornerRadius::same(14))
+                    .corner_radius(CornerRadius::same(12))
                     .stroke(Stroke::new(1.0_f32, pal.border))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 2,
+                        color: Color32::from_black_alpha(if pal.is_dark { 150 } else { 45 }),
+                    })
                     .inner_margin(Margin::same(16)),
             )
             .show(ctx, |ui| {
@@ -422,9 +517,17 @@ impl ZaloGuiApp {
                         let can_click = block.is_none() && !st.voting && !st.locking;
                         let scroll_h = (max_h - 210.0).max(140.0).min(360.0);
 
+                        let mut voter_media = PollVoterMedia {
+                            names: &names,
+                            avatars: &avatars,
+                            textures: &self.sticker_textures,
+                            loading: &mut self.loading_stickers,
+                        };
                         egui::ScrollArea::vertical()
+                            .id_salt("poll_detail_options_scroll")
                             .max_width(inner_w)
                             .max_height(scroll_h)
+                            .min_scrolled_height(scroll_h)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 let row_w = (inner_w - 14.0).max(200.0);
@@ -444,53 +547,20 @@ impl ZaloGuiApp {
                                         total_votes,
                                         row_w,
                                         &my_uid,
-                                        &names,
+                                        &mut voter_media,
                                         pal,
                                     ) {
                                         pending_action = Some(PollCardAction::Toggle(opt.id));
                                     }
                                     if !hidden && !d.is_anonymous && !opt.voters.is_empty() {
-                                        ui.add_space(4.0);
-                                        ui.allocate_ui_with_layout(
-                                            Vec2::new(row_w, 0.0),
-                                            Layout::left_to_right(Align::Min).with_main_wrap(true),
-                                            |ui| {
-                                                ui.set_max_width(row_w);
-                                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                                for uid in &opt.voters {
-                                                    let vname =
-                                                        resolve_voter_name(uid, &names, &my_uid);
-                                                    let is_me = !my_uid.is_empty() && uid == &my_uid;
-                                                    egui::Frame::NONE
-                                                        .fill(if is_me {
-                                                            pal.soft_tint(pal.primary)
-                                                        } else {
-                                                            pal.bg_input_track
-                                                        })
-                                                        .corner_radius(CornerRadius::same(10))
-                                                        .inner_margin(Margin::symmetric(7, 3))
-                                                        .show(ui, |ui| {
-                                                            ui.horizontal(|ui| {
-                                                                ui.spacing_mut().item_spacing.x = 5.0;
-                                                                draw_mini_voter_dot(
-                                                                    ui, uid, &vname, 14.0,
-                                                                );
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        RichText::new(&vname)
-                                                                            .size(11.5)
-                                                                            .color(if is_me {
-                                                                                pal.primary_hover
-                                                                            } else {
-                                                                                pal.text_primary
-                                                                            }),
-                                                                    )
-                                                                    .truncate(),
-                                                                );
-                                                            });
-                                                        });
-                                                }
-                                            },
+                                        ui.add_space(5.0);
+                                        render_wrapped_voter_pills(
+                                            ui,
+                                            &opt.voters,
+                                            row_w,
+                                            &my_uid,
+                                            &mut voter_media,
+                                            pal,
                                         );
                                     }
                                     ui.add_space(8.0);
@@ -664,25 +734,54 @@ impl ZaloGuiApp {
         }
         let mut keep_open = true;
         let mut submit_now = false;
-        let max_w = (ctx.content_rect().width() - 36.0).clamp(320.0, 460.0);
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 36.0).max(320.0).min(460.0);
+        let max_h = (screen.height() - 48.0).max(280.0).min(680.0);
+        let inner_w = (max_w - 36.0).max(260.0);
+
+        egui::Area::new(Id::new("create_poll_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (bg_rect, bg_resp) =
+                    ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    bg_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(if pal.is_dark { 150 } else { 95 }),
+                );
+                if bg_resp.clicked() && !modal.submitting {
+                    keep_open = false;
+                }
+            });
 
         egui::Window::new("Tạo bình chọn")
+            .order(egui::Order::Foreground)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .fixed_size(Vec2::new(max_w, 0.0))
+            .max_width(max_w)
             .frame(
                 egui::Frame::NONE
                     .fill(pal.bg_elevated)
-                    .corner_radius(CornerRadius::same(14))
+                    .corner_radius(CornerRadius::same(12))
                     .stroke(Stroke::new(1.0_f32, pal.border))
-                    .inner_margin(Margin::same(16)),
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 2,
+                        color: Color32::from_black_alpha(if pal.is_dark { 150 } else { 45 }),
+                    })
+                    .inner_margin(Margin::same(18)),
             )
             .show(ctx, |ui| {
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.horizontal(|ui| {
                     draw_poll_badge_icon(ui, pal);
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("Tạo bình chọn")
@@ -700,7 +799,7 @@ impl ZaloGuiApp {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (xr, xresp) =
-                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
                         if xresp.hovered() {
                             ui.painter().rect_filled(xr, CornerRadius::same(6), pal.bg_hover);
                         }
@@ -709,10 +808,15 @@ impl ZaloGuiApp {
                             xr.center(),
                             lucide::X,
                             14.0,
-                            pal.text_secondary,
+                            if xresp.hovered() {
+                                pal.text_primary
+                            } else {
+                                pal.text_secondary
+                            },
                         );
                         if xresp
                             .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Đóng (Esc)")
                             .clicked()
                             && !modal.submitting
                         {
@@ -720,50 +824,111 @@ impl ZaloGuiApp {
                         }
                     });
                 });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                ui.label(
-                    RichText::new("Chủ đề bình chọn")
-                        .size(12.5)
-                        .strong()
-                        .color(pal.text_primary),
-                );
-                ui.add_space(4.0);
-                ui.add(
-                    egui::TextEdit::multiline(&mut modal.question)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Đặt câu hỏi bình chọn…"),
-                );
                 ui.add_space(10.0);
-
-                ui.label(
-                    RichText::new("Các lựa chọn")
-                        .size(12.5)
-                        .strong()
-                        .color(pal.text_primary),
+                ui.painter().hline(
+                    ui.available_rect_before_wrap().x_range(),
+                    ui.cursor().top(),
+                    Stroke::new(1.0_f32, pal.border),
                 );
-                ui.add_space(4.0);
+                ui.add_space(12.0);
+
+                let body_max_h = (max_h - 140.0).max(160.0);
+                let content_w = (inner_w - 10.0).max(240.0);
                 let mut remove_idx: Option<usize> = None;
-                let opt_len = modal.options.len();
+
                 egui::ScrollArea::vertical()
-                    .max_height(190.0)
+                    .id_salt("create_poll_body_scroll")
+                    .max_width(inner_w)
+                    .max_height(body_max_h)
+                    .min_scrolled_height(body_max_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        ui.set_width(content_w);
+                        ui.set_max_width(content_w);
+
+                        ui.label(
+                            RichText::new("Chủ đề bình chọn")
+                                .size(12.5)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        let q_id = Id::new("create_poll_question_input");
+                        let q_focused = ui.ctx().memory(|m| m.has_focus(q_id));
+                        crate::gui::theme::styled_input_frame(pal, q_focused).show(ui, |ui| {
+                            ui.set_width((content_w - 22.0).max(120.0));
+                            ui.add(
+                                egui::TextEdit::multiline(&mut modal.question)
+                                    .id(q_id)
+                                    .frame(egui::Frame::NONE)
+                                    .desired_rows(2)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Đặt câu hỏi bình chọn…"),
+                            );
+                        });
+                        ui.add_space(14.0);
+
+                        let opt_len = modal.options.len();
+                        ui.horizontal(|ui| {
+                            ui.set_width(content_w);
+                            ui.label(
+                                RichText::new("Các lựa chọn")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(pal.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{opt_len}/20"))
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                        });
+                        ui.add_space(6.0);
+
                         for (idx, opt) in modal.options.iter_mut().enumerate() {
+                            let remove_w = if opt_len > 2 { 32.0 } else { 0.0 };
+                            let frame_outer_w = (content_w - 28.0 - remove_w).max(120.0);
+                            let opt_id = Id::new(("create_poll_opt_input", idx));
+                            let opt_focused = ui.ctx().memory(|m| m.has_focus(opt_id));
                             ui.horizontal(|ui| {
-                                let w = (ui.available_width() - if opt_len > 2 { 30.0 } else { 0.0 })
-                                    .max(120.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(opt)
-                                        .desired_width(w)
-                                        .hint_text(format!("Phương án {}", idx + 1)),
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (br, _) =
+                                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                ui.painter().circle_filled(
+                                    br.center(),
+                                    10.0,
+                                    pal.bg_input_track,
+                                );
+                                ui.painter().circle_stroke(
+                                    br.center(),
+                                    10.0,
+                                    Stroke::new(1.0_f32, pal.border),
+                                );
+                                ui.painter().text(
+                                    br.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    format!("{}", idx + 1),
+                                    FontId::proportional(11.0),
+                                    pal.text_secondary,
+                                );
+                                crate::gui::theme::styled_input_frame(pal, opt_focused).show(
+                                    ui,
+                                    |ui| {
+                                        ui.set_width((frame_outer_w - 22.0).max(96.0));
+                                        ui.add(
+                                            egui::TextEdit::singleline(opt)
+                                                .id(opt_id)
+                                                .frame(egui::Frame::NONE)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text(format!("Phương án {}", idx + 1)),
+                                        );
+                                    },
                                 );
                                 if opt_len > 2 {
                                     let (dr, dresp) =
-                                        ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                                        ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
                                     if dresp.hovered() {
                                         ui.painter().rect_filled(
                                             dr,
@@ -775,8 +940,12 @@ impl ZaloGuiApp {
                                         ui.painter(),
                                         dr.center(),
                                         lucide::X,
-                                        12.0,
-                                        pal.text_muted,
+                                        12.5,
+                                        if dresp.hovered() {
+                                            pal.danger_text
+                                        } else {
+                                            pal.text_muted
+                                        },
                                     );
                                     if dresp
                                         .on_hover_cursor(CursorIcon::PointingHand)
@@ -787,98 +956,163 @@ impl ZaloGuiApp {
                                     }
                                 }
                             });
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
+                        }
+                        if let Some(i) = remove_idx {
+                            if modal.options.len() > 2 && i < modal.options.len() {
+                                modal.options.remove(i);
+                            }
+                        }
+                        if modal.options.len() < 20 {
+                            let add_btn = egui::Button::new(
+                                RichText::new(format!("{} Thêm phương án", lucide::PLUS))
+                                    .size(12.5)
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.bg_input)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(content_w, 32.0));
+                            if ui
+                                .add(add_btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                modal.options.push(String::new());
+                            }
+                        }
+
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new("Thiết lập bình chọn")
+                                .size(12.5)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        egui::Frame::NONE
+                            .fill(pal.bg_input)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(12, 4))
+                            .show(ui, |ui| {
+                                let card_inner_w = (content_w - 26.0).max(120.0);
+                                ui.set_width(card_inner_w);
+                                ui.set_max_width(card_inner_w);
+                                let rows: [(&str, &mut bool); 5] = [
+                                    ("Chọn nhiều phương án", &mut modal.allow_multi_choices),
+                                    (
+                                        "Cho phép thành viên thêm phương án",
+                                        &mut modal.allow_add_new_option,
+                                    ),
+                                    ("Ẩn người bình chọn (ẩn danh)", &mut modal.is_anonymous),
+                                    (
+                                        "Ẩn kết quả khi chưa bình chọn",
+                                        &mut modal.is_hide_vote_preview,
+                                    ),
+                                    ("Ghim lên đầu trò chuyện", &mut modal.pin_act),
+                                ];
+                                for (i, (label, val)) in rows.into_iter().enumerate() {
+                                    if i > 0 {
+                                        let y = ui.cursor().top();
+                                        let x = ui.available_rect_before_wrap().x_range();
+                                        ui.painter().hline(
+                                            x,
+                                            y,
+                                            Stroke::new(1.0_f32, pal.border.gamma_multiply(0.5)),
+                                        );
+                                    }
+                                    poll_setting_toggle_row(ui, card_inner_w, label, val, pal);
+                                }
+                            });
+
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new("Thời hạn bình chọn")
+                                .size(12.5)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        egui::Frame::NONE
+                            .fill(pal.bg_input)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(3))
+                            .show(ui, |ui| {
+                                let seg_gap = 2.0_f32;
+                                let seg_total_w = (content_w - 8.0 - seg_gap * 4.0).max(180.0);
+                                let first_w = (seg_total_w * 0.32).max(60.0);
+                                let rest_w = ((seg_total_w - first_w) / 4.0).max(30.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = seg_gap;
+                                    for (idx, lbl, w) in [
+                                        (0, "Không giới hạn", first_w),
+                                        (1, "1 giờ", rest_w),
+                                        (2, "3 giờ", rest_w),
+                                        (3, "24 giờ", rest_w),
+                                        (4, "3 ngày", rest_w),
+                                    ] {
+                                        let active = modal.expire_preset == idx;
+                                        let (sr, sresp) = ui.allocate_exact_size(
+                                            Vec2::new(w, 28.0),
+                                            Sense::click(),
+                                        );
+                                        if active {
+                                            ui.painter().rect_filled(
+                                                sr,
+                                                CornerRadius::same(6),
+                                                pal.primary,
+                                            );
+                                        } else if sresp.hovered() {
+                                            ui.painter().rect_filled(
+                                                sr,
+                                                CornerRadius::same(6),
+                                                pal.bg_hover,
+                                            );
+                                        }
+                                        ui.painter().text(
+                                            sr.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            lbl,
+                                            FontId::proportional(11.5),
+                                            if active {
+                                                pal.primary_fg
+                                            } else if sresp.hovered() {
+                                                pal.text_primary
+                                            } else {
+                                                pal.text_secondary
+                                            },
+                                        );
+                                        if sresp
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            modal.expire_preset = idx;
+                                        }
+                                    }
+                                });
+                            });
+
+                        if let Some(ref err) = modal.error {
+                            ui.add_space(10.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(err).size(12.0).color(pal.danger_text),
+                                )
+                                .wrap(),
+                            );
                         }
                     });
-                if let Some(i) = remove_idx {
-                    if modal.options.len() > 2 && i < modal.options.len() {
-                        modal.options.remove(i);
-                    }
-                }
-                if modal.options.len() < 20 {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("{} Thêm phương án", lucide::PLUS))
-                                    .size(12.0)
-                                    .color(pal.primary_hover),
-                            )
-                            .fill(pal.soft_tint(pal.primary))
-                            .corner_radius(CornerRadius::same(7)),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        modal.options.push(String::new());
-                    }
-                }
 
                 ui.add_space(10.0);
-                ui.label(
-                    RichText::new("Thiết lập bình chọn")
-                        .size(12.5)
-                        .strong()
-                        .color(pal.text_primary),
+                ui.painter().hline(
+                    ui.available_rect_before_wrap().x_range(),
+                    ui.cursor().top(),
+                    Stroke::new(1.0_f32, pal.border),
                 );
-                ui.add_space(4.0);
-                ui.checkbox(&mut modal.allow_multi_choices, "Chọn nhiều phương án");
-                ui.checkbox(
-                    &mut modal.allow_add_new_option,
-                    "Cho phép thành viên thêm phương án",
-                );
-                ui.checkbox(&mut modal.is_anonymous, "Ẩn người bình chọn (ẩn danh)");
-                ui.checkbox(
-                    &mut modal.is_hide_vote_preview,
-                    "Ẩn kết quả khi chưa bình chọn",
-                );
-                ui.checkbox(&mut modal.pin_act, "Ghim lên đầu trò chuyện");
-
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("Thời hạn:")
-                            .size(12.0)
-                            .color(pal.text_secondary),
-                    );
-                    for (idx, lbl) in [
-                        (0, "Không giới hạn"),
-                        (1, "1 giờ"),
-                        (2, "3 giờ"),
-                        (3, "24 giờ"),
-                        (4, "3 ngày"),
-                    ] {
-                        let active = modal.expire_preset == idx;
-                        let btn = egui::Button::new(
-                            RichText::new(lbl).size(11.5).color(if active {
-                                pal.primary_fg
-                            } else {
-                                pal.text_primary
-                            }),
-                        )
-                        .fill(if active {
-                            pal.primary
-                        } else {
-                            pal.bg_input_track
-                        })
-                        .corner_radius(CornerRadius::same(7));
-                        if ui
-                            .add(btn)
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            modal.expire_preset = idx;
-                        }
-                    }
-                });
-
-                if let Some(ref err) = modal.error {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(err).size(12.0).color(pal.danger_text));
-                }
-
                 ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
+
                 let non_empty_count = modal
                     .options
                     .iter()
@@ -886,8 +1120,21 @@ impl ZaloGuiApp {
                     .count();
                 let can_submit =
                     !modal.submitting && !modal.question.trim().is_empty() && non_empty_count >= 2;
+                let (hint_text, hint_col) = if modal.question.trim().is_empty() {
+                    ("Nhập câu hỏi bình chọn".to_string(), pal.text_muted)
+                } else if non_empty_count < 2 {
+                    ("Cần ít nhất 2 lựa chọn".to_string(), pal.text_muted)
+                } else {
+                    (
+                        format!("Sẵn sàng · {non_empty_count} lựa chọn"),
+                        pal.text_secondary,
+                    )
+                };
                 ui.horizontal(|ui| {
+                    ui.set_width(inner_w);
+                    ui.label(RichText::new(hint_text).size(11.5).color(hint_col));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if modal.submitting {
                             ui.spinner();
                         }
@@ -898,7 +1145,7 @@ impl ZaloGuiApp {
                                 .color(if can_submit {
                                     pal.primary_fg
                                 } else {
-                                    pal.text_muted
+                                    pal.text_secondary
                                 }),
                         )
                         .fill(if can_submit {
@@ -906,7 +1153,16 @@ impl ZaloGuiApp {
                         } else {
                             pal.bg_input_track
                         })
-                        .corner_radius(CornerRadius::same(8));
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if can_submit {
+                                pal.primary
+                            } else {
+                                pal.border
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(112.0, 32.0));
                         if ui
                             .add_enabled(can_submit, create_btn)
                             .on_hover_cursor(CursorIcon::PointingHand)
@@ -923,7 +1179,9 @@ impl ZaloGuiApp {
                                         .color(pal.text_primary),
                                 )
                                 .fill(pal.bg_input_track)
-                                .corner_radius(CornerRadius::same(8)),
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(68.0, 32.0)),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .clicked()
@@ -997,40 +1255,165 @@ fn voter_line(uids: &[String], names: &HashMap<String, String>, my_uid: &str) ->
     }
 }
 
-fn voter_color(uid: &str) -> Color32 {
-    const PALETTE: &[Color32] = &[
-        Color32::from_rgb(0x25, 0x63, 0xeb),
-        Color32::from_rgb(0x05, 0x96, 0x69),
-        Color32::from_rgb(0xd9, 0x77, 0x06),
-        Color32::from_rgb(0x7c, 0x3a, 0xed),
-        Color32::from_rgb(0xdb, 0x27, 0x77),
-        Color32::from_rgb(0x08, 0x91, 0xb2),
-    ];
-    let hash = uid
-        .bytes()
-        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
-    PALETTE[hash % PALETTE.len()]
+/// Paint full-name voter pills packed into wrapped rows without shrinking names to ellipses.
+fn render_wrapped_voter_pills(
+    ui: &mut egui::Ui,
+    voters: &[String],
+    row_w: f32,
+    my_uid: &str,
+    media: &mut PollVoterMedia<'_>,
+    pal: &ThemePalette,
+) {
+    let pill_h = 24.0_f32;
+    let avatar_r = 8.5_f32;
+    let pad_l = 4.0_f32;
+    let pad_r = 9.0_f32;
+    let inner_gap = 6.0_f32;
+    let gap_x = 6.0_f32;
+    let gap_y = 5.0_f32;
+    let font = FontId::proportional(11.5);
+    let mut items: Vec<(&str, String, bool, f32, f32)> = Vec::with_capacity(voters.len());
+    let mut widths: Vec<f32> = Vec::with_capacity(voters.len());
+    for uid in voters {
+        let vname = resolve_voter_name(uid, media.names, my_uid);
+        let is_me = !my_uid.is_empty() && uid == my_uid;
+        let text_w = ui.fonts_mut(|f| {
+            f.layout_no_wrap(vname.clone(), font.clone(), pal.text_primary)
+                .size()
+                .x
+        });
+        let raw_w = pad_l + avatar_r * 2.0 + inner_gap + text_w + pad_r;
+        let pill_w = raw_w.min(row_w);
+        widths.push(pill_w);
+        items.push((uid.as_str(), vname, is_me, raw_w, pill_w));
+    }
+    let rows = pack_voter_pill_rows(&widths, row_w, gap_x);
+    for (row_idx, row) in rows.iter().enumerate() {
+        if row_idx > 0 {
+            ui.add_space(gap_y);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap_x;
+            for &item_idx in row {
+                let (uid, ref vname, is_me, raw_w, pill_w) = items[item_idx];
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
+                let fill = if is_me {
+                    pal.soft_tint(pal.primary)
+                } else {
+                    pal.bg_input_track
+                };
+                let stroke = if is_me {
+                    pal.soft_stroke(pal.primary)
+                } else {
+                    pal.border
+                };
+                ui.painter().rect_filled(rect, CornerRadius::same(11), fill);
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(11),
+                    Stroke::new(1.0_f32, stroke),
+                    egui::StrokeKind::Middle,
+                );
+                let ava_c = Pos2::new(rect.left() + pad_l + avatar_r, rect.center().y);
+                crate::gui::theme::paint_single_circle_avatar(
+                    ui.painter(),
+                    ava_c,
+                    avatar_r,
+                    vname,
+                    false,
+                    media.avatars.get(uid).map(String::as_str),
+                    media.textures,
+                    media.loading,
+                );
+                let text_left = rect.left() + pad_l + avatar_r * 2.0 + inner_gap;
+                let text_right = (rect.right() - pad_r).max(text_left + 8.0);
+                let text_clip = Rect::from_min_max(
+                    Pos2::new(text_left, rect.top()),
+                    Pos2::new(text_right, rect.bottom()),
+                );
+                let text_col = if is_me {
+                    pal.primary_hover
+                } else {
+                    pal.text_primary
+                };
+                let max_text_w = (text_right - text_left).max(8.0);
+                let display_name = if raw_w > row_w + 0.5 {
+                    let mut chars = vname.chars().collect::<Vec<_>>();
+                    while chars.len() > 1 {
+                        let candidate: String = chars.iter().collect();
+                        let shown = format!("{candidate}…");
+                        let w = ui.fonts_mut(|f| {
+                            f.layout_no_wrap(shown.clone(), font.clone(), text_col)
+                                .size()
+                                .x
+                        });
+                        if w <= max_text_w {
+                            break;
+                        }
+                        chars.pop();
+                    }
+                    let prefix: String = chars.iter().collect();
+                    format!("{prefix}…")
+                } else {
+                    vname.clone()
+                };
+                ui.painter().with_clip_rect(text_clip).text(
+                    Pos2::new(text_left, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    display_name,
+                    font.clone(),
+                    text_col,
+                );
+                if raw_w > row_w + 0.5 {
+                    resp.on_hover_text(vname);
+                }
+            }
+        });
+    }
 }
 
-fn initial_letter(name: &str) -> String {
-    name.split_whitespace()
-        .last()
-        .and_then(|w| w.chars().next())
-        .or_else(|| name.chars().next())
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".to_string())
-}
-
-fn draw_mini_voter_dot(ui: &mut egui::Ui, uid: &str, name: &str, size: f32) {
-    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    ui.painter().circle_filled(r.center(), size * 0.5, voter_color(uid));
-    ui.painter().text(
-        r.center(),
-        egui::Align2::CENTER_CENTER,
-        initial_letter(name),
-        FontId::proportional((size * 0.56).max(8.0)),
-        Color32::WHITE,
+fn poll_setting_toggle_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    value: &mut bool,
+    pal: &ThemePalette,
+) {
+    let row_h = 32.0_f32;
+    let label_w = (width - 46.0).max(80.0);
+    let mut toggled = false;
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, row_h),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            let lbl_resp = ui
+                .allocate_ui_with_layout(
+                    Vec2::new(label_w, row_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(label).size(12.5).color(pal.text_primary),
+                            )
+                            .truncate()
+                            .sense(Sense::click()),
+                        )
+                    },
+                )
+                .inner
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if lbl_resp.clicked() {
+                toggled = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                crate::gui::theme::render_toggle_switch(ui, value, pal);
+            });
+        },
     );
+    if toggled {
+        *value = !*value;
+    }
 }
 
 fn draw_poll_badge_icon(ui: &mut egui::Ui, pal: &ThemePalette) {
@@ -1082,7 +1465,7 @@ fn render_option_bar(
     total_votes: i64,
     inner_w: f32,
     my_uid: &str,
-    names: &HashMap<String, String>,
+    media: &mut PollVoterMedia<'_>,
     pal: &ThemePalette,
 ) -> bool {
     let count_text = if hidden {
@@ -1136,7 +1519,7 @@ fn render_option_bar(
         },
     );
     let painter = ui.painter_at(rect);
-    let rounding = CornerRadius::same(9);
+    let rounding = CornerRadius::same(8);
     painter.rect_filled(rect, rounding, pal.bg_input_track);
     if !hidden && opt.votes > 0 {
         let frac = (opt.votes as f32 / max_votes.max(1) as f32).clamp(0.0, 1.0);
@@ -1197,15 +1580,17 @@ fn render_option_bar(
         for (idx, uid) in opt.voters.iter().take(avatar_count).enumerate() {
             let cx = right_edge - 8.0 - (idx as f32) * 11.0;
             let c = Pos2::new(cx, rect.center().y);
-            let vname = resolve_voter_name(uid, names, my_uid);
+            let vname = resolve_voter_name(uid, media.names, my_uid);
             painter.circle_filled(c, 8.5, pal.bg_elevated);
-            painter.circle_filled(c, 7.5, voter_color(uid));
-            painter.text(
+            crate::gui::theme::paint_single_circle_avatar(
+                &painter,
                 c,
-                egui::Align2::CENTER_CENTER,
-                initial_letter(&vname),
-                FontId::proportional(8.5),
-                Color32::WHITE,
+                7.5,
+                &vname,
+                false,
+                media.avatars.get(uid).map(String::as_str),
+                media.textures,
+                media.loading,
             );
         }
     }
@@ -1311,7 +1696,7 @@ pub(super) fn render_poll_card(
     question_hint: &str,
     state: Option<&PollCardState>,
     my_uid: &str,
-    names: &HashMap<String, String>,
+    media: &mut PollVoterMedia<'_>,
     pal: &ThemePalette,
     now_ms: i64,
 ) -> Option<PollCardAction> {
@@ -1325,7 +1710,7 @@ pub(super) fn render_poll_card(
         egui::Frame::NONE
             .fill(pal.bg_elevated)
             .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(CornerRadius::same(13))
+            .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(13))
             .show(ui, |ui| {
                 let inner_w = card_w - 26.0;
@@ -1396,7 +1781,7 @@ pub(super) fn render_poll_card(
                                 d,
                                 st,
                                 my_uid,
-                                names,
+                                media,
                                 pal,
                                 now_ms,
                                 inner_w,
@@ -1453,7 +1838,7 @@ fn render_poll_body(
     d: &PollDetail,
     st: &PollCardState,
     my_uid: &str,
-    names: &HashMap<String, String>,
+    media: &mut PollVoterMedia<'_>,
     pal: &ThemePalette,
     now_ms: i64,
     inner_w: f32,
@@ -1502,7 +1887,7 @@ fn render_poll_body(
             total_votes,
             inner_w,
             my_uid,
-            names,
+            media,
             pal,
         ) {
             action = Some(PollCardAction::Toggle(opt.id));
@@ -1511,7 +1896,7 @@ fn render_poll_body(
             let v_resp = ui
                 .add(
                     egui::Label::new(
-                        RichText::new(voter_line(&opt.voters, names, my_uid))
+                        RichText::new(voter_line(&opt.voters, media.names, my_uid))
                             .size(11.0)
                             .color(pal.text_muted),
                     )

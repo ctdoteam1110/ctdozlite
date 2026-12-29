@@ -2699,6 +2699,591 @@ pub(super) fn paint_map_fallback_grid(painter: &egui::Painter, rect: Rect, is_da
     );
 }
 
+/// Structured Zalo contact card ("Danh thiếp") extracted from wire/synced metadata or fallback text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactCardView {
+    pub display_name: String,
+    pub uid: Option<String>,
+    pub avatar_url: Option<String>,
+    pub qr_image_url: Option<String>,
+    pub qr_payload: Option<String>,
+    pub phone: Option<String>,
+}
+
+/// Computes a responsive width for Zalo PC contact cards across narrow and desktop panes.
+pub fn compute_contact_card_width(max_text_width: f32) -> f32 {
+    if !max_text_width.is_finite() || max_text_width <= 0.0 {
+        return 0.0;
+    }
+    max_text_width.min(286.0).max(220.0_f32.min(max_text_width))
+}
+
+/// Computes a responsive width for Zalo PC location cards across narrow and desktop panes.
+pub fn compute_location_card_width(max_text_width: f32) -> f32 {
+    if !max_text_width.is_finite() || max_text_width <= 0.0 {
+        return 0.0;
+    }
+    max_text_width.min(286.0).max(220.0_f32.min(max_text_width))
+}
+
+fn safe_card_http_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if (s.starts_with("http://") || s.starts_with("https://"))
+        && !s.chars().any(|c| c.is_control())
+    {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_card_json_value(v: &serde_json::Value) -> Option<serde_json::Value> {
+    match v {
+        serde_json::Value::Object(_) => Some(v.clone()),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                serde_json::from_str::<serde_json::Value>(trimmed).ok()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn pick_card_str(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(v) = obj.get(*k) {
+            match v {
+                serde_json::Value::String(s) => {
+                    let t = s.trim();
+                    if !t.is_empty() && t != "0" {
+                        return Some(t.to_string());
+                    }
+                }
+                serde_json::Value::Number(n) => {
+                    let t = n.to_string();
+                    if t != "0" {
+                        return Some(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn looks_like_phone_str(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let mut digits = 0usize;
+    for ch in t.chars() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if !matches!(ch, '+' | ' ' | '-' | '(' | ')' | '.') {
+            return None;
+        }
+    }
+    if digits >= 8 && digits <= 15 {
+        Some(t.to_string())
+    } else {
+        None
+    }
+}
+
+fn clean_phone_for_qr(phone: &str) -> String {
+    phone
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '+')
+        .collect()
+}
+
+fn looks_like_qr_image_url(url: &str) -> bool {
+    let low = url.to_ascii_lowercase();
+    low.contains("qr-talk")
+        || low.contains("/qr/")
+        || low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".webp")
+}
+
+/// Extracts structured contact-card fields from Zalo wire payloads, synced metadata, or legacy text.
+pub fn extract_contact_card_view(msg: &ChatMessage) -> Option<ContactCardView> {
+    let trimmed = msg.text.trim();
+    if trimmed == crate::chat::VANISH_EXPIRED_TEXT
+        || trimmed == "[Tin nhắn đã thu hồi]"
+        || (msg.is_outgoing && trimmed.starts_with("[Đã thu hồi]"))
+    {
+        return None;
+    }
+    let card_text = strip_recall_prefix(trimmed);
+    let raw_content = msg
+        .wire_ref
+        .fields
+        .get("content")
+        .and_then(parse_card_json_value)
+        .or_else(|| {
+            msg.history_source
+                .as_ref()
+                .and_then(|v| v.get("content"))
+                .and_then(parse_card_json_value)
+        });
+    let raw_obj = raw_content.as_ref().and_then(serde_json::Value::as_object);
+    let wire_is_contact = msg
+        .wire_ref
+        .original_type
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| matches!(t, "chat.contact" | "contact" | "38"));
+    let action_is_contact = raw_obj
+        .and_then(|o| o.get("action"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|act| {
+            matches!(
+                act.to_ascii_lowercase().as_str(),
+                "recommened.user"
+                    | "recommened.vip"
+                    | "recommened.contact"
+                    | "recommended.user"
+                    | "recommended.vip"
+                    | "recommended.contact"
+            )
+        });
+    let is_contact = msg.kind == crate::message_model::MessageKind::Contact
+        || wire_is_contact
+        || action_is_contact
+        || card_text.starts_with("[Danh thiếp]");
+    if !is_contact {
+        return None;
+    }
+
+    let params_parsed = raw_obj
+        .and_then(|o| o.get("params"))
+        .and_then(parse_card_json_value);
+    let params_obj = params_parsed.as_ref().and_then(serde_json::Value::as_object);
+
+    let uid = msg
+        .wire_ref
+        .fields
+        .get("contact_uid")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(str::to_string)
+        .or_else(|| {
+            msg.history_source
+                .as_ref()
+                .and_then(|v| v.pointer("/meta/contact_uid"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "0")
+                .map(str::to_string)
+        })
+        .or_else(|| params_obj.and_then(|p| pick_card_str(p, &["userId", "uid", "id", "contactUid"])))
+        .or_else(|| {
+            if params_obj.is_some() {
+                None
+            } else {
+                raw_obj.and_then(|o| match o.get("params") {
+                    Some(serde_json::Value::String(s)) => {
+                        let t = s.trim();
+                        if !t.is_empty() && t != "0" && !t.starts_with('{') {
+                            Some(t.to_string())
+                        } else {
+                            None
+                        }
+                    }
+                    Some(serde_json::Value::Number(n)) => {
+                        let t = n.to_string();
+                        if t != "0" { Some(t) } else { None }
+                    }
+                    _ => None,
+                })
+            }
+        })
+        .or_else(|| raw_obj.and_then(|o| pick_card_str(o, &["uid", "userId"])));
+
+    let phone = params_obj
+        .and_then(|p| pick_card_str(p, &["phone", "phoneNumber", "mobile"]))
+        .or_else(|| {
+            raw_obj
+                .and_then(|o| pick_card_str(o, &["description", "phone"]))
+                .and_then(|s| looks_like_phone_str(&s))
+        });
+
+    let display_name = raw_obj
+        .and_then(|o| pick_card_str(o, &["title"]))
+        .or_else(|| params_obj.and_then(|p| pick_card_str(p, &["displayName", "zaloName", "name"])))
+        .or_else(|| {
+            msg.link_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('{'))
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            card_text
+                .strip_prefix("[Danh thiếp]")
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('{'))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "Người dùng Zalo".to_string());
+
+    let avatar_url = raw_obj
+        .and_then(|o| pick_card_str(o, &["thumb", "avatar"]))
+        .and_then(|s| safe_card_http_url(&s))
+        .or_else(|| {
+            params_obj
+                .and_then(|p| pick_card_str(p, &["avatar"]))
+                .and_then(|s| safe_card_http_url(&s))
+        })
+        .or_else(|| msg.link_thumb.as_deref().and_then(safe_card_http_url));
+
+    let raw_href = raw_obj
+        .and_then(|o| pick_card_str(o, &["href"]))
+        .and_then(|s| safe_card_http_url(&s));
+    let qr_image_url = params_obj
+        .and_then(|p| pick_card_str(p, &["qrCodeUrl", "qr_url", "qrUrl"]))
+        .and_then(|s| safe_card_http_url(&s))
+        .or_else(|| {
+            raw_obj
+                .and_then(|o| pick_card_str(o, &["qrCodeUrl", "qr_url"]))
+                .and_then(|s| safe_card_http_url(&s))
+        })
+        .or_else(|| raw_href.clone().filter(|u| looks_like_qr_image_url(u)));
+
+    let qr_payload = params_obj
+        .and_then(|p| pick_card_str(p, &["qrCodeLink", "qrLink", "zaloLink"]))
+        .or_else(|| raw_href.filter(|u| !looks_like_qr_image_url(u)))
+        .or_else(|| {
+            phone.as_deref().and_then(|p| {
+                let clean = clean_phone_for_qr(p);
+                if clean.len() >= 8 {
+                    Some(format!("{}/{clean}", crate::endpoints::ZALO_ME_BASE))
+                } else {
+                    None
+                }
+            })
+        })
+        .or_else(|| {
+            uid.as_deref()
+                .map(|u| format!("{}/{u}", crate::endpoints::ZALO_ME_BASE))
+        });
+
+    Some(ContactCardView {
+        display_name,
+        uid,
+        avatar_url,
+        qr_image_url,
+        qr_payload,
+        phone,
+    })
+}
+
+fn render_contact_card(
+    ui: &mut egui::Ui,
+    card: &ContactCardView,
+    card_w: f32,
+    pal: &ThemePalette,
+    sticker_textures: &HashMap<String, TextureHandle>,
+    loading_stickers: &mut HashSet<String>,
+    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
+) -> Option<BubbleAction> {
+    let banner_h = 132.0_f32;
+    let footer_h = 42.0_f32;
+    let total_h = banner_h + footer_h;
+    let (card_rect, _) = ui.allocate_exact_size(Vec2::new(card_w, total_h), Sense::hover());
+    let banner_rect = Rect::from_min_size(card_rect.min, Vec2::new(card_w, banner_h));
+    let footer_rect = Rect::from_min_size(
+        Pos2::new(card_rect.left(), banner_rect.bottom()),
+        Vec2::new(card_w, footer_h),
+    );
+    let top_round = CornerRadius {
+        nw: 12,
+        ne: 12,
+        sw: 0,
+        se: 0,
+    };
+    let bot_round = CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: 12,
+        se: 12,
+    };
+    let banner_painter = ui.painter().with_clip_rect(banner_rect);
+    let zalo_blue = Color32::from_rgb(13, 76, 168);
+    banner_painter.rect_filled(banner_rect, top_round, zalo_blue);
+    banner_painter.circle_filled(
+        Pos2::new(banner_rect.right() - 40.0, banner_rect.top() + 18.0),
+        78.0,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 13),
+    );
+    banner_painter.circle_filled(
+        Pos2::new(banner_rect.left() + 34.0, banner_rect.bottom() + 26.0),
+        90.0,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 9),
+    );
+
+    let av_center = Pos2::new(banner_rect.left() + 36.0, banner_rect.top() + 36.0);
+    paint_user_avatar(
+        &banner_painter,
+        av_center,
+        22.0,
+        &card.display_name,
+        false,
+        card.avatar_url.as_deref(),
+        sticker_textures,
+        loading_stickers,
+    );
+    banner_painter.circle_stroke(
+        av_center,
+        22.0,
+        Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+    );
+
+    let text_x = banner_rect.left() + 68.0;
+    let text_max_w = (card_w - 82.0).max(60.0);
+    let mut name_job = egui::text::LayoutJob::single_section(
+        truncate_chars(&card.display_name, 30).into_owned(),
+        egui::TextFormat {
+            font_id: FontId::new(15.5, font_family_semibold()),
+            color: Color32::WHITE,
+            ..Default::default()
+        },
+    );
+    name_job.wrap = egui::text::TextWrapping {
+        max_width: text_max_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let name_galley = ui.fonts_mut(|f| f.layout_job(name_job));
+    let name_y = if card.phone.is_some() {
+        av_center.y - 8.0 - name_galley.size().y * 0.5
+    } else {
+        av_center.y - name_galley.size().y * 0.5
+    };
+    banner_painter.galley(Pos2::new(text_x, name_y), name_galley, Color32::WHITE);
+    if let Some(ref phone) = card.phone {
+        banner_painter.text(
+            Pos2::new(text_x, av_center.y + 10.0),
+            egui::Align2::LEFT_CENTER,
+            truncate_chars(phone, 20),
+            FontId::proportional(12.0),
+            Color32::from_rgba_unmultiplied(226, 238, 255, 225),
+        );
+    }
+
+    let qr_size = 62.0_f32;
+    let qr_rect = Rect::from_min_size(
+        Pos2::new(
+            banner_rect.right() - 14.0 - qr_size,
+            banner_rect.bottom() - 12.0 - qr_size,
+        ),
+        Vec2::splat(qr_size),
+    );
+    let qr_drawn = if let Some(ref qr_url) = card.qr_image_url {
+        let qr_key = format!("contact_qr_{}", crate::crypto::md5_hex(qr_url));
+        crate::gui::queue_sticker_fetch(
+            sticker_textures,
+            loading_stickers,
+            failed_stickers,
+            qr_key.clone(),
+            qr_url.clone(),
+        );
+        if let Some(tex) = sticker_textures.get(&qr_key) {
+            banner_painter.rect_filled(qr_rect, CornerRadius::same(7), Color32::WHITE);
+            let inner = qr_rect.shrink(3.0);
+            banner_painter.image(
+                tex.id(),
+                inner,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !qr_drawn {
+        if let Some(ref payload) = card.qr_payload {
+            if let Ok(code) = qrcode::QrCode::with_error_correction_level(
+                payload.as_bytes(),
+                qrcode::EcLevel::M,
+            ) {
+                banner_painter.rect_filled(qr_rect, CornerRadius::same(7), Color32::WHITE);
+                let inner = qr_rect.shrink(4.0);
+                let n = code.width();
+                if n > 0 {
+                    let mod_sz = inner.width() / n as f32;
+                    let dark_col = Color32::from_rgb(17, 24, 39);
+                    for y in 0..n {
+                        for x in 0..n {
+                            if code[(x, y)] == qrcode::Color::Dark {
+                                let mr = Rect::from_min_size(
+                                    Pos2::new(
+                                        inner.left() + x as f32 * mod_sz,
+                                        inner.top() + y as f32 * mod_sz,
+                                    ),
+                                    Vec2::splat(mod_sz + 0.15),
+                                );
+                                banner_painter.rect_filled(mr, CornerRadius::ZERO, dark_col);
+                            }
+                        }
+                    }
+                    let mark_c = qr_rect.center();
+                    banner_painter.circle_filled(mark_c, 7.2, Color32::WHITE);
+                    banner_painter.circle_filled(mark_c, 5.8, zalo_blue);
+                    banner_painter.text(
+                        mark_c,
+                        egui::Align2::CENTER_CENTER,
+                        "Z",
+                        FontId::new(7.5, font_family_semibold()),
+                        Color32::WHITE,
+                    );
+                }
+            }
+        } else {
+            let badge_c = Pos2::new(banner_rect.right() - 28.0, banner_rect.bottom() - 28.0);
+            banner_painter.circle_filled(
+                badge_c,
+                16.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+            );
+            draw_lucide_icon(
+                &banner_painter,
+                badge_c,
+                lucide::USER,
+                15.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+            );
+        }
+    }
+
+    let mut action = None;
+    let footer_painter = ui.painter();
+    footer_painter.rect_filled(footer_rect, bot_round, pal.bg_elevated);
+    footer_painter.hline(
+        footer_rect.x_range(),
+        footer_rect.top(),
+        Stroke::new(1.0_f32, pal.border.gamma_multiply(0.8)),
+    );
+    if let Some(ref phone) = card.phone {
+        let mid_x = footer_rect.center().x;
+        let left_r = Rect::from_min_max(footer_rect.min, Pos2::new(mid_x, footer_rect.bottom()));
+        let right_r = Rect::from_min_max(Pos2::new(mid_x, footer_rect.top()), footer_rect.max);
+        let left_resp = ui
+            .interact(
+                left_r,
+                ui.scope_id().with("contact_card_copy_phone"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("Sao chép {phone}"));
+        let right_resp = ui
+            .interact(
+                right_r,
+                ui.scope_id().with("contact_card_open_dm"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("Nhắn tin với {}", card.display_name));
+        if left_resp.hovered() {
+            ui.painter().rect_filled(
+                left_r,
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 12,
+                    se: 0,
+                },
+                pal.bg_hover,
+            );
+        }
+        if right_resp.hovered() {
+            ui.painter().rect_filled(
+                right_r,
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 0,
+                    se: 12,
+                },
+                pal.bg_hover,
+            );
+        }
+        ui.painter().vline(
+            mid_x,
+            footer_rect.y_range(),
+            Stroke::new(1.0_f32, pal.border.gamma_multiply(0.8)),
+        );
+        ui.painter().text(
+            left_r.center(),
+            egui::Align2::CENTER_CENTER,
+            "Sao chép SĐT",
+            FontId::new(13.0, font_family_semibold()),
+            pal.text_primary,
+        );
+        ui.painter().text(
+            right_r.center(),
+            egui::Align2::CENTER_CENTER,
+            "Nhắn Tin",
+            FontId::new(13.0, font_family_semibold()),
+            pal.text_primary,
+        );
+        if left_resp.clicked() {
+            action = Some(BubbleAction::CopyContactPhone(phone.clone()));
+        } else if right_resp.clicked() {
+            action = Some(BubbleAction::OpenContactDm {
+                uid: card.uid.clone(),
+                name: card.display_name.clone(),
+                avatar: card.avatar_url.clone(),
+            });
+        }
+    } else {
+        let dm_resp = ui
+            .interact(
+                footer_rect,
+                ui.scope_id().with("contact_card_open_dm"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("Nhắn tin với {}", card.display_name));
+        if dm_resp.hovered() {
+            ui.painter().rect_filled(footer_rect, bot_round, pal.bg_hover);
+        }
+        ui.painter().text(
+            footer_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Nhắn Tin",
+            FontId::new(13.8, font_family_semibold()),
+            pal.text_primary,
+        );
+        if dm_resp.clicked() {
+            action = Some(BubbleAction::OpenContactDm {
+                uid: card.uid.clone(),
+                name: card.display_name.clone(),
+                avatar: card.avatar_url.clone(),
+            });
+        }
+    }
+    ui.painter().rect_stroke(
+        card_rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, pal.border),
+        egui::StrokeKind::Inside,
+    );
+    action
+}
+
 struct LocationCardStyle<'a> {
     sender_label: &'a str,
     time_label: &'a str,
@@ -2723,8 +3308,8 @@ fn render_location_card(
         max_text_width,
     } = *style;
     let mut action = None;
-    let map_w = max_text_width.clamp(220.0, 300.0);
-    let map_h = (map_w * 0.56).clamp(136.0, 172.0);
+    let map_w = compute_location_card_width(max_text_width);
+    let map_h = (map_w * 0.54).max(134.0).min(162.0);
     let req_w = 300u32;
     let req_h = 170u32;
     let key =
@@ -2754,136 +3339,186 @@ fn render_location_card(
     }
 
     let (map_rect, map_resp) = ui.allocate_exact_size(Vec2::new(map_w, map_h), Sense::click());
-    let painter = ui.painter().with_clip_rect(map_rect);
     let rounding = CornerRadius::same(8);
-
     let failed_err = map_cache.failed.get(&key).cloned();
-    if let Some(tex) = map_cache.textures.get(&key) {
-        painter.image(
-            tex.id(),
-            map_rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        if map_resp.hovered() {
-            painter.rect_filled(
+    {
+        let painter = ui.painter().with_clip_rect(map_rect);
+        if let Some(tex) = map_cache.textures.get(&key) {
+            painter.image(
+                tex.id(),
                 map_rect,
-                rounding,
-                Color32::from_rgba_unmultiplied(15, 23, 42, 24),
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
             );
-        }
-        paint_map_pin(&painter, map_rect.center());
+            if map_resp.hovered() {
+                painter.rect_filled(
+                    map_rect,
+                    rounding,
+                    Color32::from_rgba_unmultiplied(15, 23, 42, 20),
+                );
+            }
+            paint_map_pin(&painter, map_rect.center());
 
-        let attr_galley = ui.fonts_mut(|f| {
-            f.layout_no_wrap(
-                "© OpenStreetMap".to_string(),
+            let attr_bar = Rect::from_min_max(
+                Pos2::new(map_rect.left(), map_rect.bottom() - 17.0),
+                map_rect.max,
+            );
+            painter.rect_filled(
+                attr_bar,
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 8,
+                    se: 8,
+                },
+                Color32::from_rgba_unmultiplied(255, 255, 255, 215),
+            );
+            painter.text(
+                Pos2::new(attr_bar.right() - 8.0, attr_bar.center().y),
+                egui::Align2::RIGHT_CENTER,
+                "© OpenStreetMap",
                 FontId::proportional(9.5),
                 Color32::from_rgb(30, 41, 59),
-            )
-        });
-        let pill_size = attr_galley.size() + Vec2::new(8.0, 4.0);
-        let pill_rect = Rect::from_min_size(
-            Pos2::new(
-                map_rect.right() - pill_size.x - 4.0,
-                map_rect.bottom() - pill_size.y - 4.0,
-            ),
-            pill_size,
-        );
-        painter.rect_filled(
-            pill_rect,
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 205),
-        );
-        painter.galley(
-            pill_rect.min + Vec2::new(4.0, 2.0),
-            attr_galley,
-            Color32::from_rgb(30, 41, 59),
-        );
-    } else {
-        paint_map_fallback_grid(&painter, map_rect, pal.is_dark);
-        paint_map_pin(&painter, map_rect.center() - Vec2::new(0.0, 8.0));
-        let status_text = if failed_err.is_some() {
-            "Không tải được bản đồ"
+            );
         } else {
-            "Đang tải bản đồ…"
-        };
-        let badge_galley = ui.fonts_mut(|f| {
-            f.layout_no_wrap(
-                status_text.to_string(),
-                FontId::proportional(11.0),
-                Color32::WHITE,
-            )
-        });
-        let badge_size = badge_galley.size() + Vec2::new(14.0, 6.0);
-        let badge_rect = Rect::from_center_size(
+            paint_map_fallback_grid(&painter, map_rect, pal.is_dark);
+            paint_map_pin(&painter, map_rect.center() - Vec2::new(0.0, 8.0));
+            if failed_err.is_none() {
+                let badge_rect = Rect::from_center_size(
+                    Pos2::new(map_rect.center().x, map_rect.bottom() - 18.0),
+                    Vec2::new(124.0, 22.0),
+                );
+                painter.rect_filled(
+                    badge_rect,
+                    CornerRadius::same(10),
+                    Color32::from_rgba_unmultiplied(15, 23, 42, 185),
+                );
+                painter.text(
+                    badge_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Đang tải bản đồ…",
+                    FontId::proportional(11.0),
+                    Color32::WHITE,
+                );
+            }
+        }
+        painter.rect_stroke(
+            map_rect,
+            rounding,
+            Stroke::new(1.0_f32, pal.border.gamma_multiply(0.8)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let maps_btn_rect = Rect::from_min_size(
+        Pos2::new(map_rect.left() + 8.0, map_rect.top() + 8.0),
+        Vec2::new(72.0, 26.0),
+    );
+    let maps_resp = ui
+        .interact(
+            maps_btn_rect,
+            ui.scope_id().with("loc_maps_pill"),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Mở trên Google Maps");
+    let maps_bg = if maps_resp.hovered() {
+        Color32::from_rgb(241, 245, 249)
+    } else {
+        Color32::WHITE
+    };
+    let maps_blue = Color32::from_rgb(0, 104, 255);
+    ui.painter()
+        .rect_filled(maps_btn_rect, CornerRadius::same(6), maps_bg);
+    ui.painter().rect_stroke(
+        maps_btn_rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, Color32::from_rgb(209, 217, 228)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        Pos2::new(maps_btn_rect.left() + 10.0, maps_btn_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Maps",
+        FontId::new(12.2, font_family_semibold()),
+        maps_blue,
+    );
+    draw_lucide_icon(
+        ui.painter(),
+        Pos2::new(maps_btn_rect.right() - 13.0, maps_btn_rect.center().y),
+        lucide::EXTERNAL_LINK,
+        11.5,
+        maps_blue,
+    );
+
+    let mut retry_clicked = false;
+    let mut retry_hovered = false;
+    if failed_err.is_some() {
+        let retry_rect = Rect::from_center_size(
             Pos2::new(map_rect.center().x, map_rect.bottom() - 18.0),
-            badge_size,
+            Vec2::new(108.0, 24.0),
         );
-        painter.rect_filled(
-            badge_rect,
-            CornerRadius::same(10),
-            Color32::from_rgba_unmultiplied(15, 23, 42, 185),
+        let retry_resp = ui
+            .interact(
+                retry_rect,
+                ui.scope_id().with("loc_retry_pill"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Không tải được bản đồ — bấm để thử lại");
+        retry_hovered = retry_resp.hovered();
+        retry_clicked = retry_resp.clicked();
+        ui.painter().rect_filled(
+            retry_rect,
+            CornerRadius::same(12),
+            if retry_hovered {
+                Color32::from_rgba_unmultiplied(15, 23, 42, 225)
+            } else {
+                Color32::from_rgba_unmultiplied(15, 23, 42, 185)
+            },
         );
-        painter.galley(
-            badge_rect.min + Vec2::new(7.0, 3.0),
-            badge_galley,
+        ui.painter().text(
+            retry_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("{} Thử tải lại", lucide::REFRESH),
+            FontId::proportional(11.0),
             Color32::WHITE,
         );
     }
 
-    painter.rect_stroke(map_rect, rounding, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
-
-    if map_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if map_resp.clicked() {
-        action = Some(BubbleAction::OpenMapPopup {
-            lat: loc.lat,
-            lon: loc.lon,
-            title: loc.label.clone(),
-            address: loc.address.clone(),
-            sender: sender_label.to_string(),
-            time: time_label.to_string(),
-        });
-    }
-
-    ui.add_space(6.0);
-
-    let title_str = loc
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Vị trí được chia sẻ");
-    ui.label(
-        RichText::new(format!("{} {title_str}", lucide::PIN))
-            .size(13.5)
-            .strong()
-            .color(text_col),
-    );
-    if let Some(addr) = loc
-        .address
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != title_str)
-    {
-        ui.label(RichText::new(addr).size(12.0).color(meta_col));
-    }
-    let coords_text = crate::location::format_coords(loc.lat, loc.lon);
-    ui.label(
-        RichText::new(format!("Tọa độ ({coords_text})"))
-            .size(12.0)
-            .color(meta_col),
-    );
-
-    ui.add_space(5.0);
-
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-        if ui
-            .small_button(format!("{} Mở rộng", lucide::SEARCH))
-            .clicked()
-        {
+    if maps_resp.clicked() {
+        let _ = open_external_url(&crate::location::google_maps_url(loc.lat, loc.lon));
+    } else if retry_clicked {
+        map_cache.failed.remove(&key);
+        if map_cache.loading.insert(key.clone()) {
+            let sent = WORKER_TX.get().is_some_and(|tx| {
+                tx.send(WorkerCmd::FetchMapPreview {
+                    key: key.clone(),
+                    lat: loc.lat,
+                    lon: loc.lon,
+                    zoom: INLINE_MAP_ZOOM,
+                    width: req_w,
+                    height: req_h,
+                })
+                .is_ok()
+            });
+            if !sent {
+                map_cache.loading.remove(&key);
+                map_cache
+                    .failed
+                    .insert(key.clone(), "Kết nối nền không khả dụng".to_string());
+            }
+        }
+    } else {
+        if map_resp.hovered() && !maps_resp.hovered() && !retry_hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let map_tip = if !maps_resp.hovered() && !retry_hovered {
+            map_resp.on_hover_text("Bấm để phóng to bản đồ")
+        } else {
+            map_resp
+        };
+        if map_tip.clicked() {
             action = Some(BubbleAction::OpenMapPopup {
                 lat: loc.lat,
                 lon: loc.lon,
@@ -2893,45 +3528,49 @@ fn render_location_card(
                 time: time_label.to_string(),
             });
         }
-        if ui
-            .small_button(format!("{} Google Maps", lucide::EXTERNAL_LINK))
-            .clicked()
-        {
-            let _ = open_external_url(&crate::location::google_maps_url(loc.lat, loc.lon));
-        }
-        if ui
-            .small_button(format!("{} Sao chép", lucide::COPY))
-            .clicked()
-        {
-            ui.ctx().copy_text(coords_text.clone());
-        }
-        if failed_err.is_some()
-            && ui
-                .small_button(format!("{} Thử tải lại", lucide::REFRESH))
-                .clicked()
-        {
-            map_cache.failed.remove(&key);
-            if map_cache.loading.insert(key.clone()) {
-                let sent = WORKER_TX.get().is_some_and(|tx| {
-                    tx.send(WorkerCmd::FetchMapPreview {
-                        key: key.clone(),
-                        lat: loc.lat,
-                        lon: loc.lon,
-                        zoom: INLINE_MAP_ZOOM,
-                        width: req_w,
-                        height: req_h,
-                    })
-                    .is_ok()
-                });
-                if !sent {
-                    map_cache.loading.remove(&key);
-                    map_cache
-                        .failed
-                        .insert(key.clone(), "Kết nối nền không khả dụng".to_string());
-                }
-            }
-        }
-    });
+    }
+
+    ui.add_space(8.0);
+
+    let title_str = loc
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Vị trí được chia sẻ");
+    let coords_text = crate::location::format_coords(loc.lat, loc.lon);
+    let _ = (text_col, meta_col);
+    ui.add(
+        egui::Label::new(
+            RichText::new(title_str)
+                .size(13.8)
+                .strong()
+                .color(pal.text_primary),
+        )
+        .wrap(),
+    );
+    if let Some(addr) = loc
+        .address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != title_str)
+    {
+        ui.add_space(3.0);
+        ui.add(
+            egui::Label::new(RichText::new(addr).size(12.5).color(pal.text_secondary)).wrap(),
+        )
+        .on_hover_text(format!("Tọa độ: {coords_text}"));
+    } else {
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("Tọa độ ({coords_text})"))
+                    .size(12.2)
+                    .color(pal.text_secondary),
+            )
+            .wrap(),
+        );
+    }
 
     action
 }
@@ -3500,31 +4139,16 @@ pub(super) fn render_message_body(
             });
         return None;
     }
-    if msg.kind == crate::message_model::MessageKind::Contact
-        || card_text.starts_with("[Danh thiếp]")
-    {
-        egui::Frame::NONE
-            .fill(pal.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(10, 7))
-            .show(ui, |ui| {
-                ui.set_max_width(max_text_width);
-                ui.label(
-                    RichText::new(format!("{} Danh thiếp Zalo", lucide::USER))
-                        .size(13.0)
-                        .color(text_col)
-                        .strong(),
-                );
-                let detail = card_text
-                    .strip_prefix("[Danh thiếp]")
-                    .unwrap_or(card_text)
-                    .trim();
-                if !detail.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(detail).size(12.2).color(meta_col)).wrap());
-                }
-            });
-        return None;
+    if let Some(contact_card) = extract_contact_card_view(msg) {
+        return render_contact_card(
+            ui,
+            &contact_card,
+            compute_contact_card_width(max_text_width),
+            pal,
+            sticker_textures,
+            loading_stickers,
+            failed_stickers,
+        );
     }
     if card_text.starts_with("[Khảo sát]")
         || card_text.starts_with("[Bình chọn]")
@@ -6899,6 +7523,19 @@ pub(super) fn render_chat_bubble(
         && !is_file_card
         && !is_oa_card
         && msg.resolved_location().is_some();
+    let contact_card_opt = if suppress_cards
+        || has_sticker
+        || is_call_card
+        || is_photo_card
+        || is_file_card
+        || is_oa_card
+        || is_location_card
+    {
+        None
+    } else {
+        extract_contact_card_view(msg)
+    };
+    let is_contact_card = contact_card_opt.is_some();
     let has_link_card = !suppress_cards
         && !has_sticker
         && !is_call_card
@@ -6906,10 +7543,12 @@ pub(super) fn render_chat_bubble(
         && !is_file_card
         && !is_oa_card
         && !is_location_card
+        && !is_contact_card
         && extract_message_link_view(msg).is_some();
     let has_interactive_card = is_call_card
         || is_oa_card
         || is_location_card
+        || is_contact_card
         || has_link_card
         || is_photo_card
         || is_file_card;
@@ -6971,6 +7610,8 @@ pub(super) fn render_chat_bubble(
 
     let sender_is_name = is_displayable_sender_name(&msg.sender);
     let show_group_sender = !msg.is_outgoing && !prev_same_sender && is_group && sender_is_name;
+    let is_frameless_contact =
+        is_contact_card && !is_anti_recalled_msg && quote_view.is_none() && !show_group_sender;
 
     // Pre-measure exact content width for both outgoing and incoming bubbles so every bubble,
     // photo, and call card hugs its content tightly without horizontal overflow or inner/outer frame mismatch.
@@ -6990,7 +7631,9 @@ pub(super) fn render_chat_bubble(
             !oa_card.items.is_empty(),
         )
     } else if is_location_card {
-        max_text_width.min(280.0).max(220.0_f32.min(max_text_width))
+        compute_location_card_width(max_text_width)
+    } else if is_contact_card {
+        compute_contact_card_width(max_text_width)
     } else if is_photo_card && album.len() >= 2 {
         album_rendered_width(album.len(), max_text_width)
     } else if is_photo_card {
@@ -7235,14 +7878,14 @@ pub(super) fn render_chat_bubble(
     .max(quote_w)
     .min(max_text_width);
 
-    let h_margin = if is_frameless_photo {
+    let h_margin = if is_frameless_photo || is_frameless_contact {
         0.0_f32
     } else if has_sticker {
         2.0_f32
     } else {
         12.0_f32
     };
-    let v_margin = if is_frameless_photo {
+    let v_margin = if is_frameless_photo || is_frameless_contact {
         0.0_f32
     } else if has_sticker {
         2.0_f32
@@ -7261,18 +7904,18 @@ pub(super) fn render_chat_bubble(
                 if left_pad > 0.0 {
                     ui.add_space(left_pad);
                 }
-                let fill = if has_sticker || is_frameless_photo {
+                let fill = if has_sticker || is_frameless_photo || is_frameless_contact {
                     Color32::TRANSPARENT
-                } else if call_card_opt.is_some() {
+                } else if call_card_opt.is_some() || is_location_card {
                     pal.bg_elevated
                 } else {
                     pal.bubble_out_bg
                 };
-                let stroke = if has_sticker || is_frameless_photo {
+                let stroke = if has_sticker || is_frameless_photo || is_frameless_contact {
                     Stroke::NONE
                 } else if is_anti_recalled_msg {
                     Stroke::new(1.2_f32, pal.warning)
-                } else if call_card_opt.is_some() {
+                } else if call_card_opt.is_some() || is_location_card {
                     Stroke::new(1.0_f32, pal.border)
                 } else if !pal.is_dark {
                     Stroke::new(1.0_f32, Color32::from_rgb(199, 224, 255))
@@ -7485,18 +8128,18 @@ pub(super) fn render_chat_bubble(
                 let _ = ui.allocate_exact_size(Vec2::new(30.0, 1.0), Sense::hover());
             }
 
-            let fill = if has_sticker || is_frameless_photo {
+            let fill = if has_sticker || is_frameless_photo || is_frameless_contact {
                 Color32::TRANSPARENT
-            } else if call_card_opt.is_some() {
+            } else if call_card_opt.is_some() || is_location_card {
                 pal.bg_elevated
             } else {
                 pal.bubble_in_bg
             };
-            let stroke = if has_sticker || is_frameless_photo {
+            let stroke = if has_sticker || is_frameless_photo || is_frameless_contact {
                 Stroke::NONE
             } else if is_anti_recalled_msg {
                 Stroke::new(1.2_f32, pal.warning)
-            } else if call_card_opt.is_some() {
+            } else if call_card_opt.is_some() || is_location_card {
                 Stroke::new(1.0_f32, pal.border)
             } else {
                 Stroke::new(1.0_f32, pal.bubble_in_border)
@@ -7747,6 +8390,12 @@ pub(super) enum BubbleAction {
     OpenMentionProfile {
         name: String,
     },
+    OpenContactDm {
+        uid: Option<String>,
+        name: String,
+        avatar: Option<String>,
+    },
+    CopyContactPhone(String),
     /// An action picked on one photo of an album row; `idx` is that photo's message index.
     AlbumMember {
         idx: usize,

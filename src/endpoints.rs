@@ -73,6 +73,8 @@ pub const OSM_VIEW_BASE: &str = "https://www.openstreetmap.org";
 
 /// Base URL for Google Maps web viewer links.
 pub const GOOGLE_MAPS_BASE: &str = "https://www.google.com/maps";
+/// Base URL for Zalo profile/contact QR links (`https://zalo.me/<id>`).
+pub const ZALO_ME_BASE: &str = "https://zalo.me";
 
 /// Look up a service domain by key.
 pub fn service(key: &str) -> Option<&'static str> {

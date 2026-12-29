@@ -48,31 +48,143 @@ pub use worker::{
     chat_preview_size, decode_image_with_fallback, fit_chat_preview, keep_local_photo_copy,
     preview_cache_key, read_local_photo, viewer_preview_key, SAVED_PREVIEW_URL,
 };
+/// Maximum number of recent thread entries kept for sidebar search focus mode.
+pub const MAX_RECENT_SEARCH_THREADS: usize = 6;
+/// Maximum number of recent keyword entries kept for sidebar search focus mode.
+pub const MAX_RECENT_SEARCH_QUERIES: usize = 5;
+
+/// Persisted recent search item displayed when the sidebar search input is focused and empty.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecentSearchEntry {
+    pub kind: String,
+    #[serde(default)]
+    pub thread_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub is_group: bool,
+}
+
+fn trim_recent_search_entries(entries: &mut Vec<RecentSearchEntry>) {
+    let mut kept_threads = 0usize;
+    let mut kept_queries = 0usize;
+    entries.retain(|entry| match entry.kind.as_str() {
+        "thread" => {
+            if kept_threads < MAX_RECENT_SEARCH_THREADS {
+                kept_threads += 1;
+                true
+            } else {
+                false
+            }
+        }
+        "query" => {
+            if kept_queries < MAX_RECENT_SEARCH_QUERIES {
+                kept_queries += 1;
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    });
+}
+
+/// Insert or promote a thread entry in recent searches while enforcing the thread cap.
+pub fn record_recent_search_thread(
+    entries: &mut Vec<RecentSearchEntry>,
+    thread_id: &str,
+    label: &str,
+    is_group: bool,
+) {
+    let tid = thread_id.trim();
+    let name = label.trim();
+    if tid.is_empty() || name.is_empty() {
+        return;
+    }
+    entries.retain(|e| !(e.kind == "thread" && e.thread_id == tid));
+    entries.insert(
+        0,
+        RecentSearchEntry {
+            kind: "thread".to_string(),
+            thread_id: tid.to_string(),
+            label: name.to_string(),
+            is_group,
+        },
+    );
+    trim_recent_search_entries(entries);
+}
+
+/// Insert or promote a keyword entry (at least 2 chars) in recent searches while enforcing the query cap.
+pub fn record_recent_search_query(entries: &mut Vec<RecentSearchEntry>, query: &str) {
+    let q = query.trim();
+    if q.chars().count() < 2 {
+        return;
+    }
+    let q_lower = q.to_lowercase();
+    entries.retain(|e| !(e.kind == "query" && e.label.trim().to_lowercase() == q_lower));
+    entries.insert(
+        0,
+        RecentSearchEntry {
+            kind: "query".to_string(),
+            thread_id: String::new(),
+            label: q.to_string(),
+            is_group: false,
+        },
+    );
+    trim_recent_search_entries(entries);
+}
+
+/// Remove a single entry from recent searches matching `kind`, `thread_id`, and `label`.
+pub fn remove_recent_search_entry(
+    entries: &mut Vec<RecentSearchEntry>,
+    kind: &str,
+    thread_id: &str,
+    label: &str,
+) {
+    if kind == "thread" {
+        entries.retain(|e| !(e.kind == "thread" && e.thread_id == thread_id));
+    } else {
+        let lower = label.trim().to_lowercase();
+        entries.retain(|e| !(e.kind == kind && e.label.trim().to_lowercase() == lower));
+    }
+}
+
+/// Return `true` when the sidebar should display recent searches instead of the thread list.
+pub fn should_show_recent_search_panel(
+    enabled: bool,
+    search_mode_active: bool,
+    query: &str,
+    sidebar_is_rail: bool,
+) -> bool {
+    enabled && search_mode_active && query.trim().is_empty() && !sidebar_is_rail
+}
+
 pub use workspace::{
     compute_chat_folder_entry_layout, compute_pending_attachments_reserve,
-    extract_active_mention_query, filter_quick_message_candidates, format_sidebar_time,
-    format_upload_progress_subtitle, insert_newline_replacing_selection,
+    compute_tab_strip_scroll, extract_active_mention_query, filter_quick_message_candidates,
+    format_sidebar_time, format_upload_progress_subtitle, insert_newline_replacing_selection,
     insert_text_replacing_selection, is_active_mention_already_committed,
     is_quick_messages_composer_enabled, is_row_near_viewport, is_row_span_near_viewport,
     is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, merge_sidebar_search_hits,
     message_matches_raw_query, message_matches_search_query, render_chat_stream_frame,
     render_clamped_centered_banner, replace_active_mention_in_text, resolve_avatar_wallpaper_key,
     sanitize_sidebar_preview_text, sanitize_sidebar_preview_text_for_lang,
-    ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit, CHAT_MEDIA_PREFETCH_MARGIN_PX,
-    CHAT_ROW_HEIGHT_ALLOWANCE_PX, PENDING_ATTACHMENTS_EXTRA_HEIGHT,
+    ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit, TabStripScrollState,
+    CHAT_MEDIA_PREFETCH_MARGIN_PX, CHAT_ROW_HEIGHT_ALLOWANCE_PX,
+    PENDING_ATTACHMENTS_EXTRA_HEIGHT,
 };
+pub use poll_card::pack_voter_pill_rows;
 pub use stickers::{
     is_gif_search_tab_visible, resolve_picker_gif_tab_active, search_gif_catalog,
 };
 pub use messages::{
-    clamp_context_menu_pos, classify_oa_banner_state, compute_oa_banner_size,
-    compute_oa_card_width,
-    compute_video_thumb_size, cover_uv_for, extract_oa_card_view, image_file_preview_size,
-    is_displayable_sender_name, media_source_size, normalize_oa_card_copy, oa_card_has_banner,
-    parse_inline_md_runs, parse_inline_md_runs_for_message, photo_display_size,
-    render_oa_card_for_test, resolve_excel_paste_action, resolve_oa_card_header,
-    resolve_oa_card_primary_url, voice_duration_secs, ExcelPasteAction, InlineMdRun,
-    OaBannerState,
+    clamp_context_menu_pos, classify_oa_banner_state, compute_contact_card_width,
+    compute_location_card_width, compute_oa_banner_size, compute_oa_card_width,
+    compute_video_thumb_size, cover_uv_for, extract_contact_card_view, extract_oa_card_view,
+    image_file_preview_size, is_displayable_sender_name, media_source_size,
+    normalize_oa_card_copy, oa_card_has_banner, parse_inline_md_runs,
+    parse_inline_md_runs_for_message, photo_display_size, render_oa_card_for_test,
+    resolve_excel_paste_action, resolve_oa_card_header, resolve_oa_card_primary_url,
+    voice_duration_secs, ContactCardView, ExcelPasteAction, InlineMdRun, OaBannerState,
 };
 use messages::*;
 use poll_card::*;
@@ -2735,6 +2847,12 @@ pub(crate) struct AppSettings {
     split_priority_inbox: bool,
     #[serde(default)]
     split_priority_inbox_by_uin: HashMap<String, bool>,
+    #[serde(default = "settings_default_true")]
+    pub(crate) show_recent_searches_on_focus: bool,
+    #[serde(default)]
+    pub(crate) recent_searches: Vec<RecentSearchEntry>,
+    #[serde(default)]
+    pub(crate) recent_searches_by_uin: HashMap<String, Vec<RecentSearchEntry>>,
     excel_paste_mode: String, // "image" | "text" | "ask"
     #[serde(default = "settings_default_true")]
     render_markdown: bool,
@@ -2854,6 +2972,9 @@ impl Default for AppSettings {
             hidden_chat_pin_hash: String::new(),
             split_priority_inbox: false,
             split_priority_inbox_by_uin: HashMap::new(),
+            show_recent_searches_on_focus: true,
+            recent_searches: Vec::new(),
+            recent_searches_by_uin: HashMap::new(),
             excel_paste_mode: "ask".into(),
             render_markdown: true,
             zalo_single_star_bold: true,
@@ -2972,7 +3093,9 @@ impl AppSettings {
         self.chat_folders_by_uin
             .insert(uin_key.clone(), self.chat_folders.clone());
         self.active_chat_folder_by_uin
-            .insert(uin_key, self.active_chat_folder.clone());
+            .insert(uin_key.clone(), self.active_chat_folder.clone());
+        self.recent_searches_by_uin
+            .insert(uin_key, self.recent_searches.clone());
     }
 
     pub(crate) fn switch_account_preferences(
@@ -2990,13 +3113,15 @@ impl AppSettings {
                 || self.hidden_threads_by_uin.contains_key(next_uin)
                 || self.thread_labels_by_uin.contains_key(next_uin)
                 || self.chat_folders_by_uin.contains_key(next_uin)
-                || self.active_chat_folder_by_uin.contains_key(next_uin);
+                || self.active_chat_folder_by_uin.contains_key(next_uin)
+                || self.recent_searches_by_uin.contains_key(next_uin);
             let all_maps_empty = self.pinned_threads_by_uin.is_empty()
                 && self.muted_threads_by_uin.is_empty()
                 && self.hidden_threads_by_uin.is_empty()
                 && self.thread_labels_by_uin.is_empty()
                 && self.chat_folders_by_uin.is_empty()
-                && self.active_chat_folder_by_uin.is_empty();
+                && self.active_chat_folder_by_uin.is_empty()
+                && self.recent_searches_by_uin.is_empty();
             if has_saved {
                 self.pinned_threads = self
                     .pinned_threads_by_uin
@@ -3028,6 +3153,11 @@ impl AppSettings {
                     .get(next_uin)
                     .cloned()
                     .unwrap_or_default();
+                self.recent_searches = self
+                    .recent_searches_by_uin
+                    .get(next_uin)
+                    .cloned()
+                    .unwrap_or_default();
             } else if prev_uin.is_none() && all_maps_empty {
                 self.save_account_preferences(next_uin);
             } else {
@@ -3037,6 +3167,7 @@ impl AppSettings {
                 self.thread_labels.clear();
                 self.chat_folders.clear();
                 self.active_chat_folder.clear();
+                self.recent_searches.clear();
                 self.save_account_preferences(next_uin);
             }
         } else {
@@ -3046,6 +3177,7 @@ impl AppSettings {
             self.thread_labels.clear();
             self.chat_folders.clear();
             self.active_chat_folder.clear();
+            self.recent_searches.clear();
         }
         self.pinned_threads = crate::chat::sanitize_pinned_thread_ids(&self.pinned_threads);
         self.normalize_muted_threads_at(now_unix);
@@ -3785,6 +3917,7 @@ pub struct ZaloGuiApp {
     info_drawer_open: bool,
     sidebar_collapsed: bool,
     last_sidebar_rail: bool,
+    sidebar_search_mode: bool,
     /// Sidebar list cache (query, filter, len, fingerprint, selected, indices, at).
     /// Avoids re-filter+sort (~1300 threads) every repaint (#135).
     thread_list_cache: crate::gui::workspace::ThreadListCache,
@@ -4760,6 +4893,7 @@ impl ZaloGuiApp {
             info_drawer_open: loaded_settings.info_drawer_open,
             sidebar_collapsed: false,
             last_sidebar_rail: false,
+            sidebar_search_mode: false,
             thread_list_cache: None,
             llm_test_result: None,
             llm_test_pending: false,
@@ -7811,6 +7945,7 @@ impl ZaloGuiApp {
         self.unlocked_hidden_threads.clear();
         self.hidden_pin_modal = None;
         self.hidden_pin_search_cache = (String::new(), false);
+        self.sidebar_search_mode = false;
         self.reset_archived_chat_state(None);
         self.reset_qr_loading("Đang xin mã QR mới…");
         self.status_msg = "Đã đăng xuất".into();
@@ -9657,6 +9792,7 @@ impl ZaloGuiApp {
                     self.local_history_request = None;
                     self.local_history_failed = false;
                     self.status_msg = format!("Đã chuyển sang tài khoản {name}");
+                    self.sidebar_search_mode = false;
                     self.history_reached_start.clear();
                     self.hydrated_threads.clear();
                     self.hydrating_threads.clear();
@@ -15843,6 +15979,7 @@ impl ZaloGuiApp {
             *watch = (String::new(), 0, Vec::new());
         }
         self.reset_archived_chat_state(None);
+        self.sidebar_search_mode = false;
         self.threads.clear();
         self.selected_thread_index = 0;
         self.local_history_request = None;
