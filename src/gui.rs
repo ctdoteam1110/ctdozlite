@@ -45,8 +45,9 @@ pub(crate) mod workspace;
 pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
 pub use worker::decode_image_with_fallback;
 pub use workspace::{
-    compute_chat_folder_entry_layout, extract_active_mention_query,
-    filter_quick_message_candidates, format_sidebar_time, insert_newline_replacing_selection,
+    compute_chat_folder_entry_layout, compute_pending_attachments_reserve,
+    extract_active_mention_query, filter_quick_message_candidates, format_sidebar_time,
+    format_upload_progress_subtitle, insert_newline_replacing_selection,
     insert_text_replacing_selection, is_active_mention_already_committed,
     is_quick_messages_composer_enabled, is_row_near_viewport,
     is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, merge_sidebar_search_hits,
@@ -54,6 +55,7 @@ pub use workspace::{
     render_clamped_centered_banner, replace_active_mention_in_text, resolve_avatar_wallpaper_key,
     sanitize_sidebar_preview_text, sanitize_sidebar_preview_text_for_lang,
     ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit, CHAT_MEDIA_PREFETCH_MARGIN_PX,
+    PENDING_ATTACHMENTS_EXTRA_HEIGHT,
 };
 pub use stickers::{
     is_gif_search_tab_visible, resolve_picker_gif_tab_active, search_gif_catalog,
@@ -82,7 +84,7 @@ pub use modals::{
 pub use i18n::UiLang;
 pub use theme::{
     clickable_row_with_bg, emoji_to_tex_key, load_app_icon, load_app_icon_with_badge, lucide,
-    render_tray_icon_with_badge, REACTION_LIST,
+    render_tray_icon_with_badge, rounded_rect_perimeter_points, REACTION_LIST,
 };
 pub use worker::{decode_jxl_image, execute_edit_commit, EditCommitOutcome, WorkerCmd};
 #[cfg(windows)]
@@ -1898,6 +1900,35 @@ pub enum GuiEvent {
         origin: crate::download::DownloadOrigin,
         result: Option<Result<(String, String), String>>,
     },
+    /// An attachment upload for account `epoch` started.
+    UploadStarted {
+        id: u64,
+        epoch: u64,
+        thread_id: String,
+        file_name: String,
+        ext_label: String,
+        is_image: bool,
+        is_video: bool,
+        total: u64,
+        batch_index: usize,
+        batch_total: usize,
+    },
+    /// Chunk-level progress update for upload `id`.
+    UploadProgress {
+        id: u64,
+        epoch: u64,
+        uploaded: u64,
+        total: u64,
+        finalizing: bool,
+    },
+    /// Upload `id` completed or failed.
+    UploadFinished {
+        id: u64,
+        epoch: u64,
+        thread_id: String,
+        file_name: String,
+        error: Option<String>,
+    },
     /// Answer to `WorkerCmd::SaveMedia`; `result` is `(file_name, full_path)`.
     MediaSaved {
         url: String,
@@ -3096,6 +3127,37 @@ pub(crate) struct ActiveDownload {
     pub(crate) total: Option<u64>,
 }
 
+/// An attachment upload in progress shown in chat cards and the title-bar status center.
+pub(crate) struct ActiveUpload {
+    pub(crate) id: u64,
+    pub(crate) epoch: u64,
+    pub(crate) thread_id: String,
+    pub(crate) file_name: String,
+    pub(crate) ext_label: String,
+    pub(crate) is_image: bool,
+    pub(crate) is_video: bool,
+    pub(crate) uploaded: u64,
+    pub(crate) total: u64,
+    pub(crate) finalizing: bool,
+    pub(crate) batch_index: usize,
+    pub(crate) batch_total: usize,
+}
+
+/// Transfer direction stored in the status center history list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecentTransferKind {
+    Upload,
+    Download,
+}
+
+/// Recently finished upload or download shown in the title-bar status center.
+pub(crate) struct RecentTransfer {
+    pub(crate) kind: RecentTransferKind,
+    pub(crate) file_name: String,
+    pub(crate) time: String,
+    pub(crate) error: Option<String>,
+}
+
 /// Worker → GUI channel that wakes the UI on every send. The GUI no longer repaints on a
 /// 1.2 s timer, so an event sent without a repaint would sit unseen until the next mouse move.
 #[derive(Clone)]
@@ -3914,6 +3976,9 @@ pub struct ZaloGuiApp {
     saving_media: HashSet<String>,
     /// Attachment downloads in flight, by worker id.
     active_downloads: std::collections::BTreeMap<u64, ActiveDownload>,
+    active_uploads: std::collections::BTreeMap<u64, ActiveUpload>,
+    recent_transfers: std::collections::VecDeque<RecentTransfer>,
+    status_center_open: bool,
     /// msg_id xem trước lỗi (msg_id → message): hiện lỗi + cho thử lại.
     doc_preview_errors: HashMap<String, String>,
     /// Popup xem đầy đủ text tài liệu (msg_id, file_name, text).
@@ -4829,6 +4894,9 @@ impl ZaloGuiApp {
             doc_preview_loading: HashSet::new(),
             saving_media: HashSet::new(),
             active_downloads: std::collections::BTreeMap::new(),
+            active_uploads: std::collections::BTreeMap::new(),
+            recent_transfers: std::collections::VecDeque::new(),
+            status_center_open: false,
             doc_preview_errors: HashMap::new(),
             doc_viewer: None,
             doc_preview_auto_open: None,
@@ -7321,6 +7389,9 @@ impl ZaloGuiApp {
         self.account_profile_loading = false;
         self.sync_popover_open = false;
         self.sync_btn_rect = None;
+        self.status_center_open = false;
+        self.active_uploads.clear();
+        self.recent_transfers.clear();
         self.wipe_confirm_open = false;
         self.logout_confirm_open = false;
         self.phone_modal_open = false;
@@ -12211,11 +12282,114 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::DownloadFinished { id, origin, result } => {
-                    self.active_downloads.remove(&id);
-                    if let Some(res) = result.filter(|_| {
-                        origin.applies_to(&self.user_uin, self.active_account_epoch)
-                    }) {
+                    let removed = self.active_downloads.remove(&id);
+                    let applies = origin.applies_to(&self.user_uin, self.active_account_epoch);
+                    if applies {
+                        match &result {
+                            Some(Ok((fname, _))) => {
+                                self.recent_transfers.push_front(RecentTransfer {
+                                    kind: RecentTransferKind::Download,
+                                    file_name: fname.clone(),
+                                    time: crate::ui::clock(),
+                                    error: None,
+                                });
+                                self.recent_transfers.truncate(8);
+                            }
+                            Some(Err(err)) => {
+                                let fname = removed
+                                    .map(|d| d.file_name)
+                                    .unwrap_or_else(|| "Tệp tải xuống".to_string());
+                                self.recent_transfers.push_front(RecentTransfer {
+                                    kind: RecentTransferKind::Download,
+                                    file_name: fname,
+                                    time: crate::ui::clock(),
+                                    error: Some(err.clone()),
+                                });
+                                self.recent_transfers.truncate(8);
+                            }
+                            None => {}
+                        }
+                    }
+                    if let Some(res) = result.filter(|_| applies) {
                         self.report_file_download(res);
+                    }
+                }
+                GuiEvent::UploadStarted {
+                    id,
+                    epoch,
+                    thread_id,
+                    file_name,
+                    ext_label,
+                    is_image,
+                    is_video,
+                    total,
+                    batch_index,
+                    batch_total,
+                } => {
+                    if epoch == self.active_account_epoch {
+                        let is_active_thread = self
+                            .threads
+                            .get(self.selected_thread_index)
+                            .is_some_and(|t| t.id == thread_id);
+                        self.active_uploads.insert(
+                            id,
+                            ActiveUpload {
+                                id,
+                                epoch,
+                                thread_id,
+                                file_name,
+                                ext_label,
+                                is_image,
+                                is_video,
+                                uploaded: 0,
+                                total,
+                                finalizing: false,
+                                batch_index,
+                                batch_total,
+                            },
+                        );
+                        if is_active_thread {
+                            self.force_scroll_to_bottom = true;
+                        }
+                    }
+                }
+                GuiEvent::UploadProgress {
+                    id,
+                    epoch,
+                    uploaded,
+                    total,
+                    finalizing,
+                } => {
+                    if let Some(entry) = self
+                        .active_uploads
+                        .get_mut(&id)
+                        .filter(|u| u.epoch == epoch)
+                    {
+                        entry.uploaded = uploaded;
+                        entry.total = total;
+                        entry.finalizing = finalizing;
+                    }
+                }
+                GuiEvent::UploadFinished {
+                    id,
+                    epoch,
+                    thread_id: _,
+                    file_name,
+                    error,
+                } => {
+                    let removed = self.active_uploads.remove(&id);
+                    if epoch == self.active_account_epoch {
+                        if let Some(u) = removed {
+                            let key = format!("upload_thumb:{epoch}:{}", u.file_name);
+                            self.sticker_textures.remove(&key);
+                        }
+                        self.recent_transfers.push_front(RecentTransfer {
+                            kind: RecentTransferKind::Upload,
+                            file_name,
+                            time: crate::ui::clock(),
+                            error,
+                        });
+                        self.recent_transfers.truncate(8);
                     }
                 }
                 GuiEvent::FileDownloaded(res) => self.report_file_download(res),
@@ -13276,6 +13450,7 @@ impl ZaloGuiApp {
             self.render_app_lock_setup_modal(ctx, &pal);
             self.render_chat_workspace(ui, &pal);
             self.render_unpin_confirm_modal(ctx, &pal);
+            self.render_status_center_popover(ctx, &pal);
         }
 
         // Auto-notification modal for new GitHub Releases (works on both Login & Chat screens)
@@ -13874,6 +14049,235 @@ impl ZaloGuiApp {
                                 }
                             }
                             buttons_left_x = lock_rect.left();
+                        }
+
+                        if self.is_logged_in && !self.app_locked {
+                            let up_count = self
+                                .active_uploads
+                                .values()
+                                .filter(|u| u.epoch == self.active_account_epoch)
+                                .count();
+                            let dl_origin = self.download_origin();
+                            let dl_count = self
+                                .active_downloads
+                                .values()
+                                .filter(|d| d.origin == dl_origin)
+                                .count();
+                            let sync_busy = crate::history_sync::PHONE_SYNC_RUNNING
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                || crate::history_sync::RUNNING
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                            let active_total = up_count + dl_count + usize::from(sync_busy);
+                            let has_recent_err =
+                                self.recent_transfers.iter().any(|r| r.error.is_some());
+
+                            if active_total > 0 {
+                                let mut frac_sum = 0.0_f32;
+                                let mut frac_cnt = 0usize;
+                                let mut any_indet = false;
+                                for u in self
+                                    .active_uploads
+                                    .values()
+                                    .filter(|u| u.epoch == self.active_account_epoch)
+                                {
+                                    if u.total == 0 || u.uploaded == 0 || u.finalizing {
+                                        any_indet = true;
+                                    } else {
+                                        frac_sum += crate::chat::upload_progress_fraction(
+                                            u.uploaded,
+                                            u.total,
+                                            u.finalizing,
+                                        );
+                                        frac_cnt += 1;
+                                    }
+                                }
+                                for d in self
+                                    .active_downloads
+                                    .values()
+                                    .filter(|d| d.origin == dl_origin)
+                                {
+                                    if let Some(tot) = d.total.filter(|&t| t > 0) {
+                                        frac_sum += (d.received as f64 / tot as f64)
+                                            .max(0.0)
+                                            .min(1.0) as f32;
+                                        frac_cnt += 1;
+                                    } else {
+                                        any_indet = true;
+                                    }
+                                }
+                                if up_count == 0 && dl_count == 0 && sync_busy {
+                                    let p = self.phone_sync_progress.max(0.0).min(1.0);
+                                    if p > 0.01 {
+                                        frac_sum += p;
+                                        frac_cnt += 1;
+                                    } else {
+                                        any_indet = true;
+                                    }
+                                }
+                                let avg_frac = if frac_cnt > 0 {
+                                    frac_sum / frac_cnt as f32
+                                } else {
+                                    0.0
+                                };
+                                let pill_w = if compact_title_bar { 36.0 } else { 112.0 };
+                                let (st_rect, st_resp) =
+                                    ui.allocate_exact_size(Vec2::new(pill_w, 24.0), Sense::click());
+                                let fill = if self.status_center_open {
+                                    pal.bg_selected
+                                } else if st_resp.hovered() {
+                                    pal.primary.gamma_multiply(0.22)
+                                } else {
+                                    pal.soft_tint(pal.primary)
+                                };
+                                ui.painter().rect_filled(st_rect, CornerRadius::same(6), fill);
+                                ui.painter().rect_stroke(
+                                    st_rect,
+                                    CornerRadius::same(6),
+                                    Stroke::new(1.0_f32, pal.soft_stroke(pal.primary)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let badge_center = if compact_title_bar {
+                                    st_rect.center()
+                                } else {
+                                    Pos2::new(st_rect.left() + 14.0, st_rect.center().y)
+                                };
+                                let badge_rect =
+                                    Rect::from_center_size(badge_center, Vec2::splat(16.0));
+                                let track_col = pal.border.gamma_multiply(0.55);
+                                if any_indet && frac_cnt == 0 {
+                                    let phase = (ctx.input(|i| i.time) * 0.85) as f32;
+                                    paint_rounded_rect_indeterminate_arc(
+                                        ui.painter(),
+                                        badge_rect,
+                                        4.0,
+                                        phase,
+                                        1.8,
+                                        track_col,
+                                        pal.primary,
+                                    );
+                                } else {
+                                    paint_rounded_rect_progress_border(
+                                        ui.painter(),
+                                        badge_rect,
+                                        4.0,
+                                        avg_frac,
+                                        1.8,
+                                        track_col,
+                                        pal.primary,
+                                    );
+                                }
+                                let icon_glyph = if up_count > 0 && dl_count == 0 {
+                                    lucide::FILE_TEXT
+                                } else if dl_count > 0 && up_count == 0 {
+                                    lucide::DOWNLOAD
+                                } else {
+                                    lucide::REFRESH
+                                };
+                                draw_lucide_icon(
+                                    ui.painter(),
+                                    badge_center,
+                                    icon_glyph,
+                                    9.0,
+                                    pal.primary_hover,
+                                );
+                                if !compact_title_bar {
+                                    let label = if up_count > 0 && dl_count == 0 && !sync_busy {
+                                        if frac_cnt > 0 {
+                                            format!("Tải lên {:.0}%", avg_frac * 100.0)
+                                        } else {
+                                            format!("Tải lên ({up_count})")
+                                        }
+                                    } else if dl_count > 0 && up_count == 0 && !sync_busy {
+                                        if frac_cnt > 0 {
+                                            format!("Đang tải {:.0}%", avg_frac * 100.0)
+                                        } else {
+                                            format!("Đang tải ({dl_count})")
+                                        }
+                                    } else if up_count == 0 && dl_count == 0 && sync_busy {
+                                        "Đồng bộ…".to_string()
+                                    } else {
+                                        format!("Đang xử lý ({active_total})")
+                                    };
+                                    ui.painter().text(
+                                        Pos2::new(st_rect.left() + 28.0, st_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        label,
+                                        FontId::proportional(11.2),
+                                        pal.text_primary,
+                                    );
+                                }
+                                ctx.request_repaint_after(Duration::from_millis(80));
+                                if st_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Trung tâm trạng thái (tải lên / tải xuống / đồng bộ)")
+                                    .clicked()
+                                {
+                                    self.status_center_open = !self.status_center_open;
+                                    if self.status_center_open {
+                                        self.sync_popover_open = false;
+                                        ctx.data_mut(|d| {
+                                            d.insert_temp(
+                                                Id::new("status_center_opened_frame"),
+                                                ctx.cumulative_frame_nr(),
+                                            );
+                                        });
+                                    }
+                                }
+                                buttons_left_x = st_rect.left() - 6.0;
+                            } else {
+                                let (st_rect, st_resp) =
+                                    ui.allocate_exact_size(Vec2::new(36.0, 32.0), Sense::click());
+                                if self.status_center_open {
+                                    ui.painter().rect_filled(
+                                        st_rect,
+                                        CornerRadius::ZERO,
+                                        pal.bg_selected,
+                                    );
+                                } else if st_resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        st_rect,
+                                        CornerRadius::ZERO,
+                                        pal.bg_hover,
+                                    );
+                                }
+                                ui.painter().text(
+                                    st_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    lucide::BELL,
+                                    FontId::proportional(13.5),
+                                    if self.status_center_open {
+                                        pal.primary
+                                    } else if st_resp.hovered() {
+                                        pal.text_primary
+                                    } else {
+                                        pal.text_muted
+                                    },
+                                );
+                                if has_recent_err {
+                                    ui.painter().circle_filled(
+                                        Pos2::new(st_rect.center().x + 6.0, st_rect.center().y - 6.0),
+                                        3.0,
+                                        pal.danger,
+                                    );
+                                }
+                                if st_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Trung tâm trạng thái")
+                                    .clicked()
+                                {
+                                    self.status_center_open = !self.status_center_open;
+                                    if self.status_center_open {
+                                        self.sync_popover_open = false;
+                                        ctx.data_mut(|d| {
+                                            d.insert_temp(
+                                                Id::new("status_center_opened_frame"),
+                                                ctx.cumulative_frame_nr(),
+                                            );
+                                        });
+                                    }
+                                }
+                                buttons_left_x = st_rect.left();
+                            }
                         }
 
                         if !self.app_locked {

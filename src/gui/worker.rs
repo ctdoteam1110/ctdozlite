@@ -739,6 +739,24 @@ fn enqueue_worker_message_delta(uin: &str, epoch: u64, wipe_gen: u64, threads: V
     }
 }
 
+static NEXT_UPLOAD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn upload_ext_label(path: &std::path::Path, is_video: bool) -> String {
+    if is_video {
+        return "VIDEO".to_string();
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    if ext.is_empty() {
+        "FILE".to_string()
+    } else {
+        ext.chars().take(5).collect()
+    }
+}
+
 pub enum WorkerCmd {
     /// Select a Desktop backup without blocking the GUI.
     PickDesktopBackup {
@@ -873,6 +891,7 @@ pub enum WorkerCmd {
     /// album; everything else keeps its order. `caption` goes on the first photo, or, when
     /// the queue has no photo, is sent as a text message after the files.
     SendAttachments {
+        epoch: u64,
         to_id: String,
         is_group: bool,
         paths: Vec<std::path::PathBuf>,
@@ -8460,6 +8479,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::SendAttachments {
+                            epoch,
                             to_id,
                             is_group,
                             paths,
@@ -8472,11 +8492,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let paths = super::attachments::album_send_order(paths);
                                 let total = paths.len();
-                                // Two or more still photos go out as one album; GIFs, videos
-                                // and files are sent standalone (same split as Zalo Web).
                                 let album_slots = super::attachments::plan_album_slots(&paths);
-                                // Only photo sends carry a description; for a queue without
-                                // photos the caption goes out as its own text message.
                                 let caption_idx = paths.iter().position(|p| {
                                     super::attachments::is_image_path(p)
                                         || super::attachments::is_video_path(p)
@@ -8486,14 +8502,31 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .map(|d| d.as_millis())
                                     .unwrap_or(0)
                                     .to_string();
-                                // Sequential on purpose: concurrent uploads reorder the
-                                // resulting messages in the conversation.
                                 for (idx, path) in paths.into_iter().enumerate() {
+                                    let upload_id = NEXT_UPLOAD_ID
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     let fname = path
                                         .file_name()
                                         .and_then(|n| n.to_str())
                                         .unwrap_or("tập tin")
                                         .to_string();
+                                    let is_image = super::attachments::is_image_path(&path);
+                                    let is_video = super::attachments::is_video_path(&path);
+                                    let ext_label = upload_ext_label(&path, is_video);
+                                    let total_size =
+                                        std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                                    let _ = gui_tx_clone.send(GuiEvent::UploadStarted {
+                                        id: upload_id,
+                                        epoch,
+                                        thread_id: to_id.clone(),
+                                        file_name: fname.clone(),
+                                        ext_label,
+                                        is_image,
+                                        is_video,
+                                        total: total_size,
+                                        batch_index: idx,
+                                        batch_total: total,
+                                    });
                                     let progress = if total > 1 {
                                         format!(" ({}/{total})", idx + 1)
                                     } else {
@@ -8504,13 +8537,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     )));
                                     ctx_clone.request_repaint();
 
+                                    let tx_prog = gui_tx_clone.clone();
+                                    let progress_cb: crate::chat::UploadProgressCallback =
+                                        std::sync::Arc::new(move |upd| {
+                                            let _ = tx_prog.send(GuiEvent::UploadProgress {
+                                                id: upload_id,
+                                                epoch,
+                                                uploaded: upd.uploaded_bytes,
+                                                total: upd.total_bytes,
+                                                finalizing: upd.finalizing,
+                                            });
+                                        });
                                     let item_caption =
                                         if Some(idx) == caption_idx { caption.as_str() } else { "" };
                                     let s = session_clone.lock().await.clone();
                                     let layout = album_slots[idx].map(|(slot, of)| {
                                         crate::chat::MediaGroupLayout::new(album_id.clone(), slot, of)
                                     });
-                                    match crate::chat::send_attachment_in_layout(
+                                    match crate::chat::send_attachment_in_layout_with_progress(
                                         &s,
                                         &to_id,
                                         is_group,
@@ -8518,10 +8562,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         item_caption,
                                         original_hd,
                                         layout.as_ref(),
+                                        Some(progress_cb),
                                     )
                                     .await
                                     {
                                         Ok((_resp, cm)) => {
+                                            let _ = gui_tx_clone.send(GuiEvent::UploadFinished {
+                                                id: upload_id,
+                                                epoch,
+                                                thread_id: to_id.clone(),
+                                                file_name: fname.clone(),
+                                                error: None,
+                                            });
                                             let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
                                                 thread_id: to_id.clone(),
                                                 msg: cm,
@@ -8530,6 +8582,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         Err(e) => {
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_attachment", &err_s);
+                                            let _ = gui_tx_clone.send(GuiEvent::UploadFinished {
+                                                id: upload_id,
+                                                epoch,
+                                                thread_id: to_id.clone(),
+                                                file_name: fname.clone(),
+                                                error: Some(err_s.clone()),
+                                            });
                                             let _ = gui_tx_clone.send(GuiEvent::SendFailed {
                                                 thread_id: to_id.clone(),
                                                 text: item_caption.to_string(),
