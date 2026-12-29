@@ -79,8 +79,17 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 ![Security Warning — Session Credentials & Privacy](../assets/security-en.svg)
 
 > [!CAUTION]
-> - **Protect [`SESSION_SECURITY.md`](../../SESSION_SECURITY.md):** `session.json` (encrypted at rest from `v0.1.7` via `session_vault` — Windows DPAPI; machine/user-bound AEAD on macOS/Linux) stores live tokens (`zpw_sek`, `zpw_enk`, IMEI) granting immediate session access. **Never share, attach to Issues, or commit** `session.json`, `*.db`, `app_settings.json`, or `*.log`. If exposed, revoke the session immediately from Zalo Mobile (*Settings → Account & Security → Login History*).
+> - **Protect [`SESSION_SECURITY.md`](../../SESSION_SECURITY.md):** `session.json` (encrypted at rest from `v0.1.7` via `session_vault` — Windows DPAPI; OS Keychain / Secret Service AEAD on macOS/Linux) stores live tokens (`zpw_sek`, `zpw_enk`, IMEI) granting immediate session access. **Never share, attach to Issues, or commit** `session.json`, `*.ctdo*`, `*.db*`, `app_settings.json`, or `*.log`. If exposed, revoke the session immediately from Zalo Mobile (*Settings → Account & Security → Login History*).
 > - **Local-First Privacy:** By default, `ctdozlite` connects only to official Zalo endpoints. Chat content is sent externally **only** if you explicitly enable the **AI Assistant** or **Telegram Bridge**.
+
+### Local `.ctdo` Encryption (AES-256-GCM + Pure-Rust SQLCipher 4.21)
+
+- **Automatic Sensitive JSON Vault (`accounts/<uin>_vault.ctdo` & `secrets.ctdo`):** Thread summaries, Sync V1/V2 identity keys, and `llm_api_key` are sealed with **AES-256-GCM** (fresh 256-bit DEK + 12-byte IV per save, UIN/purpose-bound AAD, wrapped via DPAPI / Keychain / Secret Service). Legacy plaintext files are removed only after read-back verification.
+- **One-Click History Database Encryption (Opt-in):** Open **Settings (`⚙`) → Privacy → Local History Encryption (`.ctdo`)** and click **Enable `.ctdo` history encryption** to encrypt all messages, accent-insensitive Vietnamese **FTS5** search, and **WAL** using pure-Rust SQLCipher 4.21 (**zero external OpenSSL**), with one-click decrypt back to plain `.db` anytime.
+
+<img src="../assets/ctdo-vault-settings.png" width="760" alt="ctdozlite local history encryption (.ctdo) setting">
+
+👉 Full Vietnamese guide, integrity verification flow, and threat model: **[docs/BAO_MAT_VA_MA_HOA.md](../BAO_MAT_VA_MA_HOA.md)**.
 
 ---
 

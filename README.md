@@ -112,8 +112,17 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 ![Cảnh báo bảo mật dữ liệu & khóa phiên](docs/assets/security-vi.svg)
 
 > [!CAUTION]
-> - **Bảo vệ khóa phiên (`SESSION_SECURITY.md`):** Tệp `session.json` (từ `v0.1.7` được mã hoá cục bộ qua `session_vault` — DPAPI trên Windows, khóa theo máy/người dùng trên macOS/Linux) chứa thông tin phiên `zpw_sek`, `zpw_enk` và IMEI. Tuyệt đối **không gửi, đính kèm vào Issue hay commit** `session.json`, `*.db`, `app_settings.json`, `*.log`. Nếu lỡ lộ, mở ngay Zalo trên điện thoại (*Cài đặt → Tài khoản và bảo mật → Lịch sử đăng nhập*) để đăng xuất.
+> - **Bảo vệ khóa phiên (`SESSION_SECURITY.md`):** Tệp `session.json` (từ `v0.1.7` được mã hoá cục bộ qua `session_vault` — DPAPI trên Windows, khóa theo máy/người dùng trên macOS/Linux) chứa thông tin phiên `zpw_sek`, `zpw_enk` và IMEI. Tuyệt đối **không gửi, đính kèm vào Issue hay commit** `session.json`, `*.ctdo*`, `*.db*`, `app_settings.json`, `*.log`. Nếu lỡ lộ, mở ngay Zalo trên điện thoại (*Cài đặt → Tài khoản và bảo mật → Lịch sử đăng nhập*) để đăng xuất.
 > - **Dữ liệu hoàn toàn cục bộ:** Mặc định ứng dụng chỉ kết nối trực tiếp máy chủ Zalo chính thức (giống `chat.zalo.me`). Nội dung chat chỉ đi tới bên thứ ba khi chính bạn bật **Trợ lý AI** (endpoint LLM tự chọn) hoặc **Cầu nối Telegram ↔ Zalo**.
+
+### Mã hóa cục bộ `.ctdo` (AES-256-GCM + SQLCipher 4.21 thuần Rust)
+
+- **Tự động mã hóa JSON nhạy cảm (`accounts/<uin>_vault.ctdo` & `secrets.ctdo`):** Summary hội thoại, khóa Sync V1/V2 (`RSA-2048` / `Curve25519`) và `llm_api_key` được bọc bằng **AES-256-GCM** (IV 12B + DEK mới mỗi lần lưu, AAD gắn UIN, lưu khóa qua DPAPI / Keychain / Secret Service). Tệp plaintext cũ chỉ bị xóa sau khi đã giải mã kiểm chứng lại thành công.
+- **Kích hoạt mã hóa toàn bộ lịch sử chat (`.ctdo` — tùy chọn):** Mở **Cài đặt (`⚙`) → Quyền riêng tư → Mã hóa lịch sử cục bộ (.ctdo)** và bấm **Bật mã hóa lịch sử (.ctdo)**. Toàn bộ tin nhắn, tìm kiếm tiếng Việt **FTS5** và **WAL** được mã hóa theo từng trang 4 KB (`PRAGMA secure_delete = ON`, **0 phụ thuộc OpenSSL ngoài**), và có thể bấm **Giải mã về .db thường** bất cứ lúc nào (bắt buộc nếu quay về `v0.2.1`).
+
+<img src="docs/assets/ctdo-vault-settings.png" width="760" alt="Cài đặt mã hóa lịch sử cục bộ (.ctdo) trong ctdozlite">
+
+👉 Xem hướng dẫn chi tiết, quy trình kiểm chứng toàn vẹn & giới hạn bảo mật tại **[Bảo mật & Mã hóa cục bộ (.ctdo)](docs/BAO_MAT_VA_MA_HOA.md)**.
 
 ---
 
@@ -123,6 +132,7 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 | :--- | :--- |
 | [Tính năng & giới hạn](docs/TINH_NANG.md) | Trạng thái hoạt động thực tế của từng tính năng |
 | [Hướng dẫn cài đặt](docs/CAI_DAT.md) · [Sử dụng](docs/HUONG_DAN_SU_DUNG.md) | Cài đặt đa nền tảng, kiểm tra SHA-256, phím tắt & cờ CLI |
+| [Bảo mật & Mã hóa (.ctdo)](docs/BAO_MAT_VA_MA_HOA.md) | Kích hoạt mã hóa SQLCipher `.ctdo`, AES-256-GCM vault & mô hình mối đe dọa |
 | [Kiến trúc hệ thống](docs/KIEN_TRUC_HE_THONG.md) · [Giao thức](docs/GIAO_THUC_ZALO.md) | Thiết kế UI/Worker, SQLite WAL, `ParamCipher v2` & `signkey` |
 | [Xử lý sự cố](docs/KHAC_PHUC_SU_CO.md) · [Cầu nối Telegram](docs/CAU_TELEGRAM_ZALO.md) | Bảng mã lỗi Zalo thường gặp & thiết lập đồng bộ Telegram |
 | [AGENTS.md](AGENTS.md) · [SESSION_SECURITY.md](SESSION_SECURITY.md) | Quy chuẩn bảo mật, đóng góp mã nguồn & cổng kiểm tra tự động |
