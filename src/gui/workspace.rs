@@ -10627,6 +10627,73 @@ impl ZaloGuiApp {
                                     );
                                     self.mention_profile_sheet = Some(sheet);
                                 }
+                                BubbleAction::OpenContactDm { uid, name, avatar } => {
+                                    let clean_uid = uid
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty() && *s != "0")
+                                        .map(str::to_string);
+                                    let existing_idx = clean_uid
+                                        .as_deref()
+                                        .and_then(|u| {
+                                            self.threads
+                                                .iter()
+                                                .position(|t| !t.is_group && t.id == u)
+                                        })
+                                        .or_else(|| {
+                                            let lower = name.trim().to_lowercase();
+                                            if lower.is_empty() {
+                                                None
+                                            } else {
+                                                self.threads.iter().position(|t| {
+                                                    !t.is_group
+                                                        && t.name.trim().to_lowercase() == lower
+                                                })
+                                            }
+                                        });
+                                    if let Some(idx) = existing_idx {
+                                        self.switch_thread_with_draft(idx);
+                                        self.show_toast(format!(
+                                            "Đã mở cuộc trò chuyện với {name}"
+                                        ));
+                                    } else if let Some(u) = clean_uid {
+                                        let prev = self.selected_thread_index;
+                                        let had_threads = !self.threads.is_empty();
+                                        self.threads.insert(
+                                            0,
+                                            Thread {
+                                                presentation: Default::default(),
+                                                unread: Default::default(),
+                                                id: u,
+                                                name: name.clone(),
+                                                preview: "Bắt đầu cuộc trò chuyện".to_string(),
+                                                time: crate::ui::clock(),
+                                                avatar,
+                                                is_group: false,
+                                                messages: Vec::new(),
+                                                vanish: None,
+                                            },
+                                        );
+                                        if had_threads {
+                                            self.selected_thread_index = prev.saturating_add(1);
+                                        }
+                                        self.switch_thread_with_draft(0);
+                                        self.persist_threads_async();
+                                        self.show_toast(format!(
+                                            "Đã mở cuộc trò chuyện với {name}"
+                                        ));
+                                    } else {
+                                        self.show_toast(
+                                            "Danh thiếp chưa có mã người dùng để nhắn tin",
+                                        );
+                                    }
+                                }
+                                BubbleAction::CopyContactPhone(phone) => {
+                                    ctx.copy_text(phone.clone());
+                                    self.show_toast(format!(
+                                        "Đã sao chép số điện thoại {phone}"
+                                    ));
+                                }
                                 BubbleAction::FetchDocPreview { url, file_name, msg_id } => {
                                     // Chặn gửi trùng khi user bấm liên tục.
                                     self.doc_preview_auto_open =

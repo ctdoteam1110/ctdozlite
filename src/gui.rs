@@ -59,14 +59,14 @@ pub use stickers::{
     is_gif_search_tab_visible, resolve_picker_gif_tab_active, search_gif_catalog,
 };
 pub use messages::{
-    clamp_context_menu_pos, classify_oa_banner_state, compute_oa_banner_size,
-    compute_oa_card_width,
-    compute_video_thumb_size, cover_uv_for, extract_oa_card_view, image_file_preview_size,
-    is_displayable_sender_name, media_source_size, normalize_oa_card_copy, oa_card_has_banner,
-    parse_inline_md_runs, parse_inline_md_runs_for_message, photo_display_size,
-    render_oa_card_for_test, resolve_excel_paste_action, resolve_oa_card_header,
-    resolve_oa_card_primary_url, voice_duration_secs, ExcelPasteAction, InlineMdRun,
-    OaBannerState,
+    clamp_context_menu_pos, classify_oa_banner_state, compute_contact_card_width,
+    compute_location_card_width, compute_oa_banner_size, compute_oa_card_width,
+    compute_video_thumb_size, cover_uv_for, extract_contact_card_view, extract_oa_card_view,
+    image_file_preview_size, is_displayable_sender_name, media_source_size,
+    normalize_oa_card_copy, oa_card_has_banner, parse_inline_md_runs,
+    parse_inline_md_runs_for_message, photo_display_size, render_oa_card_for_test,
+    resolve_excel_paste_action, resolve_oa_card_header, resolve_oa_card_primary_url,
+    voice_duration_secs, ContactCardView, ExcelPasteAction, InlineMdRun, OaBannerState,
 };
 use messages::*;
 use poll_card::*;

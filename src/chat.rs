@@ -11306,6 +11306,40 @@ pub fn is_allowed_zinstant_url(url: &str) -> bool {
 }
 
 /// Extract structured OA / MiniApp / ZInstant / ECard rich card metadata from a Zalo wire payload.
+/// Returns true when a Zalo wire message represents a shared contact card ("Danh thiếp").
+pub fn is_contact_card_wire(msg_type: &str, raw_content: Option<&Value>) -> bool {
+    if matches!(msg_type, "chat.contact" | "contact" | "38") {
+        return true;
+    }
+    let parsed_owned;
+    let obj = match raw_content {
+        Some(Value::Object(map)) => Some(map),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                parsed_owned = serde_json::from_str::<Value>(trimmed).ok();
+                parsed_owned.as_ref().and_then(Value::as_object)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    obj.and_then(|o| o.get("action"))
+        .and_then(Value::as_str)
+        .is_some_and(|act| {
+            matches!(
+                act.to_ascii_lowercase().as_str(),
+                "recommened.user"
+                    | "recommened.vip"
+                    | "recommened.contact"
+                    | "recommended.user"
+                    | "recommended.vip"
+                    | "recommended.contact"
+            )
+        })
+}
+
 pub fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Value>) -> Option<OaRichCard> {
     let raw = raw_content_val?;
     let parsed = parse_embedded_json(raw)?;
@@ -11953,10 +11987,17 @@ pub(crate) fn parse_chat_message_for_account(
         link_thumb = None;
         link_src = None;
     }
+    let is_contact_msg = !is_voice_msg
+        && !is_video_msg
+        && !is_undo_type
+        && !is_location_msg
+        && sticker_meta.is_none()
+        && is_contact_card_wire(&msg_type, raw_content_val);
     let oa_card = if !is_voice_msg
         && !is_video_msg
         && !is_undo_type
         && !is_location_msg
+        && !is_contact_msg
         && sticker_meta.is_none()
     {
         extract_oa_rich_card(&msg_type, raw_content_val)
@@ -11966,6 +12007,7 @@ pub(crate) fn parse_chat_message_for_account(
     let is_link_card_msg = !is_voice_msg
         && !is_video_msg
         && !is_location_msg
+        && !is_contact_msg
         && oa_card.is_none()
         && (matches!(
             msg_type.as_str(),
@@ -11982,6 +12024,7 @@ pub(crate) fn parse_chat_message_for_account(
 
     let is_photo_msg = !is_video_msg
         && !is_location_msg
+        && !is_contact_msg
         && !is_link_card_msg
         && oa_card.is_none()
         && (matches!(msg_type.as_str(), "chat.photo" | "photo" | "2" | "11")
@@ -11992,6 +12035,7 @@ pub(crate) fn parse_chat_message_for_account(
     let is_file_msg = !is_voice_msg
         && !is_video_msg
         && !is_location_msg
+        && !is_contact_msg
         && !is_explicit_photo_type
         && oa_card.is_none()
         && (matches!(
@@ -12126,6 +12170,27 @@ pub(crate) fn parse_chat_message_for_account(
 
     if content.is_empty() && is_location_msg {
         content = "[Vị trí]".to_string();
+    }
+    if is_contact_msg && (content.is_empty() || content.trim().starts_with('{')) {
+        let name = link_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                raw_content_val
+                    .and_then(|v| match v {
+                        Value::Object(o) => o.get("title").and_then(Value::as_str),
+                        _ => None,
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("");
+        content = if name.is_empty() {
+            "[Danh thiếp]".to_string()
+        } else {
+            format!("[Danh thiếp] {name}")
+        };
     }
     if content.is_empty() {
         content = match msg_type.as_str() {
@@ -12475,6 +12540,8 @@ pub(crate) fn parse_chat_message_for_account(
         crate::message_model::MessageKind::File
     } else if is_location_msg {
         crate::message_model::MessageKind::Location
+    } else if is_contact_msg {
+        crate::message_model::MessageKind::Contact
     } else if msg_type == "chat.list.action"
         || oa_card
             .as_ref()
