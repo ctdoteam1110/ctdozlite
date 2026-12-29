@@ -455,3 +455,143 @@ fn render_window_keeps_its_size_for_a_thread_that_was_empty() {
     let msgs = vec![timed("a", 1_700_000_000_000), timed("b", 1_700_000_001_000)];
     assert_eq!(limit(&msgs, None, 150, 2, false), 150);
 }
+
+#[test]
+fn previews_and_group_history_enforce_recall_vanish_and_delivery_invariants() {
+    use zalo_rust::message_model::DeliveryState;
+    let mut recalled = ChatMessage {
+        id: "srv-r".into(),
+        client_message_id: "cli-r".into(),
+        text: "[Tin nhắn đã thu hồi]".into(),
+        is_outgoing: true,
+        ts: 1_793_425_680_000,
+        ..Default::default()
+    };
+    recalled.delivery = DeliveryState::ServerAccepted;
+    let mut vanished = ChatMessage {
+        id: "srv-v".into(),
+        client_message_id: "cli-v".into(),
+        text: "secret".into(),
+        ts: 1_793_425_681_000,
+        ..Default::default()
+    };
+    assert!(zalo_rust::chat::apply_vanish_expiry(&mut vanished));
+    let failed = ChatMessage {
+        id: "out_fail".into(),
+        client_message_id: "cli-fail".into(),
+        text: "unsent".into(),
+        is_outgoing: true,
+        ts: 1_793_425_680_500,
+        delivery: DeliveryState::Failed,
+        ..Default::default()
+    };
+    let pending = ChatMessage {
+        id: "out_pend".into(),
+        client_message_id: "cli-pend".into(),
+        text: "sending".into(),
+        is_outgoing: true,
+        ts: 1_793_425_680_600,
+        delivery: DeliveryState::Pending,
+        ..Default::default()
+    };
+
+    let packets = json!([
+        {"msgId":"srv-r","cliMsgId":"cli-r","idTo":"contact-1","uidFrom":"0","ts":1_793_425_680_000_i64,"msgType":"chat.sticker","content":{"id":42,"catId":7,"type":1}},
+        {"msgId":"srv-v","cliMsgId":"cli-v","idTo":"contact-1","uidFrom":"2001","ts":1_793_425_681_000_i64,"msgType":"chat.undo","content":"[Tin nhắn đã thu hồi]"},
+        {"msgId":"srv-v","cliMsgId":"cli-v","idTo":"contact-1","uidFrom":"2001","ts":1_793_425_681_000_i64,"msgType":"chat.location","content":{"href":"https://maps.google.com/?q=10.7,106.6"}}
+    ]);
+
+    let seed = vec![recalled, failed, pending, vanished];
+    let mut preview_threads = vec![thread(seed.clone())];
+    zalo_rust::chat::merge_previews(
+        &mut preview_threads,
+        &json!({"error_code": 0, "data": [{"messages": packets}]}),
+    );
+    let mut group_thread = thread(seed);
+    zalo_rust::chat::merge_group_history(
+        &mut group_thread,
+        &json!({"error_code": 0, "data": {"messages": packets}}),
+    );
+
+    for t in [&preview_threads[0], &group_thread] {
+        let r = t.messages.iter().find(|m| m.id == "srv-r").unwrap();
+        assert_eq!(r.text, "[Tin nhắn đã thu hồi]");
+        assert!(r.sticker_id.is_none());
+        let v = t.messages.iter().find(|m| m.id == "srv-v").unwrap();
+        assert!(zalo_rust::chat::is_vanished_message(v));
+        assert_eq!(v.text, zalo_rust::chat::VANISH_EXPIRED_TEXT);
+        assert!(v.location.is_none());
+        assert_eq!(
+            t.messages.iter().find(|m| m.id == "out_fail").unwrap().delivery,
+            DeliveryState::Failed
+        );
+        assert_eq!(
+            t.messages.iter().find(|m| m.id == "out_pend").unwrap().delivery,
+            DeliveryState::Pending
+        );
+    }
+}
+
+#[test]
+fn previews_preserve_authoritative_reactions_and_scope_deferred_reactions() {
+    let rx_count = |t: &Thread, id: &str| {
+        zalo_rust::reactions::total_count(
+            &t.messages.iter().find(|m| m.id == id).unwrap().reaction_summaries,
+        )
+    };
+    let mut auth = message("srv-auth", "cli-auth");
+    auth.reaction_authoritative_snapshot = true;
+    auth.reaction_snapshot = true;
+    auth.reaction_summaries = vec![zalo_rust::reactions::ReactionSummary {
+        emoji: "❤️".into(),
+        count: 3,
+        r_type: Some(5),
+        ..Default::default()
+    }];
+    let mut legacy_cli = message("cli-legacy", "");
+    legacy_cli.wire_ref.server_id = Some(json!("0"));
+    let mut other_msg = message("srv-a", "cli-shared");
+    other_msg.id = "srv-a".into();
+    let mut threads = vec![
+        Thread {
+            id: "2001".into(),
+            messages: vec![auth, message("srv-ctrl", "cli-ctrl"), message("srv-b", "cli-shared"), legacy_cli],
+            ..Default::default()
+        },
+        Thread { id: "contact-2".into(), messages: vec![other_msg], ..Default::default() },
+        Thread { id: "cloud-1".into(), name: "Cloud của tôi".into(), messages: vec![message("srv-poll", "cli-poll")], ..Default::default() },
+        Thread { id: "5555".into(), is_group: true, messages: vec![message("srv-grp", "cli-grp")], ..Default::default() },
+    ];
+
+    zalo_rust::chat::merge_previews_for_account(
+        &mut threads,
+        &json!({"error_code":0,"data":[{"messages":[
+            {"msgId":"srv-auth","cliMsgId":"cli-auth","idTo":"2001","uidFrom":"9999","ts":1_793_425_680_000_i64,"content":"Repeated text","reactions":[{"rType":5,"count":1}]},
+            {"msgId":"srv-ctrl","cliMsgId":"cli-ctrl","idTo":"2001","uidFrom":"9999","ts":1_793_425_680_000_i64,"content":"Repeated text","reactions":[{"rType":5,"count":1}]},
+            {"msgType":"chat.reaction","uidFrom":"2001","idTo":"9999","content":{"rType":5,"rIcon":"/-heart","rMsg":[{"gMsgID":"srv-a","cMsgID":"cli-shared"},{"gMsgID":"srv-legacy","cMsgID":"cli-legacy"}]}},
+            {"msgId":"srv-a","cliMsgId":"cli-shared","idTo":"2001","uidFrom":"9999","ts":1_793_425_700_000_i64,"content":"Arrives after reaction"},
+            {"msgType":"chat.reaction","uidFrom":"0","msgKey":"2001","content":{"params":"{\"rType\":5,\"rIcon\":\"/-heart\",\"rMsg\":[{\"gMsgID\":\"srv-poll\",\"cMsgID\":\"cli-poll\"}]}"}},
+            {"msgId":"srv-poll","cliMsgId":"cli-poll","idTo":"2001","uidFrom":"9999","ts":1_793_425_710_000_i64,"content":"Nested polling target"},
+            {"msgType":"chat.reaction","uidFrom":"2001","msgKey":"g5555","content":{"params":"{\"rType\":5,\"rIcon\":\"/-heart\",\"rMsg\":[{\"gMsgID\":\"srv-grp\",\"cMsgID\":\"cli-grp\"}]}"}}
+        ]}]}),
+        Some("9999"),
+    );
+    assert_eq!(rx_count(&threads[0], "srv-b"), 0);
+
+    zalo_rust::chat::merge_previews(
+        &mut threads,
+        &json!({"error_code":0,"data":[{"messages":[
+            {"msgType":"chat.reaction","uidFrom":"2001","idTo":"9999","content":{"rType":3,"rIcon":"/-strong","rMsg":[{"gMsgID":"srv-b","cMsgID":"cli-shared"}]}}
+        ]}]}),
+    );
+
+    assert_eq!(rx_count(&threads[0], "srv-auth"), 3);
+    assert_eq!(rx_count(&threads[0], "srv-ctrl"), 1);
+    assert_eq!(rx_count(&threads[0], "srv-a"), 1);
+    assert_eq!(rx_count(&threads[0], "cli-legacy"), 1);
+    assert_eq!(rx_count(&threads[0], "srv-poll"), 1);
+    assert_eq!(rx_count(&threads[0], "srv-b"), 1);
+    assert_eq!(rx_count(&threads[1], "srv-a"), 0);
+    assert_eq!(rx_count(&threads[2], "srv-poll"), 0);
+    assert_eq!(rx_count(&threads[3], "srv-grp"), 1);
+}

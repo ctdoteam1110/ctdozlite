@@ -505,6 +505,18 @@ pub(crate) fn compute_compact_drawer_width(screen_w: f32) -> f32 {
     }
 }
 
+/// Computes symmetric horizontal layout geometry for the conversation Info Drawer
+/// using full `drawer_w` (paired with floating scrollbars so content aligns with the header).
+pub(crate) fn compute_info_drawer_geometry(drawer_w: f32) -> (f32, f32, f32, f32, f32) {
+    let inner_w = drawer_w.max(200.0);
+    let pad_x = 14.0_f32;
+    let content_w = (inner_w - pad_x * 2.0).max(170.0);
+    let col_w = (content_w / 4.0).max(52.0);
+    let pill_gap = 6.0_f32;
+    let pill_w = ((content_w - pill_gap * 2.0) / 3.0).max(56.0);
+    (inner_w, pad_x, content_w, col_w, pill_w)
+}
+
 /// Computes total width reserved for the right-aligned action buttons in the Chat Header.
 pub(crate) fn compute_chat_header_actions_width(is_group: bool, is_narrow_w: bool) -> f32 {
     // Buttons: search(34) + vanish(34) + audio(34) + video(96 or 34) + divider(8) + drawer(34) + gaps(20)
@@ -4996,14 +5008,15 @@ impl ZaloGuiApp {
                         ui.add(egui::Separator::default().spacing(1.0));
                         ui.add_space(8.0);
 
+                        ui.style_mut().spacing.scroll = egui::style::ScrollStyle::floating();
+                        ui.style_mut().spacing.scroll.bar_width = 5.0;
                         egui::ScrollArea::vertical()
                             .id_salt("info_drawer_scroll")
                             .max_width(drawer_w)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let inner_w = (drawer_w - 14.0).max(200.0);
-                                let pad_x = 14.0_f32;
-                                let content_w = (inner_w - pad_x * 2.0).max(170.0);
+                                let (inner_w, pad_x, content_w, col_w, pill_w) =
+                                    compute_info_drawer_geometry(drawer_w);
                                 ui.set_width(inner_w);
                                 ui.set_max_width(inner_w);
                                 ui.vertical_centered(|ui| {
@@ -5029,32 +5042,40 @@ impl ZaloGuiApp {
                                         ui.ctx().data(|d| d.get_temp(rename_open_id)).unwrap_or(false);
 
                                     let display_name = truncate_chars(d_name, 26);
+                                    let name_font = FontId::new(15.0, font_family_semibold());
+                                    let max_name_w = (content_w - 32.0).max(60.0);
                                     let measured_name_w = ui
                                         .fonts_mut(|f| {
                                             f.layout_no_wrap(
                                                 display_name.to_string(),
-                                                FontId::proportional(15.0),
+                                                name_font.clone(),
                                                 pal.text_primary,
                                             )
                                             .size()
                                             .x
                                         })
-                                        .min((content_w - 34.0).max(60.0));
+                                        .min(max_name_w);
                                     let row_total_w = measured_name_w + 6.0 + 24.0;
                                     let pad_left = ((inner_w - row_total_w) * 0.5).max(pad_x);
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.spacing_mut().item_spacing.x = 0.0;
                                         ui.add_space(pad_left);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(display_name)
-                                                    .size(15.0)
-                                                    .color(pal.text_primary)
-                                                    .strong(),
-                                            )
-                                            .truncate()
-                                            .selectable(false),
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(measured_name_w, 24.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(display_name)
+                                                            .font(name_font)
+                                                            .color(pal.text_primary),
+                                                    )
+                                                    .truncate()
+                                                    .selectable(false),
+                                                );
+                                            },
                                         );
+                                        ui.add_space(6.0);
                                         let (edit_r, edit_resp) =
                                             ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
                                         ui.painter().circle_filled(
@@ -5247,8 +5268,7 @@ impl ZaloGuiApp {
                                         now_unix_drawer,
                                     );
                                     let is_pinned = self.settings.pinned_threads.contains(d_id);
-                                    let col_w = (content_w / 4.0).floor().max(52.0);
-                                    let grid_pad = ((inner_w - col_w * 4.0) * 0.5).max(pad_x);
+                                    let grid_pad = ((inner_w - col_w * 4.0) * 0.5).max(0.0);
 
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 0.0;
@@ -5514,13 +5534,12 @@ impl ZaloGuiApp {
                                     ui.add_space(10.0);
                                     // Compact utility pills (exact equal widths inside `content_w`, zero right-edge clip)
                                     let pill_gap = 6.0_f32;
-                                    let pill_w =
-                                        ((content_w - pill_gap * 2.0) / 3.0).floor().max(56.0);
-                                    let pill_pad = ((inner_w - (pill_w * 3.0 + pill_gap * 2.0)) * 0.5)
-                                        .max(pad_x);
+                                    let pill_pad =
+                                        ((inner_w - (pill_w * 3.0 + pill_gap * 2.0)) * 0.5)
+                                            .max(0.0);
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = pill_gap;
-                                        ui.add_space((pill_pad - pill_gap).max(0.0));
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        ui.add_space(pill_pad);
                                         if ui
                                             .add_sized(
                                                 Vec2::new(pill_w, 28.0),
@@ -5556,16 +5575,21 @@ impl ZaloGuiApp {
                                             self.show_toast("Đang đồng bộ lịch sử hội thoại…");
                                         }
 
+                                        ui.add_space(pill_gap);
                                         let star_active = self.filter_starred_only;
                                         if ui
                                             .add_sized(
                                                 Vec2::new(pill_w, 28.0),
                                                 egui::Button::new(
-                                                    RichText::new(if star_active {
-                                                        lang.filter_all()
-                                                    } else {
-                                                        lang.drawer_pill_mark()
-                                                    })
+                                                    RichText::new(format!(
+                                                        "{} {}",
+                                                        lucide::STAR,
+                                                        if star_active {
+                                                            lang.filter_all()
+                                                        } else {
+                                                            lang.drawer_pill_mark()
+                                                        }
+                                                    ))
                                                     .size(11.0)
                                                     .color(if star_active {
                                                         Color32::WHITE
@@ -5595,13 +5619,14 @@ impl ZaloGuiApp {
                                             self.filter_starred_only = !self.filter_starred_only;
                                         }
 
+                                        ui.add_space(pill_gap);
                                         if ui
                                             .add_sized(
                                                 Vec2::new(pill_w, 28.0),
                                                 egui::Button::new(
                                                     RichText::new(format!(
                                                         "{} {}",
-                                                        lucide::STAR,
+                                                        lucide::FOLDER_OPEN,
                                                         lang.drawer_pill_saved()
                                                     ))
                                                     .size(11.0)
@@ -5644,11 +5669,13 @@ impl ZaloGuiApp {
                                 ui.ctx().data(|d| d.get_temp(sec_mem_id)).unwrap_or(true);
 
                             egui::Frame::NONE
-                                .inner_margin(Margin::symmetric(16, 12))
+                                .inner_margin(Margin::symmetric(14, 12))
                                 .show(ui, |ui| {
+                                    ui.set_width(content_w);
                                     let hdr_resp = ui
                                         .horizontal(|ui| {
-                                            let hdr_w = (ui.available_width() - 26.0).max(80.0);
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let hdr_w = (content_w - 28.0).max(80.0);
                                             let inner_hdr = ui
                                                 .allocate_ui(Vec2::new(hdr_w, 26.0), |ui| {
                                                     clickable_full_row(ui, pal, |ui| {
@@ -5675,16 +5702,29 @@ impl ZaloGuiApp {
                                                     })
                                                 })
                                                 .inner;
-                                            let refresh_resp = ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(lucide::REFRESH)
-                                                            .size(11.5)
-                                                            .color(pal.text_secondary),
-                                                    )
-                                                    .fill(Color32::TRANSPARENT)
-                                                    .frame(false),
-                                                )
+                                            let (ref_r, refresh_resp) = ui.allocate_exact_size(
+                                                Vec2::splat(24.0),
+                                                Sense::click(),
+                                            );
+                                            if refresh_resp.hovered() {
+                                                ui.painter().rect_filled(
+                                                    ref_r,
+                                                    CornerRadius::same(6),
+                                                    pal.bg_hover,
+                                                );
+                                            }
+                                            draw_lucide_icon(
+                                                ui.painter(),
+                                                ref_r.center(),
+                                                lucide::REFRESH,
+                                                12.0,
+                                                if refresh_resp.hovered() {
+                                                    pal.text_primary
+                                                } else {
+                                                    pal.text_secondary
+                                                },
+                                            );
+                                            let refresh_resp = refresh_resp
                                                 .on_hover_cursor(CursorIcon::PointingHand)
                                                 .on_hover_text("Tải lại danh sách thành viên");
                                             if refresh_resp.clicked() {
@@ -5780,9 +5820,11 @@ impl ZaloGuiApp {
                                             .max_height(200.0)
                                             .auto_shrink([false, false])
                                             .show(ui, |ui| {
+                                                ui.set_width(content_w);
                                                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 5.0);
                                                 for m in filtered_members {
                                                     ui.horizontal(|ui| {
+                                                        ui.set_width(content_w);
                                                         let (av_r, _) = ui.allocate_exact_size(
                                                             Vec2::new(26.0, 26.0),
                                                             Sense::hover(),
@@ -5846,52 +5888,75 @@ impl ZaloGuiApp {
                                                         ui.with_layout(
                                                             Layout::right_to_left(Align::Center),
                                                             |ui| {
-                                                                let chat_btn = ui
-                                                                    .add(
-                                                                        egui::Button::new(
-                                                                            RichText::new(
-                                                                                lucide::SEND,
-                                                                            )
-                                                                            .size(11.0)
-                                                                            .color(
-                                                                                pal.text_secondary,
-                                                                            ),
-                                                                        )
-                                                                        .fill(Color32::TRANSPARENT)
-                                                                        .frame(false),
-                                                                    )
+                                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                                let (chat_r, chat_btn) = ui
+                                                                    .allocate_exact_size(
+                                                                        Vec2::splat(24.0),
+                                                                        Sense::click(),
+                                                                    );
+                                                                if chat_btn.hovered() {
+                                                                    ui.painter().rect_filled(
+                                                                        chat_r,
+                                                                        CornerRadius::same(6),
+                                                                        pal.bg_hover,
+                                                                    );
+                                                                }
+                                                                draw_lucide_icon(
+                                                                    ui.painter(),
+                                                                    chat_r.center(),
+                                                                    lucide::SEND,
+                                                                    12.0,
+                                                                    if chat_btn.hovered() {
+                                                                        pal.text_primary
+                                                                    } else {
+                                                                        pal.text_secondary
+                                                                    },
+                                                                );
+                                                                if chat_btn
                                                                     .on_hover_cursor(
                                                                         CursorIcon::PointingHand,
                                                                     )
                                                                     .on_hover_text(
                                                                         "Nhắn tin riêng",
-                                                                    );
-                                                                if chat_btn.clicked() {
+                                                                    )
+                                                                    .clicked()
+                                                                {
                                                                     open_chat_member =
                                                                         Some(m.clone());
                                                                 }
 
-                                                                let prof_btn = ui
-                                                                    .add(
-                                                                        egui::Button::new(
-                                                                            RichText::new(
-                                                                                lucide::USER,
-                                                                            )
-                                                                            .size(12.0)
-                                                                            .color(
-                                                                                pal.text_secondary,
-                                                                            ),
-                                                                        )
-                                                                        .fill(Color32::TRANSPARENT)
-                                                                        .frame(false),
-                                                                    )
+                                                                let (prof_r, prof_btn) = ui
+                                                                    .allocate_exact_size(
+                                                                        Vec2::splat(24.0),
+                                                                        Sense::click(),
+                                                                    );
+                                                                if prof_btn.hovered() {
+                                                                    ui.painter().rect_filled(
+                                                                        prof_r,
+                                                                        CornerRadius::same(6),
+                                                                        pal.bg_hover,
+                                                                    );
+                                                                }
+                                                                draw_lucide_icon(
+                                                                    ui.painter(),
+                                                                    prof_r.center(),
+                                                                    lucide::USER,
+                                                                    12.5,
+                                                                    if prof_btn.hovered() {
+                                                                        pal.text_primary
+                                                                    } else {
+                                                                        pal.text_secondary
+                                                                    },
+                                                                );
+                                                                if prof_btn
                                                                     .on_hover_cursor(
                                                                         CursorIcon::PointingHand,
                                                                     )
                                                                     .on_hover_text(
                                                                         "Xem trang cá nhân",
-                                                                    );
-                                                                if prof_btn.clicked() {
+                                                                    )
+                                                                    .clicked()
+                                                                {
                                                                     view_profile_member =
                                                                         Some(m.id.clone());
                                                                 }
@@ -5919,8 +5984,9 @@ impl ZaloGuiApp {
                                 ui.ctx().data(|d| d.get_temp(notes_expand_id)).unwrap_or(false);
 
                             egui::Frame::NONE
-                                .inner_margin(Margin::symmetric(16, 12))
+                                .inner_margin(Margin::symmetric(14, 12))
                                 .show(ui, |ui| {
+                                    ui.set_width(content_w);
                                     let hdr_resp = clickable_full_row(ui, pal, |ui| {
                                         ui.label(
                                             RichText::new(if d_is_group {
@@ -18318,5 +18384,22 @@ mod composer_layout_tests {
             compute_composer_toolbar_extra_height(350.0, true, true, true),
             44.0
         );
+    }
+
+    #[test]
+    fn info_drawer_geometry_stays_symmetric_across_widths() {
+        for drawer_w in [240.0_f32, 276.0, 300.0, 340.0] {
+            let (inner_w, pad_x, content_w, col_w, pill_w) =
+                compute_info_drawer_geometry(drawer_w);
+            assert!((inner_w - drawer_w).abs() < 1e-3);
+            assert!((pad_x - 14.0).abs() < 1e-3);
+            assert!((content_w - (drawer_w - 28.0)).abs() < 1e-3);
+            let grid_pad = (inner_w - col_w * 4.0) * 0.5;
+            assert!((grid_pad - pad_x).abs() < 1e-3);
+            assert!(col_w * 4.0 <= content_w + 1e-3);
+            let pill_pad = (inner_w - (pill_w * 3.0 + 12.0)) * 0.5;
+            assert!((pill_pad - pad_x).abs() < 1e-3);
+            assert!(pill_w * 3.0 + 12.0 <= content_w + 1e-3);
+        }
     }
 }
