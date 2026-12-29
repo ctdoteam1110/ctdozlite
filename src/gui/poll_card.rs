@@ -351,10 +351,27 @@ impl ZaloGuiApp {
         let mut close_requested = false;
         let mut pending_action: Option<PollCardAction> = None;
 
-        let max_w = (ctx.content_rect().width() - 36.0).max(320.0).min(480.0);
-        let max_h = (ctx.content_rect().height() - 64.0).max(280.0).min(620.0);
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 36.0).max(320.0).min(480.0);
+        let max_h = (screen.height() - 64.0).max(280.0).min(620.0);
         let inner_w = (max_w - 32.0).max(260.0);
+        egui::Area::new(Id::new("poll_detail_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (bg_rect, bg_resp) =
+                    ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    bg_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(if pal.is_dark { 150 } else { 95 }),
+                );
+                if bg_resp.clicked() {
+                    close_requested = true;
+                }
+            });
         egui::Window::new("Chi tiết bình chọn")
+            .order(egui::Order::Foreground)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
@@ -366,6 +383,12 @@ impl ZaloGuiApp {
                     .fill(pal.bg_elevated)
                     .corner_radius(CornerRadius::same(12))
                     .stroke(Stroke::new(1.0_f32, pal.border))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 2,
+                        color: Color32::from_black_alpha(if pal.is_dark { 150 } else { 45 }),
+                    })
                     .inner_margin(Margin::same(16)),
             )
             .show(ctx, |ui| {
@@ -501,8 +524,10 @@ impl ZaloGuiApp {
                             loading: &mut self.loading_stickers,
                         };
                         egui::ScrollArea::vertical()
+                            .id_salt("poll_detail_options_scroll")
                             .max_width(inner_w)
                             .max_height(scroll_h)
+                            .min_scrolled_height(scroll_h)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 let row_w = (inner_w - 14.0).max(200.0);
@@ -709,11 +734,29 @@ impl ZaloGuiApp {
         }
         let mut keep_open = true;
         let mut submit_now = false;
-        let max_w = (ctx.content_rect().width() - 36.0).max(320.0).min(460.0);
-        let max_h = (ctx.content_rect().height() - 56.0).max(300.0).min(680.0);
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 36.0).max(320.0).min(460.0);
+        let max_h = (screen.height() - 48.0).max(280.0).min(680.0);
         let inner_w = (max_w - 36.0).max(260.0);
 
+        egui::Area::new(Id::new("create_poll_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (bg_rect, bg_resp) =
+                    ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    bg_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(if pal.is_dark { 150 } else { 95 }),
+                );
+                if bg_resp.clicked() && !modal.submitting {
+                    keep_open = false;
+                }
+            });
+
         egui::Window::new("Tạo bình chọn")
+            .order(egui::Order::Foreground)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
@@ -725,6 +768,12 @@ impl ZaloGuiApp {
                     .fill(pal.bg_elevated)
                     .corner_radius(CornerRadius::same(12))
                     .stroke(Stroke::new(1.0_f32, pal.border))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 2,
+                        color: Color32::from_black_alpha(if pal.is_dark { 150 } else { 45 }),
+                    })
                     .inner_margin(Margin::same(18)),
             )
             .show(ctx, |ui| {
@@ -783,14 +832,15 @@ impl ZaloGuiApp {
                 );
                 ui.add_space(12.0);
 
-                let body_max_h = (max_h - 148.0).max(160.0);
-                let content_w = (inner_w - 4.0).max(240.0);
+                let body_max_h = (max_h - 140.0).max(160.0);
+                let content_w = (inner_w - 10.0).max(240.0);
                 let mut remove_idx: Option<usize> = None;
 
                 egui::ScrollArea::vertical()
                     .id_salt("create_poll_body_scroll")
                     .max_width(inner_w)
                     .max_height(body_max_h)
+                    .min_scrolled_height(body_max_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_width(content_w);
@@ -1338,12 +1388,20 @@ fn poll_setting_toggle_row(
         Layout::left_to_right(Align::Center),
         |ui| {
             let lbl_resp = ui
-                .add_sized(
+                .allocate_ui_with_layout(
                     Vec2::new(label_w, row_h),
-                    egui::Label::new(RichText::new(label).size(12.5).color(pal.text_primary))
-                        .truncate()
-                        .sense(Sense::click()),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(label).size(12.5).color(pal.text_primary),
+                            )
+                            .truncate()
+                            .sense(Sense::click()),
+                        )
+                    },
                 )
+                .inner
                 .on_hover_cursor(CursorIcon::PointingHand);
             if lbl_resp.clicked() {
                 toggled = true;
