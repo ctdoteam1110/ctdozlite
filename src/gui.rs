@@ -34,6 +34,7 @@ mod reactions_dialog;
 mod screenshot_helper;
 mod screenshot_overlay;
 mod stickers;
+pub mod texture_sizes;
 mod theme;
 #[cfg(target_os = "linux")]
 mod tray;
@@ -43,30 +44,147 @@ pub(crate) mod worker;
 pub(crate) mod workspace;
 
 pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
-pub use worker::decode_image_with_fallback;
+pub use worker::{
+    chat_preview_size, decode_image_with_fallback, fit_chat_preview, keep_local_photo_copy,
+    preview_cache_key, read_local_photo, viewer_preview_key, SAVED_PREVIEW_URL,
+};
+/// Maximum number of recent thread entries kept for sidebar search focus mode.
+pub const MAX_RECENT_SEARCH_THREADS: usize = 6;
+/// Maximum number of recent keyword entries kept for sidebar search focus mode.
+pub const MAX_RECENT_SEARCH_QUERIES: usize = 5;
+
+/// Persisted recent search item displayed when the sidebar search input is focused and empty.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecentSearchEntry {
+    pub kind: String,
+    #[serde(default)]
+    pub thread_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub is_group: bool,
+}
+
+fn trim_recent_search_entries(entries: &mut Vec<RecentSearchEntry>) {
+    let mut kept_threads = 0usize;
+    let mut kept_queries = 0usize;
+    entries.retain(|entry| match entry.kind.as_str() {
+        "thread" => {
+            if kept_threads < MAX_RECENT_SEARCH_THREADS {
+                kept_threads += 1;
+                true
+            } else {
+                false
+            }
+        }
+        "query" => {
+            if kept_queries < MAX_RECENT_SEARCH_QUERIES {
+                kept_queries += 1;
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    });
+}
+
+/// Insert or promote a thread entry in recent searches while enforcing the thread cap.
+pub fn record_recent_search_thread(
+    entries: &mut Vec<RecentSearchEntry>,
+    thread_id: &str,
+    label: &str,
+    is_group: bool,
+) {
+    let tid = thread_id.trim();
+    let name = label.trim();
+    if tid.is_empty() || name.is_empty() {
+        return;
+    }
+    entries.retain(|e| !(e.kind == "thread" && e.thread_id == tid));
+    entries.insert(
+        0,
+        RecentSearchEntry {
+            kind: "thread".to_string(),
+            thread_id: tid.to_string(),
+            label: name.to_string(),
+            is_group,
+        },
+    );
+    trim_recent_search_entries(entries);
+}
+
+/// Insert or promote a keyword entry (at least 2 chars) in recent searches while enforcing the query cap.
+pub fn record_recent_search_query(entries: &mut Vec<RecentSearchEntry>, query: &str) {
+    let q = query.trim();
+    if q.chars().count() < 2 {
+        return;
+    }
+    let q_lower = q.to_lowercase();
+    entries.retain(|e| !(e.kind == "query" && e.label.trim().to_lowercase() == q_lower));
+    entries.insert(
+        0,
+        RecentSearchEntry {
+            kind: "query".to_string(),
+            thread_id: String::new(),
+            label: q.to_string(),
+            is_group: false,
+        },
+    );
+    trim_recent_search_entries(entries);
+}
+
+/// Remove a single entry from recent searches matching `kind`, `thread_id`, and `label`.
+pub fn remove_recent_search_entry(
+    entries: &mut Vec<RecentSearchEntry>,
+    kind: &str,
+    thread_id: &str,
+    label: &str,
+) {
+    if kind == "thread" {
+        entries.retain(|e| !(e.kind == "thread" && e.thread_id == thread_id));
+    } else {
+        let lower = label.trim().to_lowercase();
+        entries.retain(|e| !(e.kind == kind && e.label.trim().to_lowercase() == lower));
+    }
+}
+
+/// Return `true` when the sidebar should display recent searches instead of the thread list.
+pub fn should_show_recent_search_panel(
+    enabled: bool,
+    search_mode_active: bool,
+    query: &str,
+    sidebar_is_rail: bool,
+) -> bool {
+    enabled && search_mode_active && query.trim().is_empty() && !sidebar_is_rail
+}
+
 pub use workspace::{
-    compute_chat_folder_entry_layout, extract_active_mention_query,
-    filter_quick_message_candidates, format_sidebar_time, insert_newline_replacing_selection,
+    compute_chat_folder_entry_layout, compute_pending_attachments_reserve,
+    compute_tab_strip_scroll, extract_active_mention_query, filter_quick_message_candidates,
+    format_sidebar_time, format_upload_progress_subtitle, insert_newline_replacing_selection,
     insert_text_replacing_selection, is_active_mention_already_committed,
-    is_quick_messages_composer_enabled, is_row_near_viewport,
+    is_quick_messages_composer_enabled, is_row_near_viewport, is_row_span_near_viewport,
     is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, merge_sidebar_search_hits,
     message_matches_raw_query, message_matches_search_query, render_chat_stream_frame,
     render_clamped_centered_banner, replace_active_mention_in_text, resolve_avatar_wallpaper_key,
     sanitize_sidebar_preview_text, sanitize_sidebar_preview_text_for_lang,
-    ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit, CHAT_MEDIA_PREFETCH_MARGIN_PX,
+    ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit, TabStripScrollState,
+    CHAT_MEDIA_PREFETCH_MARGIN_PX, CHAT_ROW_HEIGHT_ALLOWANCE_PX,
+    PENDING_ATTACHMENTS_EXTRA_HEIGHT,
 };
+pub use poll_card::pack_voter_pill_rows;
 pub use stickers::{
     is_gif_search_tab_visible, resolve_picker_gif_tab_active, search_gif_catalog,
 };
 pub use messages::{
-    clamp_context_menu_pos, classify_oa_banner_state, compute_oa_banner_size,
-    compute_oa_card_width,
-    compute_video_thumb_size, cover_uv_for, extract_oa_card_view, image_file_preview_size,
-    is_displayable_sender_name, media_source_size, normalize_oa_card_copy, oa_card_has_banner,
-    parse_inline_md_runs, parse_inline_md_runs_for_message, photo_display_size,
-    render_oa_card_for_test, resolve_excel_paste_action, resolve_oa_card_header,
-    resolve_oa_card_primary_url, voice_duration_secs, ExcelPasteAction, InlineMdRun,
-    OaBannerState,
+    clamp_context_menu_pos, classify_oa_banner_state, compute_contact_card_width,
+    compute_location_card_width, compute_oa_banner_size, compute_oa_card_width,
+    compute_video_thumb_size, cover_uv_for, extract_contact_card_view, extract_oa_card_view,
+    image_file_preview_size, is_displayable_sender_name, media_source_size,
+    normalize_oa_card_copy, oa_card_has_banner, parse_inline_md_runs,
+    parse_inline_md_runs_for_message, photo_display_size, render_oa_card_for_test,
+    resolve_excel_paste_action, resolve_oa_card_header, resolve_oa_card_primary_url,
+    voice_duration_secs, ContactCardView, ExcelPasteAction, InlineMdRun, OaBannerState,
 };
 use messages::*;
 use poll_card::*;
@@ -82,7 +200,7 @@ pub use modals::{
 pub use i18n::UiLang;
 pub use theme::{
     clickable_row_with_bg, emoji_to_tex_key, load_app_icon, load_app_icon_with_badge, lucide,
-    render_tray_icon_with_badge, REACTION_LIST,
+    render_tray_icon_with_badge, rounded_rect_perimeter_points, REACTION_LIST,
 };
 pub use worker::{decode_jxl_image, execute_edit_commit, EditCommitOutcome, WorkerCmd};
 #[cfg(windows)]
@@ -1539,6 +1657,8 @@ pub enum GuiEvent {
     StickerImageReady {
         key: String,
         image: egui::ColorImage,
+        /// Screen density the image was sized for, when it was sized for one.
+        decoded_for: Option<f32>,
     },
     /// Wake the GUI to drain the latest call video frames.
     VideoFramesReady(std::sync::Arc<VideoFrameMailbox>),
@@ -1897,6 +2017,35 @@ pub enum GuiEvent {
         id: u64,
         origin: crate::download::DownloadOrigin,
         result: Option<Result<(String, String), String>>,
+    },
+    /// An attachment upload for account `epoch` started.
+    UploadStarted {
+        id: u64,
+        epoch: u64,
+        thread_id: String,
+        file_name: String,
+        ext_label: String,
+        is_image: bool,
+        is_video: bool,
+        total: u64,
+        batch_index: usize,
+        batch_total: usize,
+    },
+    /// Chunk-level progress update for upload `id`.
+    UploadProgress {
+        id: u64,
+        epoch: u64,
+        uploaded: u64,
+        total: u64,
+        finalizing: bool,
+    },
+    /// Upload `id` completed or failed.
+    UploadFinished {
+        id: u64,
+        epoch: u64,
+        thread_id: String,
+        file_name: String,
+        error: Option<String>,
     },
     /// Answer to `WorkerCmd::SaveMedia`; `result` is `(file_name, full_path)`.
     MediaSaved {
@@ -2698,6 +2847,12 @@ pub(crate) struct AppSettings {
     split_priority_inbox: bool,
     #[serde(default)]
     split_priority_inbox_by_uin: HashMap<String, bool>,
+    #[serde(default = "settings_default_true")]
+    pub(crate) show_recent_searches_on_focus: bool,
+    #[serde(default)]
+    pub(crate) recent_searches: Vec<RecentSearchEntry>,
+    #[serde(default)]
+    pub(crate) recent_searches_by_uin: HashMap<String, Vec<RecentSearchEntry>>,
     excel_paste_mode: String, // "image" | "text" | "ask"
     #[serde(default = "settings_default_true")]
     render_markdown: bool,
@@ -2817,6 +2972,9 @@ impl Default for AppSettings {
             hidden_chat_pin_hash: String::new(),
             split_priority_inbox: false,
             split_priority_inbox_by_uin: HashMap::new(),
+            show_recent_searches_on_focus: true,
+            recent_searches: Vec::new(),
+            recent_searches_by_uin: HashMap::new(),
             excel_paste_mode: "ask".into(),
             render_markdown: true,
             zalo_single_star_bold: true,
@@ -2946,7 +3104,9 @@ impl AppSettings {
         self.chat_folders_by_uin
             .insert(uin_key.clone(), self.chat_folders.clone());
         self.active_chat_folder_by_uin
-            .insert(uin_key, self.active_chat_folder.clone());
+            .insert(uin_key.clone(), self.active_chat_folder.clone());
+        self.recent_searches_by_uin
+            .insert(uin_key, self.recent_searches.clone());
     }
 
     pub(crate) fn switch_account_preferences(
@@ -2964,13 +3124,15 @@ impl AppSettings {
                 || self.hidden_threads_by_uin.contains_key(next_uin)
                 || self.thread_labels_by_uin.contains_key(next_uin)
                 || self.chat_folders_by_uin.contains_key(next_uin)
-                || self.active_chat_folder_by_uin.contains_key(next_uin);
+                || self.active_chat_folder_by_uin.contains_key(next_uin)
+                || self.recent_searches_by_uin.contains_key(next_uin);
             let all_maps_empty = self.pinned_threads_by_uin.is_empty()
                 && self.muted_threads_by_uin.is_empty()
                 && self.hidden_threads_by_uin.is_empty()
                 && self.thread_labels_by_uin.is_empty()
                 && self.chat_folders_by_uin.is_empty()
-                && self.active_chat_folder_by_uin.is_empty();
+                && self.active_chat_folder_by_uin.is_empty()
+                && self.recent_searches_by_uin.is_empty();
             if has_saved {
                 self.pinned_threads = self
                     .pinned_threads_by_uin
@@ -3002,6 +3164,11 @@ impl AppSettings {
                     .get(next_uin)
                     .cloned()
                     .unwrap_or_default();
+                self.recent_searches = self
+                    .recent_searches_by_uin
+                    .get(next_uin)
+                    .cloned()
+                    .unwrap_or_default();
             } else if prev_uin.is_none() && all_maps_empty {
                 self.save_account_preferences(next_uin);
             } else {
@@ -3011,6 +3178,7 @@ impl AppSettings {
                 self.thread_labels.clear();
                 self.chat_folders.clear();
                 self.active_chat_folder.clear();
+                self.recent_searches.clear();
                 self.save_account_preferences(next_uin);
             }
         } else {
@@ -3020,6 +3188,7 @@ impl AppSettings {
             self.thread_labels.clear();
             self.chat_folders.clear();
             self.active_chat_folder.clear();
+            self.recent_searches.clear();
         }
         self.pinned_threads = crate::chat::sanitize_pinned_thread_ids(&self.pinned_threads);
         self.normalize_muted_threads_at(now_unix);
@@ -3113,6 +3282,37 @@ pub(crate) struct ActiveDownload {
     pub(crate) file_name: String,
     pub(crate) received: u64,
     pub(crate) total: Option<u64>,
+}
+
+/// An attachment upload in progress shown in chat cards and the title-bar status center.
+pub(crate) struct ActiveUpload {
+    pub(crate) id: u64,
+    pub(crate) epoch: u64,
+    pub(crate) thread_id: String,
+    pub(crate) file_name: String,
+    pub(crate) ext_label: String,
+    pub(crate) is_image: bool,
+    pub(crate) is_video: bool,
+    pub(crate) uploaded: u64,
+    pub(crate) total: u64,
+    pub(crate) finalizing: bool,
+    pub(crate) batch_index: usize,
+    pub(crate) batch_total: usize,
+}
+
+/// Transfer direction stored in the status center history list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecentTransferKind {
+    Upload,
+    Download,
+}
+
+/// Recently finished upload or download shown in the title-bar status center.
+pub(crate) struct RecentTransfer {
+    pub(crate) kind: RecentTransferKind,
+    pub(crate) file_name: String,
+    pub(crate) time: String,
+    pub(crate) error: Option<String>,
 }
 
 /// Worker → GUI channel that wakes the UI on every send. The GUI no longer repaints on a
@@ -3736,6 +3936,7 @@ pub struct ZaloGuiApp {
     info_drawer_open: bool,
     sidebar_collapsed: bool,
     last_sidebar_rail: bool,
+    sidebar_search_mode: bool,
     /// Sidebar list cache (query, filter, len, fingerprint, selected, indices, at).
     /// Avoids re-filter+sort (~1300 threads) every repaint (#135).
     thread_list_cache: crate::gui::workspace::ThreadListCache,
@@ -3933,6 +4134,9 @@ pub struct ZaloGuiApp {
     saving_media: HashSet<String>,
     /// Attachment downloads in flight, by worker id.
     active_downloads: std::collections::BTreeMap<u64, ActiveDownload>,
+    active_uploads: std::collections::BTreeMap<u64, ActiveUpload>,
+    recent_transfers: std::collections::VecDeque<RecentTransfer>,
+    status_center_open: bool,
     /// msg_id xem trước lỗi (msg_id → message): hiện lỗi + cho thử lại.
     doc_preview_errors: HashMap<String, String>,
     /// Popup xem đầy đủ text tài liệu (msg_id, file_name, text).
@@ -4045,6 +4249,10 @@ pub struct ZaloGuiApp {
     egui_ctx: egui::Context,
     /// (thread id, number of newest bubbles rendered) — see `CHAT_RENDER_STEP`.
     chat_render_window: (String, usize),
+    /// Heights of chat rows taller than [`CHAT_ROW_HEIGHT_ALLOWANCE_PX`], by first message id.
+    tall_chat_rows: HashMap<String, f32>,
+    /// Screen density the cached chat previews were decoded for.
+    preview_pixels_per_point: f32,
     local_history_request: Option<LocalHistoryRequest>,
     local_history_sequence: u64,
     local_history_failed: bool,
@@ -4704,6 +4912,7 @@ impl ZaloGuiApp {
             info_drawer_open: loaded_settings.info_drawer_open,
             sidebar_collapsed: false,
             last_sidebar_rail: false,
+            sidebar_search_mode: false,
             thread_list_cache: None,
             llm_test_result: None,
             llm_test_pending: false,
@@ -4848,6 +5057,9 @@ impl ZaloGuiApp {
             doc_preview_loading: HashSet::new(),
             saving_media: HashSet::new(),
             active_downloads: std::collections::BTreeMap::new(),
+            active_uploads: std::collections::BTreeMap::new(),
+            recent_transfers: std::collections::VecDeque::new(),
+            status_center_open: false,
             doc_preview_errors: HashMap::new(),
             doc_viewer: None,
             doc_preview_auto_open: None,
@@ -4942,6 +5154,8 @@ impl ZaloGuiApp {
             event_tx: tx.clone(),
             egui_ctx: cc.egui_ctx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
+            tall_chat_rows: HashMap::new(),
+            preview_pixels_per_point: 0.0,
             local_history_request: None,
             local_history_sequence: 0,
             local_history_failed: false,
@@ -5436,6 +5650,9 @@ pub const TEXTURE_LRU_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 thread_local! {
     static FRAME_TOUCHED_TEXTURES: std::cell::RefCell<HashSet<String>> =
         std::cell::RefCell::new(HashSet::new());
+    /// Epoch of the account whose chats are on screen. During a switch the global epoch already
+    /// belongs to the next account while the previous one is still drawn.
+    static UI_ACCOUNT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static MEDIA_FETCH_SUPPRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BACKUP_MEDIA_SCOPE: std::cell::RefCell<std::sync::Arc<BackupMediaScope>> =
         std::cell::RefCell::new(std::sync::Arc::new(BackupMediaScope {
@@ -5446,8 +5663,9 @@ thread_local! {
 }
 
 /// Temporarily allow or suppress background media fetch queueing for the current UI thread
-/// scope (used to skip off-screen rows in long chat streams, #432).
-pub(crate) fn with_media_fetch_allowed<R>(allowed: bool, f: impl FnOnce() -> R) -> R {
+/// scope (used to skip off-screen rows in long chat streams, #432). Textures drawn while
+/// suppressed are not marked as used either, so the LRU can evict them.
+pub fn with_media_fetch_allowed<R>(allowed: bool, f: impl FnOnce() -> R) -> R {
     struct Reset(bool);
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -5459,11 +5677,17 @@ pub(crate) fn with_media_fetch_allowed<R>(allowed: bool, f: impl FnOnce() -> R) 
     f()
 }
 
-fn is_media_fetch_allowed() -> bool {
+pub(crate) fn is_media_fetch_allowed() -> bool {
     MEDIA_FETCH_SUPPRESSED.with(|c| !c.get())
 }
 
-pub(crate) fn mark_texture_used(key: &str) {
+/// Protects a texture drawn in this frame from LRU eviction. Rows far outside the viewport are
+/// still laid out every frame, so without the check every image of the conversation stays in
+/// memory for as long as it is open.
+pub fn mark_texture_used(key: &str) {
+    if !is_media_fetch_allowed() {
+        return;
+    }
     FRAME_TOUCHED_TEXTURES.with(|cell| {
         if let Ok(mut set) = cell.try_borrow_mut() {
             set.insert(key.to_owned());
@@ -5471,12 +5695,22 @@ pub(crate) fn mark_texture_used(key: &str) {
     });
 }
 
-fn drain_frame_touched_textures() -> HashSet<String> {
+pub fn drain_frame_touched_textures() -> HashSet<String> {
     FRAME_TOUCHED_TEXTURES.with(|cell| {
         cell.try_borrow_mut()
             .map(|mut set| std::mem::take(&mut *set))
             .unwrap_or_default()
     })
+}
+
+/// Chat previews are decoded for the screen density; restored backup images are not.
+fn depends_on_density(key: &str) -> bool {
+    key.starts_with("thumb_") && !key.starts_with("thumb_backup_")
+}
+
+/// True when a preview decoded for `decoded_for` would look blurry at the `current` density.
+pub fn is_outdated_preview(key: &str, decoded_for: f32, current: f32) -> bool {
+    depends_on_density(key) && current > decoded_for * 1.01
 }
 
 pub(super) const CALL_REMOTE_VIDEO_KEYS: [&str; 6] = [
@@ -5635,7 +5869,11 @@ pub(crate) fn queue_sticker_fetch(
             media_id: media_id.to_owned(),
         }
     } else {
-        WorkerCmd::FetchStickerImage { key: key.clone(), url }
+        WorkerCmd::FetchStickerImage {
+            key: key.clone(),
+            url,
+            account_epoch: UI_ACCOUNT_EPOCH.with(std::cell::Cell::get),
+        }
     };
     enqueue_fetch_cmd(loading_stickers, failed_stickers, key, cmd);
 }
@@ -6717,6 +6955,7 @@ impl ZaloGuiApp {
         self.filter_starred_only = false;
         self.force_scroll_to_bottom = true;
         self.chat_render_window = (new_tid, CHAT_RENDER_STEP);
+        self.tall_chat_rows.clear();
         self.compact_session_memory();
         true
     }
@@ -6761,6 +7000,36 @@ impl ZaloGuiApp {
         self.notified_msg_ids.trim_to(2048);
         crate::zproto_host::release_compiled_cache();
         crate::mem_compact::trim_process_memory(false);
+    }
+
+    /// Reload chat previews when the window moves to a denser screen or the UI is zoomed in, since
+    /// they were decoded for the old density and would look blurry.
+    fn refresh_previews_for_density(&mut self, pixels_per_point: f32) {
+        let previous = std::mem::replace(&mut self.preview_pixels_per_point, pixels_per_point);
+        if previous <= 0.0 || pixels_per_point <= previous * 1.01 {
+            return;
+        }
+        self.pending_texture_uploads.retain(|(key, _)| {
+            let outdated = depends_on_density(key);
+            if outdated {
+                self.loading_stickers.remove(key);
+            }
+            !outdated
+        });
+        let stale: Vec<String> = self
+            .sticker_textures
+            .keys()
+            .filter(|key| depends_on_density(key))
+            .cloned()
+            .collect();
+        for key in stale {
+            remove_cached_texture(
+                &mut self.sticker_textures,
+                &mut self.texture_lru,
+                &mut self.last_frame_textures,
+                &key,
+            );
+        }
     }
 
     /// Evict unprotected cached textures down to `target_budget` bytes when idle or locked.
@@ -7340,6 +7609,9 @@ impl ZaloGuiApp {
         self.account_profile_loading = false;
         self.sync_popover_open = false;
         self.sync_btn_rect = None;
+        self.status_center_open = false;
+        self.active_uploads.clear();
+        self.recent_transfers.clear();
         self.wipe_confirm_open = false;
         self.logout_confirm_open = false;
         self.phone_modal_open = false;
@@ -7692,6 +7964,7 @@ impl ZaloGuiApp {
         self.unlocked_hidden_threads.clear();
         self.hidden_pin_modal = None;
         self.hidden_pin_search_cache = (String::new(), false);
+        self.sidebar_search_mode = false;
         self.reset_archived_chat_state(None);
         self.reset_qr_loading("Đang xin mã QR mới…");
         self.status_msg = "Đã đăng xuất".into();
@@ -8007,6 +8280,7 @@ impl ZaloGuiApp {
         let bytes = (image.size()[0] as u64)
             .saturating_mul(image.size()[1] as u64)
             .saturating_mul(4);
+        texture_sizes::remember_texture_size(&key, image.size());
         let tex = ctx.load_texture(&key, image, options);
         install_uploaded_texture(
             &mut self.sticker_textures,
@@ -9537,6 +9811,7 @@ impl ZaloGuiApp {
                     self.local_history_request = None;
                     self.local_history_failed = false;
                     self.status_msg = format!("Đã chuyển sang tài khoản {name}");
+                    self.sidebar_search_mode = false;
                     self.history_reached_start.clear();
                     self.hydrated_threads.clear();
                     self.hydrating_threads.clear();
@@ -10672,7 +10947,14 @@ impl ZaloGuiApp {
                         self.upload_decoded_texture(ctx, key, image);
                     }
                 }
-                GuiEvent::StickerImageReady { key, image } => {
+                GuiEvent::StickerImageReady { key, decoded_for: Some(density), .. }
+                    if is_outdated_preview(&key, density, self.preview_pixels_per_point) =>
+                {
+                    self.loading_stickers.remove(&key);
+                    self.failed_stickers.remove(&key);
+                    ctx.request_repaint();
+                }
+                GuiEvent::StickerImageReady { key, image, .. } => {
                     self.failed_stickers.remove(&key);
                     if is_call_texture_key(&key) {
                         self.upload_decoded_texture(ctx, key, image);
@@ -12230,11 +12512,114 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::DownloadFinished { id, origin, result } => {
-                    self.active_downloads.remove(&id);
-                    if let Some(res) = result.filter(|_| {
-                        origin.applies_to(&self.user_uin, self.active_account_epoch)
-                    }) {
+                    let removed = self.active_downloads.remove(&id);
+                    let applies = origin.applies_to(&self.user_uin, self.active_account_epoch);
+                    if applies {
+                        match &result {
+                            Some(Ok((fname, _))) => {
+                                self.recent_transfers.push_front(RecentTransfer {
+                                    kind: RecentTransferKind::Download,
+                                    file_name: fname.clone(),
+                                    time: crate::ui::clock(),
+                                    error: None,
+                                });
+                                self.recent_transfers.truncate(8);
+                            }
+                            Some(Err(err)) => {
+                                let fname = removed
+                                    .map(|d| d.file_name)
+                                    .unwrap_or_else(|| "Tệp tải xuống".to_string());
+                                self.recent_transfers.push_front(RecentTransfer {
+                                    kind: RecentTransferKind::Download,
+                                    file_name: fname,
+                                    time: crate::ui::clock(),
+                                    error: Some(err.clone()),
+                                });
+                                self.recent_transfers.truncate(8);
+                            }
+                            None => {}
+                        }
+                    }
+                    if let Some(res) = result.filter(|_| applies) {
                         self.report_file_download(res);
+                    }
+                }
+                GuiEvent::UploadStarted {
+                    id,
+                    epoch,
+                    thread_id,
+                    file_name,
+                    ext_label,
+                    is_image,
+                    is_video,
+                    total,
+                    batch_index,
+                    batch_total,
+                } => {
+                    if epoch == self.active_account_epoch {
+                        let is_active_thread = self
+                            .threads
+                            .get(self.selected_thread_index)
+                            .is_some_and(|t| t.id == thread_id);
+                        self.active_uploads.insert(
+                            id,
+                            ActiveUpload {
+                                id,
+                                epoch,
+                                thread_id,
+                                file_name,
+                                ext_label,
+                                is_image,
+                                is_video,
+                                uploaded: 0,
+                                total,
+                                finalizing: false,
+                                batch_index,
+                                batch_total,
+                            },
+                        );
+                        if is_active_thread {
+                            self.force_scroll_to_bottom = true;
+                        }
+                    }
+                }
+                GuiEvent::UploadProgress {
+                    id,
+                    epoch,
+                    uploaded,
+                    total,
+                    finalizing,
+                } => {
+                    if let Some(entry) = self
+                        .active_uploads
+                        .get_mut(&id)
+                        .filter(|u| u.epoch == epoch)
+                    {
+                        entry.uploaded = uploaded;
+                        entry.total = total;
+                        entry.finalizing = finalizing;
+                    }
+                }
+                GuiEvent::UploadFinished {
+                    id,
+                    epoch,
+                    thread_id: _,
+                    file_name,
+                    error,
+                } => {
+                    let removed = self.active_uploads.remove(&id);
+                    if epoch == self.active_account_epoch {
+                        if let Some(u) = removed {
+                            let key = format!("upload_thumb:{epoch}:{}", u.file_name);
+                            self.sticker_textures.remove(&key);
+                        }
+                        self.recent_transfers.push_front(RecentTransfer {
+                            kind: RecentTransferKind::Upload,
+                            file_name,
+                            time: crate::ui::clock(),
+                            error,
+                        });
+                        self.recent_transfers.truncate(8);
                     }
                 }
                 GuiEvent::FileDownloaded(res) => self.report_file_download(res),
@@ -12911,6 +13296,7 @@ impl ZaloGuiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
         }
+        self.refresh_previews_for_density(ctx.pixels_per_point());
         self.memory_compact_ticks = self.memory_compact_ticks.wrapping_add(1);
         if self.memory_compact_ticks == 16 || self.memory_compact_ticks % 128 == 0 {
             self.compact_session_memory();
@@ -13031,6 +13417,7 @@ impl ZaloGuiApp {
         );
 
         self.check_events(ctx);
+        UI_ACCOUNT_EPOCH.with(|cell| cell.set(self.active_account_epoch));
         // After the events, so a parked window shows the message that woke this pass.
         #[cfg(target_os = "windows")]
         {
@@ -13295,6 +13682,7 @@ impl ZaloGuiApp {
             self.render_app_lock_setup_modal(ctx, &pal);
             self.render_chat_workspace(ui, &pal);
             self.render_unpin_confirm_modal(ctx, &pal);
+            self.render_status_center_popover(ctx, &pal);
         }
 
         // Auto-notification modal for new GitHub Releases (works on both Login & Chat screens)
@@ -13893,6 +14281,235 @@ impl ZaloGuiApp {
                                 }
                             }
                             buttons_left_x = lock_rect.left();
+                        }
+
+                        if self.is_logged_in && !self.app_locked {
+                            let up_count = self
+                                .active_uploads
+                                .values()
+                                .filter(|u| u.epoch == self.active_account_epoch)
+                                .count();
+                            let dl_origin = self.download_origin();
+                            let dl_count = self
+                                .active_downloads
+                                .values()
+                                .filter(|d| d.origin == dl_origin)
+                                .count();
+                            let sync_busy = crate::history_sync::PHONE_SYNC_RUNNING
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                || crate::history_sync::RUNNING
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                            let active_total = up_count + dl_count + usize::from(sync_busy);
+                            let has_recent_err =
+                                self.recent_transfers.iter().any(|r| r.error.is_some());
+
+                            if active_total > 0 {
+                                let mut frac_sum = 0.0_f32;
+                                let mut frac_cnt = 0usize;
+                                let mut any_indet = false;
+                                for u in self
+                                    .active_uploads
+                                    .values()
+                                    .filter(|u| u.epoch == self.active_account_epoch)
+                                {
+                                    if u.total == 0 || u.uploaded == 0 || u.finalizing {
+                                        any_indet = true;
+                                    } else {
+                                        frac_sum += crate::chat::upload_progress_fraction(
+                                            u.uploaded,
+                                            u.total,
+                                            u.finalizing,
+                                        );
+                                        frac_cnt += 1;
+                                    }
+                                }
+                                for d in self
+                                    .active_downloads
+                                    .values()
+                                    .filter(|d| d.origin == dl_origin)
+                                {
+                                    if let Some(tot) = d.total.filter(|&t| t > 0) {
+                                        frac_sum += (d.received as f64 / tot as f64)
+                                            .max(0.0)
+                                            .min(1.0) as f32;
+                                        frac_cnt += 1;
+                                    } else {
+                                        any_indet = true;
+                                    }
+                                }
+                                if up_count == 0 && dl_count == 0 && sync_busy {
+                                    let p = self.phone_sync_progress.max(0.0).min(1.0);
+                                    if p > 0.01 {
+                                        frac_sum += p;
+                                        frac_cnt += 1;
+                                    } else {
+                                        any_indet = true;
+                                    }
+                                }
+                                let avg_frac = if frac_cnt > 0 {
+                                    frac_sum / frac_cnt as f32
+                                } else {
+                                    0.0
+                                };
+                                let pill_w = if compact_title_bar { 36.0 } else { 112.0 };
+                                let (st_rect, st_resp) =
+                                    ui.allocate_exact_size(Vec2::new(pill_w, 24.0), Sense::click());
+                                let fill = if self.status_center_open {
+                                    pal.bg_selected
+                                } else if st_resp.hovered() {
+                                    pal.primary.gamma_multiply(0.22)
+                                } else {
+                                    pal.soft_tint(pal.primary)
+                                };
+                                ui.painter().rect_filled(st_rect, CornerRadius::same(6), fill);
+                                ui.painter().rect_stroke(
+                                    st_rect,
+                                    CornerRadius::same(6),
+                                    Stroke::new(1.0_f32, pal.soft_stroke(pal.primary)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let badge_center = if compact_title_bar {
+                                    st_rect.center()
+                                } else {
+                                    Pos2::new(st_rect.left() + 14.0, st_rect.center().y)
+                                };
+                                let badge_rect =
+                                    Rect::from_center_size(badge_center, Vec2::splat(16.0));
+                                let track_col = pal.border.gamma_multiply(0.55);
+                                if any_indet && frac_cnt == 0 {
+                                    let phase = (ctx.input(|i| i.time) * 0.85) as f32;
+                                    paint_rounded_rect_indeterminate_arc(
+                                        ui.painter(),
+                                        badge_rect,
+                                        4.0,
+                                        phase,
+                                        1.8,
+                                        track_col,
+                                        pal.primary,
+                                    );
+                                } else {
+                                    paint_rounded_rect_progress_border(
+                                        ui.painter(),
+                                        badge_rect,
+                                        4.0,
+                                        avg_frac,
+                                        1.8,
+                                        track_col,
+                                        pal.primary,
+                                    );
+                                }
+                                let icon_glyph = if up_count > 0 && dl_count == 0 {
+                                    lucide::FILE_TEXT
+                                } else if dl_count > 0 && up_count == 0 {
+                                    lucide::DOWNLOAD
+                                } else {
+                                    lucide::REFRESH
+                                };
+                                draw_lucide_icon(
+                                    ui.painter(),
+                                    badge_center,
+                                    icon_glyph,
+                                    9.0,
+                                    pal.primary_hover,
+                                );
+                                if !compact_title_bar {
+                                    let label = if up_count > 0 && dl_count == 0 && !sync_busy {
+                                        if frac_cnt > 0 {
+                                            format!("Tải lên {:.0}%", avg_frac * 100.0)
+                                        } else {
+                                            format!("Tải lên ({up_count})")
+                                        }
+                                    } else if dl_count > 0 && up_count == 0 && !sync_busy {
+                                        if frac_cnt > 0 {
+                                            format!("Đang tải {:.0}%", avg_frac * 100.0)
+                                        } else {
+                                            format!("Đang tải ({dl_count})")
+                                        }
+                                    } else if up_count == 0 && dl_count == 0 && sync_busy {
+                                        "Đồng bộ…".to_string()
+                                    } else {
+                                        format!("Đang xử lý ({active_total})")
+                                    };
+                                    ui.painter().text(
+                                        Pos2::new(st_rect.left() + 28.0, st_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        label,
+                                        FontId::proportional(11.2),
+                                        pal.text_primary,
+                                    );
+                                }
+                                ctx.request_repaint_after(Duration::from_millis(80));
+                                if st_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Trung tâm trạng thái (tải lên / tải xuống / đồng bộ)")
+                                    .clicked()
+                                {
+                                    self.status_center_open = !self.status_center_open;
+                                    if self.status_center_open {
+                                        self.sync_popover_open = false;
+                                        ctx.data_mut(|d| {
+                                            d.insert_temp(
+                                                Id::new("status_center_opened_frame"),
+                                                ctx.cumulative_frame_nr(),
+                                            );
+                                        });
+                                    }
+                                }
+                                buttons_left_x = st_rect.left() - 6.0;
+                            } else {
+                                let (st_rect, st_resp) =
+                                    ui.allocate_exact_size(Vec2::new(36.0, 32.0), Sense::click());
+                                if self.status_center_open {
+                                    ui.painter().rect_filled(
+                                        st_rect,
+                                        CornerRadius::ZERO,
+                                        pal.bg_selected,
+                                    );
+                                } else if st_resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        st_rect,
+                                        CornerRadius::ZERO,
+                                        pal.bg_hover,
+                                    );
+                                }
+                                ui.painter().text(
+                                    st_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    lucide::BELL,
+                                    FontId::proportional(13.5),
+                                    if self.status_center_open {
+                                        pal.primary
+                                    } else if st_resp.hovered() {
+                                        pal.text_primary
+                                    } else {
+                                        pal.text_muted
+                                    },
+                                );
+                                if has_recent_err {
+                                    ui.painter().circle_filled(
+                                        Pos2::new(st_rect.center().x + 6.0, st_rect.center().y - 6.0),
+                                        3.0,
+                                        pal.danger,
+                                    );
+                                }
+                                if st_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Trung tâm trạng thái")
+                                    .clicked()
+                                {
+                                    self.status_center_open = !self.status_center_open;
+                                    if self.status_center_open {
+                                        self.sync_popover_open = false;
+                                        ctx.data_mut(|d| {
+                                            d.insert_temp(
+                                                Id::new("status_center_opened_frame"),
+                                                ctx.cumulative_frame_nr(),
+                                            );
+                                        });
+                                    }
+                                }
+                                buttons_left_x = st_rect.left();
+                            }
                         }
 
                         if !self.app_locked {
@@ -15381,6 +15998,7 @@ impl ZaloGuiApp {
             *watch = (String::new(), 0, Vec::new());
         }
         self.reset_archived_chat_state(None);
+        self.sidebar_search_mode = false;
         self.threads.clear();
         self.selected_thread_index = 0;
         self.local_history_request = None;

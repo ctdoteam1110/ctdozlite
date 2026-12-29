@@ -4497,11 +4497,37 @@ struct ChunkUploadSpec {
     check_error_code: bool,
 }
 
+/// Progress snapshot emitted while uploading an attachment chunk by chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadProgressUpdate {
+    pub uploaded_bytes: u64,
+    pub total_bytes: u64,
+    pub completed_chunks: u64,
+    pub total_chunks: u64,
+    pub finalizing: bool,
+}
+
+/// Maps uploaded byte progress to a bounded fraction (`0.0..=0.96`) reserving room for server finalization.
+pub fn upload_progress_fraction(uploaded_bytes: u64, total_bytes: u64, finalizing: bool) -> f32 {
+    if finalizing {
+        return 0.96;
+    }
+    if total_bytes == 0 {
+        return 0.0;
+    }
+    let raw = (uploaded_bytes as f64 / total_bytes as f64) as f32;
+    raw.max(0.0).min(0.95)
+}
+
+/// Thread-safe callback invoked with chunk upload progress snapshots.
+pub type UploadProgressCallback =
+    std::sync::Arc<dyn Fn(UploadProgressUpdate) + Send + Sync + 'static>;
+
 async fn upload_single_chunk(
     s: &Session,
     spec: &ChunkUploadSpec,
     chunk_id: u64,
-) -> Result<Value> {
+) -> Result<(Value, u64)> {
     let offset = (chunk_id.saturating_sub(1)) * spec.chunk_size as u64;
     let path_owned = spec.file_path.clone();
     let chunk_size = spec.chunk_size;
@@ -4512,8 +4538,9 @@ async fn upload_single_chunk(
     .await
     .map_err(|e| anyhow::anyhow!("đọc phần {chunk_id}/{total_chunks} thất bại: {e}"))??;
     if chunk_buf.is_empty() {
-        return Ok(Value::Null);
+        return Ok((Value::Null, 0));
     }
+    let chunk_len = chunk_buf.len() as u64;
     let mut m = serde_json::Map::new();
     m.insert("totalChunk".into(), json!(spec.total_chunks));
     m.insert("fileName".into(), json!(&spec.file_name));
@@ -4552,10 +4579,25 @@ async fn upload_single_chunk(
             }
         }
     }
-    Ok(dec)
+    Ok((dec, chunk_len))
 }
 
-async fn upload_chunks_concurrently(s: &Session, spec: &ChunkUploadSpec) -> Result<Value> {
+async fn upload_chunks_concurrently(
+    s: &Session,
+    spec: &ChunkUploadSpec,
+    on_progress: Option<&UploadProgressCallback>,
+) -> Result<Value> {
+    if let Some(cb) = on_progress {
+        cb(UploadProgressUpdate {
+            uploaded_bytes: 0,
+            total_bytes: spec.total_size,
+            completed_chunks: 0,
+            total_chunks: spec.total_chunks,
+            finalizing: false,
+        });
+    }
+    let mut uploaded_bytes = 0_u64;
+    let mut completed_chunks = 0_u64;
     if spec.total_chunks > 1 {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(UPLOAD_CHUNK_CONCURRENCY));
         let mut set = tokio::task::JoinSet::new();
@@ -4574,7 +4616,19 @@ async fn upload_chunks_concurrently(s: &Session, spec: &ChunkUploadSpec) -> Resu
         }
         while let Some(res) = set.join_next().await {
             match res {
-                Ok(Ok(_)) => {}
+                Ok(Ok((_, bytes))) => {
+                    uploaded_bytes = uploaded_bytes.saturating_add(bytes).min(spec.total_size);
+                    completed_chunks = completed_chunks.saturating_add(1).min(spec.total_chunks);
+                    if let Some(cb) = on_progress {
+                        cb(UploadProgressUpdate {
+                            uploaded_bytes,
+                            total_bytes: spec.total_size,
+                            completed_chunks,
+                            total_chunks: spec.total_chunks,
+                            finalizing: false,
+                        });
+                    }
+                }
                 Ok(Err(e)) => {
                     set.abort_all();
                     return Err(e);
@@ -4586,7 +4640,18 @@ async fn upload_chunks_concurrently(s: &Session, spec: &ChunkUploadSpec) -> Resu
             }
         }
     }
-    upload_single_chunk(s, spec, spec.total_chunks).await
+    let (last_dec, last_bytes) = upload_single_chunk(s, spec, spec.total_chunks).await?;
+    let _ = last_bytes;
+    if let Some(cb) = on_progress {
+        cb(UploadProgressUpdate {
+            uploaded_bytes: spec.total_size,
+            total_bytes: spec.total_size,
+            completed_chunks: spec.total_chunks,
+            total_chunks: spec.total_chunks,
+            finalizing: true,
+        });
+    }
+    Ok(last_dec)
 }
 
 /// How long `send_attachment` waits for the `file_done` control event of an async file upload.
@@ -5241,6 +5306,30 @@ pub async fn send_attachment_in_layout(
     is_original_hd: bool,
     layout: Option<&MediaGroupLayout>,
 ) -> Result<(Value, ChatMessage)> {
+    send_attachment_in_layout_with_progress(
+        s,
+        to_id,
+        is_group,
+        file_path,
+        caption,
+        is_original_hd,
+        layout,
+        None,
+    )
+    .await
+}
+
+/// Upload and send one attachment while reporting chunk progress to an optional callback.
+pub async fn send_attachment_in_layout_with_progress(
+    s: &Session,
+    to_id: &str,
+    is_group: bool,
+    file_path: &std::path::Path,
+    caption: &str,
+    is_original_hd: bool,
+    layout: Option<&MediaGroupLayout>,
+    on_progress: Option<UploadProgressCallback>,
+) -> Result<(Value, ChatMessage)> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -5313,7 +5402,7 @@ pub async fn send_attachment_in_layout(
             total_chunks,
             check_error_code: false,
         };
-        let last_up_dec = upload_chunks_concurrently(s, &photo_spec).await?;
+        let last_up_dec = upload_chunks_concurrently(s, &photo_spec, on_progress.as_ref()).await?;
 
         let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
         let photo_id = pick_str(data_node, &["photoId", "clientFileId"]);
@@ -5536,7 +5625,7 @@ pub async fn send_attachment_in_layout(
         total_chunks,
         check_error_code: true,
     };
-    let last_up_dec = upload_chunks_concurrently(s, &file_spec).await?;
+    let last_up_dec = upload_chunks_concurrently(s, &file_spec, on_progress.as_ref()).await?;
     let checksum = md5_task
         .await
         .map_err(|e| anyhow::anyhow!("tính MD5 tập tin thất bại: {e}"))??;
@@ -11354,6 +11443,40 @@ pub fn is_allowed_zinstant_url(url: &str) -> bool {
 }
 
 /// Extract structured OA / MiniApp / ZInstant / ECard rich card metadata from a Zalo wire payload.
+/// Returns true when a Zalo wire message represents a shared contact card ("Danh thiếp").
+pub fn is_contact_card_wire(msg_type: &str, raw_content: Option<&Value>) -> bool {
+    if matches!(msg_type, "chat.contact" | "contact" | "38") {
+        return true;
+    }
+    let parsed_owned;
+    let obj = match raw_content {
+        Some(Value::Object(map)) => Some(map),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                parsed_owned = serde_json::from_str::<Value>(trimmed).ok();
+                parsed_owned.as_ref().and_then(Value::as_object)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    obj.and_then(|o| o.get("action"))
+        .and_then(Value::as_str)
+        .is_some_and(|act| {
+            matches!(
+                act.to_ascii_lowercase().as_str(),
+                "recommened.user"
+                    | "recommened.vip"
+                    | "recommened.contact"
+                    | "recommended.user"
+                    | "recommended.vip"
+                    | "recommended.contact"
+            )
+        })
+}
+
 pub fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Value>) -> Option<OaRichCard> {
     let raw = raw_content_val?;
     let parsed = parse_embedded_json(raw)?;
@@ -12001,10 +12124,17 @@ pub(crate) fn parse_chat_message_for_account(
         link_thumb = None;
         link_src = None;
     }
+    let is_contact_msg = !is_voice_msg
+        && !is_video_msg
+        && !is_undo_type
+        && !is_location_msg
+        && sticker_meta.is_none()
+        && is_contact_card_wire(&msg_type, raw_content_val);
     let oa_card = if !is_voice_msg
         && !is_video_msg
         && !is_undo_type
         && !is_location_msg
+        && !is_contact_msg
         && sticker_meta.is_none()
     {
         extract_oa_rich_card(&msg_type, raw_content_val)
@@ -12014,6 +12144,7 @@ pub(crate) fn parse_chat_message_for_account(
     let is_link_card_msg = !is_voice_msg
         && !is_video_msg
         && !is_location_msg
+        && !is_contact_msg
         && oa_card.is_none()
         && (matches!(
             msg_type.as_str(),
@@ -12030,6 +12161,7 @@ pub(crate) fn parse_chat_message_for_account(
 
     let is_photo_msg = !is_video_msg
         && !is_location_msg
+        && !is_contact_msg
         && !is_link_card_msg
         && oa_card.is_none()
         && (matches!(msg_type.as_str(), "chat.photo" | "photo" | "2" | "11")
@@ -12040,6 +12172,7 @@ pub(crate) fn parse_chat_message_for_account(
     let is_file_msg = !is_voice_msg
         && !is_video_msg
         && !is_location_msg
+        && !is_contact_msg
         && !is_explicit_photo_type
         && oa_card.is_none()
         && (matches!(
@@ -12174,6 +12307,27 @@ pub(crate) fn parse_chat_message_for_account(
 
     if content.is_empty() && is_location_msg {
         content = "[Vị trí]".to_string();
+    }
+    if is_contact_msg && (content.is_empty() || content.trim().starts_with('{')) {
+        let name = link_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                raw_content_val
+                    .and_then(|v| match v {
+                        Value::Object(o) => o.get("title").and_then(Value::as_str),
+                        _ => None,
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("");
+        content = if name.is_empty() {
+            "[Danh thiếp]".to_string()
+        } else {
+            format!("[Danh thiếp] {name}")
+        };
     }
     if content.is_empty() {
         content = match msg_type.as_str() {
@@ -12523,6 +12677,8 @@ pub(crate) fn parse_chat_message_for_account(
         crate::message_model::MessageKind::File
     } else if is_location_msg {
         crate::message_model::MessageKind::Location
+    } else if is_contact_msg {
+        crate::message_model::MessageKind::Contact
     } else if msg_type == "chat.list.action"
         || oa_card
             .as_ref()
