@@ -1304,7 +1304,7 @@ fn paint_single_circle_avatar(
                 );
                 return;
             }
-            if loading.insert(key.clone()) {
+            if crate::gui::is_media_fetch_allowed() && loading.insert(key.clone()) {
                 if let Some(tx) = WORKER_TX.get() {
                     let hash = key.strip_prefix("avt_").unwrap_or(&key);
                     let cache_dir = crate::account_manager::media_cache_dir();
@@ -1318,6 +1318,7 @@ fn paint_single_circle_avatar(
                     let _ = tx.send(WorkerCmd::FetchStickerImage {
                         key,
                         url: fetch_url,
+                        account_epoch: crate::account_manager::account_epoch(),
                     });
                 }
             }
