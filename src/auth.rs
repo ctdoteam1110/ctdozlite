@@ -20,6 +20,7 @@ pub const ACCOUNT: &str = "llm-api-key";
 pub enum KeySource {
     Env,
     Keychain,
+    Vault,
     Settings,
     None,
 }
@@ -44,6 +45,9 @@ pub fn resolve_key_for(settings_key: &str, env_name: Option<&str>) -> (String, K
             return (k, KeySource::Keychain);
         }
     }
+    if let Some(k) = crate::ctdo_vault::load_llm_api_key() {
+        return (k, KeySource::Vault);
+    }
     if !settings_key.trim().is_empty() {
         return (settings_key.trim().to_string(), KeySource::Settings);
     }
@@ -59,6 +63,7 @@ pub fn describe_source(s: KeySource) -> &'static str {
     match s {
         KeySource::Env => "env",
         KeySource::Keychain => "OS keychain (ctdozlite/llm-api-key)",
+        KeySource::Vault => "secrets.ctdo (AES-256-GCM)",
         KeySource::Settings => "app_settings.json (khuyên dời sang keychain)",
         KeySource::None => "chưa có",
     }

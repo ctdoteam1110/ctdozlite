@@ -816,23 +816,16 @@ pub fn generate_sync_public_key_for(uin: &str) -> String {
     use base64::Engine;
 
     let path = crate::account_manager::sync_rsa_path_for(uin);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(pem) = v.get("private_pem").and_then(|x| x.as_str()) {
-                if let Ok(priv_key) = PrivateKey::from_pkcs8_pem(pem) {
-                    let pub_key = PublicKey::from(&priv_key);
-                    if let Ok(der) = pub_key.to_public_key_der() {
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
-                        if let Ok(mut g) = CURRENT_SYNC_KEYS.lock() {
-                            *g = Some((priv_key, b64.clone()));
-                        }
-                        crate::logger::log_sync("rsa: dùng key đã lưu");
-                        return b64;
-                    }
+    if let Ok(Some(rec)) = crate::ctdo_vault::load_or_migrate_sync_rsa(uin) {
+        if let Ok(priv_key) = PrivateKey::from_pkcs8_pem(&rec.private_pem) {
+            let pub_key = PublicKey::from(&priv_key);
+            if let Ok(der) = pub_key.to_public_key_der() {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
+                if let Ok(mut g) = CURRENT_SYNC_KEYS.lock() {
+                    *g = Some((priv_key, b64.clone()));
                 }
+                crate::logger::log_sync("rsa: dùng key đã lưu");
+                return b64;
             }
         }
     }
@@ -842,9 +835,14 @@ pub fn generate_sync_public_key_for(uin: &str) -> String {
         if let Ok(der) = pub_key.to_public_key_der() {
             let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
             if let Ok(pem) = priv_key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF) {
-                let doc = serde_json::json!({ "private_pem": pem.as_str() });
-                let text = serde_json::to_string_pretty(&doc).unwrap_or_default();
-                let _ = crate::data_dir::write_private_atomic(&path, text.as_bytes());
+                let rec = crate::ctdo_vault::SyncRsaRecord {
+                    private_pem: pem.as_str().to_string(),
+                };
+                if crate::ctdo_vault::save_sync_rsa(uin, rec).is_err() {
+                    let doc = serde_json::json!({ "private_pem": pem.as_str() });
+                    let text = serde_json::to_string_pretty(&doc).unwrap_or_default();
+                    let _ = crate::data_dir::write_private_atomic(&path, text.as_bytes());
+                }
             }
             if let Ok(mut g) = CURRENT_SYNC_KEYS.lock() {
                 *g = Some((priv_key, b64.clone()));
@@ -3478,35 +3476,37 @@ fn hex_encode(bytes: &[u8]) -> String {
 fn load_or_create_identity_key(uin: &str) -> Result<SyncCurveKeyPair> {
     use base64::Engine;
     let path = crate::account_manager::sync_identity_path_for(uin);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut raw) = std::fs::read_to_string(&path) {
-        let parsed = serde_json::from_str::<serde_json::Value>(&raw);
-        raw.zeroize();
-        if let Ok(v) = parsed {
-            let dec = |k: &str| {
-                v.get(k)
-                    .and_then(|x| x.as_str())
-                    .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
-            };
-            if let (Some(pubk), Some(mut privk)) = (dec("public_key"), dec("private_key")) {
-                let kp_res = SyncCurveKeyPair::from_raw_parts(&pubk, &privk);
-                privk.zeroize();
-                if let Ok(kp) = kp_res {
-                    crate::logger::log_sync("ik: dùng identity key đã lưu");
-                    return Ok(kp);
-                }
+    if let Ok(Some(rec)) = crate::ctdo_vault::load_or_migrate_sync_identity(uin) {
+        let pubk = base64::engine::general_purpose::STANDARD
+            .decode(rec.public_key.trim())
+            .ok();
+        let privk = base64::engine::general_purpose::STANDARD
+            .decode(rec.private_key.trim())
+            .ok();
+        if let (Some(pubk), Some(mut privk)) = (pubk, privk) {
+            let kp_res = SyncCurveKeyPair::from_raw_parts(&pubk, &privk);
+            privk.zeroize();
+            if let Ok(kp) = kp_res {
+                crate::logger::log_sync("ik: dùng identity key đã lưu");
+                return Ok(kp);
             }
         }
     }
     let kp = SyncCurveKeyPair::generate()?;
-    let doc = serde_json::json!({
-        "public_key": base64::engine::general_purpose::STANDARD.encode(kp.pub_key_33),
-        "private_key": base64::engine::general_purpose::STANDARD.encode(kp.priv_key_32),
-    });
-    let text = Zeroizing::new(serde_json::to_string_pretty(&doc).unwrap_or_default());
-    let _ = crate::data_dir::write_private_atomic(&path, text.as_bytes());
+    let pub_b64 = base64::engine::general_purpose::STANDARD.encode(kp.pub_key_33);
+    let priv_b64 = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(kp.priv_key_32));
+    let rec = crate::ctdo_vault::SyncIdentityRecord {
+        public_key: pub_b64.clone(),
+        private_key: priv_b64.as_str().to_string(),
+    };
+    if crate::ctdo_vault::save_sync_identity(uin, rec).is_err() {
+        let doc = serde_json::json!({
+            "public_key": pub_b64,
+            "private_key": priv_b64.as_str(),
+        });
+        let text = Zeroizing::new(serde_json::to_string_pretty(&doc).unwrap_or_default());
+        let _ = crate::data_dir::write_private_atomic(&path, text.as_bytes());
+    }
     crate::logger::log_sync("ik: đã gen identity key mới + lưu");
     Ok(kp)
 }

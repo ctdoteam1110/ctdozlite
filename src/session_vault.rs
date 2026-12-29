@@ -554,3 +554,13 @@ fn wrap_dek(dek: &[u8; KEY_LEN]) -> Result<(String, Vec<u8>)> {
 fn unwrap_dek(backend: &str, wrapped: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
     platform::unwrap_dek(backend, wrapped)
 }
+
+/// Wrap a 256-bit data encryption key using the active OS vault backend.
+pub(crate) fn wrap_data_key(dek: &[u8; KEY_LEN]) -> Result<(String, Vec<u8>)> {
+    wrap_dek(dek)
+}
+
+/// Unwrap a 256-bit data encryption key previously sealed by [`wrap_data_key`].
+pub(crate) fn unwrap_data_key(backend: &str, wrapped: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    unwrap_dek(backend, wrapped)
+}

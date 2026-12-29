@@ -2906,6 +2906,17 @@ impl AppSettings {
         settings.pinned_threads =
             crate::chat::sanitize_pinned_thread_ids(&settings.pinned_threads);
         settings.normalize_muted_threads_at(crate::login::unix_now() as i64);
+        let (resolved_key, should_strip_key) =
+            crate::ctdo_vault::load_or_migrate_llm_api_key(&settings.llm_api_key);
+        settings.llm_api_key = resolved_key;
+        if should_strip_key {
+            if let Ok(json) = settings.serialized_for_save_with_llm_key(true) {
+                let _ = crate::data_dir::write_private_atomic(
+                    std::path::Path::new("app_settings.json"),
+                    json.as_bytes(),
+                );
+            }
+        }
         crate::storage_manager::set_storage_root(&settings.storage_root);
         settings
     }
@@ -3019,16 +3030,24 @@ impl AppSettings {
         };
     }
 
-    fn serialized_for_save(&self) -> serde_json::Result<String> {
+    fn serialized_for_save_with_llm_key(&self, strip_llm_key: bool) -> serde_json::Result<String> {
         let mut to_save = self.clone();
         if crate::account_manager::is_safe_uin(&self.preferences_owner_uin) {
             to_save.save_account_preferences(&self.preferences_owner_uin);
         }
+        if strip_llm_key {
+            to_save.llm_api_key.clear();
+        }
         serde_json::to_string_pretty(&to_save)
     }
 
+    fn serialized_for_save(&self) -> serde_json::Result<String> {
+        self.serialized_for_save_with_llm_key(false)
+    }
+
     fn save(&self) {
-        if let Ok(json) = self.serialized_for_save() {
+        let sealed_ok = crate::ctdo_vault::save_llm_api_key(&self.llm_api_key).is_ok();
+        if let Ok(json) = self.serialized_for_save_with_llm_key(sealed_ok) {
             #[cfg(windows)]
             worker::save_app_settings(json);
             #[cfg(not(windows))]

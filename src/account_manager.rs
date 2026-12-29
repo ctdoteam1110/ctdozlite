@@ -67,6 +67,16 @@ fn threads_snapshot_path_in(data_dir: &Path, uin: &str) -> PathBuf {
     accounts_dir_in(data_dir).join(format!("{uin}_threads.json"))
 }
 
+/// Return the isolated encrypted `.ctdo` account vault path (`<data_dir>/accounts/<uin>_vault.ctdo`).
+pub fn account_vault_path_in(data_dir: &Path, uin: &str) -> PathBuf {
+    accounts_dir_in(data_dir).join(format!("{uin}_vault.ctdo"))
+}
+
+/// Return the isolated encrypted `.ctdo` account vault path (`accounts/<uin>_vault.ctdo`).
+pub fn account_vault_path(uin: &str) -> PathBuf {
+    account_vault_path_in(Path::new("."), uin)
+}
+
 /// Copy the live `session.json` under `data_dir` over the snapshot of `uin` without taking
 /// [`CREDENTIAL_WIPE_LOCK`]; callers must already hold it.
 fn refresh_session_snapshot_unlocked(data_dir: &Path, uin: &str) -> Result<bool> {
@@ -631,7 +641,14 @@ pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
         errors.push(format!("{}: {e}", session_file.display()));
     }
 
-    for suffix in ["_threads.json", "_history.db", "_history.db-wal", "_history.db-shm"] {
+    for suffix in [
+        "_threads.json",
+        "_vault.ctdo",
+        "_history.db",
+        "_history.db-wal",
+        "_history.db-shm",
+        "_history.ctdo",
+    ] {
         let target = dir.join(format!("{uin}{suffix}"));
         if let Err(e) = remove_file_if_exists(&target) {
             errors.push(format!("{}: {e}", target.display()));

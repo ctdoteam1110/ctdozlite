@@ -339,6 +339,7 @@ fn is_data_entry(name: &str) -> bool {
     NAMES.contains(&name)
         || (name.starts_with("session") && name.ends_with(".json"))
         || (name.starts_with("threads_cache") && name.ends_with(".json"))
+        || name.ends_with(".ctdo")
 }
 
 /// A folder counts as holding app data when it has a session, a history DB or accounts.

@@ -2872,22 +2872,40 @@ pub(crate) fn has_saved_account_snapshots() -> bool {
     let Ok(entries) = std::fs::read_dir("accounts") else {
         return false;
     };
-    entries
-        .flatten()
-        .any(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
+    entries.flatten().any(|entry| {
+        matches!(
+            entry.path().extension().and_then(|ext| ext.to_str()),
+            Some("json" | "ctdo")
+        )
+    })
 }
 
-/// Load locally cached conversations scoped strictly to `uin` (`accounts/<uin>_threads.json`),
+/// Load locally cached conversations scoped strictly to `uin` (`accounts/<uin>_vault.ctdo`),
+/// migrating legacy `accounts/<uin>_threads.json` only after verified encrypted write, and
 /// falling back to legacy `threads_cache.json` ONLY when no saved account snapshots exist yet.
 pub fn load_threads_cache_for(uin: &str) -> Vec<Thread> {
     if crate::account_manager::is_safe_uin(uin) {
         return with_account_storage_lock(|| {
+            if let Ok(Some(mut threads)) = crate::ctdo_vault::load_account_threads(uin) {
+                deduplicate_threads(&mut threads, None);
+                repair_poll_notices(&mut threads);
+                prune_invalid_placeholder_threads(&mut threads);
+                return threads;
+            }
             let acc_path = crate::account_manager::threads_snapshot_path(uin);
             if let Ok(text) = std::fs::read_to_string(&acc_path) {
                 if let Ok(mut threads) = serde_json::from_str::<Vec<Thread>>(&text) {
                     deduplicate_threads(&mut threads, None);
                     repair_poll_notices(&mut threads);
                     prune_invalid_placeholder_threads(&mut threads);
+                    let slim: Vec<Thread> = threads
+                        .iter()
+                        .filter(|t| !t.id.trim().is_empty() && t.id.trim() != "0")
+                        .map(Thread::summary_clone)
+                        .collect();
+                    if crate::ctdo_vault::save_account_threads(uin, &slim).is_ok() {
+                        let _ = std::fs::remove_file(&acc_path);
+                    }
                     return threads;
                 }
             }
@@ -2943,12 +2961,37 @@ pub fn load_gui_thread_summaries(uin: &str, cloud_id: &str) -> anyhow::Result<Ve
             }
         }
 
+        if let Ok(Some(vault_threads)) = crate::ctdo_vault::load_account_threads(uin) {
+            if summaries.is_empty() {
+                summaries = vault_threads;
+            } else {
+                for vt in vault_threads {
+                    if !summaries.iter().any(|existing| existing.id == vt.id) {
+                        summaries.push(vt);
+                    }
+                }
+            }
+        }
+
         store.hydrate_gui_thread_summaries(&mut summaries, cloud_id)?;
         prune_invalid_placeholder_threads(&mut summaries);
-        if has_pending {
-            let compact = serde_json::to_vec(&summaries)?;
-            crate::data_dir::write_private_atomic(&snapshot, &compact)?;
-            std::fs::remove_file(pending)?;
+        if has_pending || snapshot.exists() || !summaries.is_empty() {
+            match crate::ctdo_vault::save_account_threads(uin, &summaries) {
+                Ok(()) => {
+                    if pending.exists() {
+                        std::fs::remove_file(&pending)?;
+                    }
+                    if snapshot.exists() {
+                        std::fs::remove_file(&snapshot)?;
+                    }
+                }
+                Err(_) if has_pending => {
+                    let compact = serde_json::to_vec(&summaries)?;
+                    crate::data_dir::write_private_atomic(&snapshot, &compact)?;
+                    std::fs::remove_file(&pending)?;
+                }
+                Err(_) => {}
+            }
         }
         Ok(summaries)
     })
@@ -3033,7 +3076,7 @@ pub fn load_threads_cache() -> Vec<Thread> {
     Vec::new()
 }
 
-/// Persist summary-only thread-list metadata strictly to `accounts/<uin>_threads.json` when `uin` is valid.
+/// Persist summary-only thread-list metadata strictly to `accounts/<uin>_vault.ctdo` when `uin` is valid.
 pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
     if !crate::account_manager::is_safe_uin(uin) {
         return;
@@ -3044,10 +3087,14 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
         .map(Thread::summary_clone)
         .collect();
     with_account_storage_lock(|| {
+        let legacy_path = crate::account_manager::threads_snapshot_path(uin);
+        if crate::ctdo_vault::save_account_threads(uin, &slim).is_ok() {
+            let _ = std::fs::remove_file(&legacy_path);
+            return;
+        }
         if let Ok(text) = serde_json::to_string(&slim) {
             let _ = std::fs::create_dir_all("accounts");
-            let path = crate::account_manager::threads_snapshot_path(uin);
-            let _ = crate::data_dir::write_private_atomic(&path, text.as_bytes());
+            let _ = crate::data_dir::write_private_atomic(&legacy_path, text.as_bytes());
         }
     });
 }

@@ -290,21 +290,33 @@ fn save_threads_cache_is_summary_only_and_refuses_unscoped_write() {
     );
 
     save_threads_cache_for("111000111", &sample_threads);
-    let raw = std::fs::read_to_string("accounts/111000111_threads.json").unwrap();
-    let parsed: Vec<Thread> = serde_json::from_str(&raw).unwrap();
+    assert!(
+        !std::path::Path::new("accounts/111000111_threads.json").exists(),
+        "plaintext accounts/<uin>_threads.json must not remain after saving encrypted vault"
+    );
+    let raw_vault = std::fs::read_to_string("accounts/111000111_vault.ctdo").unwrap();
+    assert!(
+        zalo_rust::ctdo_vault::is_ctdo_envelope(&raw_vault),
+        "accounts/<uin>_vault.ctdo must be a valid .ctdo envelope"
+    );
+    assert!(
+        !raw_vault.contains("Tin nhắn mới nhất") && !raw_vault.contains("Nguyễn Văn A"),
+        "vault ciphertext must not expose plaintext thread metadata"
+    );
+    let parsed = load_threads_cache_for("111000111");
     assert_eq!(parsed.len(), 1);
     assert!(
         parsed[0].messages.is_empty(),
-        "threads JSON must store summary metadata only"
+        "threads vault must store summary metadata only"
     );
     assert_eq!(parsed[0].presentation.last_message_ts, 1_795_977_700_000);
     assert_eq!(parsed[0].preview, "Tin nhắn mới nhất");
 
     std::fs::write("session.json", r#"{"login":{"uin":"111000111"}}"#).unwrap();
-    std::fs::write("threads_cache.json", &raw).unwrap();
+    std::fs::write("threads_cache.json", "[]").unwrap();
     assert!(
         load_threads_cache_for("").is_empty(),
-        "empty UIN must not fall back to root threads_cache.json when accounts/*.json exists"
+        "empty UIN must not fall back to root threads_cache.json when accounts/* exist"
     );
 }
 
