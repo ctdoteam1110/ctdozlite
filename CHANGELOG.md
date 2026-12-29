@@ -5,6 +5,34 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-29
+
+> **Bản phát hành chính thức `v0.2.1`:** Tổng hợp toàn bộ các nâng cấp ổn định, hiệu năng và sửa hơn 30 lỗi sau `v0.2.0` (qua các bản thử nghiệm `beta` → `beta2` → `beta3`), bao gồm giải mã ảnh JXL thuần Rust, upload tệp/ảnh song song 4 chunk, bảo vệ ảnh/voice chờ gửi khi đổi hội thoại, tự động lấy phiên bản mới trên trang chủ và hoàn thiện giao diện khóa ứng dụng, menu chuột phải, hẹn giờ/nhắc hẹn, chế độ dán Excel và tiếng Anh.
+
+### Tính năng mới & Hiệu năng
+
+- **Upload ảnh & tệp song song 4 chunk + tính MD5 nền (`7a4f0f8`):** Đẩy tốc độ gửi ảnh HD và tệp nhiều MB lên gấp 3–4 lần (`UPLOAD_CHUNK_CONCURRENCY = 4`, chunk cuối gửi sau cùng để server ghép chuẩn, MD5 chạy song song trên `spawn_blocking`, hiện toast tức thì khi bấm gửi).
+- **Giải mã ảnh JPEG XL (`.jxl`) thuần Rust & nâng cấp cache đĩa sang PNG (`#432`, [PR #439](https://github.com/ctdoteam1110/ctdozlite/pull/439), [PR #443](https://github.com/ctdoteam1110/ctdozlite/pull/443)):** Không cần cài `ffmpeg` ngoài; ngân sách `512 MiB` cho ảnh chat 8–16 MP, ghi cache PNG nguyên tử khi cuộn lại, nâng GPU `texture_lru` lên **64 MB**, lọc fetch ảnh ngoài viewport và chuyển URL dự phòng ngay lần lỗi đầu.
+- **Tự động nhận diện redirect CDN Zalo theo dạng URL (`#436`, [PR #438](https://github.com/ctdoteam1110/ctdozlite/pull/438)):** Hết lỗi tải/xem trước khi Zalo đổi shard CDN (`dlfl.vn → flchat.vn`), đồng thời giữ nguyên allowlist chặt cho URL khởi đầu và cookie host.
+- **Tự focus ô nhắn tin khi mở hội thoại (`#421`, [PR #443](https://github.com/ctdoteam1110/ctdozlite/pull/443)):** Bấm hội thoại ở sidebar hoặc mở từ thông báo hệ thống có thể gõ ngay mà không mất focus của tìm kiếm trong chat hay modal hẹn giờ.
+- **Bình chọn nhóm lưu SQLite, `@mention`/`@All`, chụp ảnh màn hình toàn cục (`Ctrl+Alt+S`), thông báo sự kiện nhóm & phóng to ảnh chờ gửi** (gộp từ `v0.2.1-beta`–`beta2`).
+- **Trang chủ `ctdozlite.ctdo.net` tự động đồng bộ GitHub Releases (`#442`, [PR #444](https://github.com/ctdoteam1110/ctdozlite/pull/444)):** Fetch tự động danh sách release mới nhất (cache 10 phút, fallback tĩnh) và tự deploy GitHub Pages khi có bản phát hành mới.
+
+### Sửa lỗi nổi bật
+
+- **Giữ tệp/ảnh/ghi âm chờ gửi đúng hội thoại khi đổi chat (`#384`, [PR #391](https://github.com/ctdoteam1110/ctdozlite/pull/391)):** Không còn gửi nhầm ảnh hoặc tin nhắn thoại sang cuộc trò chuyện mới, gắn session cho ảnh chụp màn hình để loại bỏ nếu đã khóa/đổi tài khoản.
+- **Chống tụt mốc đã đọc & chống trùng thông báo khi tắt/mở lại app (`#433`, [PR #443](https://github.com/ctdoteam1110/ctdozlite/pull/443)):** Ép tăng dần `last_read_msg_id` ở SQLite, retry/log lỗi `SendSeen`, flush DB khi thoát và thay `HashSet` cắt ngẫu nhiên bằng `BoundedIdSet` FIFO.
+- **Phân biệt nhóm bị giải tán / bị xóa / tự rời (`#422`, [PR #443](https://github.com/ctdoteam1110/ctdozlite/pull/443)):** Đọc `extraData`, lưu `group_exit_reason`, khóa ô nhập tin kèm lý do và ẩn nút gọi cho đến khi được thêm lại.
+- **Sửa kẹt clipboard ảnh >1 MB trên Linux X11 (`#420`, [PR #443](https://github.com/ctdoteam1110/ctdozlite/pull/443)):** Dùng `arboard` giữ quyền sở hữu PNG trên X11, giới hạn timeout 1500 ms + dừng subprocess treo và kiểm tra `TARGETS` để không nhận nhầm PNG là văn bản.
+- **Reply quote bấm toàn khung & fallback SQLite (`#435`, [PR #443](https://github.com/ctdoteam1110/ctdozlite/pull/443)):** Toàn bộ khối trích dẫn hiện con trỏ bàn tay, không bị nuốt click chọn chữ và tự nạp tin gốc từ SQLite nếu nằm ngoài RAM.
+- **Hộp thoại xác nhận bỏ ghim (`#434`, [PR #443](https://github.com/ctdoteam1110/ctdozlite/pull/443)):** Bảo vệ cả 3 lối bỏ ghim khỏi bấm nhầm trên banner, danh sách ghim và menu chuột phải.
+- **Sửa giờ nhóm cũ trên sidebar (`#419`), 33 mã emoticon Zalo (`#431`), ô mật khẩu & chấm PIN màn hình khóa (`#440`, `363290b`), và menu chuột phải lật lên trên / bỏ trùng nhắc hẹn / bỏ đường kẻ kép (`#441`, [PR #444](https://github.com/ctdoteam1110/ctdozlite/pull/444)).**
+- **Toàn bộ bản vá từ `v0.2.1-beta`, `beta2`, `beta3`:** Hẹn giờ & nhắc hẹn (`#386`, `#388`, `#393`, `#394`), chế độ dán Excel (`#401`), nối 3 công tắc Cài đặt (`#403`), dịch giao diện tiếng Anh (`#407`), sửa tin nhắn an toàn (`#389`), tìm kiếm FTS5 (`#396`), lịch sử sửa (`#397`), modal Thư mục chat (`#399`), CSV nhiều dòng (`#400`) và tách job build macOS `arm64`/`x86_64` song song trên `macos-14` (`ce2e82a`).
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@JayChauhan2](https://github.com/JayChauhan2), [@khanh-clumsy](https://github.com/khanh-clumsy), [@trungdev05](https://github.com/trungdev05), [@mvanhorn](https://github.com/mvanhorn), [@al-global-tech](https://github.com/al-global-tech) và toàn bộ người dùng đã báo lỗi chi tiết giúp hoàn thiện `v0.2.1`.
+
 ## [0.2.1-beta3] - 2026-12-28
 
 > **Bản thử nghiệm `v0.2.1-beta3`:** Hoàn tất toàn bộ các bản vá hẹn giờ & nhắc hẹn, chế độ dán bảng tính Excel (`image`/`text`/`ask`), nối đầy đủ 3 tùy chọn Cài đặt (hình nền avatar, tin nhắn nhanh `/`, tìm GIF), bản dịch giao diện tiếng Anh, sửa lỗi chỉnh sửa/thu hồi tin nhắn và xử lý cắt khung soạn tin khi mở thanh thông tin bên phải.

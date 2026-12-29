@@ -4414,6 +4414,133 @@ pub fn read_file_chunk(
     Ok(total)
 }
 
+/// Maximum parallel chunk uploads for multi-chunk Zalo photo/file uploads.
+/// Chunks `1..total_chunks` upload concurrently; the final chunk `total_chunks`
+/// runs last so the server assembles the complete file deterministically.
+pub const UPLOAD_CHUNK_CONCURRENCY: usize = 4;
+
+fn read_file_chunk_at(
+    path: &std::path::Path,
+    offset: u64,
+    max_len: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Seek;
+    let mut file = std::fs::File::open(path)?;
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    let _ = read_file_chunk(&mut file, &mut buf, max_len)?;
+    Ok(buf)
+}
+
+#[derive(Clone)]
+struct ChunkUploadSpec {
+    file_host: String,
+    upload_ep: String,
+    target_type: u8,
+    clean_target: String,
+    is_group: bool,
+    file_path: std::path::PathBuf,
+    file_name: String,
+    mime: String,
+    client_id: u64,
+    total_size: u64,
+    chunk_size: usize,
+    total_chunks: u64,
+    check_error_code: bool,
+}
+
+async fn upload_single_chunk(
+    s: &Session,
+    spec: &ChunkUploadSpec,
+    chunk_id: u64,
+) -> Result<Value> {
+    let offset = (chunk_id.saturating_sub(1)) * spec.chunk_size as u64;
+    let path_owned = spec.file_path.clone();
+    let chunk_size = spec.chunk_size;
+    let total_chunks = spec.total_chunks;
+    let chunk_buf = tokio::task::spawn_blocking(move || {
+        read_file_chunk_at(&path_owned, offset, chunk_size)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("đọc phần {chunk_id}/{total_chunks} thất bại: {e}"))??;
+    if chunk_buf.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("totalChunk".into(), json!(spec.total_chunks));
+    m.insert("fileName".into(), json!(&spec.file_name));
+    m.insert("clientId".into(), json!(spec.client_id));
+    m.insert("totalSize".into(), json!(spec.total_size));
+    m.insert("imei".into(), json!(s.imei));
+    m.insert("isE2EE".into(), json!(0));
+    m.insert("jxl".into(), json!(0));
+    m.insert("chunkId".into(), json!(chunk_id));
+    if spec.is_group {
+        m.insert("grid".into(), json!(&spec.clean_target));
+    } else {
+        m.insert("toid".into(), json!(&spec.clean_target));
+    }
+    let params = s.encoded_params(&Value::Object(m))?;
+    let url = format!(
+        "{}{}?{}&params={params}&type={}",
+        spec.file_host,
+        spec.upload_ep,
+        s.common_params(),
+        spec.target_type
+    );
+    let up_raw = s
+        .post_multipart(&url, "chunkContent", &spec.file_name, &spec.mime, &chunk_buf)
+        .await
+        .map_err(|e| anyhow::anyhow!("tải lên phần {chunk_id}/{total_chunks} thất bại: {e}"))?;
+    let dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
+    if spec.check_error_code {
+        if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = dec
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                return Err(crate::session::SessionError::new(code, msg).into());
+            }
+        }
+    }
+    Ok(dec)
+}
+
+async fn upload_chunks_concurrently(s: &Session, spec: &ChunkUploadSpec) -> Result<Value> {
+    if spec.total_chunks > 1 {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(UPLOAD_CHUNK_CONCURRENCY));
+        let mut set = tokio::task::JoinSet::new();
+        for chunk_id in 1..spec.total_chunks {
+            let permit = sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow::anyhow!("upload semaphore closed"))?;
+            let s_cl = s.clone();
+            let spec_cl = spec.clone();
+            set.spawn(async move {
+                let _permit = permit;
+                upload_single_chunk(&s_cl, &spec_cl, chunk_id).await
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    set.abort_all();
+                    return Err(e);
+                }
+                Err(e) => {
+                    set.abort_all();
+                    return Err(anyhow::anyhow!("upload task failed: {e}"));
+                }
+            }
+        }
+    }
+    upload_single_chunk(s, spec, spec.total_chunks).await
+}
+
 /// How long `send_attachment` waits for the `file_done` control event of an async file upload.
 const FILE_DONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 /// How long an unclaimed `file_done` event is kept for a waiter that registers late.
@@ -5069,8 +5196,7 @@ pub async fn send_attachment_in_layout(
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let mut upload_file = std::fs::File::open(file_path)?;
-    let total_size = upload_file.metadata()?.len();
+    let total_size = std::fs::metadata(file_path)?.len();
     if total_size == 0 {
         anyhow::bail!("Tập tin rỗng (0 byte)");
     }
@@ -5124,37 +5250,22 @@ pub async fn send_attachment_in_layout(
             "/api/message/photo_original/upload"
         };
 
-        let mut last_up_dec = Value::Null;
-        let mut chunk_buf = Vec::new();
-        for chunk_id in 1..=total_chunks {
-            let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
-            if read_len == 0 {
-                break;
-            }
-            let mut m = serde_json::Map::new();
-            m.insert("totalChunk".into(), json!(total_chunks));
-            m.insert("fileName".into(), json!(file_name));
-            m.insert("clientId".into(), json!(client_id));
-            m.insert("totalSize".into(), json!(total_size));
-            m.insert("imei".into(), json!(s.imei));
-            m.insert("isE2EE".into(), json!(0));
-            m.insert("jxl".into(), json!(0));
-            m.insert("chunkId".into(), json!(chunk_id));
-            if is_group {
-                m.insert("grid".into(), json!(clean_target));
-            } else {
-                m.insert("toid".into(), json!(clean_target));
-            }
-            let params = s.encoded_params(&Value::Object(m))?;
-            let url = format!(
-                "{file_host}{upload_ep}?{}&params={params}&type={target_type}",
-                s.common_params()
-            );
-            let up_raw = s
-                .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
-                .await?;
-            last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
-        }
+        let photo_spec = ChunkUploadSpec {
+            file_host: file_host.to_string(),
+            upload_ep: upload_ep.to_string(),
+            target_type,
+            clean_target: clean_target.to_string(),
+            is_group,
+            file_path: file_path.to_path_buf(),
+            file_name: file_name.clone(),
+            mime: mime.to_string(),
+            client_id,
+            total_size,
+            chunk_size,
+            total_chunks,
+            check_error_code: false,
+        };
+        let last_up_dec = upload_chunks_concurrently(s, &photo_spec).await?;
 
         let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
         let photo_id = pick_str(data_node, &["photoId", "clientFileId"]);
@@ -5354,53 +5465,33 @@ pub async fn send_attachment_in_layout(
         "txt" | "md" | "log" => "text/plain",
         _ => "application/octet-stream",
     };
-    let checksum = md5_hex_file(file_path)?;
+    let md5_path = file_path.to_path_buf();
+    let md5_task = tokio::task::spawn_blocking(move || md5_hex_file(&md5_path));
     let upload_ep = if is_group {
         "/api/group/asyncfile/upload"
     } else {
         "/api/message/asyncfile/upload"
     };
 
-    let mut last_up_dec = Value::Null;
-    let mut chunk_buf = Vec::new();
-    for chunk_id in 1..=total_chunks {
-        let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
-        if read_len == 0 {
-            break;
-        }
-        let mut m = serde_json::Map::new();
-        m.insert("totalChunk".into(), json!(total_chunks));
-        m.insert("fileName".into(), json!(file_name));
-        m.insert("clientId".into(), json!(client_id));
-        m.insert("totalSize".into(), json!(total_size));
-        m.insert("imei".into(), json!(s.imei));
-        m.insert("isE2EE".into(), json!(0));
-        m.insert("chunkId".into(), json!(chunk_id));
-        if is_group {
-            m.insert("grid".into(), json!(clean_target));
-        } else {
-            m.insert("toid".into(), json!(clean_target));
-        }
-        let params = s.encoded_params(&Value::Object(m))?;
-        let url = format!(
-            "{file_host}{upload_ep}?{}&params={params}&type={target_type}",
-            s.common_params()
-        );
-        let up_raw = s
-            .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
-            .await
-            .map_err(|e| anyhow::anyhow!("tải lên phần {chunk_id}/{total_chunks} thất bại: {e}"))?;
-        last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
-        if let Some(code) = last_up_dec.get("error_code").and_then(Value::as_i64) {
-            if code != 0 {
-                let msg = last_up_dec
-                    .get("error_message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                return Err(crate::session::SessionError::new(code, msg).into());
-            }
-        }
-    }
+    let file_spec = ChunkUploadSpec {
+        file_host: file_host.to_string(),
+        upload_ep: upload_ep.to_string(),
+        target_type,
+        clean_target: clean_target.to_string(),
+        is_group,
+        file_path: file_path.to_path_buf(),
+        file_name: file_name.clone(),
+        mime: mime.to_string(),
+        client_id,
+        total_size,
+        chunk_size,
+        total_chunks,
+        check_error_code: true,
+    };
+    let last_up_dec = upload_chunks_concurrently(s, &file_spec).await?;
+    let checksum = md5_task
+        .await
+        .map_err(|e| anyhow::anyhow!("tính MD5 tập tin thất bại: {e}"))??;
 
     let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
     let file_id = pick_str(data_node, &["fileId", "clientFileId"]).filter(|id| id != "-1");

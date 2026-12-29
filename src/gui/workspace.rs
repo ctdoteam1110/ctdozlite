@@ -13815,12 +13815,18 @@ impl ZaloGuiApp {
                                         self.composer_sticker_selected = None;
                                         response.request_focus();
                                         if let Some(tx) = WORKER_TX.get() {
+                                            let count = paths.len();
                                             let _ = tx.send(WorkerCmd::SendAttachments {
                                                 to_id: thread_id.clone(),
                                                 is_group,
                                                 paths,
                                                 caption: cap,
                                                 original_hd: self.send_hd_original,
+                                            });
+                                            self.show_toast(if count > 1 {
+                                                format!("⏳ Đang tải lên {count} tệp đính kèm…")
+                                            } else {
+                                                "⏳ Đang tải lên tệp đính kèm…".to_string()
                                             });
                                         }
                                     } else if (send_clicked || enter_pressed)

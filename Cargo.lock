@@ -1533,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "ctdozlite"
-version = "0.2.1-beta3"
+version = "0.2.1"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",

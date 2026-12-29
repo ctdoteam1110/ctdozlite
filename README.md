@@ -29,9 +29,13 @@ Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối 
 
 ---
 
-## Có gì mới trong v0.2.0
+## Có gì mới trong v0.2.1
 
-- **Chính thức ([`v0.2.0`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.0) — `eframe`/`egui 0.38.1`):**
+- **Chính thức ([`v0.2.1`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.1) — `eframe`/`egui 0.38.1`):**
+  - **Upload ảnh/tệp song song 4 chunk & giải mã JXL thuần Rust (`#432`, `#436`, `#438`, `#439`, `7a4f0f8`):** Tải lên đa luồng kèm tính MD5 chạy nền, hỗ trợ CDN redirect mới (`dlfl.vn → flchat.vn`), decode `.jxl` không cần `ffmpeg`, tự đổi cache đĩa sang PNG và nâng GPU `texture_lru` lên **64 MB**.
+  - **Trải nghiệm nhắn tin & bảo mật hoàn thiện (`#384`, `#421`, `#433`, `#434`, `#435`, `#440`, `#441`):** Giữ ảnh/voice chờ gửi đúng hội thoại khi đổi chat, tự focus ô nhắn tin khi mở chat, reply quote bấm toàn khung + fallback SQLite, modal xác nhận bỏ ghim, menu chuột phải tự lật lên trên, mốc đã đọc monotonic chống trùng thông báo và modal khóa bảo mật sắc nét (chấm PIN vector + footer ghim đáy).
+  - **Hẹn giờ/Nhắc hẹn, Dán Excel, Tùy chọn Cài đặt, Tiếng Anh & Linux X11 (`#386`–`#407`, `#419`, `#420`, `#422`, `#431`):** Chế độ dán bảng tính Excel (`image`/`text`/`ask`), nối đầy đủ hình nền avatar / tin nhắn nhanh `/` / tìm GIF, mở rộng bản dịch tiếng Anh, sửa 33 mã emoticon Zalo, phân biệt giải tán/bị xóa/tự rời nhóm và hết kẹt clipboard ảnh >1 MB trên Linux X11. Xem chi tiết tại [Changelog v0.2.1](CHANGELOG.md#021---2026-12-29).
+- **Chính thức trước đó ([`v0.2.0`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.0) — `eframe`/`egui 0.38.1`):**
   - **Chủ đề (Theme Engine) & Nền tảng Plugin/Extension thuần Rust (`plugin/theme` + `plugin/extension`):** Hỗ trợ chủ đề Giáng sinh, Tết, Trung thu kèm hiệu ứng nền 0% CPU khi ẩn; kiến trúc Extension kiểu Chrome/Obsidian (Kho cộng đồng cookieless, JSON-RPC sidecar host, native `egui` UI Kit, 3 gói khởi đầu `quick-replies-vi`, `cyberpunk-neon`, `halloween-night`).
   - **Định dạng văn bản RTF (`Ctrl+Shift+X`) & ~85 mã cảm xúc Zalo cổ điển:** In đậm/nghiêng/gạch chân/màu chữ theo vùng chọn ngay trong khung nhập + đầy đủ `:B`, `:D`, `:)`, `/-beer`…
   - **Windows 11 WinRT Toast (`#288`) & Huy hiệu chưa đọc trên Taskbar/Dock (`#354`):** Thông báo góc gốc Windows 11 kèm logo app, avatar tròn, trả lời nhanh và badge số tin chưa đọc trên Taskbar Windows / Dock macOS.
