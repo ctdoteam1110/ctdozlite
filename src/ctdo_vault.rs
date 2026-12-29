@@ -83,8 +83,32 @@ pub struct AppSecretsPayload {
     pub llm_api_key: String,
 }
 
-fn fill_csprng(dst: &mut [u8]) -> Result<()> {
-    getrandom::fill(dst).map_err(|e| anyhow::anyhow!("OS CSPRNG error: {e}"))
+fn random_u64() -> Result<u64> {
+    getrandom::u64().map_err(|e| anyhow::anyhow!("OS CSPRNG error: {e}"))
+}
+
+fn random_u32() -> Result<u32> {
+    getrandom::u32().map_err(|e| anyhow::anyhow!("OS CSPRNG error: {e}"))
+}
+
+fn random_iv() -> Result<[u8; IV_LEN]> {
+    let hi = random_u64()?.to_ne_bytes();
+    let lo = random_u32()?.to_ne_bytes();
+    Ok([
+        hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7], lo[0], lo[1], lo[2], lo[3],
+    ])
+}
+
+fn random_key_256() -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    let b0 = Zeroizing::new(random_u64()?.to_ne_bytes());
+    let b1 = Zeroizing::new(random_u64()?.to_ne_bytes());
+    let b2 = Zeroizing::new(random_u64()?.to_ne_bytes());
+    let b3 = Zeroizing::new(random_u64()?.to_ne_bytes());
+    Ok(Zeroizing::new([
+        b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7], b1[0], b1[1], b1[2], b1[3], b1[4],
+        b1[5], b1[6], b1[7], b2[0], b2[1], b2[2], b2[3], b2[4], b2[5], b2[6], b2[7], b3[0], b3[1],
+        b3[2], b3[3], b3[4], b3[5], b3[6], b3[7],
+    ]))
 }
 
 fn envelope_aad(backend: &str, purpose: &str) -> Vec<u8> {
@@ -142,10 +166,8 @@ pub fn is_ctdo_envelope(raw: &str) -> bool {
 
 /// Encrypt `plaintext` into a `.ctdo` AES-256-GCM envelope bound to `purpose`.
 pub fn seal_ctdo_bytes(purpose: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-    let mut dek = Zeroizing::new([0u8; KEY_LEN]);
-    fill_csprng(&mut *dek)?;
-    let mut iv = [0u8; IV_LEN];
-    fill_csprng(&mut iv)?;
+    let dek = random_key_256()?;
+    let iv = random_iv()?;
 
     let (backend, wrapped_key) = crate::session_vault::wrap_data_key(&dek)?;
     let aad = envelope_aad(&backend, purpose);
@@ -649,8 +671,7 @@ pub fn get_or_create_db_key_hex(uin: &str) -> Result<Zeroizing<String>> {
             return Ok(normalized);
         }
     }
-    let mut raw_key = Zeroizing::new([0u8; KEY_LEN]);
-    fill_csprng(&mut *raw_key)?;
+    let raw_key = random_key_256()?;
     let key_hex = Zeroizing::new(encode_hex_lower(&*raw_key));
     payload.db_key_hex = Some(key_hex.as_str().to_string());
     save_account_vault_unlocked(&vault_path, uin, &mut payload)?;
