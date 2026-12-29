@@ -2506,6 +2506,15 @@ pub fn merge_thread_into(
     incoming: Thread,
     incoming_id_is_authoritative: bool,
 ) {
+    merge_thread_into_inner(target, incoming, incoming_id_is_authoritative, false);
+}
+
+fn merge_thread_into_inner(
+    target: &mut Thread,
+    incoming: Thread,
+    incoming_id_is_authoritative: bool,
+    keep_delete_events: bool,
+) {
     let same_thread = !target.id.is_empty() && target.id == incoming.id;
     if incoming.presentation.posting_restricted.is_some() {
         target.presentation.posting_restricted = incoming.presentation.posting_restricted;
@@ -2558,7 +2567,9 @@ pub fn merge_thread_into(
     }
 
     for msg in incoming.messages {
-        if msg.text == "sendBubbleMessage" || is_hidden_deleted_or_empty_message(&msg) {
+        let skip_hidden = is_hidden_deleted_or_empty_message(&msg)
+            && !(keep_delete_events && msg.kind == crate::message_model::MessageKind::Delete);
+        if msg.text == "sendBubbleMessage" || skip_hidden {
             continue;
         }
         let found = identities.find_in_thread(&target.messages, &msg, same_thread).or_else(|| {
@@ -2699,6 +2710,7 @@ pub fn merge_thread_into(
     for m in target.messages.iter() {
         if !m.is_outgoing
             && m.kind != crate::message_model::MessageKind::System
+            && m.kind != crate::message_model::MessageKind::Delete
             && m.ts > latest_incoming_ts
         {
             latest_incoming_ts = m.ts;
@@ -2722,7 +2734,12 @@ pub fn merge_thread_into(
     }
 
     repair_thread_quote_replies(&mut target.messages);
-    if let Some(newest) = target.messages.last() {
+    if let Some(newest) = target
+        .messages
+        .iter()
+        .rev()
+        .find(|m| !is_hidden_deleted_or_empty_message(m))
+    {
         if !newest.text.is_empty() {
             let resolved = resolve_thread_preview_source(&newest.text, Some(newest));
             target.preview = resolved.replace('\n', " ");
@@ -13113,7 +13130,7 @@ pub fn merge_group_history(thread: &mut Thread, resp: &Value) {
     if parsed_msgs.is_empty() {
         return;
     }
-    merge_thread_into(
+    merge_thread_into_inner(
         thread,
         Thread {
             id: thread.id.clone(),
@@ -13122,6 +13139,7 @@ pub fn merge_group_history(thread: &mut Thread, resp: &Value) {
             ..Default::default()
         },
         false,
+        true,
     );
 }
 
