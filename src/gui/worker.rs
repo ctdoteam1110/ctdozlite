@@ -2447,6 +2447,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
     let map_tile_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(
         crate::media_resources::ACTIVE_JOBS,
     ));
+    let preferred_map_base_idx =
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     let gui_tx_spawn_err = gui_tx.clone();
     if let Err(err) = std::thread::Builder::new()
@@ -8215,6 +8217,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         } => {
                             let client_opt = map_http_client.clone();
                             let sem = map_tile_sem.clone();
+                            let preferred_idx = preferred_map_base_idx.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
@@ -8236,9 +8239,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 };
                                 let cache_dir =
                                     crate::storage_manager::cache_root().join("map_tiles");
-                                match crate::location::fetch_and_stitch_map_preview(
+                                let bases = crate::endpoints::MAP_TILE_FALLBACK_BASES;
+                                let start = if bases.is_empty() {
+                                    0
+                                } else {
+                                    preferred_idx.load(std::sync::atomic::Ordering::Relaxed)
+                                        % bases.len()
+                                };
+                                let mut ordered = Vec::with_capacity(bases.len());
+                                for offset in 0..bases.len() {
+                                    ordered.push(bases[(start + offset) % bases.len()]);
+                                }
+                                match crate::location::fetch_and_stitch_map_preview_with_fallbacks(
                                     &client,
-                                    crate::endpoints::OSM_TILE_BASE,
+                                    &ordered,
                                     crate::location::MapPreviewRequest {
                                         lat,
                                         lon,
@@ -8250,7 +8264,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 )
                                 .await
                                 {
-                                    Ok(rgba) => {
+                                    Ok((rgba, offset)) => {
+                                        if !bases.is_empty() {
+                                            preferred_idx.store(
+                                                (start + offset) % bases.len(),
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                        }
                                         let size =
                                             [rgba.width() as usize, rgba.height() as usize];
                                         let pixels = rgba.as_flat_samples();

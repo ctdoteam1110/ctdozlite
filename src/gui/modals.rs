@@ -15802,7 +15802,8 @@ impl ZaloGuiApp {
 
         let screen_rect = ctx.content_rect();
         let viewer_top = (screen_rect.top() + 32.0).min(screen_rect.bottom());
-        let toolbar_h = 46.0_f32;
+        let toolbar_h = 54.0_f32;
+        let dock_reserve = 72.0_f32;
         let toolbar_rect = Rect::from_min_max(
             Pos2::new(screen_rect.left(), viewer_top),
             Pos2::new(
@@ -15815,6 +15816,8 @@ impl ZaloGuiApp {
             screen_rect.max,
         );
         let mut should_close = false;
+        let mut trigger_retry = false;
+        let mut copied_coords = false;
 
         let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.1 {
@@ -15830,12 +15833,12 @@ impl ZaloGuiApp {
             }
         }
 
-        let raw_w = (stage_area_rect.width() - 48.0).clamp(320.0, 768.0).round() as u32;
-        let raw_h = (stage_area_rect.height() - 48.0)
-            .clamp(240.0, 512.0)
+        let raw_w = (stage_area_rect.width() - 64.0).clamp(320.0, 896.0).round() as u32;
+        let raw_h = (stage_area_rect.height() - dock_reserve - 40.0)
+            .clamp(224.0, 544.0)
             .round() as u32;
-        let map_w = ((raw_w / 32) * 32).clamp(320, 768);
-        let map_h = ((raw_h / 32) * 32).clamp(224, 512);
+        let map_w = ((raw_w / 32) * 32).clamp(320, 896);
+        let map_h = ((raw_h / 32) * 32).clamp(224, 544);
         let tex_key = crate::location::map_preview_cache_key(
             viewer.center_lat,
             viewer.center_lon,
@@ -15869,6 +15872,32 @@ impl ZaloGuiApp {
         let active_tex = self.map_textures.get(&tex_key).cloned();
         let failed_err = self.failed_maps.get(&tex_key).cloned();
         let coords_text = crate::location::format_coords(viewer.lat, viewer.lon);
+        let heading = viewer
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Bản đồ vị trí")
+            .to_string();
+        let mut meta_parts = vec![coords_text.clone()];
+        if let Some(addr) = viewer
+            .address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta_parts.push(addr.to_string());
+        }
+        if !viewer.sender.is_empty() {
+            let by = if viewer.time.is_empty() {
+                viewer.sender.clone()
+            } else {
+                format!("{} · {}", viewer.sender, viewer.time)
+            };
+            meta_parts.push(by);
+        }
+        let meta_line = meta_parts.join(" · ");
+        let full_tooltip = format!("{heading}\n{meta_line}");
 
         egui::Area::new(Id::new("map_viewer_backdrop"))
             .order(egui::Order::Foreground)
@@ -15885,8 +15914,10 @@ impl ZaloGuiApp {
                 };
                 painter.rect_filled(bg_rect, CornerRadius::ZERO, bg_col);
 
+                let map_area_h = (bg_rect.height() - dock_reserve).max(map_h as f32 + 16.0);
+                let map_center = Pos2::new(bg_rect.center().x, bg_rect.top() + map_area_h * 0.5);
                 let map_rect =
-                    Rect::from_center_size(bg_rect.center(), Vec2::new(map_w as f32, map_h as f32));
+                    Rect::from_center_size(map_center, Vec2::new(map_w as f32, map_h as f32));
                 let map_painter = ui.painter().with_clip_rect(map_rect);
 
                 if bg_resp.dragged() {
@@ -15929,25 +15960,43 @@ impl ZaloGuiApp {
                     );
                 } else {
                     messages::paint_map_fallback_grid(&map_painter, map_rect, pal.is_dark);
-                    let status_text = failed_err.as_deref().unwrap_or("Đang tải bản đồ chi tiết…");
+                    let status_text = failed_err
+                        .as_deref()
+                        .map(|err| format!("{err} · bấm để thử lại"))
+                        .unwrap_or_else(|| "Đang tải bản đồ chi tiết…".to_string());
                     let galley = ui.fonts_mut(|f| {
                         f.layout_no_wrap(
-                            status_text.to_string(),
-                            FontId::proportional(13.0),
+                            status_text,
+                            FontId::proportional(12.5),
                             Color32::WHITE,
                         )
                     });
                     let badge_rect = Rect::from_center_size(
-                        Pos2::new(map_rect.center().x, map_rect.bottom() - 28.0),
-                        galley.size() + Vec2::new(20.0, 10.0),
+                        Pos2::new(map_rect.center().x, map_rect.bottom() - 32.0),
+                        galley.size() + Vec2::new(22.0, 12.0),
                     );
-                    map_painter.rect_filled(
-                        badge_rect,
-                        CornerRadius::same(12),
-                        Color32::from_rgba_unmultiplied(15, 23, 42, 200),
-                    );
+                    if failed_err.is_some() {
+                        let badge_resp = ui
+                            .interact(badge_rect, Id::new("map_viewer_retry_badge"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let badge_bg = if badge_resp.hovered() {
+                            pal.primary
+                        } else {
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 215)
+                        };
+                        map_painter.rect_filled(badge_rect, CornerRadius::same(14), badge_bg);
+                        if badge_resp.clicked() {
+                            trigger_retry = true;
+                        }
+                    } else {
+                        map_painter.rect_filled(
+                            badge_rect,
+                            CornerRadius::same(14),
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 200),
+                        );
+                    }
                     map_painter.galley(
-                        badge_rect.min + Vec2::new(10.0, 5.0),
+                        badge_rect.min + Vec2::new(11.0, 6.0),
                         galley,
                         Color32::WHITE,
                     );
@@ -15976,7 +16025,7 @@ impl ZaloGuiApp {
 
                 let attr_galley = ui.fonts_mut(|f| {
                     f.layout_no_wrap(
-                        "© OpenStreetMap contributors".to_string(),
+                        "© OpenStreetMap · © CARTO".to_string(),
                         FontId::proportional(10.5),
                         Color32::from_rgb(30, 41, 59),
                     )
@@ -16009,124 +16058,306 @@ impl ZaloGuiApp {
             });
 
         egui::Area::new(Id::new("map_viewer_toolbar"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .constrain(false)
             .fixed_pos(toolbar_rect.min)
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 240))
-                    .inner_margin(Margin::symmetric(14, 6))
+                    .fill(pal.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .inner_margin(Margin::symmetric(16, 7))
                     .show(ui, |ui| {
-                        ui.set_min_size(Vec2::new(toolbar_rect.width(), toolbar_h - 12.0));
-                        ui.horizontal(|ui| {
-                            let heading = viewer
-                                .title
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("Bản đồ vị trí");
-                            ui.label(
-                                RichText::new(format!("{} {heading}", lucide::PIN))
-                                    .size(14.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                            let mut meta_parts =
-                                vec![format!("({coords_text}) · z{}", viewer.zoom)];
-                            if let Some(addr) = viewer
-                                .address
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                meta_parts.push(addr.to_string());
-                            }
-                            if !viewer.sender.is_empty() {
-                                let by = if viewer.time.is_empty() {
-                                    viewer.sender.clone()
-                                } else {
-                                    format!("{} · {}", viewer.sender, viewer.time)
-                                };
-                                meta_parts.push(by);
-                            }
-                            ui.label(
-                                RichText::new(meta_parts.join(" · "))
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(186, 200, 220)),
+                        let inner_w = (toolbar_rect.width() - 32.0).max(200.0);
+                        let inner_h = (toolbar_h - 14.0).max(32.0);
+                        ui.set_min_size(Vec2::new(inner_w, inner_h));
+                        ui.set_max_size(Vec2::new(inner_w, inner_h));
+
+                        let copy_compact = inner_w < 640.0;
+                        let copy_w = if copy_compact { 84.0_f32 } else { 138.0_f32 };
+                        let close_w = 78.0_f32;
+                        let right_w = copy_w + close_w + 16.0;
+                        let left_w = (inner_w - right_w - 12.0).max(100.0);
+
+                        ui.horizontal_centered(|ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(left_w, inner_h),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_clip_rect(ui.max_rect());
+                                    let (badge_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                                    ui.painter().rect_filled(
+                                        badge_r,
+                                        CornerRadius::same(6),
+                                        pal.bg_elevated,
+                                    );
+                                    draw_lucide_icon(
+                                        ui.painter(),
+                                        badge_r.center(),
+                                        lucide::PIN,
+                                        15.0,
+                                        pal.primary_hover,
+                                    );
+                                    ui.add_space(6.0);
+                                    let text_w = (left_w - 38.0).max(60.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(text_w, inner_h),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_max_width(text_w);
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&heading)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(pal.text_primary),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&full_tooltip);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&meta_line)
+                                                        .size(11.5)
+                                                        .color(pal.text_muted),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&full_tooltip);
+                                        },
+                                    );
+                                },
                             );
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button(format!("{} Đóng", lucide::X)).clicked() {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let close_btn = egui::Button::new(
+                                    RichText::new(format!("{} Đóng", lucide::X))
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                )
+                                .fill(pal.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(close_w, 30.0));
+                                if ui
+                                    .add(close_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Đóng bản đồ (Esc)")
+                                    .clicked()
+                                {
                                     should_close = true;
                                 }
+
+                                let copy_label = if copy_compact {
+                                    format!("{} Tọa độ", lucide::COPY)
+                                } else {
+                                    format!("{} Sao chép tọa độ", lucide::COPY)
+                                };
+                                let copy_btn = egui::Button::new(
+                                    RichText::new(copy_label)
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                )
+                                .fill(pal.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(copy_w, 30.0));
                                 if ui
-                                    .button(format!("{} Sao chép tọa độ", lucide::COPY))
+                                    .add(copy_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(format!("Sao chép {coords_text}"))
                                     .clicked()
                                 {
-                                    ctx.copy_text(coords_text.clone());
-                                    self.show_toast("Đã sao chép tọa độ".to_string());
-                                }
-                                if ui
-                                    .button(format!("{} OpenStreetMap", lucide::GLOBE))
-                                    .clicked()
-                                {
-                                    let _ =
-                                        messages::open_external_url(&crate::location::osm_web_url(
-                                            viewer.lat,
-                                            viewer.lon,
-                                            viewer.zoom,
-                                        ));
-                                }
-                                if ui
-                                    .button(format!("{} Google Maps", lucide::EXTERNAL_LINK))
-                                    .clicked()
-                                {
-                                    let _ = messages::open_external_url(
-                                        &crate::location::google_maps_url(viewer.lat, viewer.lon),
-                                    );
-                                }
-                                if ui.button(format!("{} Về ghim", lucide::PIN)).clicked() {
-                                    viewer.center_lat = viewer.lat;
-                                    viewer.center_lon = viewer.lon;
-                                    viewer.drag_offset = Vec2::ZERO;
-                                }
-                                if failed_err.is_some()
-                                    && ui.button(format!("{} Thử lại", lucide::REFRESH)).clicked()
-                                {
-                                    self.failed_maps.remove(&tex_key);
-                                    if self.loading_maps.insert(tex_key.clone()) {
-                                        let sent = WORKER_TX.get().is_some_and(|tx| {
-                                            tx.send(WorkerCmd::FetchMapPreview {
-                                                key: tex_key.clone(),
-                                                lat: viewer.center_lat,
-                                                lon: viewer.center_lon,
-                                                zoom: viewer.zoom,
-                                                width: map_w,
-                                                height: map_h,
-                                            })
-                                            .is_ok()
-                                        });
-                                        if !sent {
-                                            self.loading_maps.remove(&tex_key);
-                                            self.failed_maps.insert(
-                                                tex_key.clone(),
-                                                "Kết nối nền không khả dụng".to_string(),
-                                            );
-                                        }
-                                    }
-                                }
-                                if ui.button(lucide::PLUS).on_hover_text("Phóng to").clicked() {
-                                    viewer.zoom = (viewer.zoom + 1).clamp(3, 18);
-                                    viewer.drag_offset = Vec2::ZERO;
-                                }
-                                if ui.button(lucide::MINUS).on_hover_text("Thu nhỏ").clicked() {
-                                    viewer.zoom = viewer.zoom.saturating_sub(1).clamp(3, 18);
-                                    viewer.drag_offset = Vec2::ZERO;
+                                    copied_coords = true;
                                 }
                             });
                         });
                     });
             });
+
+        egui::Area::new(Id::new("map_viewer_dock"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -16.0))
+            .constrain(true)
+            .show(ctx, |ui| {
+                let dock_fill = if pal.is_dark {
+                    Color32::from_rgba_unmultiplied(24, 28, 36, 242)
+                } else {
+                    pal.bg_sidebar
+                };
+                egui::Frame::NONE
+                    .fill(dock_fill)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(22))
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let zoom_out = egui::Button::new(
+                                RichText::new(lucide::MINUS)
+                                    .size(13.0)
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::splat(28.0));
+                            if ui
+                                .add(zoom_out)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Thu nhỏ")
+                                .clicked()
+                            {
+                                viewer.zoom = viewer.zoom.saturating_sub(1).clamp(3, 18);
+                                viewer.drag_offset = Vec2::ZERO;
+                            }
+
+                            ui.label(
+                                RichText::new(format!("z{}", viewer.zoom))
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(pal.text_secondary),
+                            );
+
+                            let zoom_in = egui::Button::new(
+                                RichText::new(lucide::PLUS)
+                                    .size(13.0)
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::splat(28.0));
+                            if ui
+                                .add(zoom_in)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Phóng to")
+                                .clicked()
+                            {
+                                viewer.zoom = (viewer.zoom + 1).clamp(3, 18);
+                                viewer.drag_offset = Vec2::ZERO;
+                            }
+
+                            let (sep_r, _) =
+                                ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                            ui.painter().rect_filled(sep_r, CornerRadius::ZERO, pal.border);
+
+                            let pin_btn = egui::Button::new(
+                                RichText::new(format!("{} Về ghim", lucide::PIN))
+                                    .size(12.0)
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::new(0.0, 28.0));
+                            if ui
+                                .add(pin_btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                viewer.center_lat = viewer.lat;
+                                viewer.center_lon = viewer.lon;
+                                viewer.drag_offset = Vec2::ZERO;
+                            }
+
+                            if failed_err.is_some() {
+                                let retry_btn = egui::Button::new(
+                                    RichText::new(format!("{} Thử lại", lucide::REFRESH))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(pal.primary_fg),
+                                )
+                                .fill(pal.primary)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(14))
+                                .min_size(Vec2::new(0.0, 28.0));
+                                if ui
+                                    .add(retry_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    trigger_retry = true;
+                                }
+                            }
+
+                            let (sep_r2, _) =
+                                ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                            ui.painter().rect_filled(sep_r2, CornerRadius::ZERO, pal.border);
+
+                            let gmaps_btn = egui::Button::new(
+                                RichText::new(format!("{} Google Maps", lucide::EXTERNAL_LINK))
+                                    .size(12.0)
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::new(0.0, 28.0));
+                            if ui
+                                .add(gmaps_btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                let _ = messages::open_external_url(
+                                    &crate::location::google_maps_url(viewer.lat, viewer.lon),
+                                );
+                            }
+
+                            let osm_btn = egui::Button::new(
+                                RichText::new(format!("{} OSM", lucide::GLOBE))
+                                    .size(12.0)
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::new(0.0, 28.0));
+                            if ui
+                                .add(osm_btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Mở trên OpenStreetMap")
+                                .clicked()
+                            {
+                                let _ =
+                                    messages::open_external_url(&crate::location::osm_web_url(
+                                        viewer.lat,
+                                        viewer.lon,
+                                        viewer.zoom,
+                                    ));
+                            }
+                        });
+                    });
+            });
+
+        if copied_coords {
+            ctx.copy_text(coords_text.clone());
+            self.show_toast("Đã sao chép tọa độ".to_string());
+        }
+
+        if trigger_retry {
+            self.failed_maps.remove(&tex_key);
+            if self.loading_maps.insert(tex_key.clone()) {
+                let sent = WORKER_TX.get().is_some_and(|tx| {
+                    tx.send(WorkerCmd::FetchMapPreview {
+                        key: tex_key.clone(),
+                        lat: viewer.center_lat,
+                        lon: viewer.center_lon,
+                        zoom: viewer.zoom,
+                        width: map_w,
+                        height: map_h,
+                    })
+                    .is_ok()
+                });
+                if !sent {
+                    self.loading_maps.remove(&tex_key);
+                    self.failed_maps
+                        .insert(tex_key.clone(), "Kết nối nền không khả dụng".to_string());
+                }
+            }
+        }
 
         if should_close {
             self.map_viewer = None;
