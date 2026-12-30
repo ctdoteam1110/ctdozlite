@@ -9930,7 +9930,7 @@ impl ZaloGuiApp {
                         0.0
                     } else {
                         (if self.replying_to.is_some() { 52.0 } else { 0.0 })
-                            + (if self.editing_message.is_some() { 52.0 } else { 0.0 })
+                            + (if self.editing_message.is_some() { 68.0 } else { 0.0 })
                             + (if self.voice_recorder.is_some() { 46.0 } else { 0.0 })
                             + (if has_typing_banner { 36.0 } else { 0.0 })
                             + compute_pending_attachments_reserve(self.pending_attachments.len())
@@ -12028,14 +12028,21 @@ impl ZaloGuiApp {
                                 truncate_chars(&em.old_text, 100).into_owned();
                             egui::Frame::NONE
                                 .fill(pal.bg_elevated)
-                                .inner_margin(Margin::symmetric(14, 6))
+                                .corner_radius(CornerRadius::same(10))
+                                .outer_margin(Margin {
+                                    left: 10,
+                                    right: 10,
+                                    top: 6,
+                                    bottom: 2,
+                                })
+                                .inner_margin(Margin::symmetric(12, 7))
                                 .stroke(Stroke::new(1.0_f32, pal.primary))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_centered(|ui| {
                                                 let (pen_r, _) = ui.allocate_exact_size(
-                                                    Vec2::new(12.0, 12.0),
+                                                    Vec2::new(12.0, 14.0),
                                                     Sense::hover(),
                                                 );
                                                 draw_icon_pencil(

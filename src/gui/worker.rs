@@ -8097,20 +8097,27 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let old_id = old_msg.id.clone();
                                 let old_ts = old_msg.ts;
                                 let old_text = old_msg.text.clone();
-                                let client_id = crate::chat::next_client_message_id();
+                                let fallback_client_id = crate::chat::next_client_message_id();
+                                let sent_client_id =
+                                    std::sync::atomic::AtomicU64::new(fallback_client_id);
                                 let outcome = execute_edit_commit(
                                     &old_id,
-                                    client_id,
+                                    fallback_client_id,
                                     || crate::chat::recall_message(&s, &to_id, is_group, &old_msg),
                                     || async {
+                                        let send_cid = crate::chat::next_client_message_id();
+                                        sent_client_id.store(
+                                            send_cid,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                         if is_group {
                                             crate::chat::send_group_message_with_client_id(
-                                                &s, &to_id, &new_text, client_id,
+                                                &s, &to_id, &new_text, send_cid,
                                             )
                                             .await
                                         } else {
                                             crate::chat::send_message_with_client_id(
-                                                &s, &to_id, &new_text, client_id,
+                                                &s, &to_id, &new_text, send_cid,
                                             )
                                             .await
                                         }
@@ -8119,12 +8126,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 .await;
                                 match outcome {
                                     EditCommitOutcome::Edited { new_msg_id } => {
+                                        let final_cid = sent_client_id
+                                            .load(std::sync::atomic::Ordering::SeqCst);
                                         let _ = gui_tx_clone.send(GuiEvent::MessageEdited {
                                             thread_id: to_id,
                                             old_msg_id: old_id,
                                             old_text,
                                             new_text,
                                             new_msg_id,
+                                            client_message_id: final_cid.to_string(),
                                             new_ts: chrono::Utc::now().timestamp_millis(),
                                         });
                                     }

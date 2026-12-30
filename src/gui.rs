@@ -1809,13 +1809,14 @@ pub enum GuiEvent {
         ts: i64,
     },
     /// Sửa tin xong (WaveA3): tin cũ đã recall + tin mới đã gửi.
-    /// GUI: thay text cũ = text mới, gắn `edited`, lưu bản cũ vào SQLite.
+    /// GUI: đánh dấu tin cũ đã thu hồi và thêm tin mới ở cuối khớp timeline Zalo gốc.
     MessageEdited {
         thread_id: String,
         old_msg_id: String,
         old_text: String,
         new_text: String,
         new_msg_id: String,
+        client_message_id: String,
         new_ts: i64,
     },
     /// Thu hồi tin cũ thất bại khi sửa tin (#389): giữ nguyên tin cũ, trả lại nội dung đang sửa.
@@ -11527,29 +11528,48 @@ impl ZaloGuiApp {
                     old_text,
                     new_text,
                     new_msg_id,
+                    client_message_id,
                     new_ts,
                 } => {
-                    // Sửa tin xong (WaveA3): thay text ngay tại chỗ, gắn cờ edited,
-                    // lưu bản cũ vào SQLite. Hạn chế đã nói rõ: bên kia thấy
-                    // thu hồi + tin mới (không phải edit liền mạch).
                     let mut delta_threads = Vec::new();
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                        let updated = t
-                            .messages
-                            .iter_mut()
-                            .find(|m| {
-                                (!old_msg_id.is_empty() && m.id == old_msg_id)
-                                    || (old_msg_id.is_empty() && m.ts == new_ts)
-                            })
-                            .map(|m| {
-                                m.text = new_text.clone();
-                                m.edited = true;
-                                m.id = new_msg_id.clone();
-                                m.ts = new_ts;
-                                m.clone()
-                            });
-                        if let Some(m) = updated {
-                            delta_threads.push(t.delta_clone(vec![m]));
+                        let mut changed_msgs = Vec::new();
+                        if let Some(old_m) = t.messages.iter_mut().find(|m| {
+                            !old_msg_id.is_empty()
+                                && (m.id == old_msg_id || m.storage_message_id() == old_msg_id)
+                        }) {
+                            crate::chat::apply_recall_merge(old_m, "[Tin nhắn đã thu hồi]");
+                            changed_msgs.push(old_m.clone());
+                        }
+                        if let Some(existing_new) = t.messages.iter_mut().find(|m| {
+                            (!new_msg_id.is_empty() && m.id == new_msg_id)
+                                || (!client_message_id.is_empty()
+                                    && m.client_message_id == client_message_id)
+                        }) {
+                            existing_new.text = new_text.clone();
+                            existing_new.edited = true;
+                            if !new_msg_id.is_empty() {
+                                existing_new.id = new_msg_id.clone();
+                            }
+                            changed_msgs.push(existing_new.clone());
+                        } else {
+                            let new_msg = crate::chat::ChatMessage {
+                                id: new_msg_id.clone(),
+                                client_message_id: client_message_id.clone(),
+                                sender: "Tôi".into(),
+                                text: new_text.clone(),
+                                time: crate::ui::clock(),
+                                is_outgoing: true,
+                                ts: new_ts,
+                                edited: true,
+                                delivery: crate::message_model::DeliveryState::ServerAccepted,
+                                ..Default::default()
+                            };
+                            changed_msgs.push(new_msg.clone());
+                            t.messages.push(new_msg);
+                        }
+                        if !changed_msgs.is_empty() {
+                            delta_threads.push(t.delta_clone(changed_msgs));
                         }
                         if let Some(last) = t.messages.last() {
                             t.preview = last.text.clone();

@@ -9216,10 +9216,7 @@ pub async fn recall_message(
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let now = next_client_message_id();
     let body = build_recall_payload(to_id, is_group, msg, now, &s.imei)?;
     let params = s.encoded_params(&body)?;
 
