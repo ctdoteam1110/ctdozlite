@@ -4489,6 +4489,16 @@ impl MessageStore {
             .query_row(&sql, params![query_tid], Self::row_to_stored_thread)
         {
             Ok(row) => Ok(Some(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) if query_tid != thread_id => {
+                match self
+                    .conn
+                    .query_row(&sql, params![thread_id], Self::row_to_stored_thread)
+                {
+                    Ok(row) => Ok(Some(row)),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                    Err(e) => Err(e.into()),
+                }
+            }
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -5042,21 +5052,25 @@ impl MessageStore {
     ) -> Result<(usize, usize)> {
         let mut loaded_count = 0;
         let before = t.messages.len();
-        let (tid, _) = Self::canonical_thread_id_and_group(&t.id, t.is_group);
+        let (canonical_tid, _) = Self::canonical_thread_id_and_group(&t.id, t.is_group);
+        let raw_tid = t.id.clone();
         t.messages.retain(|m| {
             owner_of
                 .query_row(params![m.storage_message_id()], |r| r.get::<_, String>(0))
-                .map_or(true, |owner| owner == tid)
+                .map_or(true, |owner| owner == canonical_tid || owner == raw_tid)
         });
         if t.messages.len() != before && t.messages.is_empty() {
             t.preview.clear();
             t.time.clear();
             let _ = self.conn.execute(
-                "UPDATE threads SET last_ts = 0 WHERE thread_id = ?1",
-                params![tid],
+                "UPDATE threads SET last_ts = 0 WHERE thread_id = ?1 OR thread_id = ?2",
+                params![canonical_tid, raw_tid],
             );
         }
-        let saved_msgs = self.messages_for(&tid, limit_per_thread)?;
+        let mut saved_msgs = self.messages_for(&canonical_tid, limit_per_thread)?;
+        if saved_msgs.is_empty() && canonical_tid != raw_tid {
+            saved_msgs = self.messages_for(&raw_tid, limit_per_thread)?;
+        }
         let raw_rows = saved_msgs.len();
         let mut match_index = crate::hydrate_match::HydrateMatchIndex::new(&t.messages);
         for sm in saved_msgs {
