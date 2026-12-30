@@ -12273,23 +12273,48 @@ impl ZaloGuiApp {
                     if self.settings.show_typing_indicator {
                         if let Some((typing_who, until)) = self.typing_map.get(&thread_id) {
                             if *until > std::time::Instant::now() {
+                                let t_sec = ctx.input(|i| i.time);
                                 egui::Frame::NONE
                                     .fill(pal.bg_elevated)
-                                    .inner_margin(Margin::symmetric(14, 5))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .stroke(Stroke::new(1.0_f32, pal.primary.linear_multiply(0.4)))
+                                    .outer_margin(Margin {
+                                        left: 14,
+                                        right: 14,
+                                        top: 2,
+                                        bottom: 4,
+                                    })
+                                    .inner_margin(Margin::symmetric(10, 4))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let (dots_r, _) = ui.allocate_exact_size(
+                                                Vec2::new(22.0, 12.0),
+                                                Sense::hover(),
+                                            );
+                                            for idx in 0..3 {
+                                                let phase =
+                                                    (t_sec * 5.0 - idx as f64 * 0.9).sin() as f32;
+                                                let lift = phase.max(0.0) * 2.2;
+                                                let alpha = 0.45 + phase.max(0.0) * 0.55;
+                                                let cx = dots_r.left() + 4.0 + idx as f32 * 7.0;
+                                                let cy = dots_r.center().y + 1.0 - lift;
+                                                ui.painter().circle_filled(
+                                                    Pos2::new(cx, cy),
+                                                    2.3,
+                                                    pal.primary.linear_multiply(alpha),
+                                                );
+                                            }
                                             ui.label(
-                                                RichText::new(format!("✍  {typing_who} đang soạn thảo…"))
-                                                    .size(12.5)
-                                                    .italics()
-                                                    .color(pal.primary),
+                                                RichText::new(format!(
+                                                    "{typing_who} đang soạn tin"
+                                                ))
+                                                .size(12.0)
+                                                .color(pal.text_secondary),
                                             );
                                         });
                                     });
-                                ui.add_space(3.0);
-                                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                                ctx.request_repaint_after(std::time::Duration::from_millis(80));
                             }
                         }
                     }

@@ -10037,6 +10037,7 @@ impl ZaloGuiApp {
                                         .collect()
                                     });
                                     if !fresh_unread_ids.is_empty() {
+                                        self.typing_map.remove(&existing.id);
                                         if existing.id == active_tid
                                             && is_focused
                                             && self.user_engaged_active_thread
@@ -11759,10 +11760,19 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::TypingEventsReceived(evs) => {
                     for ev in evs {
+                        if !ev.uid.is_empty() && ev.uid == self.user_uin {
+                            continue;
+                        }
+                        let matched = self.threads.iter().find(|t| {
+                            t.id == ev.thread_id
+                                || (t.is_group
+                                    && crate::chat::canonical_group_id(&t.id) == ev.thread_id)
+                        });
+                        let map_key = matched
+                            .map(|t| t.id.clone())
+                            .unwrap_or_else(|| ev.thread_id.clone());
                         if ev.is_typing {
-                            let name = if let Some(t) =
-                                self.threads.iter().find(|t| t.id == ev.thread_id)
-                            {
+                            let name = if let Some(t) = matched {
                                 if t.is_group {
                                     self.group_members_map
                                         .get(&t.id)
@@ -11782,14 +11792,14 @@ impl ZaloGuiApp {
                                 "Đối phương".to_string()
                             };
                             self.typing_map.insert(
-                                ev.thread_id,
+                                map_key,
                                 (
                                     name,
-                                    std::time::Instant::now() + std::time::Duration::from_secs(6),
+                                    std::time::Instant::now() + std::time::Duration::from_secs(4),
                                 ),
                             );
                         } else {
-                            self.typing_map.remove(&ev.thread_id);
+                            self.typing_map.remove(&map_key);
                         }
                     }
                     ctx.request_repaint();
