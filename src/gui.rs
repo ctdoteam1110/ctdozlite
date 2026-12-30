@@ -1714,6 +1714,7 @@ pub enum GuiEvent {
     GroupMembersLoaded {
         group_id: String,
         members: Vec<crate::chat::SidebarMember>,
+        group_avatar: Option<String>,
     },
     PhoneLookupSuccess(crate::chat::PhoneLookupResult),
     PhoneLookupFailed(String),
@@ -7210,6 +7211,7 @@ impl ZaloGuiApp {
             .map(|t| t.id.clone());
         let mut delta_threads: Vec<Thread> = Vec::new();
         let mut members_to_refresh: Vec<String> = Vec::new();
+        let mut avatars_to_fetch: Vec<String> = Vec::new();
         let mut threads_changed = false;
         let mut refresh_active_board = false;
 
@@ -7228,6 +7230,23 @@ impl ZaloGuiApp {
             {
                 self.threads[tidx].name = ev.group_name.clone();
                 threads_changed = true;
+            }
+
+            if !ev.full_avt.is_empty()
+                && crate::chat::should_replace_avatar(
+                    self.threads[tidx].avatar.as_deref(),
+                    Some(&ev.full_avt),
+                )
+            {
+                self.threads[tidx].avatar = Some(ev.full_avt.clone());
+                if !avatars_to_fetch.contains(&ev.full_avt) {
+                    avatars_to_fetch.push(ev.full_avt.clone());
+                }
+                threads_changed = true;
+            } else if ev.act == "update_avatar" && ev.full_avt.is_empty() {
+                if !members_to_refresh.contains(&tid) {
+                    members_to_refresh.push(tid.clone());
+                }
             }
 
             if matches!(
@@ -7331,6 +7350,11 @@ impl ZaloGuiApp {
             threads_changed = true;
         }
 
+        for avt_url in avatars_to_fetch {
+            if let Some(key) = avatar_cache_key(&avt_url) {
+                self.request_sticker_image(key, avt_url);
+            }
+        }
         if !delta_threads.is_empty() {
             self.persist_message_delta_async(delta_threads);
         }
@@ -11249,7 +11273,11 @@ impl ZaloGuiApp {
                         }
                     }
                 }
-                GuiEvent::GroupMembersLoaded { group_id, members } => {
+                GuiEvent::GroupMembersLoaded {
+                    group_id,
+                    members,
+                    group_avatar,
+                } => {
                     self.fetching_group_members.remove(&group_id);
                     for m in &members {
                         if let Some(ref ava_url) = m.avatar {
@@ -11258,7 +11286,17 @@ impl ZaloGuiApp {
                             }
                         }
                     }
+                    let mut updated_group_avatar: Option<String> = None;
                     if let Some(t) = self.threads.iter_mut().find(|th| th.id == group_id) {
+                        if let Some(ref avt_url) = group_avatar {
+                            if crate::chat::should_replace_avatar(
+                                t.avatar.as_deref(),
+                                Some(avt_url),
+                            ) {
+                                t.avatar = Some(avt_url.clone());
+                                updated_group_avatar = Some(avt_url.clone());
+                            }
+                        }
                         let name_by_id: HashMap<&str, &str> = members
                             .iter()
                             .filter(|m| is_displayable_sender_name(&m.name))
@@ -11285,6 +11323,13 @@ impl ZaloGuiApp {
                             t.presentation.members = members.clone();
                             t.presentation.member_count = Some(members.len() as u64);
                         }
+                    }
+                    if let Some(avt_url) = updated_group_avatar {
+                        if let Some(key) = avatar_cache_key(&avt_url) {
+                            self.request_sticker_image(key, avt_url);
+                        }
+                        self.thread_list_cache = None;
+                        self.persist_threads_async();
                     }
                     self.group_members_map.insert(group_id, members);
                 }

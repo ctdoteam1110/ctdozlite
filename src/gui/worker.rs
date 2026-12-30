@@ -9470,6 +9470,16 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         .get(&group_id)
                                         .or_else(|| info_map.get(&clean_gid))
                                     {
+                                        let group_avatar = crate::chat::pick_str(
+                                            info,
+                                            &["fullAvt", "avt", "avatar"],
+                                        )
+                                        .filter(|u| {
+                                            !u.is_empty()
+                                                && !u.ends_with("/default")
+                                                && (u.starts_with("http://")
+                                                    || u.starts_with("https://"))
+                                        });
                                         let mut member_uids: Vec<String> = Vec::new();
                                         if let Some(arr) = info.get("memVerList").and_then(serde_json::Value::as_array) {
                                             for item in arr {
@@ -9572,6 +9582,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let _ = gui_tx_clone.send(GuiEvent::GroupMembersLoaded {
                                             group_id,
                                             members,
+                                            group_avatar,
                                         });
                                         ctx_clone.request_repaint();
                                         return;
@@ -9580,6 +9591,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let _ = gui_tx_clone.send(GuiEvent::GroupMembersLoaded {
                                     group_id,
                                     members: Vec::new(),
+                                    group_avatar: None,
                                 });
                                 ctx_clone.request_repaint();
                             });

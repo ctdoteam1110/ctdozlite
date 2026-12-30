@@ -2107,8 +2107,37 @@ fn normalize_avatar_signature(avatar: &str) -> String {
     }
 }
 
-/// Decide whether `incoming` should replace `current` avatar without downgrading a rich
-/// `multi:` composite avatar (with member photo URLs) or flipping between `s120` and `s160` URLs.
+/// Extract the monotonic revision counter from a Zalo group avatar CDN URL
+/// (e.g. `https://ava-grp-talk.zadn.vn/2/7/a/c/78/360/<hash>.jpg` -> `Some(78)`).
+pub fn group_avatar_version(avatar: &str) -> Option<u64> {
+    let raw = avatar.trim();
+    let no_query = raw.split('?').next()?.trim_end_matches('/');
+    let after_scheme = no_query
+        .strip_prefix("https://")
+        .or_else(|| no_query.strip_prefix("http://"))?;
+    let segments: Vec<&str> = after_scheme.split('/').collect();
+    if segments.len() < 4 {
+        return None;
+    }
+    let host = segments.first()?.to_ascii_lowercase();
+    if !host.contains("ava-grp") {
+        return None;
+    }
+    avatar_file_key(Some(raw))?;
+    let size_seg = segments.get(segments.len().checked_sub(2)?)?;
+    let rev_seg = segments.get(segments.len().checked_sub(3)?)?;
+    if size_seg.is_empty() || !size_seg.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if rev_seg.is_empty() || !rev_seg.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rev_seg.parse::<u64>().ok()
+}
+
+/// Decide whether `incoming` should replace `current` avatar without downgrading a real avatar
+/// to `/default`, overwriting a custom single avatar with an auto-generated `multi:` collage,
+/// or flipping between `s120` and `s160` URLs for the same underlying image file.
 pub fn should_replace_avatar(current: Option<&str>, incoming: Option<&str>) -> bool {
     let Some(inc) = incoming.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
@@ -2118,19 +2147,35 @@ pub fn should_replace_avatar(current: Option<&str>, incoming: Option<&str>) -> b
     };
     let cur_urls = avatar_http_url_count(Some(cur));
     let inc_urls = avatar_http_url_count(Some(inc));
-    if inc_urls < cur_urls {
+    if inc_urls == 0 {
         return false;
     }
-    if inc_urls > cur_urls {
+    if cur_urls == 0 {
         return true;
     }
-    if cur.starts_with("multi:") && inc.starts_with("multi:") && cur_urls > 0 {
+    let cur_multi = cur.starts_with("multi:");
+    let inc_multi = inc.starts_with("multi:");
+    if cur_multi && !inc_multi {
+        return true;
+    }
+    if !cur_multi && inc_multi {
         return false;
+    }
+    if cur_multi && inc_multi {
+        return inc_urls > cur_urls;
     }
     if normalize_avatar_signature(cur) == normalize_avatar_signature(inc) {
         return false;
     }
-    avatar_url_time(Some(inc)) > avatar_url_time(Some(cur))
+    let cur_t = avatar_url_time(Some(cur));
+    let inc_t = avatar_url_time(Some(inc));
+    if cur_t > 0 && inc_t > 0 {
+        return inc_t >= cur_t;
+    }
+    if let (Some(cur_v), Some(inc_v)) = (group_avatar_version(cur), group_avatar_version(inc)) {
+        return inc_v >= cur_v;
+    }
+    true
 }
 
 /// Return `true` if two `Thread` entries represent the same underlying contact or group,
@@ -17684,6 +17729,8 @@ pub struct GroupControlEvent {
     /// Actor user ID when reported by Zalo (`sourceId`); empty when absent or `"0"`.
     pub source_id: String,
     pub group_name: String,
+    /// Updated group avatar URL (`fullAvt`/`avt`) when carried by a group control event.
+    pub full_avt: String,
     pub update_members: Vec<GroupEventMember>,
     /// Event timestamp in epoch milliseconds (`0` when absent).
     pub ts_ms: i64,
@@ -17813,12 +17860,23 @@ pub fn extract_group_control_events(data_node: &Value) -> Vec<GroupControlEvent>
             .as_ref()
             .and_then(|e| e.get("prjName").or_else(|| e.get("prj_name")))
             .is_some_and(|v| !v.is_null());
+        let pick_group_avt = |node: &Value| -> Option<String> {
+            pick_str(node, &["fullAvt", "full_avt", "avt", "avatar", "groupAvatar"]).filter(|u| {
+                !u.is_empty()
+                    && !u.ends_with("/default")
+                    && (u.starts_with("http://") || u.starts_with("https://"))
+            })
+        };
+        let full_avt = pick_group_avt(d.as_ref())
+            .or_else(|| extra.as_ref().and_then(|e| pick_group_avt(e.as_ref())))
+            .unwrap_or_default();
         out.push(GroupControlEvent {
             group_id,
             act,
             sub_type,
             source_id,
             group_name,
+            full_avt,
             update_members,
             ts_ms,
             extra_has_feature_id,
