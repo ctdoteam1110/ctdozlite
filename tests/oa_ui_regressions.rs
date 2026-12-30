@@ -248,6 +248,8 @@ fn oa_card_and_clamped_banners_do_not_shift_stream_left() {
         let mut host_rect = egui::Rect::NOTHING;
         let mut stream_min_x = 0.0_f32;
         let mut card_rect = egui::Rect::NOTHING;
+        let mut banner_clip = egui::Rect::NOTHING;
+        let mut banner_button_rect = egui::Rect::NOTHING;
         let mut out = ctx.run_ui(raw_input, |ui| {
             egui::CentralPanel::default().show_inside(ui, |ui| {
                 let central_rect = ui.max_rect();
@@ -263,6 +265,13 @@ fn oa_card_and_clamped_banners_do_not_shift_stream_left() {
                     },
                     |ui, stream_w| {
                         render_clamped_centered_banner(ui, stream_w, |ui| {
+                            // Regression for #453: the banner allocated with
+                            // zero desired height must not end up with a
+                            // zero-height clip rect, or its contents paint
+                            // nothing and cannot be clicked.
+                            banner_clip = ui.clip_rect();
+                            let resp = ui.add(egui::Button::new("↻ Tải thêm tin nhắn cũ"));
+                            banner_button_rect = resp.rect;
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(
@@ -293,6 +302,20 @@ fn oa_card_and_clamped_banners_do_not_shift_stream_left() {
             "[{label}] OA card rect min.x ({}) shifted left and clipped at {}",
             card_rect.min.x,
             host_rect.min.x
+        );
+        // #453: banner clip/button must have real height and overlap.
+        assert!(
+            banner_clip.height() > 0.0,
+            "[{label}] banner clip rect has zero height: {banner_clip:?}"
+        );
+        assert!(
+            banner_button_rect.height() > 0.0,
+            "[{label}] banner button rect has zero height: {banner_button_rect:?}"
+        );
+        let visible_button = banner_clip.intersect(banner_button_rect);
+        assert!(
+            visible_button.height() > 0.0 && visible_button.width() > 0.0,
+            "[{label}] banner button has no visible/clickable overlap: clip={banner_clip:?} button={banner_button_rect:?}"
         );
     }
 }

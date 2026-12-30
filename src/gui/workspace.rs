@@ -293,7 +293,12 @@ pub fn render_clamped_centered_banner(
         Layout::top_down(Align::Center),
         |ui| {
             ui.set_max_width(max_width);
-            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+            // Clamp only horizontally: this Ui was allocated with zero
+            // desired height, so its max_rect has zero height in egui 0.38
+            // and intersecting with it yields an empty clip rect (#453).
+            let x_range = ui.max_rect().x_range();
+            let y_range = ui.clip_rect().y_range();
+            ui.set_clip_rect(egui::Rect::from_x_y_ranges(x_range, y_range));
             add_contents(ui);
         },
     );
