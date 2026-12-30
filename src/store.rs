@@ -8,6 +8,70 @@ use serde::{Deserialize, Serialize};
 
 use crate::chat::{ChatMessage, Thread};
 
+/// Outcome of reading an existing SQLite store under a wipe and account-scope barrier.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GuardedDbRead<T> {
+    /// The store existed and was read while wipe generation and account scope both matched.
+    Loaded(T),
+    /// The store file does not exist yet (fresh or cleanly wiped); no file was created.
+    MissingDb,
+    /// Wipe generation or account scope changed before entering the barrier; read skipped.
+    Stale,
+}
+
+/// Acquire `wipe_gate`, verify `wipe_gen == expected_wipe_gen` and `scope.is_current()`,
+/// and open `db_path` only when it already exists on disk so read-only queries never recreate
+/// a wiped SQLite database.
+pub fn read_existing_store_under_wipe_barrier<T, F>(
+    wipe_gate: &std::sync::Mutex<()>,
+    wipe_gen: &std::sync::atomic::AtomicU64,
+    expected_wipe_gen: u64,
+    scope: &crate::account_manager::AccountScope,
+    db_path: &str,
+    read_fn: F,
+) -> Result<GuardedDbRead<T>>
+where
+    F: FnOnce(&MessageStore) -> Result<T>,
+{
+    let _wipe_guard = wipe_gate.lock().unwrap_or_else(|e| e.into_inner());
+    if wipe_gen.load(std::sync::atomic::Ordering::SeqCst) != expected_wipe_gen
+        || !scope.is_current()
+    {
+        return Ok(GuardedDbRead::Stale);
+    }
+    if db_path != ":memory:" && !std::path::Path::new(db_path).exists() {
+        return Ok(GuardedDbRead::MissingDb);
+    }
+    let store = MessageStore::open(db_path)?;
+    read_fn(&store).map(GuardedDbRead::Loaded)
+}
+
+/// Acquire `wipe_gate`, verify `wipe_gen == expected_wipe_gen` and `scope.is_current()`,
+/// open `db_path`, confirm storage ownership for `scope.uin`, and invoke `write_fn`.
+/// Returns `Ok(false)` without creating or opening the DB file when stale.
+pub fn write_store_under_wipe_barrier<F>(
+    wipe_gate: &std::sync::Mutex<()>,
+    wipe_gen: &std::sync::atomic::AtomicU64,
+    expected_wipe_gen: u64,
+    scope: &crate::account_manager::AccountScope,
+    db_path: &str,
+    write_fn: F,
+) -> Result<bool>
+where
+    F: FnOnce(&mut MessageStore) -> Result<()>,
+{
+    let _wipe_guard = wipe_gate.lock().unwrap_or_else(|e| e.into_inner());
+    if wipe_gen.load(std::sync::atomic::Ordering::SeqCst) != expected_wipe_gen
+        || !scope.is_current()
+    {
+        return Ok(false);
+    }
+    let mut store = MessageStore::open(db_path)?;
+    store.ensure_storage_owner(&scope.uin)?;
+    write_fn(&mut store)?;
+    Ok(true)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredMessage {
     pub msg_id: String,

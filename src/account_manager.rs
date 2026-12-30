@@ -185,6 +185,58 @@ pub fn active_uin() -> String {
     ACTIVE_UIN.read().map(|g| g.clone()).unwrap_or_default()
 }
 
+/// Identifies a specific active account activation `(uin, epoch)`.
+///
+/// Carrying a non-empty `AccountScope` prevents stale async tasks or queued commands
+/// from mutating or logging out a newly switched account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountScope {
+    pub uin: String,
+    pub epoch: u64,
+}
+
+impl AccountScope {
+    /// Construct a scope for a non-empty `uin` at `epoch`.
+    pub fn new(uin: impl Into<String>, epoch: u64) -> Option<Self> {
+        let uin = uin.into();
+        (!uin.is_empty()).then_some(Self { uin, epoch })
+    }
+
+    /// Atomically capture the currently active account scope, or `None` when signed out.
+    pub fn current() -> Option<Self> {
+        let guard = ACTIVE_UIN.read().ok()?;
+        let uin = guard.clone();
+        let epoch = account_epoch();
+        (!uin.is_empty()).then_some(Self { uin, epoch })
+    }
+
+    /// Returns `true` iff this scope still matches the live active `(uin, epoch)`.
+    pub fn is_current(&self) -> bool {
+        if self.uin.is_empty() {
+            return false;
+        }
+        ACTIVE_UIN
+            .read()
+            .map(|guard| guard.as_str() == self.uin && account_epoch() == self.epoch)
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` iff this scope matches `(uin, epoch)`.
+    pub fn matches(&self, uin: &str, epoch: u64) -> bool {
+        !self.uin.is_empty() && self.uin == uin && self.epoch == epoch
+    }
+
+    /// Returns `true` iff a session-expiry event for this scope applies to a logged-in UI state.
+    pub fn applies_to_logged_in_session(
+        &self,
+        is_logged_in: bool,
+        active_uin: &str,
+        active_epoch: u64,
+    ) -> bool {
+        is_logged_in && self.matches(active_uin, active_epoch)
+    }
+}
+
 /// Per-account Sync V2 Curve25519 identity key path (`accounts/<uin>/sync_identity.json`).
 pub fn sync_identity_path_for(uin: &str) -> PathBuf {
     if is_safe_uin(uin) {

@@ -1207,6 +1207,38 @@ impl Session {
         self.expired_at = None;
     }
 
+    /// Commit a session expiry only while `self` and the active account still match `scope`
+    /// and no QR login is already active.
+    ///
+    /// Must be called while holding the session mutex so a concurrent account switch cannot
+    /// be hijacked between pre-check and mutation.
+    pub fn try_commit_scoped_expiry<F, G>(
+        &mut self,
+        scope: &crate::account_manager::AccountScope,
+        qr_login_active: &std::sync::atomic::AtomicBool,
+        save_session: F,
+        on_committed: G,
+    ) -> bool
+    where
+        F: FnOnce(&Self),
+        G: FnOnce(),
+    {
+        if qr_login_active.load(std::sync::atomic::Ordering::SeqCst)
+            || !self
+                .login
+                .as_ref()
+                .is_some_and(|login| login.uin == scope.uin)
+            || !scope.is_current()
+        {
+            return false;
+        }
+        self.mark_expired();
+        save_session(self);
+        self.logout();
+        on_committed();
+        true
+    }
+
     /// Ask the server whether the stored session still works.
     ///
     /// Only `error_code` `600` / `-102` mean the session is gone. Transport failures,
