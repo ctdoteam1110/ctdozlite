@@ -109,6 +109,10 @@ jobs:
         run: python3 tests/check_invariants_rules.py
       - name: Run test suite
         run: cargo test --locked
+      - name: Verify optional board-games feature
+        run: |
+          cargo check --locked --features board-games --all-targets
+          cargo test --locked --features board-games --test board_games_regressions
 
   # 1. Universal Linux packages built on Ubuntu 22.04 LTS (glibc 2.35, statically linked libopus + sqlite3 + rustls)
   # Produces: .deb (Debian/Ubuntu/Mint/Kali/Pop!_OS), .rpm (Fedora/RHEL/Rocky/Alma/openSUSE), .AppImage (all distros), .tar.gz (Arch/Void/Gentoo/any distro)
