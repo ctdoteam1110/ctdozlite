@@ -513,3 +513,98 @@ fn gui_worker_and_workspace_source_wiring_for_433_and_422() {
     assert!(workspace_src.contains("GroupExitReason::Blocked"));
     assert!(workspace_src.contains("GroupExitReason::Left"));
 }
+
+#[test]
+fn summary_read_point_persists_across_sqlite_reload_without_recounting_unread() {
+    use zalo_rust::chat::ChatMessage;
+    use zalo_rust::gui::{
+        advance_thread_read_point, thread_has_unseen_read_point, unread_counts_from_read_points,
+    };
+    use zalo_rust::message_model::MessageKind;
+    use zalo_rust::store::StoredMessage;
+
+    let msg = |id: &str, kind: MessageKind, text: &str, ts: i64| ChatMessage {
+        id: id.into(),
+        kind,
+        text: text.into(),
+        ts,
+        ..Default::default()
+    };
+    let mut store = MessageStore::open(":memory:").expect("open store");
+    store
+        .upsert_thread(&StoredThread {
+            thread_id: "2001".into(),
+            name: "Peer".into(),
+            is_group: false,
+            last_ts: 1_700_000_002_000,
+            vanish_duration_sec: 0,
+            vanish_started_at_sec: 0,
+            last_read_msg_id: "100".into(),
+        })
+        .expect("upsert thread");
+    store
+        .upsert_message(&StoredMessage {
+            msg_id: "200".into(),
+            thread_id: "2001".into(),
+            sender_id: "2001".into(),
+            sender_name: "Peer".into(),
+            text: "Xin chào".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_002_000,
+            is_outgoing: false,
+            raw_json: "{}".into(),
+        })
+        .expect("upsert msg");
+
+    let mut startup = vec![Thread { id: "2001".into(), ..Default::default() }];
+    store.hydrate_thread_summaries(&mut startup).expect("summaries");
+    assert!(startup[0].messages.is_empty() && thread_has_unseen_read_point(&startup[0]));
+    let read_id = advance_thread_read_point(&mut startup[0]).expect("advance summary");
+    assert_eq!(read_id, "200");
+    assert!(!thread_has_unseen_read_point(&startup[0]));
+    store.set_thread_read("2001", &read_id).expect("persist");
+
+    let mut reopened = vec![Thread { id: "2001".into(), ..Default::default() }];
+    store.hydrate_threads(&mut reopened, 20).expect("reopen");
+    reopened[0].messages.push(msg("201", MessageKind::System, "Hệ thống", 1_700_000_003_000));
+    reopened[0].messages.push(msg("202", MessageKind::Delete, "", 1_700_000_004_000));
+    assert!(unread_counts_from_read_points(&reopened).is_empty());
+
+    // Control: a real incoming message newer than `last_read_msg_id` counts as 1; `"0"` cursor is ignored.
+    reopened[0].messages.push(msg("203", MessageKind::Text, "Tin mới", 1_700_000_005_000));
+    assert_eq!(unread_counts_from_read_points(&reopened).get("2001"), Some(&1));
+    reopened[0].unread.last_seen_id = Some("0".into());
+    assert!(unread_counts_from_read_points(&reopened).is_empty());
+}
+
+#[test]
+fn read_point_converges_on_late_history_orphaned_unread_and_non_numeric_upgrade() {
+    use zalo_rust::chat::ChatMessage;
+    use zalo_rust::gui::{advance_thread_read_point, thread_has_unseen_read_point};
+
+    let mut t = Thread { id: "3001".into(), ..Default::default() };
+    t.unread.last_seen_id = Some("100".into());
+    t.unread.marked_unread = true;
+    t.unread.unread_ids.extend(["260".into(), "local_orphan".into()]);
+    t.messages.push(ChatMessage { id: "250".into(), text: "Muộn".into(), ..Default::default() });
+    assert!(thread_has_unseen_read_point(&t));
+    assert_eq!(advance_thread_read_point(&mut t).as_deref(), Some("260"));
+    assert!(!t.unread.marked_unread && t.unread.unread_ids.is_empty() && !thread_has_unseen_read_point(&t));
+
+    // Non-numeric fallback upgrades cleanly to server ID (both RAM and `merge_stored_read_point`); `"0"` ignored.
+    let mut local_only = Thread {
+        id: "3002".into(),
+        messages: vec![ChatMessage { id: "local_1700".into(), text: "Quick".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    assert_eq!(advance_thread_read_point(&mut local_only).as_deref(), Some("local_1700"));
+    local_only.presentation.last_message_id = "0".into();
+    assert!(!thread_has_unseen_read_point(&local_only));
+    zalo_rust::store::merge_stored_read_point(&mut local_only.unread, "0");
+    assert_eq!(local_only.unread.last_seen_id.as_deref(), Some("local_1700"));
+    zalo_rust::store::merge_stored_read_point(&mut local_only.unread, "300");
+    assert_eq!(local_only.unread.last_seen_id.as_deref(), Some("300"));
+    let mut mem = MessageStore::open(":memory:").expect("open store");
+    mem.set_thread_read("3002", "0").expect("ignore zero");
+    assert!(mem.all_threads().expect("list").is_empty());
+}

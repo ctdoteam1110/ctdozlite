@@ -3538,19 +3538,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             if !clear_unreads.is_empty()
                                                 && session_matches_activation(&s_snap, &ws_uin, ws_gen)
                                             {
-                                                let db_uin = ws_uin.clone();
-                                                let db_points = clear_unreads.clone();
-                                                tokio::task::spawn_blocking(move || {
-                                                    let db = crate::store::db_path_for_account(&db_uin);
-                                                    if let Ok(mut store) = crate::store::MessageStore::open(&db) {
-                                                        for pt in &db_points {
-                                                            let _ = store.set_thread_read(
-                                                                &pt.thread_id,
-                                                                &pt.last_msg_id,
-                                                            );
-                                                        }
+                                                let ws_wipe_gen = storage_wipe_gen();
+                                                if let Some(wtx) = WORKER_TX.get() {
+                                                    for pt in &clear_unreads {
+                                                        let _ = wtx.send(WorkerCmd::PersistGuiDbWrite {
+                                                            uin: ws_uin.clone(),
+                                                            epoch: ws_gen,
+                                                            wipe_gen: ws_wipe_gen,
+                                                            op: GuiDbWrite::SetThreadRead {
+                                                                thread_id: pt.thread_id.clone(),
+                                                                last_msg_id: pt.last_msg_id.clone(),
+                                                            },
+                                                        });
                                                     }
-                                                });
+                                                }
                                                 let _ = gui_tx_ws.send(GuiEvent::ReadPointsSynced {
                                                     account: ws_uin.clone(),
                                                     epoch: ws_gen,

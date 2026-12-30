@@ -176,6 +176,7 @@ macro_rules! unread_threads_sql {
              FROM threads t
              JOIN messages m ON m.thread_id = t.thread_id
              WHERE t.last_read_msg_id != '' AND t.last_read_msg_id NOT GLOB '*[^0-9]*'
+               AND ltrim(t.last_read_msg_id, '0') != ''
                AND COALESCE(m.is_outgoing, 0) = 0
                AND m.msg_id != '' AND m.msg_id NOT GLOB '*[^0-9]*'
                AND (length(ltrim(m.msg_id, '0')) > length(ltrim(t.last_read_msg_id, '0'))
@@ -3988,9 +3989,7 @@ impl MessageStore {
             // Sentinel: negative keeps the CASE on the stored value.
             (-1, -1)
         };
-        let incoming_read = if !t.last_read_msg_id.is_empty()
-            && t.last_read_msg_id.bytes().all(|b| b.is_ascii_digit())
-        {
+        let incoming_read = if crate::unread::is_positive_numeric_id(&t.last_read_msg_id) {
             t.last_read_msg_id.as_str()
         } else {
             ""
@@ -4090,6 +4089,7 @@ impl MessageStore {
         if trimmed_tid.is_empty()
             || trimmed_msg.is_empty()
             || !trimmed_msg.bytes().all(|b| b.is_ascii_digit())
+            || trimmed_msg.bytes().all(|b| b == b'0')
         {
             return Ok(());
         }
@@ -4814,7 +4814,7 @@ impl MessageStore {
                 }
             } else {
                 let mut unread = crate::unread::UnreadState::default();
-                if !st.last_read_msg_id.is_empty() {
+                if crate::unread::is_positive_numeric_id(&st.last_read_msg_id) {
                     unread.last_seen_id = Some(st.last_read_msg_id.clone());
                 }
                 let is_placeholder =
@@ -5985,7 +5985,7 @@ fn apply_stored_vanish(thread: &mut Thread, st: &StoredThread, store: &MessageSt
 /// (#565): keep the max of stored vs existing, comparing numerically; either
 /// side absent or non-comparable leaves the other side intact.
 pub fn merge_stored_read_point(unread: &mut crate::unread::UnreadState, stored: &str) {
-    if stored.is_empty() {
+    if !crate::unread::is_positive_numeric_id(stored) {
         return;
     }
     match unread.last_seen_id.clone() {
@@ -5993,16 +5993,12 @@ pub fn merge_stored_read_point(unread: &mut crate::unread::UnreadState, stored: 
             unread.last_seen_id = Some(stored.to_string());
         }
         Some(cur) if cur == stored => {}
+        Some(cur) if !crate::unread::is_positive_numeric_id(&cur) => {
+            unread.last_seen_id = Some(stored.to_string());
+        }
         Some(cur) => {
-            match crate::unread::compare_ids(stored, &cur) {
-                Some(std::cmp::Ordering::Greater) => {
-                    unread.last_seen_id = Some(stored.to_string());
-                }
-                None => {
-                    // Không so được (non-numeric): giữ read-point đã có trong RAM,
-                    // vốn mới hơn vì được advance sau hydrate.
-                }
-                _ => {}
+            if crate::unread::compare_ids(stored, &cur) == Some(std::cmp::Ordering::Greater) {
+                unread.last_seen_id = Some(stored.to_string());
             }
         }
     }
