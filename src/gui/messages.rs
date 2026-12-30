@@ -7217,6 +7217,15 @@ pub(super) fn photo_effective_url<'a>(
     Some(primary)
 }
 
+/// Test-only entry point for [`photo_effective_url`]; used by
+/// `tests/ui_media_issue_regressions.rs` to assert the selected URL behaviorally.
+pub fn photo_effective_url_for_test<'a>(
+    msg: &'a ChatMessage,
+    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
+) -> Option<&'a str> {
+    photo_effective_url(msg, failed_stickers)
+}
+
 /// Album run length per message in display order; see
 /// [`crate::photo_album_layout::album_run_lengths`]. Recalled photos never join an album.
 pub(crate) fn album_run_lengths(msgs: &[&ChatMessage]) -> Vec<usize> {

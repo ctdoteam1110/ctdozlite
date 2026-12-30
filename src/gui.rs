@@ -183,6 +183,7 @@ pub use messages::{
     image_file_preview_size, is_displayable_sender_name, media_source_size,
     normalize_oa_card_copy, oa_card_has_banner, parse_inline_md_runs,
     parse_inline_md_runs_for_message, photo_display_size, render_oa_card_for_test,
+    photo_effective_url_for_test,
     resolve_excel_paste_action, resolve_oa_card_header, resolve_oa_card_primary_url,
     voice_duration_secs, ContactCardView, ExcelPasteAction, InlineMdRun, OaBannerState,
 };
