@@ -5673,8 +5673,14 @@ impl ZaloGuiApp {
                                                     card_w,
                                                     &self.extension_registry,
                                                     &self.extension_statuses,
-                                                    self.extension_store_index.as_ref(),
-                                                    self.extension_store_loading,
+                                                    super::extension_ui::ExtensionStoreUiState {
+                                                        index: self.extension_store_index.as_ref(),
+                                                        loading: self.extension_store_loading,
+                                                        error: self.extension_store_error.as_deref(),
+                                                        search: &mut self.extension_store_search,
+                                                        category: &mut self.extension_store_category,
+                                                        installing_ids: &self.extension_installing_ids,
+                                                    },
                                                     pal,
                                                 );
                                             });
@@ -5710,6 +5716,7 @@ impl ZaloGuiApp {
                                                         }
                                                     }
                                                     super::extension_ui::ExtensionUiAction::FetchStoreIndex => {
+                                                        self.extension_store_error = None;
                                                         self.extension_store_loading = true;
                                                         let tx = self.extension_store_tx.clone();
                                                         let repaint_ctx = ui.ctx().clone();
@@ -5729,41 +5736,67 @@ impl ZaloGuiApp {
                                                             repaint_ctx.request_repaint();
                                                         });
                                                     }
+                                                    super::extension_ui::ExtensionUiAction::OpenExternalUrl(url) => {
+                                                        if crate::extension_store::is_allowed_store_url(&url) {
+                                                            let _ = open_external_url(&url);
+                                                        }
+                                                    }
                                                     super::extension_ui::ExtensionUiAction::InstallFromStore { entry_id } => {
-                                                        if let Some(entry) = self
+                                                        if self.extension_installing_ids.contains(&entry_id) {
+                                                        } else if let Some(entry) = self
                                                             .extension_store_index
                                                             .as_ref()
                                                             .and_then(|idx| idx.extensions.iter().find(|e| e.id == entry_id))
                                                             .cloned()
                                                         {
-                                                            self.show_toast(format!("⏳ Đang tải tiện ích \"{}\"…", entry.name));
-                                                            let tx = self.extension_install_tx.clone();
-                                                            let repaint_ctx = ui.ctx().clone();
-                                                            std::thread::spawn(move || {
-                                                                let res = tokio::runtime::Builder::new_current_thread()
-                                                                    .enable_all()
-                                                                    .build()
-                                                                    .map_err(|e| format!("{e}"))
-                                                                    .and_then(|rt| {
-                                                                        let client = crate::extension_store::build_cookieless_store_client()?;
-                                                                        let bytes = rt.block_on(
-                                                                            crate::extension_store::fetch_bounded_store_bytes(
-                                                                                &client,
-                                                                                &entry.download_url,
-                                                                                crate::extension_store::MAX_EXTENSION_ARCHIVE_BYTES,
-                                                                            ),
-                                                                        )?;
-                                                                        let ext_dir = crate::data_dir::plugin_extension_dir();
-                                                                        crate::extension_store::install_extension_archive(
-                                                                            &ext_dir,
-                                                                            &entry,
-                                                                            &bytes,
-                                                                        )?;
-                                                                        Ok(entry.name.clone())
-                                                                    });
-                                                                let _ = tx.send(res);
-                                                                repaint_ctx.request_repaint();
-                                                            });
+                                                            if !crate::extension_store::app_version_satisfies_min(
+                                                                env!("CARGO_PKG_VERSION"),
+                                                                &entry.min_app_version,
+                                                            ) {
+                                                                self.show_toast(format!(
+                                                                    "Tiện ích \"{}\" yêu cầu ctdozlite v{}+",
+                                                                    entry.name, entry.min_app_version
+                                                                ));
+                                                            } else if let Some((download_url, _)) =
+                                                                entry.resolve_package_for_current_platform()
+                                                            {
+                                                                let download_url = download_url.to_string();
+                                                                self.extension_installing_ids.insert(entry_id.clone());
+                                                                self.show_toast(format!("⏳ Đang tải tiện ích \"{}\"…", entry.name));
+                                                                let tx = self.extension_install_tx.clone();
+                                                                let repaint_ctx = ui.ctx().clone();
+                                                                std::thread::spawn(move || {
+                                                                    let res = tokio::runtime::Builder::new_current_thread()
+                                                                        .enable_all()
+                                                                        .build()
+                                                                        .map_err(|e| format!("{e}"))
+                                                                        .and_then(|rt| {
+                                                                            let client = crate::extension_store::build_cookieless_store_client()?;
+                                                                            let bytes = rt.block_on(
+                                                                                crate::extension_store::fetch_bounded_store_bytes(
+                                                                                    &client,
+                                                                                    &download_url,
+                                                                                    crate::extension_store::MAX_EXTENSION_ARCHIVE_BYTES,
+                                                                                ),
+                                                                            )?;
+                                                                            let ext_dir = crate::data_dir::plugin_extension_dir();
+                                                                            crate::extension_store::install_extension_archive(
+                                                                                &ext_dir,
+                                                                                &entry,
+                                                                                &bytes,
+                                                                            )?;
+                                                                            Ok(entry.name.clone())
+                                                                        });
+                                                                    let _ = tx.send((entry_id, res));
+                                                                    repaint_ctx.request_repaint();
+                                                                });
+                                                            } else {
+                                                                self.show_toast(format!(
+                                                                    "Tiện ích \"{}\" chưa có gói cho nền tảng {}",
+                                                                    entry.name,
+                                                                    crate::extension_store::current_platform_key()
+                                                                ));
+                                                            }
                                                         }
                                                     }
                                                     super::extension_ui::ExtensionUiAction::RequestConsent { ext_id } => {

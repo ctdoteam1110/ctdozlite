@@ -3884,10 +3884,14 @@ pub struct ZaloGuiApp {
     extension_consent_pending: Option<String>,
     extension_store_index: Option<crate::extension_store::StoreIndex>,
     extension_store_loading: bool,
+    extension_store_error: Option<String>,
+    extension_store_search: String,
+    extension_store_category: String,
+    extension_installing_ids: std::collections::HashSet<String>,
     extension_store_tx: Sender<Result<crate::extension_store::StoreIndex, String>>,
     extension_store_rx: Receiver<Result<crate::extension_store::StoreIndex, String>>,
-    extension_install_tx: Sender<Result<String, String>>,
-    extension_install_rx: Receiver<Result<String, String>>,
+    extension_install_tx: Sender<(String, Result<String, String>)>,
+    extension_install_rx: Receiver<(String, Result<String, String>)>,
 
     is_logged_in: bool,
     user_name: String,
@@ -4881,6 +4885,10 @@ impl ZaloGuiApp {
             extension_consent_pending: None,
             extension_store_index: None,
             extension_store_loading: false,
+            extension_store_error: None,
+            extension_store_search: String::new(),
+            extension_store_category: String::new(),
+            extension_installing_ids: std::collections::HashSet::new(),
             extension_store_tx,
             extension_store_rx,
             extension_install_tx,
@@ -8658,13 +8666,18 @@ impl ZaloGuiApp {
             match store_res {
                 Ok(idx) => {
                     let n = idx.extensions.len();
+                    self.extension_store_error = None;
                     self.extension_store_index = Some(idx);
                     self.show_toast(format!("Đã tải kho cộng đồng ({n} tiện ích)"));
                 }
-                Err(e) => self.show_toast(format!("Không tải được kho cộng đồng: {e}")),
+                Err(e) => {
+                    self.extension_store_error = Some(e.clone());
+                    self.show_toast(format!("Không tải được kho cộng đồng: {e}"));
+                }
             }
         }
-        while let Ok(inst_res) = self.extension_install_rx.try_recv() {
+        while let Ok((entry_id, inst_res)) = self.extension_install_rx.try_recv() {
+            self.extension_installing_ids.remove(&entry_id);
             match inst_res {
                 Ok(name) => {
                     let ext_dir = crate::data_dir::plugin_extension_dir();

@@ -21,6 +21,17 @@ pub(super) enum ExtensionUiAction {
     OpenExtensionsFolder,
     FetchStoreIndex,
     InstallFromStore { entry_id: String },
+    OpenExternalUrl(String),
+}
+
+/// View state for the Community Extension Marketplace section.
+pub(super) struct ExtensionStoreUiState<'a> {
+    pub index: Option<&'a StoreIndex>,
+    pub loading: bool,
+    pub error: Option<&'a str>,
+    pub search: &'a mut String,
+    pub category: &'a mut String,
+    pub installing_ids: &'a std::collections::HashSet<String>,
 }
 
 /// Render a declarative [`UiNode`] tree natively in `egui` using `pal`.
@@ -524,8 +535,7 @@ pub(super) fn render_extensions_manager_section(
     card_w: f32,
     registry: &ExtensionRegistry,
     statuses: &HashMap<String, ExtensionRuntimeStatus>,
-    store_index: Option<&StoreIndex>,
-    store_loading: bool,
+    store_ui: ExtensionStoreUiState<'_>,
     pal: &ThemePalette,
 ) -> Option<ExtensionUiAction> {
     let mut action: Option<ExtensionUiAction> = None;
@@ -569,14 +579,14 @@ pub(super) fn render_extensions_manager_section(
         {
             action = Some(ExtensionUiAction::OpenExtensionsFolder);
         }
-        let store_lbl = if store_loading {
+        let store_lbl = if store_ui.loading {
             "Đang tải kho cộng đồng…".to_string()
         } else {
             format!("{}  Khám phá kho cộng đồng", lucide::GLOBE)
         };
         if ui
             .add_enabled(
-                !store_loading,
+                !store_ui.loading,
                 egui::Button::new(
                     RichText::new(store_lbl)
                         .size(12.0)
@@ -592,7 +602,55 @@ pub(super) fn render_extensions_manager_section(
         {
             action = Some(ExtensionUiAction::FetchStoreIndex);
         }
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(format!("{}  Nộp plugin", lucide::EXTERNAL_LINK))
+                        .size(11.5)
+                        .color(pal.text_secondary),
+                )
+                .fill(pal.bg_input)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(98.0, 30.0)),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Hướng dẫn xuất bản plugin lên GitHub Releases và đăng ký vào chợ")
+            .clicked()
+        {
+            action = Some(ExtensionUiAction::OpenExternalUrl(
+                crate::extension_store::PLUGIN_SUBMISSION_GUIDE_URL.to_string(),
+            ));
+        }
     });
+
+    if let Some(err) = store_ui.error {
+        ui.add_space(8.0);
+        egui::Frame::NONE
+            .fill(pal.soft_tint(pal.danger))
+            .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.danger)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_min_width((card_w - 22.0).max(180.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Không tải được kho cộng đồng: {err}"))
+                            .size(11.5)
+                            .color(pal.danger),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button("Thử lại")
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            action = Some(ExtensionUiAction::FetchStoreIndex);
+                        }
+                    });
+                });
+            });
+    }
 
     ui.add_space(10.0);
     if registry.extensions.is_empty() {
@@ -701,24 +759,105 @@ pub(super) fn render_extensions_manager_section(
         }
     }
 
-    if let Some(store) = store_index {
+    if let Some(store) = store_ui.index {
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(6.0);
+        let q = store_ui.search.trim().to_ascii_lowercase();
+        let active_cat = store_ui.category.as_str();
+        let filtered: Vec<_> = store
+            .extensions
+            .iter()
+            .filter(|item| {
+                let cat_ok = match active_cat {
+                    "" => true,
+                    "sidecar" => item.tier == ExtensionTier::Sidecar,
+                    other => item.category.eq_ignore_ascii_case(other),
+                };
+                if !cat_ok {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                item.id.to_ascii_lowercase().contains(&q)
+                    || item.name.to_lowercase().contains(&q)
+                    || item.author.to_lowercase().contains(&q)
+                    || item.description.to_lowercase().contains(&q)
+                    || item.category.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+
         ui.label(
             RichText::new(format!(
-                "Kho cộng đồng ({} tiện ích)",
+                "Kho cộng đồng ({}/{} tiện ích)",
+                filtered.len(),
                 store.extensions.len()
             ))
             .font(FontId::new(13.0, font_family_semibold()))
             .color(pal.text_primary),
         );
         ui.add_space(6.0);
-        for item in &store.extensions {
-            let installed = registry
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            ui.add(
+                egui::TextEdit::singleline(store_ui.search)
+                    .hint_text("Tìm theo tên, tác giả, mô tả…")
+                    .desired_width((card_w * 0.48).max(160.0).min(280.0))
+                    .margin(Margin::symmetric(8, 5)),
+            );
+            for (key, label) in [
+                ("", "Tất cả"),
+                ("theme", "Giao diện"),
+                ("productivity", "Tiện ích"),
+                ("sidecar", "Sidecar"),
+            ] {
+                let selected = store_ui.category.as_str() == key;
+                let chip = egui::Button::new(
+                    RichText::new(label)
+                        .size(11.5)
+                        .color(if selected {
+                            pal.primary_fg
+                        } else {
+                            pal.text_secondary
+                        }),
+                )
+                .fill(if selected { pal.primary } else { pal.bg_input })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if selected { pal.primary } else { pal.border },
+                ))
+                .corner_radius(CornerRadius::same(12))
+                .min_size(Vec2::new(0.0, 26.0));
+                if ui
+                    .add(chip)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    *store_ui.category = key.to_string();
+                }
+            }
+        });
+        ui.add_space(6.0);
+        if filtered.is_empty() {
+            ui.label(
+                RichText::new("Không tìm thấy tiện ích phù hợp bộ lọc.")
+                    .size(12.0)
+                    .color(pal.text_muted),
+            );
+        }
+        for item in filtered {
+            let installed_ver = registry
                 .extensions
                 .iter()
-                .any(|e| e.manifest.id == item.id);
+                .find(|e| e.manifest.id == item.id)
+                .map(|e| e.manifest.version.as_str());
+            let is_installing = store_ui.installing_ids.contains(&item.id);
+            let app_ok = crate::extension_store::app_version_satisfies_min(
+                env!("CARGO_PKG_VERSION"),
+                &item.min_app_version,
+            );
+            let platform_ok = item.resolve_package_for_current_platform().is_some();
             egui::Frame::NONE
                 .fill(pal.bg_input)
                 .stroke(Stroke::new(1.0_f32, pal.border))
@@ -743,16 +882,107 @@ pub(super) fn render_extensions_manager_section(
                                 .size(11.0)
                                 .color(pal.text_muted),
                         );
+                        let tier_badge = match item.tier {
+                            ExtensionTier::Declarative => "Tier-1 · 0 MB",
+                            ExtensionTier::Sidecar => "Tier-2 · Sidecar",
+                        };
+                        ui.label(
+                            RichText::new(tier_badge)
+                                .size(10.5)
+                                .color(pal.primary_hover),
+                        );
+                        if !item.permissions.is_empty() {
+                            let tip = item
+                                .permissions
+                                .iter()
+                                .map(|p| format!("• {}", p.label_vi()))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ui.label(
+                                RichText::new(format!("{} quyền", item.permissions.len()))
+                                    .size(10.5)
+                                    .color(pal.warning),
+                            )
+                            .on_hover_text(tip);
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let lbl = if installed { "Cập nhật" } else { "Cài đặt" };
-                            if ui
-                                .small_button(lbl)
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if is_installing {
+                                ui.add_enabled(false, egui::Button::new("Đang cài…").small());
+                            } else if !app_ok {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new(format!("Cần v{}", item.min_app_version))
+                                        .small(),
+                                );
+                            } else if !platform_ok {
+                                ui.add_enabled(false, egui::Button::new("Chưa hỗ trợ OS").small());
+                            } else if installed_ver.is_some_and(|cur| {
+                                crate::extension_store::version_is_newer(&item.version, cur)
+                            }) {
+                                let upd = egui::Button::new(
+                                    RichText::new("Cập nhật")
+                                        .size(11.0)
+                                        .color(pal.primary_fg)
+                                        .strong(),
+                                )
+                                .fill(pal.primary)
+                                .corner_radius(CornerRadius::same(6));
+                                if ui
+                                    .add(upd)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    action = Some(ExtensionUiAction::InstallFromStore {
+                                        entry_id: item.id.clone(),
+                                    });
+                                }
+                            } else if installed_ver.is_some() {
+                                if ui
+                                    .small_button("Cài lại")
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    action = Some(ExtensionUiAction::InstallFromStore {
+                                        entry_id: item.id.clone(),
+                                    });
+                                }
+                                ui.label(
+                                    RichText::new(format!("{} Đã cài", lucide::CHECK))
+                                        .size(11.0)
+                                        .color(pal.accent_online),
+                                );
+                            } else {
+                                let inst = egui::Button::new(
+                                    RichText::new("Cài đặt")
+                                        .size(11.0)
+                                        .color(pal.primary_fg)
+                                        .strong(),
+                                )
+                                .fill(pal.primary)
+                                .corner_radius(CornerRadius::same(6));
+                                if ui
+                                    .add(inst)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    action = Some(ExtensionUiAction::InstallFromStore {
+                                        entry_id: item.id.clone(),
+                                    });
+                                }
+                            }
+                            if !item.homepage.is_empty()
+                                && crate::extension_store::is_allowed_store_url(&item.homepage)
                             {
-                                action = Some(ExtensionUiAction::InstallFromStore {
-                                    entry_id: item.id.clone(),
-                                });
+                                if ui
+                                    .small_button(format!("GitHub {}", lucide::EXTERNAL_LINK))
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    action = Some(ExtensionUiAction::OpenExternalUrl(
+                                        item.homepage.clone(),
+                                    ));
+                                }
                             }
                         });
                     });

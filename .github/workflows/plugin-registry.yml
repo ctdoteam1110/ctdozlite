@@ -1,0 +1,30 @@
+name: Validate Plugin Registry
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "registry/**"
+      - "scripts/validate_plugin_registry.py"
+      - ".github/workflows/plugin-registry.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "registry/**"
+      - "scripts/validate_plugin_registry.py"
+      - ".github/workflows/plugin-registry.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-registry:
+    name: Validate Plugin Registry
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate schema, legacy packages, and no new git zip binaries
+        run: python3 scripts/validate_plugin_registry.py --offline
+      - name: Verify HTTPS release downloads, SHA-256, and manifests
+        run: python3 scripts/validate_plugin_registry.py --verify-downloads
