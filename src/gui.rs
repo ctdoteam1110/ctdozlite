@@ -7432,6 +7432,13 @@ impl ZaloGuiApp {
     }
 
     /// Đổi thread có giữ nháp: lưu cũ → đổi index → nạp mới (WaveA1).
+    /// Clear in-conversation search state when leaving the active thread or locking.
+    pub(super) fn reset_in_chat_search(&mut self) {
+        self.in_chat_search_open = false;
+        self.in_chat_search_query.clear();
+        self.in_chat_search_focus_pending = false;
+    }
+
     /// Returns false when a recording keeps the current chat open and asks first.
     /// Callers must not clear badges or set up a jump for the other chat in that case.
     pub(super) fn switch_thread_with_draft(&mut self, new_index: usize) -> bool {
@@ -7476,6 +7483,7 @@ impl ZaloGuiApp {
             restore_thread_attachments(&mut self.parked_attachments, &new_tid);
         self.load_draft_for(&new_tid);
         self.filter_starred_only = false;
+        self.reset_in_chat_search();
         self.force_scroll_to_bottom = true;
         self.chat_render_window = (new_tid, CHAT_RENDER_STEP);
         self.tall_chat_rows.clear();
@@ -8236,7 +8244,7 @@ impl ZaloGuiApp {
         self.vanish_picker_open = false;
         self.sticker_picker_open = false;
         self.sticker_picker_last_rect = None;
-        self.in_chat_search_open = false;
+        self.reset_in_chat_search();
         self.unlocked_hidden_threads.clear();
         self.hidden_pin_modal = None;
         self.hidden_pin_search_cache = (String::new(), false);

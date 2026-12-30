@@ -15560,6 +15560,9 @@ impl ZaloGuiApp {
                     );
                 }
                 self.drop_removed_thread_media(&del_tid, removed_open);
+                if removed_open {
+                    self.reset_in_chat_search();
+                }
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::DeleteThread {
                         thread_id: del_tid,
@@ -15672,6 +15675,9 @@ impl ZaloGuiApp {
                     );
                 }
                 self.drop_removed_thread_media(&del_tid, removed_open);
+                if removed_open {
+                    self.reset_in_chat_search();
+                }
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::LeaveGroup {
                         uin: self.user_uin.clone(),
