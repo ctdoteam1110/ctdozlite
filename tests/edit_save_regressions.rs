@@ -52,3 +52,38 @@ fn an_edit_from_another_thread_sends_a_new_message() {
         EditSaveAction::SendNew
     );
 }
+
+#[test]
+fn edit_mode_stashes_attachments_blocks_attachment_send_and_restores_draft_on_commit() {
+    let gui_src = include_str!("../src/gui.rs");
+    let ws_src = include_str!("../src/gui/workspace.rs");
+
+    assert!(
+        gui_src.contains("pub draft_attachments: Vec<attachments::PendingAttachment>"),
+        "EditingMessage must stash pending_attachments while editing (#483)"
+    );
+    assert!(
+        gui_src.contains("pub(super) fn restore_edit_draft(&mut self, em: EditingMessage)"),
+        "ZaloGuiApp must expose restore_edit_draft to restore text + attachments (#483)"
+    );
+    assert!(
+        ws_src.contains("std::mem::take(&mut self.pending_attachments)"),
+        "BubbleAction::EditMessage must stash pending_attachments into EditingMessage (#483)"
+    );
+    assert!(
+        ws_src.contains("&& self.editing_message.is_none()\n                                        && !self.pending_attachments.is_empty()")
+            || ws_src.contains("&& self.editing_message.is_none()\r\n                                        && !self.pending_attachments.is_empty()"),
+        "SendAttachments branch must be gated on editing_message.is_none() so Enter while editing never sends queued files (#483)"
+    );
+    let commit_idx = ws_src
+        .find("if action == EditSaveAction::Commit {")
+        .expect("EditSaveAction::Commit branch must exist");
+    let send_new_offset = ws_src[commit_idx..]
+        .find("} else if action == EditSaveAction::SendNew {")
+        .expect("EditSaveAction::SendNew branch follows Commit");
+    let commit_block = &ws_src[commit_idx..commit_idx + send_new_offset];
+    assert!(
+        commit_block.contains("self.restore_edit_draft(em);"),
+        "Committing an edit must restore the stashed draft text and attachments (#483)"
+    );
+}

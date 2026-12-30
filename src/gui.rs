@@ -2742,7 +2742,6 @@ impl ChatFolder {
 }
 
 /// Tin đang sửa (WaveA3): editor mở với text cũ; Enter = recall cũ + gửi mới.
-#[derive(Debug, Clone)]
 pub(crate) struct EditingMessage {
     pub thread_id: String,
     pub is_group: bool,
@@ -2750,6 +2749,9 @@ pub(crate) struct EditingMessage {
     pub msg_ts: i64,
     pub old_text: String,
     pub draft: String,
+    pub draft_attachments: Vec<attachments::PendingAttachment>,
+    pub draft_mentions: Vec<crate::chat::ComposerMention>,
+    pub draft_reply: Option<crate::chat::ChatMessage>,
 }
 /// Display mode for the floating notification bubble near the system tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -7432,6 +7434,21 @@ impl ZaloGuiApp {
     }
 
     /// Đổi thread có giữ nháp: lưu cũ → đổi index → nạp mới (WaveA1).
+    /// Restore stashed composer draft, mentions, reply target, and attachments after leaving edit mode.
+    pub(super) fn restore_edit_draft(&mut self, em: EditingMessage) {
+        self.input_message = em.draft;
+        self.composer_prev_text = self.input_message.clone();
+        self.composer_mentions = em.draft_mentions;
+        if self.replying_to.is_none() {
+            self.replying_to = em.draft_reply;
+        }
+        if !em.draft_attachments.is_empty() {
+            let mut restored = em.draft_attachments;
+            restored.append(&mut self.pending_attachments);
+            self.pending_attachments = restored;
+        }
+    }
+
     /// Clear in-conversation search state when leaving the active thread or locking.
     pub(super) fn reset_in_chat_search(&mut self) {
         self.in_chat_search_open = false;
@@ -7470,7 +7487,7 @@ impl ZaloGuiApp {
             return false;
         }
         if let Some(em) = self.editing_message.take() {
-            self.input_message = em.draft;
+            self.restore_edit_draft(em);
         }
         self.save_current_draft();
         park_thread_attachments(
@@ -8237,7 +8254,9 @@ impl ZaloGuiApp {
         self.reactions_dialog = None;
         self.pending_delete_thread = None;
         self.pending_leave_group = None;
-        self.editing_message = None;
+        if let Some(em) = self.editing_message.take() {
+            self.restore_edit_draft(em);
+        }
         self.edit_history_open = None;
         self.remind_pick_msg = None;
         self.remind_custom_error = None;
@@ -11613,6 +11632,9 @@ impl ZaloGuiApp {
                             msg_ts: old_msg_ts,
                             old_text,
                             draft: String::new(),
+                            draft_attachments: Vec::new(),
+                            draft_mentions: Vec::new(),
+                            draft_reply: None,
                         });
                         self.input_message = new_text;
                         self.composer_prev_text = self.input_message.clone();

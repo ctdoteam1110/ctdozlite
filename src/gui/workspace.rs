@@ -11346,12 +11346,32 @@ impl ZaloGuiApp {
                                     // Mở editor với text cũ; giữ draft trước đó trong `em.draft`.
                                     let now_ms = crate::login::unix_now() * 1000;
                                     if crate::chat::can_edit_message(&m, now_ms) {
-                                        let saved_draft = self
+                                        let (
+                                            saved_draft,
+                                            saved_attachments,
+                                            saved_mentions,
+                                            saved_reply,
+                                        ) = self
                                             .editing_message
                                             .take()
-                                            .map(|prev| prev.draft)
-                                            .unwrap_or_else(|| std::mem::take(&mut self.input_message));
+                                            .map(|prev| {
+                                                (
+                                                    prev.draft,
+                                                    prev.draft_attachments,
+                                                    prev.draft_mentions,
+                                                    prev.draft_reply,
+                                                )
+                                            })
+                                            .unwrap_or_else(|| {
+                                                (
+                                                    std::mem::take(&mut self.input_message),
+                                                    std::mem::take(&mut self.pending_attachments),
+                                                    std::mem::take(&mut self.composer_mentions),
+                                                    self.replying_to.take(),
+                                                )
+                                            });
                                         self.input_message = m.text.clone();
+                                        self.composer_prev_text = self.input_message.clone();
                                         self.editing_message = Some(EditingMessage {
                                             thread_id: thread_id.clone(),
                                             is_group,
@@ -11359,6 +11379,9 @@ impl ZaloGuiApp {
                                             msg_ts: m.ts,
                                             old_text: m.text.clone(),
                                             draft: saved_draft,
+                                            draft_attachments: saved_attachments,
+                                            draft_mentions: saved_mentions,
+                                            draft_reply: saved_reply,
                                         });
                                         self.composer_focus_pending = true;
                                     } else {
@@ -12077,7 +12100,7 @@ impl ZaloGuiApp {
                         }
                         if cancel_edit || (mention_candidates.is_empty() && ui.input(|i| i.key_pressed(Key::Escape))) {
                             if let Some(em) = self.editing_message.take() {
-                                self.input_message = em.draft;
+                                self.restore_edit_draft(em);
                                 self.composer_focus_pending = true;
                             }
                         }
@@ -14937,7 +14960,7 @@ impl ZaloGuiApp {
                                             || response.has_focus())
                                         && send_via_enter
                                         && !is_ime_busy;
-                                    if enter_pressed {
+                                    if enter_pressed && self.editing_message.is_none() {
                                         if let Some(sel) = self.composer_sticker_selected {
                                             if let Some(st) = contextual_stickers.get(sel) {
                                                 send_selected_sticker = Some(st.clone());
@@ -14945,7 +14968,8 @@ impl ZaloGuiApp {
                                         }
                                     }
                                     let can_send = !self.input_message.trim().is_empty()
-                                        || !self.pending_attachments.is_empty();
+                                        || (self.editing_message.is_none()
+                                            && !self.pending_attachments.is_empty());
 
                                     if let Some(chosen) = send_selected_sticker {
                                         self.input_message.clear();
@@ -14964,6 +14988,7 @@ impl ZaloGuiApp {
                                             });
                                         }
                                     } else if (send_clicked || enter_pressed)
+                                        && self.editing_message.is_none()
                                         && !self.pending_attachments.is_empty()
                                     {
                                         let drained: Vec<_> =
@@ -15020,7 +15045,6 @@ impl ZaloGuiApp {
                                             });
                                         }
                                     } else if (send_clicked || enter_pressed)
-                                        && can_send
                                         && self.editing_message.as_ref().is_some_and(|em| {
                                             edit_save_action(
                                                 &em.thread_id,
@@ -15031,7 +15055,7 @@ impl ZaloGuiApp {
                                         })
                                     {
                                         if let Some(em) = self.editing_message.take() {
-                                            self.input_message = em.draft;
+                                            self.restore_edit_draft(em);
                                             self.composer_focus_pending = true;
                                         }
                                     } else if (send_clicked || enter_pressed) && can_send {
@@ -15061,41 +15085,49 @@ impl ZaloGuiApp {
                                         // WaveA3: đang sửa → recall cũ + gửi mới.
                                         // Hết hạn/khác text rỗng → hủy sửa, gửi như thường.
                                         let editing = self.editing_message.take();
-                                        let quoted = self.replying_to.take();
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            if let Some(em) = editing {
-                                                let action = edit_save_action(
-                                                    &em.thread_id,
-                                                    &em.old_text,
-                                                    &thread_id,
-                                                    &text,
-                                                );
-                                                if action == EditSaveAction::Commit {
-                                                    let old_msg = self
-                                                        .threads
-                                                        .iter()
-                                                        .find(|t| t.id == em.thread_id)
-                                                        .and_then(|t| {
-                                                            t.messages.iter().find(|m| {
-                                                                m.id == em.msg_id
-                                                            })
-                                                        })
-                                                        .cloned()
-                                                        .unwrap_or(crate::chat::ChatMessage {
-                                                            id: em.msg_id.clone(),
-                                                            text: em.old_text.clone(),
-                                                            ts: em.msg_ts,
-                                                            is_outgoing: true,
-                                                            ..Default::default()
-                                                        });
+                                        let quoted = if editing.is_none() {
+                                            self.replying_to.take()
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(em) = editing {
+                                            let action = edit_save_action(
+                                                &em.thread_id,
+                                                &em.old_text,
+                                                &thread_id,
+                                                &text,
+                                            );
+                                            if action == EditSaveAction::Commit {
+                                                let old_msg = self
+                                                    .threads
+                                                    .iter()
+                                                    .find(|t| t.id == em.thread_id)
+                                                    .and_then(|t| {
+                                                        t.messages
+                                                            .iter()
+                                                            .find(|m| m.id == em.msg_id)
+                                                    })
+                                                    .cloned()
+                                                    .unwrap_or(crate::chat::ChatMessage {
+                                                        id: em.msg_id.clone(),
+                                                        text: em.old_text.clone(),
+                                                        ts: em.msg_ts,
+                                                        is_outgoing: true,
+                                                        ..Default::default()
+                                                    });
+                                                let em_is_group = em.is_group;
+                                                self.restore_edit_draft(em);
+                                                if let Some(tx) = WORKER_TX.get() {
                                                     let _ = tx.send(WorkerCmd::EditMessageCommit {
                                                         to_id: thread_id.clone(),
-                                                        is_group: em.is_group,
+                                                        is_group: em_is_group,
                                                         old_msg,
                                                         new_text: text,
                                                     });
                                                     self.show_toast("⏳ Đang lưu sửa đổi… (bên kia thấy thu hồi + tin mới)");
-                                                } else if action == EditSaveAction::SendNew {
+                                                }
+                                            } else if action == EditSaveAction::SendNew {
+                                                if let Some(tx) = WORKER_TX.get() {
                                                     let _ = tx.send(WorkerCmd::SendMessage {
                                                         to_id: thread_id.clone(),
                                                         text,
@@ -15103,7 +15135,9 @@ impl ZaloGuiApp {
                                                         mentions: resolved_mentions,
                                                     });
                                                 }
-                                            } else if let Some(quoted) = quoted {
+                                            }
+                                        } else if let Some(tx) = WORKER_TX.get() {
+                                            if let Some(quoted) = quoted {
                                                 self.sync_draft_maps_for_send(
                                                     &thread_id,
                                                     &text,
