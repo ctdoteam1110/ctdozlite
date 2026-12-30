@@ -4,7 +4,7 @@
 
 A lightweight, pure **Rust** Zalo Desktop client (`eframe`/`egui` + `ratatui`) communicating directly with Zalo Web/PC APIs and WebSockets — **zero Electron, zero Chromium, zero Node.js**.
 
-- **Quick Links:** [Website](https://ctdozlite.ctdo.net/) · [GitHub Releases](https://github.com/ctdoteam1110/ctdozlite/releases) · [Install Guide](../CAI_DAT.md)
+- **Quick Links:** [Website](https://ctdozlite.ctdo.net/) · [GitHub Releases](https://github.com/ctdoteam1110/ctdozlite/releases) · [Install Guide](../CAI_DAT.md) · [Plugin Marketplace](../PLUGIN_MARKETPLACE.md) · [Security & `.ctdo` Guide](../BAO_MAT_VA_MA_HOA.md)
 - **Before Opening an Issue:** [Features & Limits](../TINH_NANG.md) · [Known Issues](../DA_BIET.md) · [Troubleshooting](../KHAC_PHUC_SU_CO.md)
 
 ![Important Legal Disclaimer & IP Notice](../assets/warning-en.svg)
@@ -16,19 +16,26 @@ A lightweight, pure **Rust** Zalo Desktop client (`eframe`/`egui` + `ratatui`) c
 
 ---
 
-## What's New in v0.1.8
+## What's New in v0.2.2-beta
 
-- **OpenH264 Call & Video Call Overhaul:** Native OpenH264 receive + PIP decoding (vertical streams up to 1080p), low-latency `640×480 @ 24fps` FIFO GOP webcam streaming, fixed TX/RX audio delay, full RTCP `SR+SDES`, TWCC feedback, Audio/Video NACK retransmission, Opus FEC, and Production Mode call-log redaction.
-- **Dedicated Direct Image Printing (`#277`):** Native print window with WYSIWYG preview, rotate/flip, DPI estimation, 8 paper sizes, `1`/`2`/`4`/`9`-up grids, Document mode, PNG export, and native Win32 GDI / CUPS `lp` printing.
-- **Sync, History & UI Stability Fixes:** Canonical `group_wire_id` migration ([#296](https://github.com/ctdoteam1110/ctdozlite/pull/296)), Sync V2 WebSocket recovery & `502` deduplication ([#295](https://github.com/ctdoteam1110/ctdozlite/pull/295)), restored group history across restarts ([#264](https://github.com/ctdoteam1110/ctdozlite/pull/264)), stable scroll anchor on message merges ([#270](https://github.com/ctdoteam1110/ctdozlite/pull/270)), preserved line breaks in plain-text bubbles ([#292](https://github.com/ctdoteam1110/ctdozlite/pull/292)), and off-thread Settings folder pickers ([#283](https://github.com/ctdoteam1110/ctdozlite/pull/283)).
-- **Previous `v0.1.7` Milestones:** Pure-Rust iOS Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274)), macOS `Cmd+V` clipboard fix ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273)), 2-way mute sync & `download_dir` ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269), [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275)), `session_vault` encryption, SQLite v8 multi-account isolation, and 40+ format previews.
+- **Latest Pre-release ([`v0.2.2-beta`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.2-beta) — `eframe`/`egui 0.38.1`):**
+  - **`.ctdo` AES-256-GCM Vault & Opt-in Pure-Rust SQLCipher History Encryption (`#446`):** Automatically seals sensitive JSON (`*_threads.json`, sync identity keys, `llm_api_key`) into `.ctdo` after verified writes; optional 4 KB page-level encryption for SQLite/FTS5/WAL with **zero external OpenSSL** and one-click decrypt back to `.db`.
+  - **Zero-Bloat Community Plugin Marketplace (`#466`):** Per-OS `platform_packages` for sidecar plugins, semver/`min_app_version` checks, post-extract SHA-256 + manifest/tier/permission parity verification, Unix `chmod +x`, rollback-safe upgrades preserving `storage.json`, search/category UI filters, permission badges, and CI registry validator rejecting `.zip` commits ([Plugin Marketplace Guide](../PLUGIN_MARKETPLACE.md)).
+  - **Optional P2P Board Games Plugin (`#392`, `#465`):** Caro, Xiangqi, and Chess gated behind `--features board-games` (OFF in `default = []`, **+0 KB** to release binaries), blocking group invites across all 3 layers with Linux CI coverage.
+  - **Zalo PC Contact/Map Cards, Upload Progress Ring & Status Center (`#454`–`#458`):** Blue banner Contact cards with QR and Copy Phone/Message actions; full-bleed Map cards with `Maps ↗`, 2-line map viewer header + floating dock + `CARTO Voyager`/`OSM DE` tile fallbacks; FluentFlyout upload progress ring + title-bar Status Center; fixed Poll modal collapse, sidebar tabs, recent search history, and Right Info Drawer symmetry.
+  - **Memory & Stability Fixes (`#445`, `#450`, `#459`, `#461`–`#463`):** Off-screen chat texture eviction + display-size decoding, unified `merge_thread_into`, restored clipped load-older pill, instant group avatar refresh, and caret placement after `@Name ` insertion. See [Changelog v0.2.2-beta](../../CHANGELOG.md#022-beta---2026-12-30).
+- **Previous Official Releases ([`v0.2.1`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.1) · [`v0.2.0`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.0)):**
+  - `v0.2.1`: 4-chunk parallel uploads with background MD5, pure-Rust `.jxl` decoding & PNG disk cache, CDN redirect handling (`dlfl.vn → flchat.vn`), thread-scoped pending attachments/voice notes, monotonic read watermark, sharper PIN Lock modal, Excel paste modes (`image`/`text`/`ask`), English UI expansion, and Linux X11 large-image clipboard fix. See [Changelog v0.2.1](../../CHANGELOG.md#021---2026-12-29).
+  - `v0.2.0`: `egui 0.38.1` upgrade (cutting idle private RAM to **~10.6 – 12.9 MB**), Theme & Extension engine, RTF formatting (`Ctrl+Shift+X`), ~85 classic Zalo emoticons, Windows 11 WinRT Toasts (`#288`), Taskbar/Dock unread badges (`#354`), 5s message Undo bar, accent-insensitive FTS5 search, and native webcam streaming. Legacy `egui 0.29` is preserved on [`legacy/egui-0.29`](https://github.com/ctdoteam1110/ctdozlite/tree/legacy/egui-0.29). See [Changelog v0.2.0](../../CHANGELOG.md#020---2026-12-23).
 
-## ⚡ Performance Snapshot (`v0.1.8`)
+## ⚡ Performance Snapshot (`v0.1.4` → `v0.2.2-beta`)
 
-| Metric (Windows 11, `--release`) | Official Electron Client | `ctdozlite` (Rust Native) |
+| Metric (Windows 11) | Official Electron Client | `ctdozlite` (Rust Native) |
 | :--- | :--- | :--- |
-| **Idle RAM (Working Set)** | 1,800 – 1,975 MB | **~97 MB** *(Private: ~45 – 65 MB, >94% less RAM)* |
+| **Idle RAM (Private WS / Task Manager)** | 1,800 – 1,975 MB | **~10.6 – 12.9 MB** *(v0.2.0 `egui 0.38.1`; trims back to ~31 MB after use, ~96.7 MB peak scrolling media; `v0.2.2-beta` evicts off-screen textures `#445` — >95% less RAM)* |
+| **Idle RAM (Total Working Set)** | 1,800 – 1,975 MB | **~25.7 – 30 MB** idle · **~70.7 MB** 30s avg *(v0.1.8: ~97 MB)* |
 | **Background Processes** | 7 processes | **1 single native process** |
+| **Binary Size** | ~136 MB | **~47.6 MB** *(~17.2 MB stripped)* |
 | **Cold Window Startup** | 2.5 – 4.0 s | **~0.04 – 0.15 s** |
 | **Runtime Dependencies** | Chromium + Node.js | **Pure native binary** (optional `ffmpeg` for video calls) |
 
@@ -41,6 +48,7 @@ A lightweight, pure **Rust** Zalo Desktop client (`eframe`/`egui` + `ratatui`) c
 - **3-Tier Storage Manager & Multi-Account:** Per-account SQLite WAL (`accounts/<uin>_history.db`), separated **Media / Cache / System** storage breakdown, one-click cache cleanup, and storage folder relocation.
 - **4-Digit PIN App Lock & System Tray:** Quick lock (`Ctrl+L`), idle/sleep auto-lock, redacted notifications, and native Windows/Linux system tray support.
 - **Pure Rust 1-on-1 VoIP:** Native signaling, ZRTP handshake, `cpal` + `opus` audio, and H.264 RTP/RTCP video calls.
+- **Zero-Bloat Plugin Marketplace & Themes:** Install community themes and OS-specific sidecar plugins from a SHA-256/manifest-verified registry without bloating the core binary — see [docs/PLUGIN_MARKETPLACE.md](../PLUGIN_MARKETPLACE.md).
 - **GUI + TUI + Automation:** Desktop `egui` (Dark/Light) or terminal `ratatui` UI, local REST/MCP JSON-RPC 2.0 server, Rhai scripts, scheduled messages, and 2-way Telegram ↔ Zalo bridge.
 
 ---
@@ -69,6 +77,8 @@ Download prebuilt packages from **[GitHub Releases](https://github.com/ctdoteam1
 git clone https://github.com/ctdoteam1110/ctdozlite.git
 cd ctdozlite
 CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
+# Optional P2P board games plugin (disabled by default to keep binaries lean):
+# CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --features board-games --bin ctdozlite
 ```
 </details>
 

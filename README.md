@@ -19,7 +19,7 @@ Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối 
 > [!CAUTION]
 > **Miễn trừ trách nhiệm:** Dự án chỉ phục vụ học tập & nghiên cứu tương thích giao thức (*Educational & Interoperability Research Only*), **hoàn toàn phi thương mại** (không thu phí, không quảng cáo, không thu thập dữ liệu) và **không liên kết với VNG / Zalo**. Chi tiết pháp lý & cam kết gỡ bỏ trong 72h xem tại mục [Pháp lý & Ghi công](#-pháp-lý--ghi-công).
 
-![Giao diện ctdozlite v0.1.9 Native trên Windows 11](ctdozlite_landing/assets/app-real.png)
+![Giao diện ctdozlite Native trên Windows 11](ctdozlite_landing/assets/app-real.png)
 
 | Cài đặt (Dark Mode) | Cài đặt (Light Mode) | Gợi ý `:emoji` (`#318`) |
 | :---: | :---: | :---: |
@@ -29,8 +29,14 @@ Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối 
 
 ---
 
-## Có gì mới trong v0.2.1
+## Có gì mới trong v0.2.2-beta
 
+- **Thử nghiệm mới nhất ([`v0.2.2-beta`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.2-beta) — `eframe`/`egui 0.38.1`):**
+  - **Bảo mật `.ctdo` AES-256-GCM vault & mã hóa lịch sử SQLCipher thuần Rust opt-in (`#446`):** Tự bọc JSON nhạy cảm (`*_threads.json`, khóa đồng bộ, `llm_api_key`) sang `.ctdo` sau khi kiểm chứng ghi an toàn; tùy chọn bật mã hóa toàn bộ SQLite/FTS5/WAL theo từng trang 4 KB (**0 phụ thuộc OpenSSL ngoài**, giải mã về `.db` thường bất cứ lúc nào).
+  - **Chợ tiện ích & Plugin cộng đồng không phình binary (`#466`):** Hỗ trợ `platform_packages` theo OS cho plugin sidecar, kiểm tra semver/`min_app_version`, xác thực SHA-256 & manifest/tier/quyền sau giải nén, tự `chmod +x` trên Linux/macOS, rollback an toàn giữ `storage.json`; UI tìm kiếm, chip lọc danh mục, badge quyền và CI validator chặn commit `.zip` vào git ([Hướng dẫn Chợ Plugin](docs/PLUGIN_MARKETPLACE.md)).
+  - **Plugin trò chơi bàn cờ P2P tùy chọn `--features board-games` (`#392`, `#465`):** Caro, Cờ Tướng, Cờ Vua tắt mặc định (`default = []`, **+0 KB** cho binary phát hành), chặn lời mời nhóm ở cả 3 tầng và kiểm tra CI tự động.
+  - **Thẻ Danh thiếp/Bản đồ Zalo PC, Khay đính kèm & Trung tâm trạng thái (`#454`–`#458`):** Thẻ Danh thiếp banner xanh + QR + `Nhắn Tin`/`Sao chép SĐT`; thẻ Bản đồ full-bleed + `Maps ↗`, header xem bản đồ 2 dòng + dock nổi + mirror dự phòng `CARTO Voyager`/`OSM DE`; vòng tiến trình upload FluentFlyout + Trung tâm trạng thái trên thanh tiêu đề; sửa modal bình chọn, tab thanh bên, tìm kiếm gần đây và căn giữa khung Thông tin nhóm.
+  - **Tối ưu RAM & sửa lỗi ổn định (`#445`, `#450`, `#459`, `#461`–`#463`):** Giải phóng texture chat ngoài viewport + decode đúng kích thước hiển thị, hợp nhất `merge_thread_into`, sửa pill tải thêm tin cũ bị clip cao 0, làm mới avatar nhóm tức thì và đặt con trỏ sau `@Name ` khi trả lời/chèn tag. Xem chi tiết tại [Changelog v0.2.2-beta](CHANGELOG.md#022-beta---2026-12-30).
 - **Chính thức ([`v0.2.1`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.1) — `eframe`/`egui 0.38.1`):**
   - **Upload ảnh/tệp song song 4 chunk & giải mã JXL thuần Rust (`#432`, `#436`, `#438`, `#439`, `7a4f0f8`):** Tải lên đa luồng kèm tính MD5 chạy nền, hỗ trợ CDN redirect mới (`dlfl.vn → flchat.vn`), decode `.jxl` không cần `ffmpeg`, tự đổi cache đĩa sang PNG và nâng GPU `texture_lru` lên **64 MB**.
   - **Trải nghiệm nhắn tin & bảo mật hoàn thiện (`#384`, `#421`, `#433`, `#434`, `#435`, `#440`, `#441`):** Giữ ảnh/voice chờ gửi đúng hội thoại khi đổi chat, tự focus ô nhắn tin khi mở chat, reply quote bấm toàn khung + fallback SQLite, modal xác nhận bỏ ghim, menu chuột phải tự lật lên trên, mốc đã đọc monotonic chống trùng thông báo và modal khóa bảo mật sắc nét (chấm PIN vector + footer ghim đáy).
@@ -43,11 +49,11 @@ Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối 
   - **Tìm kiếm FTS5 không dấu, Webcam Native, `egui 0.38.1` & Vá lỗi (`#350`, `#353`, `#355`):** RAM khi chờ chỉ **~10,6 – 12,9 MB**, giữ IME Tiếng Việt ổn định, hết ô trống sau khi xóa, hết lặp thẻ cuộc gọi nhỡ, chống auto-seen khi ẩn cửa sổ và đạt 0 cảnh báo bảo mật CodeQL. Nhánh cũ `egui 0.29` được bảo tồn tại [`legacy/egui-0.29`](https://github.com/ctdoteam1110/ctdozlite/tree/legacy/egui-0.29). Xem đầy đủ tại [Changelog v0.2.0](CHANGELOG.md#020---2026-12-23).
 - *Các bản phát hành trước ([`v0.1.9`](CHANGELOG.md#019---2026-12-21) · [`v0.1.8`](CHANGELOG.md#018---2026-12-15) · [`v0.1.7`](CHANGELOG.md#017---2026-12-12) · [`v0.1.6`](CHANGELOG.md#016---2026-12-08)):* Tin nhắn thoại native (`#285`), copy ảnh clipboard (`#306`), lưới album mosaic (`#280`), Win32 DWM Windows 11, Linux Wayland/D-Bus, Pure-Rust Phone Sync V2 (`#274`), mã hóa `session_vault` và SQLite WAL đa tài khoản.
 
-## ⚡ Hiệu năng thực tế (`v0.1.4` → `v0.2.0`)
+## ⚡ Hiệu năng thực tế (`v0.1.4` → `v0.2.2-beta`)
 
 | Chỉ số (Windows 11) | Zalo PC (Electron) | `ctdozlite` (Rust Native) |
 | :--- | :--- | :--- |
-| **RAM khi chờ (Private WS / Task Manager)** | 1.800 – 1.975 MB | **~10,6 – 12,9 MB** *(v0.2.0 `egui 0.38.1`; tự trim về ~31 MB sau thao tác, đỉnh ~96,7 MB khi lướt ảnh/chat — tiết kiệm >95%)* |
+| **RAM khi chờ (Private WS / Task Manager)** | 1.800 – 1.975 MB | **~10,6 – 12,9 MB** *(v0.2.0 `egui 0.38.1`; tự trim về ~31 MB sau thao tác, đỉnh ~96,7 MB khi lướt ảnh/chat; `v0.2.2-beta` giải phóng thêm texture ngoài viewport `#445` — tiết kiệm >95%)* |
 | **RAM Total Working Set** | 1.800 – 1.975 MB | **~25,7 – 30 MB** khi chờ · **~70,7 MB** trung bình 30s *(v0.1.8: ~97 MB)* |
 | **Số tiến trình nền** | 7 tiến trình | **1 tiến trình duy nhất** |
 | **Kích thước binary** | ~136 MB | **~47,6 MB** *(~17,2 MB khi strip symbols)* |
@@ -63,6 +69,7 @@ Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối 
 - **Quản lý dữ liệu 3 tầng & Đa tài khoản:** Lưu trữ SQLite WAL tách biệt theo từng tài khoản (`accounts/<uin>_history.db`), phân tách dung lượng **Media / Bộ nhớ đệm / Hệ thống**, dọn dẹp nhanh và đổi thư mục lưu trữ.
 - **Khóa PIN 4 số & Khay hệ thống:** Đặt PIN khóa nhanh (`Ctrl+L`), tự khóa khi máy rảnh/ngủ, ẩn nội dung thông báo; hỗ trợ System Tray trên Windows & Linux.
 - **Gọi thoại & Video 1-1 thuần Rust:** Báo hiệu cuộc gọi, bắt tay ZRTP, âm thanh `cpal` + `opus` và video H.264 RTP/RTCP không cần `ZaloCall.exe`.
+- **Chợ tiện ích & Chủ đề (Zero-bloat):** Cài đặt chủ đề & plugin cộng đồng theo OS qua registry có kiểm chứng SHA-256/manifest mà không làm phình binary gốc — xem [docs/PLUGIN_MARKETPLACE.md](docs/PLUGIN_MARKETPLACE.md).
 - **GUI + TUI + Tự động hóa:** Giao diện desktop `egui` (Dark/Light) hoặc terminal `ratatui`, tích hợp Local REST/MCP Server, kịch bản Rhai, hẹn giờ gửi tin và cầu nối 2 chiều Telegram ↔ Zalo.
 
 ---
@@ -100,6 +107,8 @@ Yêu cầu: **Rust stable**, **CMake 3.15+**, trình biên dịch C/C++ (để b
 git clone https://github.com/ctdoteam1110/ctdozlite.git
 cd ctdozlite
 CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
+# Tùy chọn kèm plugin trò chơi bàn cờ P2P (tắt mặc định để giữ binary gọn):
+# CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --features board-games --bin ctdozlite
 ```
 
 Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build --release --locked --bin ctdozlite` → đầu ra `target\release\ctdozlite.exe`.
@@ -133,6 +142,7 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 | [Tính năng & giới hạn](docs/TINH_NANG.md) | Trạng thái hoạt động thực tế của từng tính năng |
 | [Hướng dẫn cài đặt](docs/CAI_DAT.md) · [Sử dụng](docs/HUONG_DAN_SU_DUNG.md) | Cài đặt đa nền tảng, kiểm tra SHA-256, phím tắt & cờ CLI |
 | [Bảo mật & Mã hóa (.ctdo)](docs/BAO_MAT_VA_MA_HOA.md) | Kích hoạt mã hóa SQLCipher `.ctdo`, AES-256-GCM vault & mô hình mối đe dọa |
+| [Chợ tiện ích & Plugin](docs/PLUGIN_MARKETPLACE.md) | Cơ chế không phình binary, tạo/đóng gói plugin & gửi PR lên registry cộng đồng |
 | [Kiến trúc hệ thống](docs/KIEN_TRUC_HE_THONG.md) · [Giao thức](docs/GIAO_THUC_ZALO.md) | Thiết kế UI/Worker, SQLite WAL, `ParamCipher v2` & `signkey` |
 | [Xử lý sự cố](docs/KHAC_PHUC_SU_CO.md) · [Cầu nối Telegram](docs/CAU_TELEGRAM_ZALO.md) | Bảng mã lỗi Zalo thường gặp & thiết lập đồng bộ Telegram |
 | [AGENTS.md](AGENTS.md) · [SESSION_SECURITY.md](SESSION_SECURITY.md) | Quy chuẩn bảo mật, đóng góp mã nguồn & cổng kiểm tra tự động |
