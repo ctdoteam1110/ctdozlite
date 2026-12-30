@@ -29,9 +29,13 @@ Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối 
 
 ---
 
-## Có gì mới trong v0.2.0
+## Có gì mới trong v0.2.1
 
-- **Chính thức ([`v0.2.0`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.0) — `eframe`/`egui 0.38.1`):**
+- **Chính thức ([`v0.2.1`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.1) — `eframe`/`egui 0.38.1`):**
+  - **Upload ảnh/tệp song song 4 chunk & giải mã JXL thuần Rust (`#432`, `#436`, `#438`, `#439`, `7a4f0f8`):** Tải lên đa luồng kèm tính MD5 chạy nền, hỗ trợ CDN redirect mới (`dlfl.vn → flchat.vn`), decode `.jxl` không cần `ffmpeg`, tự đổi cache đĩa sang PNG và nâng GPU `texture_lru` lên **64 MB**.
+  - **Trải nghiệm nhắn tin & bảo mật hoàn thiện (`#384`, `#421`, `#433`, `#434`, `#435`, `#440`, `#441`):** Giữ ảnh/voice chờ gửi đúng hội thoại khi đổi chat, tự focus ô nhắn tin khi mở chat, reply quote bấm toàn khung + fallback SQLite, modal xác nhận bỏ ghim, menu chuột phải tự lật lên trên, mốc đã đọc monotonic chống trùng thông báo và modal khóa bảo mật sắc nét (chấm PIN vector + footer ghim đáy).
+  - **Hẹn giờ/Nhắc hẹn, Dán Excel, Tùy chọn Cài đặt, Tiếng Anh & Linux X11 (`#386`–`#407`, `#419`, `#420`, `#422`, `#431`):** Chế độ dán bảng tính Excel (`image`/`text`/`ask`), nối đầy đủ hình nền avatar / tin nhắn nhanh `/` / tìm GIF, mở rộng bản dịch tiếng Anh, sửa 33 mã emoticon Zalo, phân biệt giải tán/bị xóa/tự rời nhóm và hết kẹt clipboard ảnh >1 MB trên Linux X11. Xem chi tiết tại [Changelog v0.2.1](CHANGELOG.md#021---2026-12-29).
+- **Chính thức trước đó ([`v0.2.0`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.0) — `eframe`/`egui 0.38.1`):**
   - **Chủ đề (Theme Engine) & Nền tảng Plugin/Extension thuần Rust (`plugin/theme` + `plugin/extension`):** Hỗ trợ chủ đề Giáng sinh, Tết, Trung thu kèm hiệu ứng nền 0% CPU khi ẩn; kiến trúc Extension kiểu Chrome/Obsidian (Kho cộng đồng cookieless, JSON-RPC sidecar host, native `egui` UI Kit, 3 gói khởi đầu `quick-replies-vi`, `cyberpunk-neon`, `halloween-night`).
   - **Định dạng văn bản RTF (`Ctrl+Shift+X`) & ~85 mã cảm xúc Zalo cổ điển:** In đậm/nghiêng/gạch chân/màu chữ theo vùng chọn ngay trong khung nhập + đầy đủ `:B`, `:D`, `:)`, `/-beer`…
   - **Windows 11 WinRT Toast (`#288`) & Huy hiệu chưa đọc trên Taskbar/Dock (`#354`):** Thông báo góc gốc Windows 11 kèm logo app, avatar tròn, trả lời nhanh và badge số tin chưa đọc trên Taskbar Windows / Dock macOS.
@@ -108,8 +112,17 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 ![Cảnh báo bảo mật dữ liệu & khóa phiên](docs/assets/security-vi.svg)
 
 > [!CAUTION]
-> - **Bảo vệ khóa phiên (`SESSION_SECURITY.md`):** Tệp `session.json` (từ `v0.1.7` được mã hoá cục bộ qua `session_vault` — DPAPI trên Windows, khóa theo máy/người dùng trên macOS/Linux) chứa thông tin phiên `zpw_sek`, `zpw_enk` và IMEI. Tuyệt đối **không gửi, đính kèm vào Issue hay commit** `session.json`, `*.db`, `app_settings.json`, `*.log`. Nếu lỡ lộ, mở ngay Zalo trên điện thoại (*Cài đặt → Tài khoản và bảo mật → Lịch sử đăng nhập*) để đăng xuất.
+> - **Bảo vệ khóa phiên (`SESSION_SECURITY.md`):** Tệp `session.json` (từ `v0.1.7` được mã hoá cục bộ qua `session_vault` — DPAPI trên Windows, khóa theo máy/người dùng trên macOS/Linux) chứa thông tin phiên `zpw_sek`, `zpw_enk` và IMEI. Tuyệt đối **không gửi, đính kèm vào Issue hay commit** `session.json`, `*.ctdo*`, `*.db*`, `app_settings.json`, `*.log`. Nếu lỡ lộ, mở ngay Zalo trên điện thoại (*Cài đặt → Tài khoản và bảo mật → Lịch sử đăng nhập*) để đăng xuất.
 > - **Dữ liệu hoàn toàn cục bộ:** Mặc định ứng dụng chỉ kết nối trực tiếp máy chủ Zalo chính thức (giống `chat.zalo.me`). Nội dung chat chỉ đi tới bên thứ ba khi chính bạn bật **Trợ lý AI** (endpoint LLM tự chọn) hoặc **Cầu nối Telegram ↔ Zalo**.
+
+### Mã hóa cục bộ `.ctdo` (AES-256-GCM + SQLCipher 4.21 thuần Rust)
+
+- **Tự động mã hóa JSON nhạy cảm (`accounts/<uin>_vault.ctdo` & `secrets.ctdo`):** Summary hội thoại, khóa Sync V1/V2 (`RSA-2048` / `Curve25519`) và `llm_api_key` được bọc bằng **AES-256-GCM** (IV 12B + DEK mới mỗi lần lưu, AAD gắn UIN, lưu khóa qua DPAPI / Keychain / Secret Service). Tệp plaintext cũ chỉ bị xóa sau khi đã giải mã kiểm chứng lại thành công.
+- **Kích hoạt mã hóa toàn bộ lịch sử chat (`.ctdo` — tùy chọn):** Mở **Cài đặt (`⚙`) → Quyền riêng tư → Mã hóa lịch sử cục bộ (.ctdo)** và bấm **Bật mã hóa lịch sử (.ctdo)**. Toàn bộ tin nhắn, tìm kiếm tiếng Việt **FTS5** và **WAL** được mã hóa theo từng trang 4 KB (`PRAGMA secure_delete = ON`, **0 phụ thuộc OpenSSL ngoài**), và có thể bấm **Giải mã về .db thường** bất cứ lúc nào (bắt buộc nếu quay về `v0.2.1`).
+
+<img src="docs/assets/ctdo-vault-settings.png" width="760" alt="Cài đặt mã hóa lịch sử cục bộ (.ctdo) trong ctdozlite">
+
+👉 Xem hướng dẫn chi tiết, quy trình kiểm chứng toàn vẹn & giới hạn bảo mật tại **[Bảo mật & Mã hóa cục bộ (.ctdo)](docs/BAO_MAT_VA_MA_HOA.md)**.
 
 ---
 
@@ -119,13 +132,39 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 | :--- | :--- |
 | [Tính năng & giới hạn](docs/TINH_NANG.md) | Trạng thái hoạt động thực tế của từng tính năng |
 | [Hướng dẫn cài đặt](docs/CAI_DAT.md) · [Sử dụng](docs/HUONG_DAN_SU_DUNG.md) | Cài đặt đa nền tảng, kiểm tra SHA-256, phím tắt & cờ CLI |
+| [Bảo mật & Mã hóa (.ctdo)](docs/BAO_MAT_VA_MA_HOA.md) | Kích hoạt mã hóa SQLCipher `.ctdo`, AES-256-GCM vault & mô hình mối đe dọa |
 | [Kiến trúc hệ thống](docs/KIEN_TRUC_HE_THONG.md) · [Giao thức](docs/GIAO_THUC_ZALO.md) | Thiết kế UI/Worker, SQLite WAL, `ParamCipher v2` & `signkey` |
 | [Xử lý sự cố](docs/KHAC_PHUC_SU_CO.md) · [Cầu nối Telegram](docs/CAU_TELEGRAM_ZALO.md) | Bảng mã lỗi Zalo thường gặp & thiết lập đồng bộ Telegram |
 | [AGENTS.md](AGENTS.md) · [SESSION_SECURITY.md](SESSION_SECURITY.md) | Quy chuẩn bảo mật, đóng góp mã nguồn & cổng kiểm tra tự động |
 
 ---
 
-## 🏆 Đóng góp tiêu biểu (Key Contributors)
+## 🏆 Đóng góp (Contributors)
+
+### 💻 Người đóng góp PR & Mã nguồn
+
+Cảm ơn **35 thành viên** đã đóng góp **147 Pull Requests đã merge** xây dựng `ctdozlite`:
+
+<a href="https://ctdozlite.ctdo.net/contributors.html#prs">
+  <img src="docs/assets/pr-contributors.png" width="860" alt="Danh sách avatar người đóng góp PR & mã nguồn cho ctdozlite">
+</a>
+
+### 🐛 Đóng góp Issue & Báo lỗi
+
+Cảm ơn **94 thành viên** đã báo lỗi và đề xuất **205 Issues** giúp `ctdozlite` ngày càng ổn định:
+
+<a href="https://ctdozlite.ctdo.net/contributors.html#issues">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/issue-leaderboard-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/issue-leaderboard-light.png">
+    <img src="docs/assets/issue-leaderboard-light.png" width="860" alt="Bảng xếp hạng đóng góp Issue & báo lỗi cho ctdozlite">
+  </picture>
+</a>
+
+👉 Xem danh sách đầy đủ, tìm kiếm và theo dõi đóng góp tại **[Bảng vàng Contributors](https://ctdozlite.ctdo.net/contributors.html)**.
+
+<details>
+<summary><b>Chi tiết đóng góp tiêu biểu (Key Contributors)</b></summary>
 
 | Thành viên | GitHub | Đóng góp chính |
 | :--- | :--- | :--- |
@@ -137,7 +176,7 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 | **hoanglong149** | [@hoanglong149](https://github.com/hoanglong149) | Wasmtime Sync V2, chống thu hồi, tối ưu CPU/RAM, TUI + LLM Agent & cầu nối Telegram ↔ Zalo |
 | **ngxccc · TraiNguyenVan · ducseul · gr219 · GrootTheDeveloper · minhngoc2512 · Leoaxo098 · ziq3 · NamGTitm · Keinamvy · NguyenThoaizippro · thanhtrieunguyen · teexiii · Trinity030-dev · bangpham9706 · khonloi** | Cộng đồng GitHub | Pure-Rust Sync V2 ([`#274`](https://github.com/ctdoteam1110/ctdozlite/pull/274)), macOS `Cmd+V`/`NSImage` ([`#273`](https://github.com/ctdoteam1110/ctdozlite/pull/273)), đồng bộ tắt thông báo & `download_dir` ([`#269`](https://github.com/ctdoteam1110/ctdozlite/pull/269), [`#275`](https://github.com/ctdoteam1110/ctdozlite/pull/275)), zoom xem ảnh 25%/notch ([`#282`](https://github.com/ctdoteam1110/ctdozlite/pull/282)), bộ gõ Linux IME, đa tài khoản, album đa tệp, Tray, Twemoji & Polls |
 
-👉 Danh sách vinh danh đầy đủ **124+ thành viên** đóng góp mã nguồn, kiểm thử và báo lỗi: **[Bảng vàng Contributors](https://ctdozlite.ctdo.net/contributors.html)**.
+</details>
 
 ---
 

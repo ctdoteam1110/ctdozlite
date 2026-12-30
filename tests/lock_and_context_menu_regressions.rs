@@ -12,6 +12,15 @@ fn issue440_passcode_field_caps_single_line_height() {
         slice.contains("allocate_ui_with_layout") && slice.contains("Vec2::new(row_w, 28.0)"),
         "render_passcode_field must bound its right-to-left row height to a single line (#440)"
     );
+    assert!(
+        src.contains(".circle_filled(rect.center(), 5.5, pal.primary)")
+            && !src.contains("\"●\""),
+        "PIN4 dots must render with vector circle_filled instead of missing Unicode bullet glyph"
+    );
+    assert!(
+        src.contains("Vec2::new(inner_w, 34.0)"),
+        "app lock setup modal footer must use bounded single-row height outside ScrollArea"
+    );
 }
 
 #[test]

@@ -68,11 +68,27 @@ pub const BOARD: &str = "https://board-wpa.chat.zalo.me";
 /// Base URL for OpenStreetMap raster Slippy Map tiles (`/{z}/{x}/{y}.png`).
 pub const OSM_TILE_BASE: &str = "https://tile.openstreetmap.org";
 
+/// Fallback CARTO Voyager raster Slippy Map tiles (OSM data via Fastly CDN) used
+/// when `tile.openstreetmap.org` is DNS-blocked, offline, or rate-limited.
+pub const CARTO_VOYAGER_TILE_BASE: &str = "https://a.basemaps.cartocdn.com/rastertiles/voyager";
+
+/// Secondary OpenStreetMap DE raster Slippy Map mirror (`/{z}/{x}/{y}.png`).
+pub const OSM_DE_TILE_BASE: &str = "https://tile.openstreetmap.de";
+
+/// Ordered raster map tile providers tried by the GUI map preview worker.
+pub const MAP_TILE_FALLBACK_BASES: &[&str] = &[
+    OSM_TILE_BASE,
+    CARTO_VOYAGER_TILE_BASE,
+    OSM_DE_TILE_BASE,
+];
+
 /// Base URL for OpenStreetMap web viewer links.
 pub const OSM_VIEW_BASE: &str = "https://www.openstreetmap.org";
 
 /// Base URL for Google Maps web viewer links.
 pub const GOOGLE_MAPS_BASE: &str = "https://www.google.com/maps";
+/// Base URL for Zalo profile/contact QR links (`https://zalo.me/<id>`).
+pub const ZALO_ME_BASE: &str = "https://zalo.me";
 
 /// Look up a service domain by key.
 pub fn service(key: &str) -> Option<&'static str> {

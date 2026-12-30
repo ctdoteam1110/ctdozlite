@@ -79,12 +79,46 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 ![Security Warning — Session Credentials & Privacy](../assets/security-en.svg)
 
 > [!CAUTION]
-> - **Protect [`SESSION_SECURITY.md`](../../SESSION_SECURITY.md):** `session.json` (encrypted at rest from `v0.1.7` via `session_vault` — Windows DPAPI; machine/user-bound AEAD on macOS/Linux) stores live tokens (`zpw_sek`, `zpw_enk`, IMEI) granting immediate session access. **Never share, attach to Issues, or commit** `session.json`, `*.db`, `app_settings.json`, or `*.log`. If exposed, revoke the session immediately from Zalo Mobile (*Settings → Account & Security → Login History*).
+> - **Protect [`SESSION_SECURITY.md`](../../SESSION_SECURITY.md):** `session.json` (encrypted at rest from `v0.1.7` via `session_vault` — Windows DPAPI; OS Keychain / Secret Service AEAD on macOS/Linux) stores live tokens (`zpw_sek`, `zpw_enk`, IMEI) granting immediate session access. **Never share, attach to Issues, or commit** `session.json`, `*.ctdo*`, `*.db*`, `app_settings.json`, or `*.log`. If exposed, revoke the session immediately from Zalo Mobile (*Settings → Account & Security → Login History*).
 > - **Local-First Privacy:** By default, `ctdozlite` connects only to official Zalo endpoints. Chat content is sent externally **only** if you explicitly enable the **AI Assistant** or **Telegram Bridge**.
+
+### Local `.ctdo` Encryption (AES-256-GCM + Pure-Rust SQLCipher 4.21)
+
+- **Automatic Sensitive JSON Vault (`accounts/<uin>_vault.ctdo` & `secrets.ctdo`):** Thread summaries, Sync V1/V2 identity keys, and `llm_api_key` are sealed with **AES-256-GCM** (fresh 256-bit DEK + 12-byte IV per save, UIN/purpose-bound AAD, wrapped via DPAPI / Keychain / Secret Service). Legacy plaintext files are removed only after read-back verification.
+- **One-Click History Database Encryption (Opt-in):** Open **Settings (`⚙`) → Privacy → Local History Encryption (`.ctdo`)** and click **Enable `.ctdo` history encryption** to encrypt all messages, accent-insensitive Vietnamese **FTS5** search, and **WAL** using pure-Rust SQLCipher 4.21 (**zero external OpenSSL**), with one-click decrypt back to plain `.db` anytime.
+
+<img src="../assets/ctdo-vault-settings.png" width="760" alt="ctdozlite local history encryption (.ctdo) setting">
+
+👉 Full Vietnamese guide, integrity verification flow, and threat model: **[docs/BAO_MAT_VA_MA_HOA.md](../BAO_MAT_VA_MA_HOA.md)**.
 
 ---
 
-## 🏆 Key Contributors
+## 🏆 Contributors
+
+### 💻 PR & Code Contributors
+
+Thanks to **35 contributors** who contributed **147 merged Pull Requests** to `ctdozlite`:
+
+<a href="https://ctdozlite.ctdo.net/contributors.html#prs">
+  <img src="../assets/pr-contributors.png" width="860" alt="ctdozlite PR and code contributors avatar wall">
+</a>
+
+### 🐛 Issue & Bug Report Contributors
+
+Thanks to **94 contributors** who filed **205 Issues** to make `ctdozlite` more reliable:
+
+<a href="https://ctdozlite.ctdo.net/contributors.html#issues">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/issue-leaderboard-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="../assets/issue-leaderboard-light.png">
+    <img src="../assets/issue-leaderboard-light.png" width="860" alt="ctdozlite issue contributors leaderboard">
+  </picture>
+</a>
+
+👉 Full searchable directory & live stats: **[Contributors Wall](https://ctdozlite.ctdo.net/contributors.html)**.
+
+<details>
+<summary><b>Key Contributors Details</b></summary>
 
 | Contributor | GitHub | Key Contributions |
 | :--- | :--- | :--- |
@@ -93,7 +127,7 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 | **Thuong Tin** | [@thuongtin](https://github.com/thuongtin) | 10 PRs: `--data-dir`, macOS helpers, atomic session, media cache, updater, message identity & quote jump |
 | **Community Core** | [@cuongdm75](https://github.com/cuongdm75) · [@Fin12n](https://github.com/Fin12n) · [@hoanglong149](https://github.com/hoanglong149) · [@ngxccc](https://github.com/ngxccc) · [@TraiNguyenVan](https://github.com/TraiNguyenVan) · [@ducseul](https://github.com/ducseul) · [@gr219](https://github.com/gr219) · [@GrootTheDeveloper](https://github.com/GrootTheDeveloper) · [@minhngoc2512](https://github.com/minhngoc2512) · [@Leoaxo098](https://github.com/Leoaxo098) · [@ziq3](https://github.com/ziq3) · [@NamGTitm](https://github.com/NamGTitm) · [@Keinamvy](https://github.com/Keinamvy) · [@NguyenThoaizippro](https://github.com/NguyenThoaizippro) · [@thanhtrieunguyen](https://github.com/thanhtrieunguyen) · [@teexiii](https://github.com/teexiii) · [@Trinity030-dev](https://github.com/Trinity030-dev) · [@bangpham9706](https://github.com/bangpham9706) · [@khonloi](https://github.com/khonloi) | Pure-Rust Sync V2 (`#274`), macOS `Cmd+V`/`NSImage` (`#273`), mute sync & `download_dir` (`#269`, `#275`), 25%-notch image zoom (`#282`), Sync V2 / TUI LLM Agent / Telegram bridge (`@hoanglong149`), quote/forward/file cards, Linux IME, multi-account, Tray, Twemoji & Polls |
 
-👉 Full hall of fame (**124+ contributors**): **[Contributors Wall](https://ctdozlite.ctdo.net/contributors.html)**.
+</details>
 
 ---
 

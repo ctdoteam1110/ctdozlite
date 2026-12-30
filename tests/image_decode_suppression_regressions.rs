@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zalo_rust::gui::{
-    compact_failed_sticker_caches, decode_image_with_fallback, decode_preview_with_suppression,
-    expire_sticker_fetch_deadlines, failed_decode_suppression_deadline,
-    fetch_and_decode_image_preview_with_client, handle_sticker_fetch_failure_with_deadline,
-    is_failed_decode_suppressed, is_svg_payload, FailedImageDecodeCache, ImageBytesSource,
-    ImagePreviewFetchOutcome, ImagePreviewFetchParams, PreviewDecodeOutcome, PreviewDecodeRequest,
+    chat_preview_size, compact_failed_sticker_caches, decode_image_with_fallback,
+    decode_preview_with_suppression, expire_sticker_fetch_deadlines,
+    failed_decode_suppression_deadline, fetch_and_decode_image_preview_with_client,
+    handle_sticker_fetch_failure_with_deadline, is_failed_decode_suppressed, is_svg_payload,
+    viewer_preview_key, FailedImageDecodeCache, ImageBytesSource, ImagePreviewFetchOutcome,
+    ImagePreviewFetchParams, PreviewDecodeOutcome, PreviewDecodeRequest, SAVED_PREVIEW_URL,
 };
 
 fn sample_png_bytes() -> Vec<u8> {
@@ -1506,3 +1507,139 @@ fn out_of_order_transient_gui_failure_preserves_active_suppression_deadline() {
     );
 }
 
+#[tokio::test]
+async fn local_photo_preview_resizes_recovers_from_cache_and_suppresses_unrecoverable_corruption() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let failed_cache = Arc::new(Mutex::new(FailedImageDecodeCache::new(
+        16,
+        Duration::from_secs(1800),
+    )));
+
+    // 1. Large local photo decodes to chat preview size at 1.0 ppp and saves a <= 720px copy.
+    let original_path = temp.path().join("sent_large.png");
+    let cache_path = temp.path().join("thumb_local_reconcile.png");
+    let large_png = sample_png_bytes_sized(1440, 1080);
+    std::fs::write(&original_path, &large_png).expect("write large local photo");
+
+    let local_url = format!("local://{}", original_path.display());
+    let first = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            local_url.clone(),
+            "thumb_local_reconcile",
+            cache_path.clone(),
+            failed_cache.clone(),
+        ),
+        || {},
+    )
+    .await;
+    let (expected_w, expected_h) = chat_preview_size(1440, 1080, 1.0);
+    match first {
+        ImagePreviewFetchOutcome::Ready(img) => {
+            assert_eq!(img.resolution(), [expected_w as usize, expected_h as usize]);
+        }
+        ImagePreviewFetchOutcome::Failed { .. } => {
+            panic!("expected large local photo to decode");
+        }
+    }
+    let (saved_w, saved_h) = image::image_dimensions(&cache_path).expect("saved local copy dims");
+    assert!(saved_w <= 720 && saved_h <= 720);
+    assert!(
+        saved_w > expected_w || saved_h > expected_h,
+        "saved copy ({saved_w}x{saved_h}) should keep higher resolution than bubble preview ({expected_w}x{expected_h})"
+    );
+
+    // 2. Corrupting the original falls back to the saved copy; view_ key serves it without bubble downscaling.
+    std::fs::write(&original_path, b"corrupted-after-send").expect("corrupt local original");
+    let recovered = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            local_url,
+            "thumb_local_reconcile",
+            cache_path.clone(),
+            failed_cache.clone(),
+        ),
+        || {},
+    )
+    .await;
+    match recovered {
+        ImagePreviewFetchOutcome::Ready(img) => {
+            assert_eq!(img.resolution(), [expected_w as usize, expected_h as usize]);
+        }
+        ImagePreviewFetchOutcome::Failed { .. } => {
+            panic!("expected corrupted original to recover from saved cache_path copy");
+        }
+    }
+
+    let viewer_key = viewer_preview_key("thumb_local_reconcile");
+    let viewer_img = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            SAVED_PREVIEW_URL.to_string(),
+            &viewer_key,
+            cache_path.clone(),
+            failed_cache.clone(),
+        ),
+        || {},
+    )
+    .await;
+    match viewer_img {
+        ImagePreviewFetchOutcome::Ready(img) => {
+            assert_eq!(img.resolution(), [saved_w as usize, saved_h as usize]);
+        }
+        ImagePreviewFetchOutcome::Failed { .. } => {
+            panic!("expected viewer preview key to load saved copy via SAVED_PREVIEW_URL");
+        }
+    }
+
+    // 3. Corrupted local photo without a valid saved copy suppresses repeated decodes and keeps cache_path.
+    let broken_original = temp.path().join("broken_original.png");
+    let broken_cache = temp.path().join("thumb_local_broken.png");
+    std::fs::write(&broken_original, b"not-a-valid-image").expect("write corrupt local file");
+    std::fs::write(&broken_cache, b"also-corrupt").expect("write corrupt cache file");
+    let broken_url = format!("local://{}", broken_original.display());
+    let logs = Arc::new(AtomicUsize::new(0));
+
+    let logs_first = logs.clone();
+    let fail_first = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            broken_url.clone(),
+            "thumb_local_broken",
+            broken_cache.clone(),
+            failed_cache.clone(),
+        ),
+        move || {
+            logs_first.fetch_add(1, Ordering::Relaxed);
+        },
+    )
+    .await;
+    assert!(matches!(
+        fail_first,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(_),
+        }
+    ));
+    assert_eq!(logs.load(Ordering::Relaxed), 1);
+    assert!(broken_cache.exists(), "existing cache_path must not be deleted for local photo");
+
+    let logs_second = logs.clone();
+    let fail_second = fetch_and_decode_image_preview_with_client(
+        test_fetch_params(
+            broken_url,
+            "thumb_local_broken",
+            broken_cache.clone(),
+            failed_cache,
+        ),
+        move || {
+            logs_second.fetch_add(1, Ordering::Relaxed);
+        },
+    )
+    .await;
+    assert!(matches!(
+        fail_second,
+        ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(_),
+        }
+    ));
+    assert_eq!(logs.load(Ordering::Relaxed), 1);
+    assert!(broken_cache.exists());
+}

@@ -20,6 +20,7 @@ pub const ACCOUNT: &str = "llm-api-key";
 pub enum KeySource {
     Env,
     Keychain,
+    Vault,
     Settings,
     None,
 }
@@ -44,6 +45,9 @@ pub fn resolve_key_for(settings_key: &str, env_name: Option<&str>) -> (String, K
             return (k, KeySource::Keychain);
         }
     }
+    if let Some(k) = crate::ctdo_vault::load_llm_api_key() {
+        return (k, KeySource::Vault);
+    }
     if !settings_key.trim().is_empty() {
         return (settings_key.trim().to_string(), KeySource::Settings);
     }
@@ -55,10 +59,31 @@ pub fn resolve_key(settings_key: &str) -> (String, KeySource) {
     resolve_key_for(settings_key, None)
 }
 
+/// Resolve only where an effective LLM key would come from, without returning the secret value.
+pub fn resolve_key_source(settings_key: &str) -> KeySource {
+    if std::env::var("CTDOZ_API_KEY")
+        .ok()
+        .is_some_and(|k| !k.trim().is_empty())
+    {
+        return KeySource::Env;
+    }
+    if keychain_get().ok().is_some_and(|k| !k.trim().is_empty()) {
+        return KeySource::Keychain;
+    }
+    if crate::ctdo_vault::has_vault_llm_entry() {
+        return KeySource::Vault;
+    }
+    if !settings_key.trim().is_empty() {
+        return KeySource::Settings;
+    }
+    KeySource::None
+}
+
 pub fn describe_source(s: KeySource) -> &'static str {
     match s {
         KeySource::Env => "env",
         KeySource::Keychain => "OS keychain (ctdozlite/llm-api-key)",
+        KeySource::Vault => "secrets.ctdo (AES-256-GCM)",
         KeySource::Settings => "app_settings.json (khuyên dời sang keychain)",
         KeySource::None => "chưa có",
     }
@@ -119,11 +144,9 @@ pub fn keychain_clear() -> Result<()> {
 }
 
 pub fn mask(key: &str) -> String {
-    if key.is_empty() {
+    if key.trim().is_empty() {
         "(trống)".to_string()
-    } else if key.len() <= 8 {
-        "••••".to_string()
     } else {
-        format!("{}…{}", &key[..4], &key[key.len() - 4..])
+        "•••• (đã cấu hình)".to_string()
     }
 }

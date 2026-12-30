@@ -592,7 +592,7 @@ fn is_sensitive_file_name(name: &str) -> bool {
         || lower.starts_with("app_settings")
         || lower.contains("cookie")
         || lower.contains("session_vault")
-        || [".db", ".db-wal", ".db-shm", ".db-journal", ".sqlite", ".sqlite3", ".pem", ".key", ".pfx", ".p12", ".log"]
+        || [".db", ".db-wal", ".db-shm", ".db-journal", ".sqlite", ".sqlite3", ".ctdo", ".ctdo-wal", ".ctdo-shm", ".pem", ".key", ".pfx", ".p12", ".log"]
             .iter()
             .any(|ext| lower.ends_with(ext))
 }

@@ -338,7 +338,7 @@ pub fn build_map_http_client() -> Result<reqwest::Client, reqwest::Error> {
         .cookie_store(false)
         .referer(false)
         .timeout(Duration::from_secs(MAP_HTTP_TIMEOUT_SECS))
-        .connect_timeout(Duration::from_secs(MAP_HTTP_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(4))
         .user_agent(MAP_USER_AGENT)
         .build()
 }
@@ -686,7 +686,6 @@ pub async fn fetch_and_stitch_map_preview(
 
     let mut decoded_tiles: HashMap<(u32, u32), RgbaImage> =
         HashMap::with_capacity(unique_coords.len());
-    let mut last_err: Option<MediaError> = None;
 
     for (tx, ty) in unique_coords {
         match fetch_map_tile_decoded(client, base_url, grid.zoom, tx, ty, cache_dir).await {
@@ -694,14 +693,11 @@ pub async fn fetch_and_stitch_map_preview(
                 decoded_tiles.insert((tx, ty), rgba);
             }
             Err(err) => {
-                last_err = Some(err);
+                return Err(err);
             }
         }
     }
 
-    if let Some(err) = last_err {
-        return Err(err);
-    }
     if decoded_tiles.is_empty() {
         return Err(MediaError::Offline);
     }
@@ -709,6 +705,32 @@ pub async fn fetch_and_stitch_map_preview(
     tokio::task::spawn_blocking(move || stitch_tiles_centered(&grid, &decoded_tiles))
         .await
         .map_err(|_| MediaError::Decoder)
+}
+
+/// Try each tile provider in `base_urls` in order until one fetches and
+/// stitches the full viewport, returning `(image, winning_provider_index)`.
+///
+/// # Errors
+/// Returns [`MediaError::Decoder`] for invalid coordinates, the last
+/// [`MediaError`] if every provider fails, or [`MediaError::Offline`] when
+/// `base_urls` is empty.
+pub async fn fetch_and_stitch_map_preview_with_fallbacks(
+    client: &reqwest::Client,
+    base_urls: &[&str],
+    req: MapPreviewRequest,
+    cache_dir: Option<&Path>,
+) -> Result<(RgbaImage, usize), MediaError> {
+    if !is_valid_coords(req.lat, req.lon) {
+        return Err(MediaError::Decoder);
+    }
+    let mut last_err = MediaError::Offline;
+    for (idx, base_url) in base_urls.iter().enumerate() {
+        match fetch_and_stitch_map_preview(client, base_url, req, cache_dir).await {
+            Ok(img) => return Ok((img, idx)),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
 }
 
 /// Check whether a wire `msg_type` string represents a location message.

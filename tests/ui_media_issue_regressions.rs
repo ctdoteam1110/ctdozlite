@@ -5,7 +5,7 @@ use eframe::egui;
 use zalo_rust::gui::{
     clamp_progress_fraction, clickable_row_with_bg, decode_image_with_fallback, decode_jxl_image,
     hd_cache_key, image_viewer_fetch_exhausted, image_viewer_wheel_zoom, load_app_icon,
-    sticker_fetch_failed_once,
+    photo_effective_url_for_test, sticker_fetch_failed_once, thumb_cache_key,
     load_app_icon_with_badge, run_bounded_pipe_command,
     toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
@@ -374,6 +374,30 @@ fn issue432_jxl_bytes_decode_natively_without_ffmpeg_and_cache_as_png() {
     failures.insert("thumb_x".to_string(), (1, Instant::now()));
     assert!(sticker_fetch_failed_once(&failures, "thumb_x"));
 
+    // Behavioral check: with a distinct primary/alternate pair, one recorded
+    // failure under the primary's thumb key must move the selector to the
+    // alternate URL (a source-text match would pass even if the selector
+    // picked the failed primary again).
+    let primary_url = "https://b-f12.zdn.vn/jpg/photo_primary.jpg";
+    let alternate_url = "https://b-f12.zdn.vn/jpg/photo_alternate.jpg";
+    let photo_msg = zalo_rust::chat::ChatMessage {
+        link_thumb: Some(primary_url.to_string()),
+        link_url: Some(alternate_url.to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        photo_effective_url_for_test(&photo_msg, &HashMap::new()),
+        Some(primary_url),
+        "selector must prefer the primary URL before any failure"
+    );
+    let mut selector_failures = HashMap::new();
+    selector_failures.insert(thumb_cache_key(primary_url), (1, Instant::now()));
+    assert_eq!(
+        photo_effective_url_for_test(&photo_msg, &selector_failures),
+        Some(alternate_url),
+        "selector must fall back to the alternate URL after one primary failure"
+    );
+
     let worker_src = include_str!("../src/gui/worker.rs");
     assert!(
         worker_src.contains("decode_jxl_image(bytes)"),
@@ -383,14 +407,8 @@ fn issue432_jxl_bytes_decode_natively_without_ffmpeg_and_cache_as_png() {
         !worker_src.contains("let permanent = from_network"),
         "decode failures must stay retryable; fallback selection lives in the selector (#432)"
     );
-    let messages_src = include_str!("../src/gui/messages.rs");
-    assert!(
-        messages_src.contains("sticker_fetch_failed_once("),
-        "photo selector must fall back on the first failure without exhausting retries (#432)"
-    );
     assert!(
         worker_src.contains("write_cache_bytes_atomically(&cache_path, png_bytes)"),
         "cache upgrade must not truncate a valid entry on a failed write (#432)"
     );
 }
-

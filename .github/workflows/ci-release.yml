@@ -109,6 +109,10 @@ jobs:
         run: python3 tests/check_invariants_rules.py
       - name: Run test suite
         run: cargo test --locked
+      - name: Verify optional board-games feature
+        run: |
+          cargo check --locked --features board-games --all-targets
+          cargo test --locked --features board-games --test board_games_regressions
 
   # 1. Universal Linux packages built on Ubuntu 22.04 LTS (glibc 2.35, statically linked libopus + sqlite3 + rustls)
   # Produces: .deb (Debian/Ubuntu/Mint/Kali/Pop!_OS), .rpm (Fedora/RHEL/Rocky/Alma/openSUSE), .AppImage (all distros), .tar.gz (Arch/Void/Gentoo/any distro)
@@ -327,7 +331,7 @@ jobs:
     name: macOS Build (Apple Silicon arm64)
     needs: [prepare, test]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ci:full-package')
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       LIBOPUS_STATIC: "1"
@@ -365,7 +369,7 @@ jobs:
     name: macOS Build (Intel x86_64)
     needs: [prepare, test]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ci:full-package')
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       LIBOPUS_STATIC: "1"
@@ -403,7 +407,7 @@ jobs:
     name: macOS Package (arm64 + x86_64 + Universal .dmg)
     needs: [prepare, macos-arm64, macos-x86_64]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ci:full-package')
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"

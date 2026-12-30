@@ -1,4 +1,5 @@
 [env]
 CMAKE_POLICY_VERSION_MINIMUM = "3.5"
+LIBSQLITE3_FLAGS = "-DSQLCIPHER_CRYPTO_CUSTOM=ctdo_sqlcipher_provider_setup"
 CMAKE_TOOLCHAIN_FILE_aarch64_apple_darwin = { value = "packaging/macos/toolchain-arm64.cmake", relative = true }
 CMAKE_TOOLCHAIN_FILE_x86_64_apple_darwin = { value = "packaging/macos/toolchain-x86_64.cmake", relative = true }

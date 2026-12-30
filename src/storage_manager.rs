@@ -765,6 +765,9 @@ fn compute_snapshot() -> StorageSnapshot {
                         || name.ends_with(".db-wal")
                         || name.ends_with(".db-shm")
                         || name.ends_with(".sqlite")
+                        || name.ends_with(".ctdo")
+                        || name.ends_with(".ctdo-wal")
+                        || name.ends_with(".ctdo-shm")
                         || name.ends_with(".json"))
                 {
                     system_bytes += meta.len();

@@ -24,6 +24,9 @@ autoreply_rules.json
 zalo_history.db
 
 # Cryptographic keys, secrets & decrypted containers
+*.ctdo
+secrets.ctdo
+accounts/*_vault.ctdo
 *.pem
 *.key
 *.bin

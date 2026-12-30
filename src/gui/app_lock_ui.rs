@@ -757,12 +757,10 @@ fn render_pin4_lockout_boxes(ui: &mut egui::Ui, pal: &ThemePalette) {
                 Stroke::new(1.0_f32, pal.border.linear_multiply(0.7)),
                 egui::StrokeKind::Middle,
             );
-            ui.painter().text(
+            ui.painter().circle_stroke(
                 rect.center(),
-                Align2::CENTER_CENTER,
-                "○",
-                FontId::proportional(16.0),
-                pal.text_muted.linear_multiply(0.5),
+                4.5,
+                Stroke::new(1.3_f32, pal.text_muted.linear_multiply(0.45)),
             );
         }
     });
@@ -855,13 +853,8 @@ fn render_pin4_entry(
                         pal.text_primary,
                     );
                 } else {
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        "●",
-                        FontId::proportional(17.0),
-                        pal.primary,
-                    );
+                    ui.painter()
+                        .circle_filled(rect.center(), 5.5, pal.primary);
                 }
             } else if is_active {
                 let c = rect.center();
@@ -873,12 +866,10 @@ fn render_pin4_entry(
                     Stroke::new(1.8_f32, pal.primary),
                 );
             } else {
-                ui.painter().text(
+                ui.painter().circle_stroke(
                     rect.center(),
-                    Align2::CENTER_CENTER,
-                    "○",
-                    FontId::proportional(16.0),
-                    pal.text_muted.linear_multiply(0.55),
+                    4.5,
+                    Stroke::new(1.3_f32, pal.text_muted.linear_multiply(0.45)),
                 );
             }
         }
@@ -1332,7 +1323,7 @@ impl ZaloGuiApp {
         let mut enable_succeeded = false;
 
         egui::Area::new(Id::new("app_lock_setup_backdrop"))
-            .order(egui::Order::Tooltip)
+            .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (bg_rect, bg_resp) =
@@ -1369,8 +1360,9 @@ impl ZaloGuiApp {
                     .show(ui, |ui| {
                         let inner_w = (card_w - 40.0).max(220.0);
                         ui.set_width(inner_w);
+                        let mut confirm_enter = false;
                         egui::ScrollArea::vertical()
-                            .max_height(max_h)
+                            .max_height((max_h - 62.0).max(180.0))
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -1436,7 +1428,7 @@ impl ZaloGuiApp {
                                     });
                                 });
 
-                                ui.add_space(12.0);
+                                ui.add_space(10.0);
                                 if render_segmented_mode_selector(
                                     ui,
                                     pal,
@@ -1450,8 +1442,8 @@ impl ZaloGuiApp {
                                     state.last_focused_step = Some(0);
                                 }
 
-                                ui.add_space(12.0);
-                                let (fields_changed, confirm_enter) = render_new_and_confirm_fields(
+                                ui.add_space(10.0);
+                                let (fields_changed, enter_pressed) = render_new_and_confirm_fields(
                                     ui,
                                     pal,
                                     APP_LOCK_SETUP_NEW_ID,
@@ -1465,11 +1457,12 @@ impl ZaloGuiApp {
                                     0,
                                     1,
                                 );
+                                confirm_enter = enter_pressed;
                                 if fields_changed {
                                     state.error = None;
                                 }
 
-                                ui.add_space(12.0);
+                                ui.add_space(10.0);
                                 render_setup_quick_defaults(ui, pal, &mut state);
 
                                 if let Some(ref err) = state.error {
@@ -1480,44 +1473,61 @@ impl ZaloGuiApp {
                                             .size(12.2),
                                     );
                                 }
+                            });
 
-                                ui.add_space(14.0);
-                                let readiness = setup_readiness_hint(
-                                    state.mode,
-                                    &state.new_passcode,
-                                    &state.confirm_passcode,
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        let readiness = setup_readiness_hint(
+                            state.mode,
+                            &state.new_passcode,
+                            &state.confirm_passcode,
+                        );
+                        let mut submit_clicked = false;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(inner_w, 34.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                submit_clicked = render_submit_button(
+                                    ui,
+                                    pal,
+                                    "Lưu & Bật",
+                                    false,
+                                    readiness,
                                 );
-                                let mut submit_clicked = false;
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    submit_clicked = render_submit_button(
-                                        ui,
-                                        pal,
-                                        "Lưu & Bật",
-                                        false,
-                                        readiness,
-                                    );
-                                    if ui
-                                        .button("Huỷ")
-                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        close_modal = true;
-                                    }
-                                });
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Huỷ")
+                                                .color(pal.text_primary)
+                                                .size(12.5),
+                                        )
+                                        .fill(pal.bg_hover)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(72.0, 34.0)),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    close_modal = true;
+                                }
+                            },
+                        );
 
-                                if submit_clicked || confirm_enter {
-                                    match validate_setup_submit(
+                        if submit_clicked || confirm_enter {
+                            match validate_setup_submit(
+                                state.mode,
+                                &state.new_passcode,
+                                &state.confirm_passcode,
+                            ) {
+                                Err((bad_step, msg)) => {
+                                    state.error = Some(msg.to_string());
+                                    state.focus_step = Some(bad_step);
+                                }
+                                Ok(()) => {
+                                    match AppLockConfig::create_enabled(
                                         state.mode,
-                                        &state.new_passcode,
-                                        &state.confirm_passcode,
-                                    ) {
-                                        Err((bad_step, msg)) => {
-                                            state.error = Some(msg.to_string());
-                                            state.focus_step = Some(bad_step);
-                                        }
-                                        Ok(()) => {
-                                            match AppLockConfig::create_enabled(
-                                                state.mode,
                                                 &state.new_passcode,
                                             ) {
                                                 Ok(mut cfg) => {
@@ -1552,7 +1562,6 @@ impl ZaloGuiApp {
                                         }
                                     }
                                 }
-                            });
                     });
             });
 
@@ -2758,7 +2767,195 @@ impl ZaloGuiApp {
         ui.add_space(14.0);
         lock_now_requested
     }
+
+    /// Render the opt-in SQLCipher `.ctdo` history database encryption control in Settings Privacy.
+    pub(super) fn render_privacy_db_encryption_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+    ) {
+        let uin = self.user_uin.clone();
+        let mut status_msg: Option<(bool, String)> = None;
+        let mut in_progress = false;
+
+        if let Ok(mut guard) = DB_CRYPTO_STATE.lock() {
+            if let Some(state) = guard.as_mut() {
+                if state.uin != uin && !state.in_progress {
+                    *guard = None;
+                } else {
+                    if let Some(res) = state.pending_result.take() {
+                        state.in_progress = false;
+                        state.status = Some(match res {
+                            Ok((true, rep)) => (
+                                true,
+                                format!(
+                                    "Đã mã hóa {} tin nhắn ({} hội thoại) sang .ctdo",
+                                    rep.messages, rep.threads
+                                ),
+                            ),
+                            Ok((false, rep)) => (
+                                true,
+                                format!(
+                                    "Đã giải mã {} tin nhắn ({} hội thoại) về .db thường",
+                                    rep.messages, rep.threads
+                                ),
+                            ),
+                            Err(err) => (false, format!("Chuyển đổi thất bại (giữ nguyên dữ liệu gốc): {err}")),
+                        });
+                    }
+                    in_progress = state.in_progress;
+                    status_msg = state.status.clone();
+                }
+            }
+        }
+        if in_progress {
+            ctx.request_repaint();
+        }
+
+        let is_encrypted = crate::account_manager::is_safe_uin(&uin)
+            && crate::ctdo_vault::is_account_db_encrypted(&uin);
+
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Mã hóa lịch sử cục bộ (.ctdo)")
+                .color(pal.text_primary)
+                .size(12.5)
+                .strong(),
+        );
+        ui.add_space(6.0);
+
+        let secondary_fill = if pal.is_dark {
+            pal.bg_hover
+        } else {
+            pal.bg_input_track
+        };
+
+        egui::Frame::NONE
+            .fill(pal.bg_elevated)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let desc_w = (ui.available_width() - 210.0).max(140.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_max_width(desc_w);
+                        let mode_label = if is_encrypted {
+                            "Đang bật (.ctdo — SQLCipher AES-256)"
+                        } else {
+                            "SQLite thường (.db)"
+                        };
+                        let mode_color = if is_encrypted {
+                            Color32::from_rgb(34, 197, 94)
+                        } else {
+                            pal.text_primary
+                        };
+                        ui.label(
+                            RichText::new(mode_label)
+                                .color(mode_color)
+                                .size(12.5)
+                                .strong(),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(
+                                "Mã hóa toàn bộ tin nhắn, tìm kiếm FTS5 và WAL theo từng trang 4 KB. Tự kiểm chứng toàn vẹn trước khi xóa bản cũ và có thể giải mã ngược bất cứ lúc nào.",
+                            )
+                            .color(pal.text_secondary)
+                            .size(11.5),
+                        );
+                    });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width().max(180.0), 34.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            let enabled = !in_progress && crate::account_manager::is_safe_uin(&uin);
+                            let btn_label = if in_progress {
+                                "Đang chuyển đổi & kiểm chứng..."
+                            } else if is_encrypted {
+                                "Giải mã về .db thường"
+                            } else {
+                                "Bật mã hóa lịch sử (.ctdo)"
+                            };
+                            let (fill, fg) = if is_encrypted {
+                                (secondary_fill, pal.text_primary)
+                            } else {
+                                (pal.primary, pal.primary_fg)
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(btn_label).color(fg).size(12.0).strong(),
+                            )
+                            .fill(fill)
+                            .stroke(if is_encrypted {
+                                Stroke::new(1.0_f32, pal.border)
+                            } else {
+                                Stroke::NONE
+                            })
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(178.0, 30.0));
+                            if ui
+                                .add_enabled(enabled, btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                let target_encrypt = !is_encrypted;
+                                let uin_job = uin.clone();
+                                if let Ok(mut guard) = DB_CRYPTO_STATE.lock() {
+                                    *guard = Some(DbCryptoJobState {
+                                        uin: uin_job.clone(),
+                                        in_progress: true,
+                                        status: None,
+                                        pending_result: None,
+                                    });
+                                }
+                                let ctx_wake = ctx.clone();
+                                std::thread::spawn(move || {
+                                    let res = if target_encrypt {
+                                        crate::store::encrypt_account_history_db(&uin_job)
+                                            .map(|rep| (true, rep))
+                                            .map_err(|e| e.to_string())
+                                    } else {
+                                        crate::store::decrypt_account_history_db(&uin_job)
+                                            .map(|rep| (false, rep))
+                                            .map_err(|e| e.to_string())
+                                    };
+                                    if let Ok(mut guard) = DB_CRYPTO_STATE.lock() {
+                                        if let Some(state) = guard.as_mut() {
+                                            if state.uin == uin_job {
+                                                state.pending_result = Some(res);
+                                            }
+                                        }
+                                    }
+                                    ctx_wake.request_repaint();
+                                });
+                            }
+                        },
+                    );
+                });
+
+                if let Some((ok, ref msg)) = status_msg {
+                    ui.add_space(6.0);
+                    let color = if ok {
+                        Color32::from_rgb(34, 197, 94)
+                    } else {
+                        Color32::from_rgb(239, 68, 68)
+                    };
+                    ui.label(RichText::new(msg).color(color).size(11.5));
+                }
+            });
+    }
 }
+
+struct DbCryptoJobState {
+    uin: String,
+    in_progress: bool,
+    status: Option<(bool, String)>,
+    pending_result: Option<Result<(bool, crate::store::DbCryptoReport), String>>,
+}
+
+static DB_CRYPTO_STATE: std::sync::Mutex<Option<DbCryptoJobState>> = std::sync::Mutex::new(None);
 
 /// Scrub quick-setup and settings drafts when the lock screen renders without disturbing unlock reveal toggle.
 fn scrub_transient_ctx_state_except_unlock(ctx: &egui::Context) {

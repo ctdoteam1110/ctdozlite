@@ -1282,7 +1282,7 @@ fn circular_image_mesh(
 }
 
 
-fn paint_single_circle_avatar(
+pub(super) fn paint_single_circle_avatar(
     painter: &egui::Painter,
     center: Pos2,
     radius: f32,
@@ -1304,7 +1304,7 @@ fn paint_single_circle_avatar(
                 );
                 return;
             }
-            if loading.insert(key.clone()) {
+            if crate::gui::is_media_fetch_allowed() && loading.insert(key.clone()) {
                 if let Some(tx) = WORKER_TX.get() {
                     let hash = key.strip_prefix("avt_").unwrap_or(&key);
                     let cache_dir = crate::account_manager::media_cache_dir();
@@ -1319,6 +1319,7 @@ fn paint_single_circle_avatar(
                         key,
                         url: fetch_url,
                         force_retry: false,
+                        account_epoch: crate::account_manager::account_epoch(),
                     });
                 }
             }
@@ -1596,6 +1597,168 @@ pub(super) fn draw_lucide_icon(
         FontId::proportional(size),
         color,
     );
+}
+
+/// Samples clockwise perimeter points along a rounded rectangle starting at top-center.
+pub fn rounded_rect_perimeter_points(rect: Rect, radius: f32, fraction: f32) -> Vec<Pos2> {
+    if fraction <= 0.0 || !fraction.is_finite() || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return Vec::new();
+    }
+    let f = fraction.max(0.0).min(1.0);
+    let r = radius
+        .max(0.0)
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5);
+    let left = rect.left();
+    let right = rect.right();
+    let top = rect.top();
+    let bottom = rect.bottom();
+    let cx = rect.center().x;
+
+    let mut path: Vec<Pos2> = Vec::with_capacity(34);
+    let mut push_pt = |pt: Pos2| {
+        if path.last().is_none_or(|prev| prev.distance(pt) > 0.01) {
+            path.push(pt);
+        }
+    };
+    let push_arc = |push_pt: &mut dyn FnMut(Pos2), center: Pos2, start_a: f32, end_a: f32| {
+        if r <= 0.01 {
+            return;
+        }
+        let steps = 6usize;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let a = start_a + (end_a - start_a) * t;
+            push_pt(Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r));
+        }
+    };
+
+    push_pt(Pos2::new(cx, top));
+    push_pt(Pos2::new(right - r, top));
+    push_arc(
+        &mut push_pt,
+        Pos2::new(right - r, top + r),
+        -std::f32::consts::FRAC_PI_2,
+        0.0,
+    );
+    push_pt(Pos2::new(right, bottom - r));
+    push_arc(
+        &mut push_pt,
+        Pos2::new(right - r, bottom - r),
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+    );
+    push_pt(Pos2::new(left + r, bottom));
+    push_arc(
+        &mut push_pt,
+        Pos2::new(left + r, bottom - r),
+        std::f32::consts::FRAC_PI_2,
+        std::f32::consts::PI,
+    );
+    push_pt(Pos2::new(left, top + r));
+    push_arc(
+        &mut push_pt,
+        Pos2::new(left + r, top + r),
+        std::f32::consts::PI,
+        3.0 * std::f32::consts::FRAC_PI_2,
+    );
+    push_pt(Pos2::new(cx, top));
+
+    if path.len() < 2 {
+        return Vec::new();
+    }
+    let mut total_len = 0.0_f32;
+    for pair in path.windows(2) {
+        total_len += pair[0].distance(pair[1]);
+    }
+    if total_len <= 0.001 {
+        return Vec::new();
+    }
+    if f >= 0.9999 {
+        return path;
+    }
+
+    let target = f * total_len;
+    let mut acc = 0.0_f32;
+    let mut out = vec![path[0]];
+    for pair in path.windows(2) {
+        let seg = pair[0].distance(pair[1]);
+        if acc + seg >= target {
+            let t = if seg > 0.0001 {
+                ((target - acc) / seg).max(0.0).min(1.0)
+            } else {
+                0.0
+            };
+            let end_pt = Pos2::new(
+                pair[0].x + (pair[1].x - pair[0].x) * t,
+                pair[0].y + (pair[1].y - pair[0].y) * t,
+            );
+            if out.last().is_none_or(|prev| prev.distance(end_pt) > 0.01) {
+                out.push(end_pt);
+            }
+            break;
+        }
+        out.push(pair[1]);
+        acc += seg;
+    }
+    out
+}
+
+/// Draws a rounded-rectangle border track with a clockwise progress stroke (FluentFlyout style).
+pub(super) fn paint_rounded_rect_progress_border(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    fraction: f32,
+    stroke_width: f32,
+    track_color: Color32,
+    active_color: Color32,
+) {
+    let rad_u8 = radius.max(0.0).min(255.0).round() as u8;
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(rad_u8),
+        Stroke::new(stroke_width, track_color),
+        egui::StrokeKind::Middle,
+    );
+    let pts = rounded_rect_perimeter_points(rect, radius, fraction);
+    if pts.len() >= 2 {
+        painter.add(egui::Shape::line(pts, Stroke::new(stroke_width, active_color)));
+    }
+}
+
+/// Draws a sliding indeterminate segment around a rounded rectangle border.
+pub(super) fn paint_rounded_rect_indeterminate_arc(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    phase: f32,
+    stroke_width: f32,
+    track_color: Color32,
+    active_color: Color32,
+) {
+    let rad_u8 = radius.max(0.0).min(255.0).round() as u8;
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(rad_u8),
+        Stroke::new(stroke_width, track_color),
+        egui::StrokeKind::Middle,
+    );
+    let full = rounded_rect_perimeter_points(rect, radius, 1.0);
+    if full.len() < 3 {
+        return;
+    }
+    let n = full.len() - 1;
+    let start_f = phase.rem_euclid(1.0);
+    let start_i = ((start_f * n as f32).floor() as usize) % n;
+    let seg_len = ((n as f32 * 0.28).round() as usize).max(2).min(n);
+    let mut arc: Vec<Pos2> = Vec::with_capacity(seg_len + 1);
+    for step in 0..=seg_len {
+        arc.push(full[(start_i + step) % n]);
+    }
+    if arc.len() >= 2 {
+        painter.add(egui::Shape::line(arc, Stroke::new(stroke_width, active_color)));
+    }
 }
 
 pub(super) fn draw_icon_search(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {

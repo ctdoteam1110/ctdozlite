@@ -165,8 +165,13 @@ fn main() -> Result<()> {
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                     .and_then(|v| v.get("llm_api_key").and_then(|k| k.as_str()).map(str::to_string))
                     .unwrap_or_default();
-                let (key, src) = auth::resolve_key(&set_key);
-                println!("LLM key: {} ({})", auth::mask(&key), auth::describe_source(src));
+                let src = auth::resolve_key_source(&set_key);
+                let state = if src == auth::KeySource::None {
+                    "(trống)"
+                } else {
+                    "•••• (đã cấu hình)"
+                };
+                println!("LLM key: {} ({})", state, auth::describe_source(src));
                 return Ok(());
             }
             "set" => {
