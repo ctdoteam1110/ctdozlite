@@ -15031,10 +15031,11 @@ pub fn extract_typing_and_seen_controls(data_node: &Value) -> (Vec<TypingEvent>,
                 is_typing,
             });
         } else if act_type == "seen" || act_type == "read" || act == "seen" {
-            let from_uid = d
+            let mut from_uid = d
                 .get("fromUid")
                 .or_else(|| d.get("uid"))
                 .or_else(|| d.get("from"))
+                .or_else(|| d.get("seenUid"))
                 .and_then(|v| {
                     v.as_str()
                         .map(str::to_owned)
@@ -15042,17 +15043,26 @@ pub fn extract_typing_and_seen_controls(data_node: &Value) -> (Vec<TypingEvent>,
                 })
                 .unwrap_or_default();
 
-            let grid = d.get("grid").and_then(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| v.as_i64().map(|n| n.to_string()))
-            });
+            let grid = d
+                .get("grid")
+                .or_else(|| d.get("groupId"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                });
 
             let to_id = d.get("toid").or_else(|| d.get("toId")).and_then(|v| {
                 v.as_str()
                     .map(str::to_owned)
                     .or_else(|| v.as_i64().map(|n| n.to_string()))
             });
+
+            if from_uid.is_empty() && grid.is_none() {
+                if let Some(ref t) = to_id {
+                    from_uid = t.clone();
+                }
+            }
 
             let thread_id = if let Some(g) = grid {
                 canonical_group_id(&g)
@@ -15102,6 +15112,26 @@ fn value_as_i64(v: Option<&Value>) -> Option<i64> {
     })
 }
 
+fn collect_seen_uids(item: &Value) -> Vec<String> {
+    let mut uids: Vec<String> = Vec::new();
+    let mut push_uid = |raw: String| {
+        if !raw.is_empty() && raw != "0" && !uids.iter().any(|u| u == &raw) {
+            uids.push(raw);
+        }
+    };
+    for key in ["seenUids", "uids"] {
+        if let Some(arr) = item.get(key).and_then(Value::as_array) {
+            for entry in arr {
+                push_uid(value_as_id_string(Some(entry)));
+            }
+        }
+    }
+    for key in ["seenUid", "fromUid", "uid"] {
+        push_uid(value_as_id_string(item.get(key)));
+    }
+    uids
+}
+
 /// Extract partner read-receipt updates from WS status frames (`502`/`522`: `seens`, `groupSeens`,
 /// `delivereds` with `seen != 0`, or `statusMap.seen`).
 pub fn extract_status_seen_events(data_node: &Value, default_is_group: bool) -> Vec<SeenEvent> {
@@ -15142,11 +15172,35 @@ pub fn extract_status_seen_events(data_node: &Value, default_is_group: bool) -> 
                     .or_else(|| item.get("ts")),
             )
             .unwrap_or(0);
-            out.push(SeenEvent {
-                thread_id,
-                uid: from_uid,
-                seen_ts,
-            });
+            if !from_uid.is_empty() && from_uid != "0" {
+                out.push(SeenEvent {
+                    thread_id,
+                    uid: from_uid,
+                    seen_ts,
+                });
+            } else {
+                let array_uids = collect_seen_uids(item);
+                if !array_uids.is_empty() {
+                    for uid in array_uids {
+                        out.push(SeenEvent {
+                            thread_id: thread_id.clone(),
+                            uid,
+                            seen_ts,
+                        });
+                    }
+                } else {
+                    let uid = if !is_group {
+                        thread_id.clone()
+                    } else {
+                        String::new()
+                    };
+                    out.push(SeenEvent {
+                        thread_id,
+                        uid,
+                        seen_ts,
+                    });
+                }
+            }
         }
     }
     for item in data_node
@@ -15160,12 +15214,28 @@ pub fn extract_status_seen_events(data_node: &Value, default_is_group: bool) -> 
             continue;
         }
         let thread_id = canonical_group_id(&group_id);
-        let seen_ts = value_as_i64(item.get("seenTime").or_else(|| item.get("ts"))).unwrap_or(0);
-        out.push(SeenEvent {
-            thread_id,
-            uid: String::new(),
-            seen_ts,
-        });
+        let seen_ts = value_as_i64(
+            item.get("seenTime")
+                .or_else(|| item.get("lastSeenTime"))
+                .or_else(|| item.get("ts")),
+        )
+        .unwrap_or(0);
+        let uids = collect_seen_uids(item);
+        if uids.is_empty() {
+            out.push(SeenEvent {
+                thread_id,
+                uid: String::new(),
+                seen_ts,
+            });
+        } else {
+            for uid in uids {
+                out.push(SeenEvent {
+                    thread_id: thread_id.clone(),
+                    uid,
+                    seen_ts,
+                });
+            }
+        }
     }
     out
 }

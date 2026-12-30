@@ -33,6 +33,7 @@ pub(crate) mod messages;
 mod modals;
 mod poll_card;
 mod reactions_dialog;
+mod seen_dialog;
 mod screenshot_helper;
 mod screenshot_overlay;
 mod stickers;
@@ -3962,6 +3963,8 @@ pub struct ZaloGuiApp {
     mention_profile_sheet: Option<MentionProfileSheet>,
     /// (thread id, message id) whose reaction list is open.
     reactions_dialog: Option<(String, String)>,
+    seen_tracker: crate::seen_state::ThreadSeenTracker,
+    seen_dialog: Option<(String, String)>,
     /// Selected reaction type tab in that dialog (None = all).
     reactions_tab: Option<i32>,
     filter_starred_only: bool,
@@ -4945,6 +4948,8 @@ impl ZaloGuiApp {
             forward_note: String::new(),
             mention_profile_sheet: None,
             reactions_dialog: None,
+            seen_tracker: crate::seen_state::ThreadSeenTracker::default(),
+            seen_dialog: None,
             reactions_tab: None,
             filter_starred_only: false,
             send_hd_original: true,
@@ -7701,6 +7706,8 @@ impl ZaloGuiApp {
         self.forward_selected_ids.clear();
         self.forward_note.clear();
         self.reactions_dialog = None;
+        self.seen_dialog = None;
+        self.seen_tracker.clear();
         self.pending_delete_thread = None;
         self.pending_leave_group = None;
         self.editing_message = None;
@@ -11231,24 +11238,17 @@ impl ZaloGuiApp {
                     ctx.request_repaint();
                 }
                 GuiEvent::SeenEventsReceived(evs) => {
-                    for ev in evs {
-                        if let Some(t) = self.threads.iter_mut().find(|t| {
-                            t.id == ev.thread_id
-                                || (t.is_group
-                                    && crate::chat::canonical_group_id(&t.id) == ev.thread_id)
-                        }) {
-                            let seen_ms = if ev.seen_ts >= 1_000_000_000_000 {
-                                ev.seen_ts
-                            } else {
-                                ev.seen_ts.saturating_mul(1000)
-                            };
-                            for m in t.messages.iter_mut().filter(|m| m.is_outgoing) {
-                                if ev.seen_ts == 0 || m.ts <= seen_ms.saturating_add(5000) {
-                                    m.delivery = crate::message_model::DeliveryState::Read;
-                                }
-                            }
-                        }
-                    }
+                    let show_seen_ui = crate::seen_state::should_display_seen_ui(
+                        self.settings.show_seen_status,
+                        self.settings.block_seen,
+                    );
+                    crate::seen_state::apply_seen_events_to_threads(
+                        &mut self.threads,
+                        &mut self.seen_tracker,
+                        &evs,
+                        &self.user_uin,
+                        show_seen_ui,
+                    );
                     ctx.request_repaint();
                 }
                 GuiEvent::ReadPointsSynced {

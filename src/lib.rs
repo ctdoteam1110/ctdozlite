@@ -37,6 +37,7 @@ pub mod photo_album_layout;
 pub mod poll;
 pub mod qr;
 pub mod reactions;
+pub mod seen_state;
 pub mod session;
 /// Machine- and OS-user-bound encrypted envelope storage for session credentials.
 pub mod session_vault;

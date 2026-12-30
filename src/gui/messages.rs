@@ -7497,6 +7497,7 @@ pub(super) fn render_chat_bubble(
     md: MdOptions,
     voice_playback: Option<&VoicePlaybackView<'_>>,
     lang: UiLang,
+    show_seen_status: bool,
 ) -> Option<BubbleAction> {
     let raw_avail_w = (ui.available_width() - 8.0).max(0.0);
     let avail_w = raw_avail_w.max(140.0_f32.min(raw_avail_w));
@@ -7936,6 +7937,7 @@ pub(super) fn render_chat_bubble(
                 let mut card_action = None;
                 let mut quote_action = None;
                 let mut reaction_action = None;
+                let mut seen_action = None;
                 let fr = egui::Frame::NONE
                     .fill(fill)
                     .stroke(stroke)
@@ -8024,7 +8026,7 @@ pub(super) fn render_chat_bubble(
                                             format!("{} · {}", msg.time, lang.msg_send_failed()),
                                             pal.danger_text,
                                         ),
-                                        crate::message_model::DeliveryState::Read if is_latest_outgoing => {
+                                        crate::message_model::DeliveryState::Read if is_latest_outgoing && show_seen_status => {
                                             let seen_col = if pal.is_dark {
                                                 Color32::from_rgb(138, 196, 255)
                                             } else {
@@ -8044,14 +8046,36 @@ pub(super) fn render_chat_bubble(
                                 } else {
                                     status_str
                                 };
-                                ui.label(
-                                    RichText::new(status_str).size(11.0).color(status_col),
-                                )
-                                .on_hover_text(if msg.edited {
+                                let is_clickable_seen = !is_cancelled_call
+                                    && is_latest_outgoing
+                                    && show_seen_status
+                                    && msg.delivery == crate::message_model::DeliveryState::Read;
+                                let status_resp = if is_clickable_seen {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(status_str).size(11.0).color(status_col),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                } else {
+                                    ui.label(
+                                        RichText::new(status_str).size(11.0).color(status_col),
+                                    )
+                                };
+                                let hover_tip = if msg.edited {
                                     lang.msg_edited_tooltip()
+                                } else if is_clickable_seen {
+                                    lang.seen_dialog_title()
                                 } else {
                                     ""
-                                });
+                                };
+                                if !hover_tip.is_empty() {
+                                    status_resp.clone().on_hover_text(hover_tip);
+                                }
+                                if is_clickable_seen && status_resp.clicked() {
+                                    seen_action = Some(BubbleAction::ShowSeenBy);
+                                }
                             }
                             if !vanished {
                                 if let Some(badge) = vanish_badge_label(vanish_remain) {
@@ -8087,6 +8111,7 @@ pub(super) fn render_chat_bubble(
                     None
                 };
                 reaction_action
+                    .or(seen_action)
                     .or(quote_action)
                     .or(card_action)
                     .or(hover_action)
@@ -8324,6 +8349,8 @@ pub(super) enum BubbleAction {
     Forward,
     /// Open the "who reacted" dialog for this message.
     ShowReactions,
+    /// Open the "seen by" dialog for this outgoing message.
+    ShowSeenBy,
     React(&'static str),
     TogglePin,
     ToggleStar,

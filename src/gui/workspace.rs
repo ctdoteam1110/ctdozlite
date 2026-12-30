@@ -1662,6 +1662,7 @@ impl ZaloGuiApp {
             self.render_forward_dialog(ctx, pal);
             self.render_mention_profile_sheet(ctx, pal);
             self.render_reactions_dialog(ctx, pal);
+            self.render_seen_dialog(ctx, pal);
             self.render_call_overlay(ctx, pal);
             self.render_image_viewer_modal(ctx, pal);
             self.render_image_print_modal(ctx, pal);
@@ -1684,6 +1685,7 @@ impl ZaloGuiApp {
             self.render_forward_dialog(ctx, pal);
             self.render_mention_profile_sheet(ctx, pal);
             self.render_reactions_dialog(ctx, pal);
+            self.render_seen_dialog(ctx, pal);
             self.render_call_overlay(ctx, pal);
             self.render_image_viewer_modal(ctx, pal);
             self.render_image_print_modal(ctx, pal);
@@ -10562,6 +10564,11 @@ impl ZaloGuiApp {
                                                                 .as_ref()
                                                                 .map_or(100, crate::audio::VoicePlaybackHandle::speed_x100),
                                                         };
+                                                    let show_seen_ui =
+                                                        crate::seen_state::should_display_seen_ui(
+                                                            self.settings.show_seen_status,
+                                                            self.settings.block_seen,
+                                                        );
                                                     if let Some(action) = render_chat_bubble(
                                                         ui,
                                                         msg,
@@ -10599,8 +10606,157 @@ impl ZaloGuiApp {
                                                         },
                                                         Some(&voice_playback_view),
                                                         lang,
+                                                        show_seen_ui,
                                                     ) {
                                                         pending_action = Some((idx, action));
+                                                    }
+                                                    if show_seen_ui
+                                                        && msg.is_outgoing
+                                                        && is_latest_outgoing
+                                                        && msg.delivery
+                                                            == crate::message_model::DeliveryState::Read
+                                                    {
+                                                        let mut viewers = self
+                                                            .seen_tracker
+                                                            .viewers_for_message(&thread_id, msg.ts);
+                                                        if !is_group && viewers.is_empty() {
+                                                            viewers.push((thread_id.clone(), 0));
+                                                        }
+                                                        if is_group
+                                                            && !viewers.is_empty()
+                                                            && !self.group_members_map.contains_key(&thread_id)
+                                                            && self.fetching_group_members.insert(thread_id.clone())
+                                                        {
+                                                            if let Some(tx) = WORKER_TX.get() {
+                                                                let _ = tx.send(WorkerCmd::FetchGroupMembers {
+                                                                    group_id: thread_id.clone(),
+                                                                });
+                                                            }
+                                                        }
+                                                        if !viewers.is_empty() {
+                                                            let resolved: Vec<(String, Option<&str>)> = viewers
+                                                                .iter()
+                                                                .map(|(uid, _)| {
+                                                                    if !is_group && uid == &thread_id {
+                                                                        (
+                                                                            thread_name.clone(),
+                                                                            thread_avatar.as_deref(),
+                                                                        )
+                                                                    } else {
+                                                                        let name = member_name_by_uid
+                                                                            .get(uid.as_str())
+                                                                            .cloned()
+                                                                            .unwrap_or_else(|| {
+                                                                                lang.seen_unknown_user().to_string()
+                                                                            });
+                                                                        let ava = member_avatar_by_key
+                                                                            .get(uid.as_str())
+                                                                            .map(|s| s.as_str());
+                                                                        (name, ava)
+                                                                    }
+                                                                })
+                                                                .collect();
+                                                            let max_visible = 5_usize;
+                                                            let shown = resolved.len().min(max_visible);
+                                                            let overflow = resolved.len().saturating_sub(max_visible);
+                                                            let avatar_radius = 8.5_f32;
+                                                            let step_x = 13.0_f32;
+                                                            let extra_slots = if overflow > 0 { 1 } else { 0 };
+                                                            let total_slots = shown + extra_slots;
+                                                            let strip_w = avatar_radius * 2.0
+                                                                + step_x * (total_slots.saturating_sub(1) as f32);
+                                                            let strip_h = avatar_radius * 2.0 + 2.0;
+                                                            let tooltip = if resolved.len() == 1 {
+                                                                format!(
+                                                                    "{}: {}",
+                                                                    lang.seen_tooltip_prefix(),
+                                                                    resolved[0].0
+                                                                )
+                                                            } else {
+                                                                let names_joined = resolved
+                                                                    .iter()
+                                                                    .take(12)
+                                                                    .map(|(n, _)| n.as_str())
+                                                                    .collect::<Vec<_>>()
+                                                                    .join(", ");
+                                                                let suffix = if resolved.len() > 12 { "…" } else { "" };
+                                                                format!(
+                                                                    "{} ({}): {}{}",
+                                                                    lang.seen_tooltip_prefix(),
+                                                                    resolved.len(),
+                                                                    names_joined,
+                                                                    suffix
+                                                                )
+                                                            };
+                                                            ui.add_space(2.0);
+                                                            ui.horizontal(|ui| {
+                                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                                let left_pad =
+                                                                    (ui.available_width() - strip_w - 14.0).max(0.0);
+                                                                if left_pad > 0.0 {
+                                                                    ui.add_space(left_pad);
+                                                                }
+                                                                let (strip_rect, strip_resp) = ui.allocate_exact_size(
+                                                                    Vec2::new(strip_w, strip_h),
+                                                                    Sense::click(),
+                                                                );
+                                                                for (i, (v_name, v_ava)) in
+                                                                    resolved.iter().take(shown).enumerate()
+                                                                {
+                                                                    let cx = strip_rect.left()
+                                                                        + avatar_radius
+                                                                        + step_x * (i as f32);
+                                                                    let cy = strip_rect.center().y;
+                                                                    let center = Pos2::new(cx, cy);
+                                                                    ui.painter().circle_filled(
+                                                                        center,
+                                                                        avatar_radius + 1.5,
+                                                                        pal.bg_chat_canvas,
+                                                                    );
+                                                                    paint_user_avatar(
+                                                                        ui.painter(),
+                                                                        center,
+                                                                        avatar_radius,
+                                                                        v_name,
+                                                                        false,
+                                                                        *v_ava,
+                                                                        &self.sticker_textures,
+                                                                        &mut self.loading_stickers,
+                                                                    );
+                                                                }
+                                                                if overflow > 0 {
+                                                                    let cx = strip_rect.left()
+                                                                        + avatar_radius
+                                                                        + step_x * (shown as f32);
+                                                                    let cy = strip_rect.center().y;
+                                                                    let center = Pos2::new(cx, cy);
+                                                                    ui.painter().circle_filled(
+                                                                        center,
+                                                                        avatar_radius + 1.5,
+                                                                        pal.bg_chat_canvas,
+                                                                    );
+                                                                    ui.painter().circle_filled(
+                                                                        center,
+                                                                        avatar_radius,
+                                                                        pal.bg_input,
+                                                                    );
+                                                                    ui.painter().text(
+                                                                        center,
+                                                                        egui::Align2::CENTER_CENTER,
+                                                                        format!("+{overflow}"),
+                                                                        FontId::proportional(9.0),
+                                                                        pal.text_secondary,
+                                                                    );
+                                                                }
+                                                                let strip_resp = strip_resp
+                                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                                    .on_hover_text(tooltip);
+                                                                if strip_resp.clicked() {
+                                                                    self.seen_dialog =
+                                                                        Some((thread_id.clone(), msg.id.clone()));
+                                                                }
+                                                            });
+                                                        }
                                                     }
                                                     let has_badge = !msg.reactions.is_empty() || !msg.reaction_summaries.is_empty();
                                                     let is_card = msg.link_src.is_some()
@@ -11190,6 +11346,9 @@ impl ZaloGuiApp {
                                 BubbleAction::ShowReactions => {
                                     self.reactions_dialog = Some((thread_id.clone(), m.id.clone()));
                                     self.reactions_tab = None;
+                                }
+                                BubbleAction::ShowSeenBy => {
+                                    self.seen_dialog = Some((thread_id.clone(), m.id.clone()));
                                 }
                                 BubbleAction::React(r) => {
                                     // The count is never edited locally: the server echoes our own
@@ -15278,6 +15437,7 @@ impl ZaloGuiApp {
         self.render_forward_dialog(ctx, pal);
         self.render_mention_profile_sheet(ctx, pal);
         self.render_reactions_dialog(ctx, pal);
+        self.render_seen_dialog(ctx, pal);
         self.render_call_overlay(ctx, pal);
         self.render_image_viewer_modal(ctx, pal);
         self.render_image_print_modal(ctx, pal);
