@@ -1036,6 +1036,7 @@ pub enum WorkerCmd {
         paths: Vec<std::path::PathBuf>,
         caption: String,
         original_hd: bool,
+        quoted: Option<crate::chat::ChatMessage>,
     },
     TriggerScreenshot { thread_id: String, generation: u64 },
     SendVoice {
@@ -8815,6 +8816,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             paths,
                             caption,
                             original_hd,
+                            quoted,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -8932,36 +8934,65 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 if caption_idx.is_none() && !caption.trim().is_empty() {
                                     let s = session_clone.lock().await.clone();
                                     let client_id = crate::chat::next_client_message_id();
-                                    let res = if is_group {
-                                        crate::chat::send_group_message_with_client_id(
-                                            &s, &to_id, &caption, client_id,
+                                    if let Some(quoted) = quoted {
+                                        match crate::chat::send_quote_message_with_mentions_and_client_id(
+                                            &s, &to_id, &caption, &quoted, is_group, &[], client_id,
                                         )
                                         .await
-                                    } else {
-                                        crate::chat::send_message_with_client_id(
-                                            &s, &to_id, &caption, client_id,
-                                        )
-                                        .await
-                                    };
-                                    match res {
-                                        Ok(resp) => {
-                                            let _ = gui_tx_clone.send(GuiEvent::MessageSent {
-                                                client_message_id: client_id.to_string(),
-                                                thread_id: to_id,
-                                                text: caption,
-                                                msg_id: extract_msg_id(&resp),
-                                                mentions: Vec::new(),
-                                            });
+                                        {
+                                            Ok(resp) => {
+                                                let _ = gui_tx_clone.send(GuiEvent::QuoteSent {
+                                                    client_message_id: client_id.to_string(),
+                                                    thread_id: to_id,
+                                                    text: caption,
+                                                    msg_id: extract_msg_id(&resp),
+                                                    quoted,
+                                                    mentions: Vec::new(),
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let err_s = e.to_string();
+                                                crate::logger::log_error("gui::send_caption_quote", &err_s);
+                                                let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                                    thread_id: to_id,
+                                                    text: caption,
+                                                    error: err_s,
+                                                    mentions: Vec::new(),
+                                                });
+                                            }
                                         }
-                                        Err(e) => {
-                                            let err_s = e.to_string();
-                                            crate::logger::log_error("gui::send_caption", &err_s);
-                                            let _ = gui_tx_clone.send(GuiEvent::SendFailed {
-                                                thread_id: to_id,
-                                                text: caption,
-                                                error: err_s,
-                                                mentions: Vec::new(),
-                                            });
+                                    } else {
+                                        let res = if is_group {
+                                            crate::chat::send_group_message_with_client_id(
+                                                &s, &to_id, &caption, client_id,
+                                            )
+                                            .await
+                                        } else {
+                                            crate::chat::send_message_with_client_id(
+                                                &s, &to_id, &caption, client_id,
+                                            )
+                                            .await
+                                        };
+                                        match res {
+                                            Ok(resp) => {
+                                                let _ = gui_tx_clone.send(GuiEvent::MessageSent {
+                                                    client_message_id: client_id.to_string(),
+                                                    thread_id: to_id,
+                                                    text: caption,
+                                                    msg_id: extract_msg_id(&resp),
+                                                    mentions: Vec::new(),
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let err_s = e.to_string();
+                                                crate::logger::log_error("gui::send_caption", &err_s);
+                                                let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                                    thread_id: to_id,
+                                                    text: caption,
+                                                    error: err_s,
+                                                    mentions: Vec::new(),
+                                                });
+                                            }
                                         }
                                     }
                                     ctx_clone.request_repaint();

@@ -12551,6 +12551,7 @@ impl ZaloGuiApp {
                                             paths: dropped,
                                             caption: String::new(),
                                             original_hd: self.send_hd_original,
+                                            quoted: None,
                                         });
                                         self.show_toast("Đang tải lên và gửi nhanh…");
                                     }
@@ -15022,6 +15023,8 @@ impl ZaloGuiApp {
                                             paths.push(att.path);
                                         }
                                         let cap = self.input_message.trim().to_string();
+                                        let quoted = self.replying_to.take();
+                                        self.draft_reply_map.remove(&thread_id);
                                         self.input_message.clear();
                                         self.composer_prev_text.clear();
                                         self.composer_mentions.clear();
@@ -15037,6 +15040,7 @@ impl ZaloGuiApp {
                                                 paths,
                                                 caption: cap,
                                                 original_hd: self.send_hd_original,
+                                                quoted,
                                             });
                                             self.show_toast(if count > 1 {
                                                 format!("⏳ Đang tải lên {count} tệp đính kèm…")
