@@ -5,6 +5,24 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.2.2-beta] - 2026-12-30
+
+> **Bản thử nghiệm `v0.2.2-beta`:** Tổng hợp loạt nâng cấp bảo mật, chợ tiện ích cộng đồng không phình binary, plugin trò chơi bàn cờ tùy chọn, cải tiến thẻ Danh thiếp/Bản đồ kiểu Zalo PC, khay đính kèm & Trung tâm trạng thái, sửa UI khung thông tin nhóm/bình chọn và các bản vá sau `v0.2.1`.
+
+### Tính năng mới & Kiến trúc
+
+- **Bảo mật `.ctdo` AES-256-GCM vault & mã hóa lịch sử cục bộ SQLCipher thuần Rust opt-in ([PR #446](https://github.com/ctdoteam1110/ctdozlite/pull/446)):** Bọc tự động dữ liệu nhạy cảm (`*_threads.json`, khóa đồng bộ) sang `*_vault.ctdo` sau khi xác minh ghi an toàn; tùy chọn bật mã hóa toàn bộ SQLite/FTS5/WAL sang `.ctdo` theo từng trang 4 KB không cần OpenSSL ngoài (có thể giải mã về `.db` thường bất cứ lúc nào).
+- **Hoàn thiện Chợ tiện ích & Plugin cộng đồng không phình binary ([PR #466](https://github.com/ctdoteam1110/ctdozlite/pull/466)):** Hỗ trợ `platform_packages` theo OS cho plugin sidecar, so sánh semver & `min_app_version`, loại trùng ID, kiểm khớp `manifest.id`/`tier`/quyền sau giải nén, tự `chmod +x` trên Linux/macOS và rollback `.backup_<id>` giữ nguyên `storage.json`; thêm tìm kiếm, chip lọc danh mục, badge quyền, lỗi inline và validator `scripts/validate_plugin_registry.py` chặn commit `.zip` mới vào git.
+- **Plugin trò chơi bàn cờ P2P tùy chọn (`Caro`, `Cờ Tướng`, `Cờ Vua`) sau cờ `--features board-games` ([PR #392](https://github.com/ctdoteam1110/ctdozlite/pull/392), [PR #465](https://github.com/ctdoteam1110/ctdozlite/pull/465)):** Tắt mặc định (`default = []`) nên binary phát hành tăng **0 KB**, chặn lời mời trong nhóm ở cả 3 tầng, lọc SQL tại startup và có kiểm tra biên dịch/regression trên CI Linux.
+- **Thẻ Danh thiếp Zalo PC & thẻ Bản đồ nâng cấp ([PR #456](https://github.com/ctdoteam1110/ctdozlite/pull/456), [PR #457](https://github.com/ctdoteam1110/ctdozlite/pull/457)):** Hiển thị Danh thiếp với banner xanh, QR, `Nhắn Tin` / `Sao chép SĐT`; thẻ bản đồ full-bleed kèm nút `Maps ↗`; tách thanh công cụ xem bản đồ thành header 2 dòng rút gọn + dock điều khiển nổi và thêm mirror dự phòng `CARTO Voyager` / `OSM DE` khi `tile.openstreetmap.org` lỗi DNS.
+- **Khay đính kèm đồng bộ, vòng tiến trình upload FluentFlyout & Trung tâm trạng thái (`#452`, `#448`, `#414`, [PR #455](https://github.com/ctdoteam1110/ctdozlite/pull/455)):** Gom xem trước đính kèm ở ô soạn tin, báo tiến trình upload theo từng chunk, vòng tiến trình viền bo góc kiểu FluentFlyout và chuyển tiến trình tải về lên Trung tâm trạng thái trên thanh tiêu đề.
+
+### Sửa lỗi & Tối ưu
+
+- **Bình chọn nhóm, tab thanh bên & tìm kiếm gần đây (`#451`, [PR #454](https://github.com/ctdoteam1110/ctdozlite/pull/454)):** Sửa lỗi xẹp 64px ở modal tạo/xem bình chọn, thêm pill/avatar người bình chọn, thanh tab lọc/thư mục cuộn ngang và lưu lịch sử tìm kiếm gần đây theo UIN.
+- **Căn chỉnh khung Thông tin nhóm & sửa hiển thị/tương tác ([PR #458](https://github.com/ctdoteam1110/ctdozlite/pull/458), `#453`/[PR #459](https://github.com/ctdoteam1110/ctdozlite/pull/459), `#432`/[PR #461](https://github.com/ctdoteam1110/ctdozlite/pull/461), [PR #462](https://github.com/ctdoteam1110/ctdozlite/pull/462), [PR #463](https://github.com/ctdoteam1110/ctdozlite/pull/463)):** Căn giữa đối xứng header/nút tròn/3 nút tiện ích/icon thành viên ở khung Thông tin nhóm, sửa pill tải thêm tin nhắn cũ bị clip cao 0, cập nhật avatar nhóm không cần `?time=` và theo `update_avatar`, đặt con trỏ sau `@Name ` khi trả lời/chèn tag và thêm test hành vi chọn URL ảnh dự phòng.
+- **Tối ưu ảnh ngoài viewport & hợp nhất đường merge tin nhắn ([PR #445](https://github.com/ctdoteam1110/ctdozlite/pull/445), [PR #450](https://github.com/ctdoteam1110/ctdozlite/pull/450)):** Giải phóng texture chat ngoài viewport + decode đúng kích thước hiển thị và thống nhất `merge_previews_for_account` / `merge_group_history` qua `merge_thread_into` giữ nguyên guard thu hồi/vanish/`DeliveryState`.
+
 ## [0.2.1] - 2026-12-29
 
 > **Bản phát hành chính thức `v0.2.1`:** Tổng hợp toàn bộ các nâng cấp ổn định, hiệu năng và sửa hơn 30 lỗi sau `v0.2.0` (qua các bản thử nghiệm `beta` → `beta2` → `beta3`), bao gồm giải mã ảnh JXL thuần Rust, upload tệp/ảnh song song 4 chunk, bảo vệ ảnh/voice chờ gửi khi đổi hội thoại, tự động lấy phiên bản mới trên trang chủ và hoàn thiện giao diện khóa ứng dụng, menu chuột phải, hẹn giờ/nhắc hẹn, chế độ dán Excel và tiếng Anh.
