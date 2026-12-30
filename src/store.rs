@@ -4087,10 +4087,14 @@ impl MessageStore {
     pub fn set_thread_read(&mut self, thread_id: &str, last_msg_id: &str) -> Result<()> {
         let trimmed_tid = thread_id.trim();
         let trimmed_msg = last_msg_id.trim();
-        if trimmed_tid.is_empty()
-            || trimmed_msg.is_empty()
-            || !trimmed_msg.bytes().all(|b| b.is_ascii_digit())
-        {
+        if trimmed_tid.is_empty() || trimmed_msg.is_empty() {
+            return Ok(());
+        }
+        if !trimmed_msg.bytes().all(|b| b.is_ascii_digit()) {
+            crate::logger::log_error(
+                "store::set_thread_read",
+                &format!("Skipped non-numeric read point for thread {trimmed_tid}"),
+            );
             return Ok(());
         }
         let canonical_group = Self::prefixed_numeric_group_id(trimmed_tid);
@@ -5982,29 +5986,18 @@ fn apply_stored_vanish(thread: &mut Thread, st: &StoredThread, store: &MessageSt
 }
 
 /// Merge a stored read-point into RAM without moving the cursor backward
-/// (#565): keep the max of stored vs existing, comparing numerically; either
-/// side absent or non-comparable leaves the other side intact.
+/// (#565): keep the max of stored vs existing, comparing numerically, and prune
+/// stale `unread_ids`/`mention_ids` at or behind the merged cursor.
 pub fn merge_stored_read_point(unread: &mut crate::unread::UnreadState, stored: &str) {
     if stored.is_empty() {
         return;
     }
-    match unread.last_seen_id.clone() {
-        None => {
-            unread.last_seen_id = Some(stored.to_string());
-        }
-        Some(cur) if cur == stored => {}
-        Some(cur) => {
-            match crate::unread::compare_ids(stored, &cur) {
-                Some(std::cmp::Ordering::Greater) => {
-                    unread.last_seen_id = Some(stored.to_string());
-                }
-                None => {
-                    // Không so được (non-numeric): giữ read-point đã có trong RAM,
-                    // vốn mới hơn vì được advance sau hydrate.
-                }
-                _ => {}
-            }
-        }
+    if crate::unread::compare_ids(stored, stored).is_some() {
+        // Numeric stored cursor: advance monotonically and prune unread/mention sets.
+        // If RAM holds a non-numeric cursor, compare_ids returns None and advance_seen leaves it intact.
+        unread.advance_seen(stored);
+    } else if unread.last_seen_id.is_none() {
+        unread.last_seen_id = Some(stored.to_string());
     }
 }
 

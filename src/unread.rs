@@ -1022,3 +1022,166 @@ pub fn global_unread_badge_total(
     }
     total
 }
+
+/// Count incoming unread-eligible messages strictly newer than `thread.unread.last_seen_id`.
+///
+/// Threads without an authoritative read-point, and message ids that cannot be ordered
+/// against it, count as read so freshly loaded history never lights up as unread (#1445).
+pub fn count_unread_messages_after_read_point(thread: &Thread) -> usize {
+    let Some(seen) = thread.unread.last_seen_id.as_deref().filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    thread
+        .messages
+        .iter()
+        .filter(|m| {
+            !m.is_outgoing
+                && m.kind != crate::message_model::MessageKind::System
+                && m.unread_policy.counts_unread()
+                && compare_ids(&m.id, seen) == Some(std::cmp::Ordering::Greater)
+        })
+        .count()
+}
+
+/// Build the initial per-thread unread badge map from each thread's read-point.
+pub fn unread_counts_from_read_points(threads: &[Thread]) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for thread in threads {
+        let unread = count_unread_messages_after_read_point(thread);
+        if unread > 0 {
+            counts.insert(thread.id.clone(), unread);
+        }
+    }
+    counts
+}
+
+/// Reconcile `unread_counts[thread.id]` against `thread.unread.last_seen_id`.
+///
+/// Returns `true` when the entry in `unread_counts` changed.
+pub fn reconcile_thread_unread_count(
+    unread_counts: &mut HashMap<String, usize>,
+    thread: &Thread,
+) -> bool {
+    if thread
+        .unread
+        .last_seen_id
+        .as_deref()
+        .is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    let remaining = count_unread_messages_after_read_point(thread);
+    if remaining == 0 {
+        unread_counts.remove(&thread.id).is_some()
+    } else {
+        unread_counts.insert(thread.id.clone(), remaining) != Some(remaining)
+    }
+}
+
+/// Mark all messages at or behind `seen` as already notified so they never re-fire alerts.
+pub fn mark_messages_notified_up_to(
+    messages: &[ChatMessage],
+    seen: &str,
+    notified_msg_ids: &mut crate::mem_compact::BoundedIdSet,
+) {
+    for m in messages {
+        if !m.id.is_empty() && compare_ids(&m.id, seen) != Some(std::cmp::Ordering::Greater) {
+            notified_msg_ids.insert(m.id.clone());
+        }
+    }
+}
+
+/// Buffers server read-points (`clearUnreads`) that arrive before their thread is loaded in RAM.
+#[derive(Debug, Clone, Default)]
+pub struct PendingReadPoints {
+    points: HashMap<String, String>,
+}
+
+impl PendingReadPoints {
+    fn key_for(thread_id: &str, is_group: bool) -> String {
+        let trimmed = thread_id.trim();
+        if is_group {
+            let cid = crate::chat::canonical_group_id(trimmed);
+            if cid.is_empty() {
+                trimmed.to_string()
+            } else {
+                cid
+            }
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn merge_max(current: Option<String>, candidate: String) -> Option<String> {
+        match current {
+            None => Some(candidate),
+            Some(prev) => {
+                if compare_ids(&candidate, &prev) == Some(std::cmp::Ordering::Greater) {
+                    Some(candidate)
+                } else {
+                    Some(prev)
+                }
+            }
+        }
+    }
+
+    /// Record a numeric read-point for `(thread_id, is_group)`, keeping only the monotonic max.
+    pub fn record(&mut self, thread_id: &str, is_group: bool, last_msg_id: &str) {
+        let trimmed_tid = thread_id.trim();
+        let trimmed_msg = last_msg_id.trim();
+        if trimmed_tid.is_empty()
+            || trimmed_tid == "0"
+            || numeric_id(trimmed_msg).is_none_or(|id| id == "0")
+        {
+            return;
+        }
+        let key = Self::key_for(trimmed_tid, is_group);
+        if key.is_empty() || key == "0" {
+            return;
+        }
+        match self.points.get(&key) {
+            Some(existing)
+                if compare_ids(trimmed_msg, existing) != Some(std::cmp::Ordering::Greater) => {}
+            _ => {
+                self.points.insert(key, trimmed_msg.to_string());
+            }
+        }
+    }
+
+    /// Consume and return the newest pending read-point matching `thread`, if any.
+    pub fn take_for_thread(&mut self, thread: &Thread) -> Option<String> {
+        let mut best = self.points.remove(&thread.id);
+        if thread.is_group {
+            let cid = crate::chat::canonical_group_id(&thread.id);
+            if !cid.is_empty() {
+                if let Some(val) = self.points.remove(&cid) {
+                    best = Self::merge_max(best, val);
+                }
+                let wire = crate::chat::group_wire_id(&cid);
+                if let Some(val) = self.points.remove(&wire) {
+                    best = Self::merge_max(best, val);
+                }
+            }
+            let wire = crate::chat::group_wire_id(&thread.id);
+            if let Some(val) = self.points.remove(&wire) {
+                best = Self::merge_max(best, val);
+            }
+        }
+        best
+    }
+
+    /// Clear all buffered read-points (e.g. on logout or account switch).
+    pub fn clear(&mut self) {
+        self.points.clear();
+    }
+
+    /// Number of buffered thread read-points.
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    /// Returns `true` when no read-points are buffered.
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+}

@@ -4017,9 +4017,29 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 && epoch == crate::account_manager::account_epoch()
                                 && wipe_gen == storage_wipe_gen()
                         };
-                        let mut deferred: Option<StorageWriteOp> = None;
+                        let mut deferred: std::collections::VecDeque<StorageWriteOp> =
+                            std::collections::VecDeque::new();
+                        let enqueue_deferred =
+                            |queue: &mut std::collections::VecDeque<StorageWriteOp>,
+                             next: StorageWriteOp| {
+                                let is_priority = matches!(
+                                    &next,
+                                    StorageWriteOp::GuiDbWrite {
+                                        op: GuiDbWrite::SetThreadRead { .. },
+                                        ..
+                                    }
+                                );
+                                if is_priority {
+                                    queue.push_front(next);
+                                } else {
+                                    queue.push_back(next);
+                                }
+                            };
                         loop {
-                            let op = match deferred.take() {
+                            while let Ok(next) = persist_rx.try_recv() {
+                                enqueue_deferred(&mut deferred, next);
+                            }
+                            let op = match deferred.pop_front() {
                                 Some(next) => next,
                                 None => match persist_rx.recv() {
                                     Ok(next) => next,
@@ -4047,7 +4067,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 summaries = next_summaries;
                                             }
                                             other => {
-                                                deferred = Some(other);
+                                                enqueue_deferred(&mut deferred, other);
                                                 break;
                                             }
                                         }
