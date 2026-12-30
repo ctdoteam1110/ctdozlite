@@ -1416,7 +1416,13 @@ impl ZaloGuiApp {
                         {
                             let cid = cthread.id.clone();
                             let cur_len = cthread.messages.len();
-                            self.switch_thread_with_draft(cidx);
+                            if self.switch_thread_with_draft(cidx) {
+                                self.mark_thread_read_and_persist(
+                                    self.selected_thread_index,
+                                    Some(ui.ctx()),
+                                    true,
+                                );
+                            }
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::LoadGroupHistory {
                                     group_id: cid,
@@ -3209,6 +3215,11 @@ impl ZaloGuiApp {
                     if let Some((idx, tid, is_group)) = open_recent_thread {
                         let resolved_idx = self.threads.iter().position(|t| t.id == tid).unwrap_or(idx);
                         if self.switch_thread_with_draft(resolved_idx) {
+                            self.mark_thread_read_and_persist(
+                                self.selected_thread_index,
+                                Some(ui.ctx()),
+                                true,
+                            );
                             let label = self
                                 .threads
                                 .get(resolved_idx)
@@ -4264,6 +4275,11 @@ impl ZaloGuiApp {
                 if let Some((idx, q_str, msg_id)) =
                     clicked_msg_hit.filter(|(idx, _, _)| self.switch_thread_with_draft(*idx))
                 {
+                    self.mark_thread_read_and_persist(
+                        self.selected_thread_index,
+                        Some(ui.ctx()),
+                        true,
+                    );
                     if !pin_query_matched {
                         record_recent_search_query(&mut self.settings.recent_searches, &q_str);
                         if let Some(thread) = self.threads.get(self.selected_thread_index) {
@@ -4461,6 +4477,7 @@ impl ZaloGuiApp {
                             self.folder_modal_open = true;
                         }
                         ThreadCtxAction::ToggleUnread(tid, is_group, unread) => {
+                            let mut sync_server = true;
                             if unread {
                                 self.unread_counts.insert(tid.clone(), 1);
                                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
@@ -4476,18 +4493,28 @@ impl ZaloGuiApp {
                                 self.show_toast("Đã đánh dấu chưa đọc");
                                 self.sync_window_title_unread(ctx);
                             } else if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
-                                self.mark_thread_read_and_persist(idx, Some(ctx), false);
+                                let locked = self.app_locked
+                                    || self.threads.get(idx).is_some_and(|t| {
+                                        self.is_thread_hidden_locked(&t.id, t.presentation.hidden)
+                                    });
+                                if locked {
+                                    sync_server = false;
+                                } else {
+                                    self.mark_thread_read_and_persist(idx, Some(ctx), false);
+                                }
                             } else {
                                 self.unread_counts.remove(&tid);
                                 self.reaction_unread_counts.remove(&tid);
                                 self.sync_window_title_unread(ctx);
                             }
-                            if let Some(tx) = WORKER_TX.get() {
-                                let _ = tx.send(WorkerCmd::MarkThreadUnread {
-                                    thread_id: tid,
-                                    is_group,
-                                    unread,
-                                });
+                            if sync_server {
+                                if let Some(tx) = WORKER_TX.get() {
+                                    let _ = tx.send(WorkerCmd::MarkThreadUnread {
+                                        thread_id: tid,
+                                        is_group,
+                                        unread,
+                                    });
+                                }
                             }
                         }
                         ThreadCtxAction::SetMute(tid, is_group, dur_opt, toast_txt) => {
@@ -18203,7 +18230,7 @@ impl ZaloGuiApp {
                                 {
                                     let (tid, mid) =
                                         (first.thread_id.clone(), first.msg_id.clone());
-                                    self.jump_to_reminder(&tid, &mid);
+                                    self.jump_to_reminder(ctx, &tid, &mid);
                                 }
                                 if ui
                                     .add(
@@ -18405,7 +18432,7 @@ impl ZaloGuiApp {
                 });
             if let Some((tid, mid)) = jump {
                 self.reminder_modal_open = false;
-                self.jump_to_reminder(&tid, &mid);
+                self.jump_to_reminder(ctx, &tid, &mid);
             }
             if let Some(id) = del {
                 let db = crate::store::db_path_for_account(&self.user_uin);

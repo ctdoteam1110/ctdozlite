@@ -10764,6 +10764,7 @@ impl ZaloGuiApp {
             }
         }
         if let Some((idx, mid)) = jump_to.filter(|(idx, _)| self.switch_thread_with_draft(*idx)) {
+            self.mark_thread_read_and_persist(self.selected_thread_index, Some(ctx), true);
             self.filter_starred_only = false;
             self.in_chat_search_open = false;
             self.in_chat_search_query.clear();
