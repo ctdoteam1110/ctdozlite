@@ -144,7 +144,10 @@ fn recall_and_edit_replacement_never_share_client_id_and_match_zalo_timeline() {
     let edited_idx = gui_src
         .find("GuiEvent::MessageEdited {")
         .expect("GuiEvent::MessageEdited handler must exist");
-    let edited_block = &gui_src[edited_idx..edited_idx + 1800];
+    let edited_end = gui_src[edited_idx..]
+        .find("GuiEvent::MessageEditFailed {")
+        .expect("MessageEditFailed follows MessageEdited");
+    let edited_block = &gui_src[edited_idx..edited_idx + edited_end];
     assert!(
         edited_block.contains("crate::chat::apply_recall_merge(old_m, \"[Tin nhắn đã thu hồi]\")")
             && edited_block.contains("t.messages.push(new_msg);"),
