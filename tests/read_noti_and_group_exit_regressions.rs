@@ -591,51 +591,40 @@ fn read_point_converges_on_late_history_orphaned_unread_and_non_numeric_upgrade(
     assert_eq!(advance_thread_read_point(&mut t).as_deref(), Some("260"));
     assert!(!t.unread.marked_unread && t.unread.unread_ids.is_empty() && !thread_has_unseen_read_point(&t));
 
-    // Non-numeric fallback upgrades cleanly to server ID (both RAM and `merge_stored_read_point`); `"0"` ignored.
+    // A local ID never becomes a read-point: nothing could be compared against it, so new
+    // messages would stay silent. Old caches holding one load as "no read-point".
     let mut local_only = Thread {
         id: "3002".into(),
         messages: vec![ChatMessage { id: "local_1700".into(), text: "Quick".into(), ..Default::default() }],
         ..Default::default()
     };
-    assert_eq!(advance_thread_read_point(&mut local_only).as_deref(), Some("local_1700"));
+    local_only.presentation.last_message_id = "backup:abc".into();
+    assert_eq!(advance_thread_read_point(&mut local_only), None);
+    let cached: zalo_rust::unread::UnreadState =
+        serde_json::from_str(r#"{"last_seen_id":"backup:abc"}"#).expect("cached unread");
+    assert_eq!(cached.last_seen_id, None);
     local_only.presentation.last_message_id = "0".into();
     assert!(!thread_has_unseen_read_point(&local_only));
     zalo_rust::store::merge_stored_read_point(&mut local_only.unread, "0");
-    assert_eq!(local_only.unread.last_seen_id.as_deref(), Some("local_1700"));
+    assert_eq!(local_only.unread.last_seen_id, None);
     zalo_rust::store::merge_stored_read_point(&mut local_only.unread, "300");
     assert_eq!(local_only.unread.last_seen_id.as_deref(), Some("300"));
+
+    // A mute refresh built from a stale cache must not drop the user's manual unread mark.
+    local_only.unread.marked_unread = true;
+    let mut refreshed = local_only.unread.clone();
+    (refreshed.marked_unread, refreshed.fresh, refreshed.settings_fresh) = (false, true, true);
+    local_only.unread.merge_metadata(&refreshed);
+    assert!(local_only.unread.marked_unread);
     let mut mem = MessageStore::open(":memory:").expect("open store");
     mem.set_thread_read("3002", "0").expect("ignore zero");
     assert!(mem.all_threads().expect("list").is_empty());
 }
 
 #[test]
-fn pending_read_points_and_alias_unread_migration_stay_monotonic() {
+fn alias_unread_migration_and_canonical_read_points_stay_monotonic() {
     use std::collections::HashMap;
-    use zalo_rust::gui::{
-        apply_pending_read_point, migrate_thread_count_key, record_pending_read_point,
-    };
-
-    let mut pending = HashMap::new();
-    record_pending_read_point(&mut pending, "777001", true, "0");
-    assert!(pending.is_empty(), "zero cursor must not be cached");
-    record_pending_read_point(&mut pending, "777001", true, "500");
-    record_pending_read_point(&mut pending, "g777001", true, "400");
-    assert_eq!(pending.get("777001").map(String::as_str), Some("500"));
-    assert_eq!(pending.get("g777001").map(String::as_str), Some("500"));
-
-    let mut group = Thread {
-        id: "g777001".into(),
-        is_group: true,
-        ..Default::default()
-    };
-    group.unread.marked_unread = true;
-    group.unread.unread_ids.extend(["450".into(), "500".into(), "501".into()]);
-    assert_eq!(apply_pending_read_point(&mut pending, &mut group).as_deref(), Some("500"));
-    assert!(pending.is_empty(), "all alias keys must be drained on apply");
-    assert_eq!(group.unread.last_seen_id.as_deref(), Some("500"));
-    assert!(!group.unread.marked_unread);
-    assert!(group.unread.unread_ids.len() == 1 && group.unread.unread_ids.contains("501"));
+    use zalo_rust::gui::migrate_thread_count_key;
 
     let mut counts = HashMap::from([("g777001".into(), 4usize), ("777001".into(), 2usize)]);
     migrate_thread_count_key(&mut counts, "g777001", "777001");

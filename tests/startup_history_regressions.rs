@@ -17,7 +17,7 @@ fn fixture_thread(id: &str, message_id: &str) -> Thread {
         }],
         ..Default::default()
     };
-    thread.unread.last_seen_id = Some(message_id.into());
+    thread.unread.last_seen_id = Some("1780000000000".into());
     thread
 }
 

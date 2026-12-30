@@ -4077,7 +4077,6 @@ pub struct ZaloGuiApp {
     pending_unpin_confirm: Option<PendingUnpinAction>,
     unread_counts: HashMap<String, usize>,
     reaction_unread_counts: HashMap<String, usize>,
-    pending_read_points: HashMap<String, String>,
     /// Message IDs that have already triggered an unread bump/notification in this session (#146).
     notified_msg_ids: crate::mem_compact::BoundedIdSet,
     /// Last message ID (`gmi`) sent via `seenv2` per thread to avoid duplicate read-receipt calls.
@@ -5046,7 +5045,6 @@ impl ZaloGuiApp {
             pending_unpin_confirm: None,
             unread_counts: HashMap::new(),
             reaction_unread_counts: HashMap::new(),
-            pending_read_points: HashMap::new(),
             notified_msg_ids: crate::mem_compact::BoundedIdSet::new(8192),
             last_sent_seen: HashMap::new(),
             user_engaged_active_thread: false,
@@ -6972,6 +6970,7 @@ impl ZaloGuiApp {
         let new_tid = self.threads[new_index].id.clone();
         if old_tid == new_tid {
             self.selected_thread_index = new_index;
+            self.threads[new_index].unread.marked_unread = false;
             if self.local_history_failed {
                 self.local_history_request = None;
             }
@@ -6998,6 +6997,7 @@ impl ZaloGuiApp {
             &mut self.pending_attachments,
         );
         self.selected_thread_index = new_index;
+        self.threads[new_index].unread.marked_unread = false;
         self.pending_attachments =
             restore_thread_attachments(&mut self.parked_attachments, &new_tid);
         self.load_draft_for(&new_tid);
@@ -7162,7 +7162,7 @@ impl ZaloGuiApp {
     }
 
     /// Nhảy tới tin của reminder (đổi thread giữ nháp + QuoteJump highlight) (WaveA1).
-    pub(super) fn jump_to_reminder(&mut self, ctx: &egui::Context, thread_id: &str, msg_id: &str) {
+    pub(super) fn jump_to_reminder(&mut self, thread_id: &str, msg_id: &str) {
         let idx = match self.threads.iter().position(|t| t.id == thread_id) {
             Some(i) => i,
             None => {
@@ -7178,7 +7178,6 @@ impl ZaloGuiApp {
         if !self.switch_thread_with_draft(idx) {
             return;
         }
-        self.mark_thread_read_and_persist(self.selected_thread_index, Some(ctx), true);
         if apply_reminder_jump_outcome(&mut self.reminder_due_pending, thread_id, msg_id, has_msg) {
             let db = crate::store::db_path_for_account(&self.user_uin);
             if let Ok(mut st) = crate::store::MessageStore::open(&db) {
@@ -8258,7 +8257,6 @@ impl ZaloGuiApp {
         self.send2me_id.clear();
         self.unread_counts.clear();
         self.reaction_unread_counts.clear();
-        self.pending_read_points.clear();
         self.notified_msg_ids.clear();
         self.last_sent_seen.clear();
         self.cancel_voice_recording();
@@ -8420,7 +8418,7 @@ impl ZaloGuiApp {
                             if self.switch_thread_with_draft(idx) {
                                 self.composer_focus_pending = true;
                                 self.user_engaged_active_thread = true;
-                                self.mark_thread_read_and_persist(idx, Some(ctx), true);
+                                self.mark_thread_read_and_persist(idx, ctx, true);
                             }
                         }
                     }
@@ -8445,7 +8443,7 @@ impl ZaloGuiApp {
                         });
                     }
                     if let Some(idx) = self.threads.iter().position(|t| t.id == thread_id) {
-                        self.mark_thread_read_and_persist(idx, Some(ctx), true);
+                        self.mark_thread_read_and_persist(idx, ctx, true);
                     }
                     ctx.request_repaint();
                 }
@@ -8496,25 +8494,24 @@ impl ZaloGuiApp {
     pub(super) fn mark_thread_read_and_persist(
         &mut self,
         thread_idx: usize,
-        ctx: Option<&egui::Context>,
+        ctx: &egui::Context,
         send_seen: bool,
-    ) -> bool {
-        if self.app_locked {
-            return false;
+    ) {
+        if self.app_locked || self.account_switch_in_flight {
+            return;
         }
         let Some((tid, hidden)) = self
             .threads
             .get(thread_idx)
             .map(|t| (t.id.clone(), t.presentation.hidden))
         else {
-            return false;
+            return;
         };
         if self.is_thread_hidden_locked(&tid, hidden) {
-            return false;
+            return;
         }
         let had_unread = self.unread_counts.remove(&tid).is_some();
         let had_react = self.reaction_unread_counts.remove(&tid).is_some();
-        let mut read_advanced = false;
         if let Some(t) = self.threads.get_mut(thread_idx) {
             for m in &t.messages {
                 if !m.id.is_empty() {
@@ -8531,7 +8528,6 @@ impl ZaloGuiApp {
                         || had_unread
                         || t.unread.unread_ids.len() < prev_unread_ids_len)
                 {
-                    read_advanced = true;
                     self.persist_gui_db_write_async(worker::GuiDbWrite::SetThreadRead {
                         thread_id: tid,
                         last_msg_id: mid,
@@ -8543,11 +8539,8 @@ impl ZaloGuiApp {
             self.maybe_send_seen_receipt(thread_idx);
         }
         if had_unread || had_react {
-            if let Some(c) = ctx {
-                self.sync_window_title_unread(c);
-            }
+            self.sync_window_title_unread(ctx);
         }
-        had_unread || had_react || read_advanced
     }
 
     /// Clear active thread's unread badge and advance its read-point when focused and user-engaged (#146).
@@ -8574,7 +8567,7 @@ impl ZaloGuiApp {
         if !needs_clear {
             return;
         }
-        self.mark_thread_read_and_persist(self.selected_thread_index, Some(ctx), true);
+        self.mark_thread_read_and_persist(self.selected_thread_index, ctx, true);
     }
 
     /// Global unread total excluding ordinary unread messages from muted threads.
@@ -9137,7 +9130,6 @@ impl ZaloGuiApp {
                         self.send2me_id.clear();
                         self.unread_counts.clear();
                         self.reaction_unread_counts.clear();
-                        self.pending_read_points.clear();
                         self.notified_msg_ids.clear();
                         self.last_sent_seen.clear();
                         self.cancel_voice_recording();
@@ -9229,24 +9221,23 @@ impl ZaloGuiApp {
                                 .find(|selected| selected.id == selected_id)
                             {
                                 let old_id = selected.id.clone();
+                                let prev_seen = selected.unread.last_seen_id.clone();
                                 crate::chat::merge_thread_into(selected, page, true);
-                                let pending = apply_pending_read_point(
-                                    &mut self.pending_read_points,
-                                    selected,
-                                );
-                                Some((old_id, selected.id.clone(), pending.is_some()))
+                                let seen_advanced = selected.unread.last_seen_id != prev_seen;
+                                Some((old_id, selected.id.clone(), seen_advanced))
                             } else {
                                 None
                             };
-                            if let Some((old_id, new_id, had_pending)) = renamed {
+                            if let Some((old_id, new_id, seen_advanced)) = renamed {
                                 self.retarget_thread_media(&old_id, &new_id);
-                                if let Some(t) = self.threads.iter().find(|t| t.id == new_id) {
+                                if let Some(t) =
+                                    self.threads.iter().find(|t| seen_advanced && t.id == new_id)
+                                {
                                     if reconcile_thread_unread_state(
                                         t,
                                         &mut self.unread_counts,
                                         &mut self.notified_msg_ids,
                                         &mut self.incoming_popup,
-                                        had_pending,
                                     ) {
                                         self.sync_window_title_unread(ctx);
                                     }
@@ -9261,7 +9252,7 @@ impl ZaloGuiApp {
                             {
                                 self.mark_thread_read_and_persist(
                                     self.selected_thread_index,
-                                    Some(ctx),
+                                    ctx,
                                     true,
                                 );
                             }
@@ -9351,8 +9342,6 @@ impl ZaloGuiApp {
                             Vec::new();
                         let now_ts = crate::login::unix_now();
                         for mut nt in updates {
-                            let pending_read =
-                                apply_pending_read_point(&mut self.pending_read_points, &mut nt);
                             let settings_muted_until = crate::unread::active_mute_until(
                                 &self.settings.muted_threads,
                                 &nt.id,
@@ -9368,11 +9357,6 @@ impl ZaloGuiApp {
                             let mut renamed_thread = None;
                             if let Some(existing) = self.threads.iter_mut().find(|t| t.id == nt.id)
                             {
-                                if let Some(ref point) = pending_read {
-                                    existing.unread.advance_seen(point);
-                                    existing.unread.fresh = true;
-                                    existing.unread.marked_unread = false;
-                                }
                                 let is_thread_muted = crate::unread::is_thread_muted(
                                     &self.settings.muted_threads,
                                     existing,
@@ -9489,7 +9473,9 @@ impl ZaloGuiApp {
                                 {
                                     nt.vanish = None;
                                 }
+                                let prev_seen = existing.unread.last_seen_id.clone();
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                let seen_advanced = existing.unread.last_seen_id != prev_seen;
                                 if !is_history_delivery {
                                     existing
                                         .unread
@@ -9569,19 +9555,33 @@ impl ZaloGuiApp {
                                             && self.user_engaged_active_thread
                                             && !existing_hidden_locked
                                         {
-                                            self.unread_counts.remove(&existing.id);
                                             for (mid, _, _, _) in &fresh_unread_ids {
                                                 self.notified_msg_ids.insert(mid.clone());
                                             }
-                                            record_active_thread_read_arrival(
-                                                existing,
-                                                &self.user_uin,
-                                                self.active_account_epoch,
-                                                self.local_wipe_gen,
-                                                self.account_switch_in_flight,
-                                                self.settings.block_seen,
-                                                &mut pending_seen_targets,
-                                            );
+                                            self.unread_counts.remove(&existing.id);
+                                            if let Some(mid) = advance_thread_read_point(existing) {
+                                                let tid_c = existing.id.clone();
+                                                enqueue_gui_db_write(
+                                                    &self.user_uin,
+                                                    self.active_account_epoch,
+                                                    self.local_wipe_gen,
+                                                    self.account_switch_in_flight,
+                                                    worker::GuiDbWrite::SetThreadRead {
+                                                        thread_id: tid_c,
+                                                        last_msg_id: mid,
+                                                    },
+                                                );
+                                            }
+                                            if !self.settings.block_seen {
+                                                if let Some(target) =
+                                                    crate::chat::seen_receipt_target_for_thread(
+                                                        existing,
+                                                        &self.user_uin,
+                                                    )
+                                                {
+                                                    pending_seen_targets.push(target);
+                                                }
+                                            }
                                         } else {
                                             let seen_opt =
                                                 existing.unread.last_seen_id.as_deref();
@@ -9634,14 +9634,6 @@ impl ZaloGuiApp {
                                                             .get(&existing.id)
                                                             .copied()
                                                             .unwrap_or(1);
-                                                        let existing_hidden_locked =
-                                                            crate::app_lock::hidden_chat_requires_pin(
-                                                                self.settings.hidden_chat_pin_enabled,
-                                                                &self.settings.hidden_chat_pin_salt,
-                                                                &self.settings.hidden_chat_pin_hash,
-                                                            ) && (self.settings.hidden_threads.contains(&existing.id)
-                                                                || existing.presentation.hidden)
-                                                                && !self.unlocked_hidden_threads.contains(&existing.id);
                                                         last_notify_thread_id =
                                                             Some(existing.id.clone());
                                                         push_thread_chat_notification(
@@ -9664,13 +9656,12 @@ impl ZaloGuiApp {
                                         }
                                     }
                                 }
-                                if pending_read.is_some()
+                                if seen_advanced
                                     && reconcile_thread_unread_state(
                                         existing,
                                         &mut self.unread_counts,
                                         &mut self.notified_msg_ids,
                                         &mut self.incoming_popup,
-                                        true,
                                     )
                                 {
                                     unread_changed = true;
@@ -9753,16 +9744,9 @@ impl ZaloGuiApp {
                                     nt.vanish = None;
                                 }
                                 let old_id = existing.id.clone();
+                                let prev_seen = existing.unread.last_seen_id.clone();
                                 crate::chat::merge_thread_into(existing, nt, true);
-                                if let Some(ref point) = pending_read {
-                                    existing.unread.advance_seen(point);
-                                    existing.unread.fresh = true;
-                                    existing.unread.marked_unread = false;
-                                }
-                                let extra_pending = apply_pending_read_point(
-                                    &mut self.pending_read_points,
-                                    existing,
-                                );
+                                let seen_advanced = existing.unread.last_seen_id != prev_seen;
                                 let new_id = existing.id.clone();
                                 if let Some(until) = settings_muted_until {
                                     existing.presentation.muted = true;
@@ -9775,11 +9759,7 @@ impl ZaloGuiApp {
                                     existing.unread.muted = false;
                                     existing.unread.muted_until = None;
                                 }
-                                renamed_thread = Some((
-                                    old_id,
-                                    new_id,
-                                    pending_read.is_some() || extra_pending.is_some(),
-                                ));
+                                renamed_thread = Some((old_id, new_id, seen_advanced));
                             } else if !nt.id.is_empty() && nt.id != "0" {
                                 // Brand-new thread chưa có read-point (#1445): đây là lần
                                 // đầu thấy thread (history load hoặc poll đầu), KHÔNG
@@ -9920,26 +9900,7 @@ impl ZaloGuiApp {
                                 let has_mention_alert = unseen_items
                                     .iter()
                                     .any(|(_, _, _, mentions_me)| *mentions_me);
-                                let nt_active_engaged = nt.id == active_tid
-                                    && is_focused
-                                    && self.user_engaged_active_thread
-                                    && !self.is_thread_hidden_locked(&nt.id, nt.presentation.hidden);
-                                if inc_cnt > 0 && nt_active_engaged {
-                                    for (mid, _, _, _) in &unseen_items {
-                                        if !mid.is_empty() {
-                                            self.notified_msg_ids.insert(mid.clone());
-                                        }
-                                    }
-                                    record_active_thread_read_arrival(
-                                        &mut nt,
-                                        &self.user_uin,
-                                        self.active_account_epoch,
-                                        self.local_wipe_gen,
-                                        self.account_switch_in_flight,
-                                        self.settings.block_seen,
-                                        &mut pending_seen_targets,
-                                    );
-                                } else if inc_cnt > 0 {
+                                if inc_cnt > 0 && (nt.id != active_tid || !is_focused) {
                                     unread_changed = true;
                                     *self.unread_counts.entry(nt.id.clone()).or_insert(0) +=
                                         inc_cnt;
@@ -9947,7 +9908,7 @@ impl ZaloGuiApp {
                                 if !parked
                                     && (!is_thread_muted || has_mention_alert)
                                     && inc_cnt > 0
-                                    && !nt_active_engaged
+                                    && (nt.id != active_tid || !is_focused)
                                 {
                                     new_incoming_alert = true;
                                     let chosen_item = if is_thread_muted {
@@ -9990,15 +9951,16 @@ impl ZaloGuiApp {
                                 }
                                 self.threads.push(nt);
                             }
-                            if let Some((old_id, new_id, had_pending)) = renamed_thread {
+                            if let Some((old_id, new_id, seen_advanced)) = renamed_thread {
                                 self.retarget_thread_media(&old_id, &new_id);
-                                if let Some(t) = self.threads.iter().find(|t| t.id == new_id) {
+                                if let Some(t) =
+                                    self.threads.iter().find(|t| seen_advanced && t.id == new_id)
+                                {
                                     if reconcile_thread_unread_state(
                                         t,
                                         &mut self.unread_counts,
                                         &mut self.notified_msg_ids,
                                         &mut self.incoming_popup,
-                                        had_pending,
                                     ) {
                                         unread_changed = true;
                                     }
@@ -10182,7 +10144,6 @@ impl ZaloGuiApp {
                     self.threads.clear();
                     self.unread_counts.clear();
                     self.reaction_unread_counts.clear();
-                    self.pending_read_points.clear();
                     self.notified_msg_ids.clear();
                     self.last_sent_seen.clear();
                     self.cancel_voice_recording();
@@ -10302,7 +10263,6 @@ impl ZaloGuiApp {
                     self.thread_list_cache = None;
                     self.background_unread.remove(&self.user_uin);
                     self.reaction_unread_counts.clear();
-                    self.pending_read_points.clear();
                     self.notified_msg_ids.clear();
                     self.last_sent_seen.clear();
                     self.cancel_voice_recording();
@@ -11413,10 +11373,6 @@ impl ZaloGuiApp {
                                 t.unread.advance_seen(&pt.last_msg_id);
                                 t.unread.fresh = true;
                                 t.unread.marked_unread = false;
-                                for key in pending_read_point_keys(&t.id, t.is_group || pt.is_group)
-                                {
-                                    self.pending_read_points.remove(&key);
-                                }
                                 if pt.thread_id != t.id {
                                     self.unread_counts.remove(&pt.thread_id);
                                 }
@@ -11425,17 +11381,10 @@ impl ZaloGuiApp {
                                     &mut self.unread_counts,
                                     &mut self.notified_msg_ids,
                                     &mut self.incoming_popup,
-                                    true,
                                 );
                                 t.id.clone()
                             });
                         if matched_tid.is_none() {
-                            record_pending_read_point(
-                                &mut self.pending_read_points,
-                                &pt.thread_id,
-                                pt.is_group,
-                                &pt.last_msg_id,
-                            );
                             self.unread_counts.remove(&pt.thread_id);
                             if pt.is_group {
                                 self.unread_counts
@@ -12659,7 +12608,16 @@ impl ZaloGuiApp {
                             }
                             if let Some(existing) = self.threads.iter_mut().find(|t| t.id == nt.id)
                             {
+                                let prev_seen = existing.unread.last_seen_id.clone();
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                if existing.unread.last_seen_id != prev_seen {
+                                    reconcile_thread_unread_state(
+                                        existing,
+                                        &mut self.unread_counts,
+                                        &mut self.notified_msg_ids,
+                                        &mut self.incoming_popup,
+                                    );
+                                }
                                 existing.presentation.pinned =
                                     crate::chat::is_pinned_in_list(
                                         &existing.id,
@@ -12670,6 +12628,7 @@ impl ZaloGuiApp {
                                 self.threads.push(nt);
                             }
                         }
+                        self.sync_window_title_unread(ctx);
                         self.settings.save();
                         if !partial_deltas.is_empty()
                             && !self.account_switch_in_flight
@@ -17337,34 +17296,6 @@ pub(crate) fn enqueue_gui_db_write(
     }
 }
 
-fn record_active_thread_read_arrival(
-    thread: &mut Thread,
-    uin: &str,
-    epoch: u64,
-    wipe_gen: u64,
-    account_switch_in_flight: bool,
-    block_seen: bool,
-    pending_seen_targets: &mut Vec<crate::chat::SeenReceiptTarget>,
-) {
-    if let Some(mid) = advance_thread_read_point(thread) {
-        enqueue_gui_db_write(
-            uin,
-            epoch,
-            wipe_gen,
-            account_switch_in_flight,
-            worker::GuiDbWrite::SetThreadRead {
-                thread_id: thread.id.clone(),
-                last_msg_id: mid,
-            },
-        );
-    }
-    if !block_seen {
-        if let Some(target) = crate::chat::seen_receipt_target_for_thread(thread, uin) {
-            pending_seen_targets.push(target);
-        }
-    }
-}
-
 /// Return `true` when `thread` has a numeric message ID (loaded or summary) strictly newer
 /// than `thread.unread.last_seen_id`, or has pending unread/manual-unread state.
 pub fn thread_has_unseen_read_point(thread: &Thread) -> bool {
@@ -17383,117 +17314,16 @@ pub fn thread_has_unseen_read_point(thread: &Thread) -> bool {
 }
 
 /// Advance a thread's local read-point monotonically using visible numeric IDs, pending
-/// unread IDs, and summary `last_message_id`, falling back to the last non-empty non-zero
-/// message ID when no numeric ID exists.
+/// unread IDs, and summary `last_message_id`. Non-numeric IDs never become a read-point.
 pub fn advance_thread_read_point(thread: &mut Thread) -> Option<String> {
-    let before = thread.unread.last_seen_id.clone();
     thread.unread.read_visible(&thread.messages);
-    if !thread.presentation.last_message_id.is_empty() {
-        thread.unread.advance_seen(&thread.presentation.last_message_id);
+    thread.unread.advance_seen(&thread.presentation.last_message_id);
+    for id in std::mem::take(&mut thread.unread.unread_ids) {
+        thread.unread.advance_seen(&id);
     }
-    let pending_ids: Vec<String> = thread.unread.unread_ids.iter().cloned().collect();
-    for id in &pending_ids {
-        thread.unread.advance_seen(id);
-    }
-    thread.unread.unread_ids.clear();
     thread.unread.mention_ids.clear();
     thread.unread.marked_unread = false;
-    if thread.unread.last_seen_id.is_none() {
-        if let Some(last_id) = thread
-            .messages
-            .iter()
-            .rev()
-            .find_map(|m| {
-                (!m.id.is_empty() && !m.id.bytes().all(|b| b == b'0')).then(|| m.id.clone())
-            })
-            .or_else(|| {
-                (!thread.presentation.last_message_id.is_empty()
-                    && !thread
-                        .presentation
-                        .last_message_id
-                        .bytes()
-                        .all(|b| b == b'0'))
-                .then(|| thread.presentation.last_message_id.clone())
-            })
-        {
-            thread.unread.last_seen_id = Some(last_id);
-        }
-    }
-    if thread.unread.last_seen_id.is_some() {
-        thread.unread.last_seen_id.clone()
-    } else {
-        before
-    }
-}
-
-fn pending_read_point_keys(thread_id: &str, is_group: bool) -> Vec<String> {
-    let trimmed = thread_id.trim();
-    if trimmed.is_empty() || trimmed == "0" {
-        return Vec::new();
-    }
-    let mut keys = vec![trimmed.to_string()];
-    let canonical = crate::chat::canonical_group_id(trimmed);
-    let prefixed_group = !canonical.is_empty()
-        && canonical != trimmed
-        && canonical.bytes().all(|b| b.is_ascii_digit());
-    if is_group || prefixed_group {
-        if !canonical.is_empty() && !keys.iter().any(|k| k == &canonical) {
-            keys.push(canonical.clone());
-        }
-        let wire = crate::chat::group_wire_id(if canonical.is_empty() {
-            trimmed
-        } else {
-            &canonical
-        });
-        if !wire.is_empty() && !keys.iter().any(|k| k == &wire) {
-            keys.push(wire);
-        }
-    }
-    keys
-}
-
-pub fn record_pending_read_point(
-    pending: &mut HashMap<String, String>,
-    thread_id: &str,
-    is_group: bool,
-    last_msg_id: &str,
-) {
-    if !crate::unread::is_positive_numeric_id(last_msg_id) {
-        return;
-    }
-    for key in pending_read_point_keys(thread_id, is_group) {
-        let should_update = pending.get(&key).is_none_or(|cur| {
-            !crate::unread::is_positive_numeric_id(cur)
-                || crate::unread::compare_ids(last_msg_id, cur) == Some(std::cmp::Ordering::Greater)
-        });
-        if should_update {
-            pending.insert(key, last_msg_id.to_string());
-        }
-    }
-}
-
-pub fn apply_pending_read_point(
-    pending: &mut HashMap<String, String>,
-    thread: &mut Thread,
-) -> Option<String> {
-    let mut best: Option<String> = None;
-    for key in pending_read_point_keys(&thread.id, thread.is_group) {
-        if let Some(val) = pending.remove(&key) {
-            if crate::unread::is_positive_numeric_id(&val)
-                && best.as_deref().is_none_or(|cur| {
-                    crate::unread::compare_ids(&val, cur) == Some(std::cmp::Ordering::Greater)
-                })
-            {
-                best = Some(val);
-            }
-        }
-    }
-    if let Some(ref point) = best {
-        thread.unread.advance_seen(point);
-        thread.unread.fresh = true;
-        thread.unread.marked_unread = false;
-    }
-    best
+    thread.unread.last_seen_id.clone()
 }
 
 pub fn migrate_thread_count_key(
@@ -17517,7 +17347,6 @@ fn reconcile_thread_unread_state(
     unread_counts: &mut HashMap<String, usize>,
     notified_msg_ids: &mut crate::mem_compact::BoundedIdSet,
     incoming_popup: &mut Option<IncomingPopupState>,
-    clear_if_summary_unknown: bool,
 ) -> bool {
     let Some(effective_seen) = thread
         .unread
@@ -17537,46 +17366,22 @@ fn reconcile_thread_unread_state(
     if thread.unread.marked_unread {
         return false;
     }
+    let is_newer =
+        |id: &str| crate::unread::compare_ids(id, effective_seen) == Some(std::cmp::Ordering::Greater);
+    if thread.messages.is_empty() && is_newer(&thread.presentation.last_message_id) {
+        return false;
+    }
     let prev = unread_counts.get(&thread.id).copied();
-    if !thread.messages.is_empty() {
-        let remaining = thread
-            .messages
-            .iter()
-            .filter(|m| {
-                crate::unread::counts_as_unread_message(m)
-                    && crate::unread::compare_ids(&m.id, effective_seen)
-                        == Some(std::cmp::Ordering::Greater)
-            })
-            .count();
-        if remaining == 0 {
-            unread_counts.remove(&thread.id);
-            if incoming_popup
-                .as_ref()
-                .is_some_and(|p| p.thread_id == thread.id)
-            {
-                *incoming_popup = None;
-            }
-        } else {
-            unread_counts.insert(thread.id.clone(), remaining);
-        }
-    } else if !crate::unread::is_positive_numeric_id(&thread.presentation.last_message_id) {
-        if clear_if_summary_unknown {
-            unread_counts.remove(&thread.id);
-            if incoming_popup
-                .as_ref()
-                .is_some_and(|p| p.thread_id == thread.id)
-            {
-                *incoming_popup = None;
-            }
-        }
-    } else if crate::unread::compare_ids(&thread.presentation.last_message_id, effective_seen)
-        != Some(std::cmp::Ordering::Greater)
-    {
+    let remaining = thread
+        .messages
+        .iter()
+        .filter(|m| crate::unread::counts_as_unread_message(m) && is_newer(&m.id))
+        .count();
+    if remaining > 0 {
+        unread_counts.insert(thread.id.clone(), remaining);
+    } else {
         unread_counts.remove(&thread.id);
-        if incoming_popup
-            .as_ref()
-            .is_some_and(|p| p.thread_id == thread.id)
-        {
+        if incoming_popup.as_ref().is_some_and(|p| p.thread_id == thread.id) {
             *incoming_popup = None;
         }
     }

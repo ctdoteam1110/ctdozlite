@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnreadState {
     /// None means that no authoritative read point has been received.
+    #[serde(default, deserialize_with = "numeric_read_point")]
     pub last_seen_id: Option<String>,
     #[serde(default)]
     pub unread_ids: BTreeSet<String>,
@@ -23,6 +24,11 @@ pub struct UnreadState {
     pub fresh: bool,
     #[serde(skip)]
     pub settings_fresh: bool,
+}
+
+/// Older caches stored local ids here; they cannot be ordered and would mute the thread.
+fn numeric_read_point<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.filter(|id| is_positive_numeric_id(id)))
 }
 
 fn numeric_id(id: &str) -> Option<&str> {
@@ -100,7 +106,6 @@ impl UnreadState {
             if incoming.settings_fresh {
                 self.muted = incoming.muted;
                 self.muted_until = incoming.muted_until;
-                self.marked_unread = incoming.marked_unread;
             }
             self.fresh = true;
         } else if self.last_seen_id.is_none() && incoming.last_seen_id.is_some() {

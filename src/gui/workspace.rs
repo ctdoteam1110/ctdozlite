@@ -1416,13 +1416,7 @@ impl ZaloGuiApp {
                         {
                             let cid = cthread.id.clone();
                             let cur_len = cthread.messages.len();
-                            if self.switch_thread_with_draft(cidx) {
-                                self.mark_thread_read_and_persist(
-                                    self.selected_thread_index,
-                                    Some(ui.ctx()),
-                                    true,
-                                );
-                            }
+                            self.switch_thread_with_draft(cidx);
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::LoadGroupHistory {
                                     group_id: cid,
@@ -3215,11 +3209,6 @@ impl ZaloGuiApp {
                     if let Some((idx, tid, is_group)) = open_recent_thread {
                         let resolved_idx = self.threads.iter().position(|t| t.id == tid).unwrap_or(idx);
                         if self.switch_thread_with_draft(resolved_idx) {
-                            self.mark_thread_read_and_persist(
-                                self.selected_thread_index,
-                                Some(ui.ctx()),
-                                true,
-                            );
                             let label = self
                                 .threads
                                 .get(resolved_idx)
@@ -4275,11 +4264,6 @@ impl ZaloGuiApp {
                 if let Some((idx, q_str, msg_id)) =
                     clicked_msg_hit.filter(|(idx, _, _)| self.switch_thread_with_draft(*idx))
                 {
-                    self.mark_thread_read_and_persist(
-                        self.selected_thread_index,
-                        Some(ui.ctx()),
-                        true,
-                    );
                     if !pin_query_matched {
                         record_recent_search_query(&mut self.settings.recent_searches, &q_str);
                         if let Some(thread) = self.threads.get(self.selected_thread_index) {
@@ -4362,7 +4346,7 @@ impl ZaloGuiApp {
                                     self.search_query.clear();
                                 }
                             }
-                            self.mark_thread_read_and_persist(resolved_idx, Some(ctx), true);
+                            self.mark_thread_read_and_persist(resolved_idx, ctx, true);
                             let current_len = self
                                 .threads
                                 .get(resolved_idx)
@@ -4500,7 +4484,7 @@ impl ZaloGuiApp {
                                 if locked {
                                     sync_server = false;
                                 } else {
-                                    self.mark_thread_read_and_persist(idx, Some(ctx), false);
+                                    self.mark_thread_read_and_persist(idx, ctx, false);
                                 }
                             } else {
                                 self.unread_counts.remove(&tid);
@@ -18230,7 +18214,7 @@ impl ZaloGuiApp {
                                 {
                                     let (tid, mid) =
                                         (first.thread_id.clone(), first.msg_id.clone());
-                                    self.jump_to_reminder(ctx, &tid, &mid);
+                                    self.jump_to_reminder(&tid, &mid);
                                 }
                                 if ui
                                     .add(
@@ -18432,7 +18416,7 @@ impl ZaloGuiApp {
                 });
             if let Some((tid, mid)) = jump {
                 self.reminder_modal_open = false;
-                self.jump_to_reminder(ctx, &tid, &mid);
+                self.jump_to_reminder(&tid, &mid);
             }
             if let Some(id) = del {
                 let db = crate::store::db_path_for_account(&self.user_uin);

@@ -2681,7 +2681,7 @@ impl ZaloGuiApp {
                     });
                 }
                 if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
-                    self.mark_thread_read_and_persist(idx, Some(ctx), true);
+                    self.mark_thread_read_and_persist(idx, ctx, true);
                 } else {
                     self.unread_counts.remove(&tid);
                     self.reaction_unread_counts.remove(&tid);
@@ -2700,7 +2700,7 @@ impl ZaloGuiApp {
                 if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
                     if self.switch_thread_with_draft(idx) {
                         self.user_engaged_active_thread = true;
-                        self.mark_thread_read_and_persist(idx, Some(ctx), true);
+                        self.mark_thread_read_and_persist(idx, ctx, true);
                     }
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -8533,7 +8533,7 @@ impl ZaloGuiApp {
                                     || self.switch_thread_with_draft(resolved_idx);
                                 if opened {
                                     self.user_engaged_active_thread = true;
-                                    self.mark_thread_read_and_persist(resolved_idx, Some(ctx), true);
+                                    self.mark_thread_read_and_persist(resolved_idx, ctx, true);
                                     if let Some(t) = self.threads.get_mut(resolved_idx) {
                                         if (is_group || t.name.contains("Cloud của tôi"))
                                             && t.messages.is_empty()
@@ -10764,7 +10764,6 @@ impl ZaloGuiApp {
             }
         }
         if let Some((idx, mid)) = jump_to.filter(|(idx, _)| self.switch_thread_with_draft(*idx)) {
-            self.mark_thread_read_and_persist(self.selected_thread_index, Some(ctx), true);
             self.filter_starred_only = false;
             self.in_chat_search_open = false;
             self.in_chat_search_query.clear();
