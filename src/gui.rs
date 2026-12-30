@@ -2942,6 +2942,11 @@ pub struct ZaloGuiApp {
     seen_dialog: Option<(String, String)>,
     /// Selected reaction type tab in that dialog (None = all).
     reactions_tab: Option<i32>,
+    multi_select_mode: bool,
+    multi_select_ids: HashSet<String>,
+    multi_select_anchor: Option<String>,
+    multi_select_drag_anchor: Option<String>,
+    multi_select_drag_base: HashSet<String>,
     filter_starred_only: bool,
     pub(crate) send_hd_original: bool,
     pub(crate) typing_map: HashMap<String, (String, std::time::Instant)>,
@@ -3939,6 +3944,11 @@ impl ZaloGuiApp {
             seen_tracker: crate::seen_state::ThreadSeenTracker::default(),
             seen_dialog: None,
             reactions_tab: None,
+            multi_select_mode: false,
+            multi_select_ids: HashSet::new(),
+            multi_select_anchor: None,
+            multi_select_drag_anchor: None,
+            multi_select_drag_base: HashSet::new(),
             filter_starred_only: false,
             send_hd_original: true,
             typing_map: HashMap::new(),
@@ -6389,6 +6399,14 @@ impl ZaloGuiApp {
         self.in_chat_search_focus_pending = false;
     }
 
+    pub(super) fn clear_multi_select(&mut self) {
+        self.multi_select_mode = false;
+        self.multi_select_ids.clear();
+        self.multi_select_anchor = None;
+        self.multi_select_drag_anchor = None;
+        self.multi_select_drag_base.clear();
+    }
+
     /// Returns false when a recording keeps the current chat open and asks first.
     /// Callers must not clear badges or set up a jump for the other chat in that case.
     pub(super) fn switch_thread_with_draft(&mut self, new_index: usize) -> bool {
@@ -6436,6 +6454,7 @@ impl ZaloGuiApp {
         self.load_draft_for(&new_tid);
         self.filter_starred_only = false;
         self.reset_in_chat_search();
+        self.clear_multi_select();
         self.force_scroll_to_bottom = true;
         self.chat_render_window = (new_tid, CHAT_RENDER_STEP);
         self.tall_chat_rows.clear();
@@ -7202,6 +7221,7 @@ impl ZaloGuiApp {
         self.reactions_dialog = None;
         self.seen_dialog = None;
         self.seen_tracker.clear();
+        self.clear_multi_select();
         self.pending_delete_thread = None;
         self.pending_leave_group = None;
         if let Some(em) = self.editing_message.take() {

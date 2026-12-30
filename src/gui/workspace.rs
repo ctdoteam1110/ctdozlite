@@ -10124,6 +10124,158 @@ impl ZaloGuiApp {
                             });
                     }
 
+                    let mut copy_selected_now = false;
+                    if self.multi_select_mode {
+                        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+                            self.clear_multi_select();
+                        }
+                    }
+                    if self.multi_select_mode {
+                        let composer_id_check = Id::new(("chat_composer_input", &thread_id));
+                        let composer_focused_now = ui.memory(|m| m.has_focus(composer_id_check));
+                        if !composer_focused_now
+                            && !self.multi_select_ids.is_empty()
+                            && ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::COMMAND, Key::C)
+                                    || i.consume_key(egui::Modifiers::CTRL, Key::C)
+                            })
+                        {
+                            copy_selected_now = true;
+                        }
+                        let selected_count = self.multi_select_ids.len();
+                        let mut cancel_select = false;
+                        egui::Frame::NONE
+                            .fill(pal.bg_sidebar)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .inner_margin(Margin::symmetric(18, 8))
+                            .show(ui, |ui| {
+                                let bar_w = ui.available_width();
+                                ui.set_width(bar_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    ui.label(
+                                        RichText::new(lang.multi_select_count(selected_count))
+                                            .size(12.5)
+                                            .color(pal.text_primary)
+                                            .strong(),
+                                    );
+                                    if bar_w >= 540.0 {
+                                        ui.label(
+                                            RichText::new(lang.multi_select_hint())
+                                                .size(11.5)
+                                                .color(pal.text_muted),
+                                        );
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let cancel_btn = egui::Button::new(
+                                            RichText::new(lang.multi_select_cancel())
+                                                .size(11.8)
+                                                .color(pal.text_secondary)
+                                                .strong(),
+                                        )
+                                        .fill(pal.bg_elevated)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(62.0, 28.0));
+                                        if ui
+                                            .add(cancel_btn)
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            cancel_select = true;
+                                        }
+                                        let copy_btn = egui::Button::new(
+                                            RichText::new(format!(
+                                                "{} {}",
+                                                lucide::COPY,
+                                                lang.multi_select_copy()
+                                            ))
+                                            .size(11.8)
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                        )
+                                        .fill(if selected_count > 0 {
+                                            pal.primary
+                                        } else {
+                                            pal.border
+                                        })
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(136.0, 28.0));
+                                        if ui
+                                            .add_enabled(selected_count > 0, copy_btn)
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            copy_selected_now = true;
+                                        }
+                                    });
+                                });
+                            });
+                        if cancel_select {
+                            self.clear_multi_select();
+                        }
+                    }
+                    if copy_selected_now {
+                        let copy_items: Vec<(String, String)> = self
+                            .threads
+                            .get(self.selected_thread_index)
+                            .map(|t| {
+                                let name_map = self.member_name_map_for_thread(&t.id);
+                                t.messages
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(i, m)| {
+                                        !crate::chat::is_hidden_deleted_or_empty_message(m)
+                                            && !is_system_notice_message(m)
+                                            && self.multi_select_ids.contains(
+                                                &crate::message_copy::message_selection_key(m, *i),
+                                            )
+                                    })
+                                    .map(|(_, m)| {
+                                        let s_id = if t.is_group {
+                                            crate::chat::sidebar_sender_id(m).or_else(|| {
+                                                if m.sender.chars().all(|c| c.is_ascii_digit()) {
+                                                    Some(m.sender.clone())
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        let member_name = s_id
+                                            .as_deref()
+                                            .and_then(|id| name_map.get(id))
+                                            .map(|s| s.as_str());
+                                        let sender = crate::message_copy::resolve_copy_sender_name(
+                                            m,
+                                            t.is_group,
+                                            &self.user_name,
+                                            &t.name,
+                                            member_name,
+                                            lang.msg_sender_you(),
+                                            lang.msg_sender_member(),
+                                        );
+                                        (sender, m.text.clone())
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let copied_count = copy_items
+                            .iter()
+                            .filter(|(_, body)| {
+                                crate::message_copy::normalize_copy_body(body).is_some()
+                            })
+                            .count();
+                        let formatted = crate::message_copy::format_messages_for_copy(&copy_items);
+                        if !formatted.is_empty() {
+                            ctx.copy_text(formatted);
+                            self.show_toast(lang.multi_select_copied(copied_count));
+                            self.clear_multi_select();
+                        }
+                    }
+
                     let posting_restricted = self.threads.get(self.selected_thread_index)
                         .is_some_and(|thread| thread.is_group && thread.presentation.posting_restricted == Some(true));
                     let group_exit_reason = self.threads.get(self.selected_thread_index)
@@ -10739,6 +10891,42 @@ impl ZaloGuiApp {
                                                     any_chat_modal_open,
                                                 );
                                             });
+                                            let sel_blocked_by_modal = any_chat_modal_open
+                                                || self.reactions_dialog.is_some()
+                                                || self.seen_dialog.is_some();
+                                            let (sel_pointer_pos, sel_primary_pressed, sel_primary_down, sel_shift_held) =
+                                                ui.input(|i| {
+                                                    (
+                                                        i.pointer.interact_pos().or(i.pointer.hover_pos()),
+                                                        i.pointer.button_pressed(egui::PointerButton::Primary),
+                                                        i.pointer.button_down(egui::PointerButton::Primary),
+                                                        i.modifiers.shift,
+                                                    )
+                                                });
+                                            if (sel_blocked_by_modal || !sel_primary_down)
+                                                && self.multi_select_drag_anchor.is_some()
+                                            {
+                                                self.multi_select_drag_anchor = None;
+                                                self.multi_select_drag_base.clear();
+                                            }
+                                            let selectable_keys: Vec<String> = if self.multi_select_mode {
+                                                visible_indices
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter(|(p, &i)| {
+                                                        album_runs[*p] > 0
+                                                            && !is_system_notice_message(&thread.messages[i])
+                                                    })
+                                                    .map(|(_, &i)| {
+                                                        crate::message_copy::message_selection_key(
+                                                            &thread.messages[i],
+                                                            i,
+                                                        )
+                                                    })
+                                                    .collect()
+                                            } else {
+                                                Vec::new()
+                                            };
                                             let mut range = 0..visible_indices.len();
                                             let mut jump_fallback = false;
                                             let mut measured = Vec::new();
@@ -10962,47 +11150,101 @@ impl ZaloGuiApp {
                                                             &mut self.doc_previews,
                                                         );
                                                     }
-                                                    if let Some(action) = render_chat_bubble(
-                                                        ui,
-                                                        msg,
-                                                        prev_same_sender,
-                                                        next_same_sender,
-                                                        is_latest_outgoing,
-                                                        is_group,
-                                                        display_sender_fallback,
-                                                        sender_ava_opt,
-                                                        pal,
-                                                        &self.sticker_textures,
-                                                        &mut self.loading_stickers,
-                                                        &self.failed_stickers,
-                                                        &mut map_cache,
-                                                        &self.emoji_textures,
-                                                        idx,
-                                                        &album,
-                                                        quoted_target,
-                                                        thread.vanish.as_ref().and_then(|v| {
-                                                            let ts_ms = crate::clock::normalize_ts_ms(msg.ts);
-                                                            v.remaining_ms(ts_ms, vanish_now_ms)
-                                                        }),
-                                                        self.translate_pending.contains(
-                                                            &crate::chat::translate_request_key(&thread_id, &msg.id),
-                                                        ),
-                                                        self.doc_previews.get_text(&msg.id).as_deref(),
-                                                        self.doc_preview_thumbs
-                                                            .get(&msg.id)
-                                                            .map(|(tex, count)| (tex, *count)),
-                                                        self.doc_preview_loading.contains(&msg.id),
-                                                        self.doc_preview_errors.get(&msg.id).map(|s| s.as_str()),
-                                                        crate::gui::messages::MdOptions {
-                                                            enabled: self.settings.render_markdown,
-                                                            zalo_bold: self.settings.zalo_single_star_bold,
-                                                        },
-                                                        Some(&voice_playback_view),
-                                                        lang,
-                                                        show_seen_ui,
-                                                    ) {
-                                                        pending_action = Some((idx, action));
-                                                    }
+                                                    let sel_key = if self.multi_select_mode {
+                                                        Some(crate::message_copy::message_selection_key(msg, idx))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    let is_row_selected = sel_key
+                                                        .as_deref()
+                                                        .is_some_and(|k| self.multi_select_ids.contains(k));
+                                                    let row_tint = if is_row_selected {
+                                                        pal.primary.gamma_multiply(0.10)
+                                                    } else {
+                                                        Color32::TRANSPARENT
+                                                    };
+                                                    egui::Frame::NONE
+                                                        .fill(row_tint)
+                                                        .corner_radius(CornerRadius::same(8))
+                                                        .show(ui, |ui| {
+                                                            let mut draw_bubble = |ui: &mut egui::Ui| {
+                                                                if let Some(action) = render_chat_bubble(
+                                                                    ui,
+                                                                    msg,
+                                                                    prev_same_sender,
+                                                                    next_same_sender,
+                                                                    is_latest_outgoing,
+                                                                    is_group,
+                                                                    display_sender_fallback,
+                                                                    sender_ava_opt,
+                                                                    pal,
+                                                                    &self.sticker_textures,
+                                                                    &mut self.loading_stickers,
+                                                                    &self.failed_stickers,
+                                                                    &mut map_cache,
+                                                                    &self.emoji_textures,
+                                                                    idx,
+                                                                    &album,
+                                                                    quoted_target,
+                                                                    thread.vanish.as_ref().and_then(|v| {
+                                                                        let ts_ms = crate::clock::normalize_ts_ms(msg.ts);
+                                                                        v.remaining_ms(ts_ms, vanish_now_ms)
+                                                                    }),
+                                                                    self.translate_pending.contains(
+                                                                        &crate::chat::translate_request_key(&thread_id, &msg.id),
+                                                                    ),
+                                                                    self.doc_previews.get_text(&msg.id).as_deref(),
+                                                                    self.doc_preview_thumbs
+                                                                        .get(&msg.id)
+                                                                        .map(|(tex, count)| (tex, *count)),
+                                                                    self.doc_preview_loading.contains(&msg.id),
+                                                                    self.doc_preview_errors.get(&msg.id).map(|s| s.as_str()),
+                                                                    crate::gui::messages::MdOptions {
+                                                                        enabled: self.settings.render_markdown,
+                                                                        zalo_bold: self.settings.zalo_single_star_bold,
+                                                                    },
+                                                                    Some(&voice_playback_view),
+                                                                    lang,
+                                                                    show_seen_ui,
+                                                                ) {
+                                                                    if !self.multi_select_mode
+                                                                        || action == BubbleAction::SelectMessage
+                                                                    {
+                                                                        pending_action = Some((idx, action));
+                                                                    }
+                                                                }
+                                                            };
+                                                            if self.multi_select_mode {
+                                                                ui.horizontal_top(|ui| {
+                                                                    let (cb_rect, _) = ui.allocate_exact_size(
+                                                                        Vec2::new(24.0, 28.0),
+                                                                        Sense::hover(),
+                                                                    );
+                                                                    let center = Pos2::new(cb_rect.center().x, cb_rect.top() + 14.0);
+                                                                    if is_row_selected {
+                                                                        ui.painter().circle_filled(center, 9.0, pal.primary);
+                                                                        draw_lucide_icon(
+                                                                            ui.painter(),
+                                                                            center,
+                                                                            lucide::CHECK,
+                                                                            11.5,
+                                                                            Color32::WHITE,
+                                                                        );
+                                                                    } else {
+                                                                        ui.painter().circle_stroke(
+                                                                            center,
+                                                                            8.5,
+                                                                            Stroke::new(1.5_f32, pal.text_muted),
+                                                                        );
+                                                                    }
+                                                                    ui.vertical(|ui| {
+                                                                        draw_bubble(ui);
+                                                                    });
+                                                                });
+                                                            } else {
+                                                                draw_bubble(ui);
+                                                            }
+                                                        });
                                                     if show_seen_ui
                                                         && msg.is_outgoing
                                                         && is_latest_outgoing
@@ -11144,7 +11386,7 @@ impl ZaloGuiApp {
                                                                 let strip_resp = strip_resp
                                                                     .on_hover_cursor(CursorIcon::PointingHand)
                                                                     .on_hover_text(tooltip);
-                                                                if strip_resp.clicked() {
+                                                                if strip_resp.clicked() && !self.multi_select_mode {
                                                                     self.seen_dialog =
                                                                         Some((thread_id.clone(), msg.id.clone()));
                                                                 }
@@ -11171,6 +11413,47 @@ impl ZaloGuiApp {
                                                 }));
                                                 if active_search {
                                                     measured.push(ui.cursor().top() - row_top);
+                                                }
+                                                if self.multi_select_mode
+                                                    && !sel_blocked_by_modal
+                                                    && !is_system_notice_message(msg)
+                                                {
+                                                    let visible_row_rect =
+                                                        row.response.rect.intersect(ui.clip_rect());
+                                                    if visible_row_rect.is_positive()
+                                                        && sel_pointer_pos
+                                                            .is_some_and(|p| visible_row_rect.contains(p))
+                                                    {
+                                                        let sel_key = crate::message_copy::message_selection_key(msg, idx);
+                                                        if sel_primary_pressed {
+                                                            crate::message_copy::toggle_or_extend_selection(
+                                                                &mut self.multi_select_ids,
+                                                                &mut self.multi_select_anchor,
+                                                                &selectable_keys,
+                                                                &sel_key,
+                                                                sel_shift_held,
+                                                            );
+                                                            if !sel_shift_held
+                                                                && self.multi_select_ids.contains(&sel_key)
+                                                            {
+                                                                self.multi_select_drag_anchor = Some(sel_key);
+                                                                self.multi_select_drag_base = self.multi_select_ids.clone();
+                                                            } else {
+                                                                self.multi_select_drag_anchor = None;
+                                                                self.multi_select_drag_base.clear();
+                                                            }
+                                                        } else if sel_primary_down {
+                                                            if let Some(ref drag_anchor) = self.multi_select_drag_anchor {
+                                                                crate::message_copy::apply_drag_range_selection(
+                                                                    &mut self.multi_select_ids,
+                                                                    &self.multi_select_drag_base,
+                                                                    &selectable_keys,
+                                                                    drag_anchor,
+                                                                    &sel_key,
+                                                                );
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                                 let row_height = row.response.rect.height();
                                                 if row_height > CHAT_ROW_HEIGHT_ALLOWANCE_PX {
@@ -11811,6 +12094,14 @@ impl ZaloGuiApp {
                                     self.forward_category = None;
                                     self.forward_selected_ids.clear();
                                     self.forward_note.clear();
+                                }
+                                BubbleAction::SelectMessage => {
+                                    let key = crate::message_copy::message_selection_key(&m, idx);
+                                    self.multi_select_mode = true;
+                                    self.multi_select_drag_anchor = None;
+                                    self.multi_select_drag_base.clear();
+                                    self.multi_select_ids.insert(key.clone());
+                                    self.multi_select_anchor = Some(key);
                                 }
                                 BubbleAction::ShowReactions => {
                                     self.reactions_dialog = Some((thread_id.clone(), m.id.clone()));

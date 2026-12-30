@@ -28,6 +28,7 @@ pub mod logger;
 pub mod login;
 pub mod login_error;
 pub mod media;
+pub mod message_copy;
 pub mod message_model;
 /// Exact quoted-message references in loaded conversations.
 pub mod message_navigation;
