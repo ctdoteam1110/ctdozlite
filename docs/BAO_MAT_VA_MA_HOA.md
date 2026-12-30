@@ -1,7 +1,7 @@
 # Bảo mật & Mã hóa dữ liệu cục bộ (`.ctdo`)
 
 > [!NOTE]
-> Tính năng mã hóa lịch sử SQLite (`accounts/<uin>_history.ctdo`) và gom vault JSON (`accounts/<uin>_vault.ctdo`, `secrets.ctdo`) hiện đang thử nghiệm trên nhánh **`exp/ctdo-vault`** (tương thích ngược với dữ liệu `v0.2.1` khi chưa bật mã hóa DB). Chi tiết xử lý khóa phiên xem thêm tại [`SESSION_SECURITY.md`](../SESSION_SECURITY.md).
+> Tính năng mã hóa lịch sử SQLite (`accounts/<uin>_history.ctdo`) và gom vault JSON (`accounts/<uin>_vault.ctdo`, `secrets.ctdo`) đã hợp nhất vào nhánh `main` và phát hành từ bản **`v0.2.2-beta`** (tương thích ngược hoàn toàn với dữ liệu `v0.2.1` khi chưa bật mã hóa DB). Chi tiết xử lý khóa phiên xem thêm tại [`SESSION_SECURITY.md`](../SESSION_SECURITY.md).
 
 Tài liệu này giải thích rõ **dữ liệu nào được mã hóa trên ổ đĩa**, **cách kích hoạt mã hóa lịch sử chat (`.ctdo`) chỉ bằng 1 cú bấm**, cách **giải mã ngược về `.db` thường**, cũng như **những giới hạn thực tế** để bạn yên tâm sử dụng.
 
@@ -18,7 +18,7 @@ Tài liệu này giải thích rõ **dữ liệu nào được mã hóa trên �
 | **`app_lock.json`** | Cấu hình khóa màn hình UI (PIN 4 số / mật khẩu) | **PBKDF2-HMAC-SHA256** (100.000 vòng + salt CSPRNG 16B) | Tùy chọn trong Cài đặt | Chỉ lưu hash xác thực UI |
 | **`media/` & `cache/`** | Ảnh, video, tệp tải về, thumbnail/sticker cache | **Chưa mã hóa** (tệp gốc trên đĩa) | — | Khuyến nghị bật mã hóa toàn ổ đĩa OS (BitLocker / FileVault / LUKS) |
 
-> **Lưu ý về tự động migrate JSON cũ:** Khi mở app lần đầu trên nhánh `exp/ctdo-vault`, `ctdozlite` tự động chuyển `accounts/<uin>_threads.json`, `accounts/<uin>/sync_identity.json`, `accounts/<uin>/sync_rsa_identity.json` vào `accounts/<uin>_vault.ctdo`, và tách `llm_api_key` từ `app_settings.json` sang `secrets.ctdo`. Tệp plaintext cũ **chỉ bị xóa sau khi đã giải mã kiểm chứng lại từ đĩa thành công**.
+> **Lưu ý về tự động migrate JSON cũ:** Khi nâng cấp lên bản `v0.2.2-beta` trở lên, `ctdozlite` tự động chuyển `accounts/<uin>_threads.json`, `accounts/<uin>/sync_identity.json`, `accounts/<uin>/sync_rsa_identity.json` vào `accounts/<uin>_vault.ctdo`, và tách `llm_api_key` từ `app_settings.json` sang `secrets.ctdo`. Tệp plaintext cũ **chỉ bị xóa sau khi đã giải mã kiểm chứng lại từ đĩa thành công**.
 
 ---
 
@@ -56,7 +56,7 @@ Nếu bạn muốn kiểm tra DB bằng công cụ SQLite thường hoặc quay 
 3. Chờ thông báo `Đã giải mã <N> tin nhắn (<M> hội thoại) về .db thường` (cùng quy trình kiểm chứng `integrity_check` + khớp 7 bảng trước khi xóa tệp `.ctdo`).
 
 > [!WARNING]
-> Nếu bạn chuyển ngược về bản `v0.2.1` (`git checkout main`) **mà chưa bấm Giải mã về .db thường**, bản `v0.2.1` không có provider SQLCipher nên sẽ **không mở được** tệp `accounts/<uin>_history.ctdo`. Hãy luôn giải mã trước khi hạ phiên bản.
+> Nếu bạn chuyển ngược về bản `v0.2.1` hoặc cũ hơn **mà chưa bấm Giải mã về .db thường**, bản `v0.2.1` không có provider SQLCipher nên sẽ **không mở được** tệp `accounts/<uin>_history.ctdo`. Hãy luôn giải mã trước khi hạ phiên bản.
 
 ---
 

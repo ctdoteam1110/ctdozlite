@@ -28,8 +28,8 @@ Bảng tra cứu các mã lỗi trả về từ máy chủ Zalo và các vấn �
 - **Cách khắc phục:** Hàm `setup_custom_fonts` trong `src/gui/theme.rs` tự động tìm và nạp các font hệ thống hỗ trợ tiếng Việt (`Segoe UI`, `Arial`, `Tahoma`, `NotoSans`, `DejaVuSans`, `Ubuntu`). Nếu chạy trên bản Linux tối giản chưa có font, hãy cài gói `fonts-noto-core` hoặc `fonts-dejavu-core`.
 
 ### 2.3. Không giải mã được hình ảnh cuộc gọi video
-- **Nguyên nhân:** Tính năng gọi video H.264 sử dụng `ffmpeg` để thu hình từ thiết bị camera và giải mã luồng video nhận về.
-- **Cách khắc phục:** Kiểm tra `ffmpeg -version` trong terminal và đảm bảo `ffmpeg` đã nằm trong `PATH` của hệ thống.
+- **Nguyên nhân:** Luồng nhận video đã dùng giải mã **OpenH264 thuần native**; riêng thu hình webcam gửi đi trên một số cấu hình có thể dùng `ffmpeg` tùy chọn.
+- **Cách khắc phục:** Kiểm tra `ffmpeg -version` trong terminal và đảm bảo `ffmpeg` nằm trong `PATH` nếu bạn cần gửi luồng webcam qua `ffmpeg`.
 
 ---
 
@@ -51,7 +51,7 @@ Nếu bạn gặp lỗi do tệp `session.json` quá cũ từ các bản `v0.1.2
 
 ### 3.3. Dùng nhiều tài khoản trên cùng một máy
 
-Từ `v0.1.6`–`v0.1.7`, bạn có thể thêm và chuyển đổi nhiều tài khoản ngay trong **cùng một cửa sổ GUI** (bộ chọn tài khoản ở thanh bên): mỗi tài khoản được cô lập bằng `accounts/<uin>_history.db` (SQLite v8 khóa `owner_uin` trong `storage_meta`), `accounts/<uin>_threads.json` (summary-only) và `AppSettings` riêng.
+Từ `v0.1.6`–`v0.2.2-beta`, bạn có thể thêm và chuyển đổi nhiều tài khoản ngay trong **cùng một cửa sổ GUI** (bộ chọn tài khoản ở thanh bên): mỗi tài khoản được cô lập bằng `accounts/<uin>_history.db` (hoặc `.ctdo` nếu bật mã hóa — SQLite v8 khóa `owner_uin` trong `storage_meta`), `accounts/<uin>_vault.ctdo` (AES-256-GCM) và `AppSettings` riêng.
 
 Nếu muốn mở **hai cửa sổ chạy song song** hai tài khoản cùng lúc (vì cơ chế `Single-Instance` khóa theo thư mục dữ liệu), hãy dùng `--profile <TÊN>` hoặc `--data-dir <ĐƯỜNG_DẪN>`:
 
@@ -69,5 +69,5 @@ Kiểm tra bốn điểm:
 
 1. Thư mục dữ liệu (xem bằng `ctdozlite --print-data-dir`) có quyền ghi hay không.
 2. Có đang chạy kèm `--profile` hoặc `--data-dir` khác so với lần đăng nhập trước không.
-3. Có chép `session.json` từ máy khác / tài khoản OS khác sang không (`session_vault` từ `v0.1.7` không cho phép phát lại phiên chép từ máy khác).
+3. Có chép `session.json` hoặc `*.ctdo*` từ máy khác / tài khoản OS khác sang không (`session_vault` và `.ctdo` gắn chặt với máy & tài khoản OS gốc). Nếu định hạ phiên bản về `v0.2.1` sau khi đã bật mã hóa lịch sử, hãy bấm **Giải mã về .db thường** trong **Cài đặt → Quyền riêng tư** trước (xem [BAO_MAT_VA_MA_HOA.md](BAO_MAT_VA_MA_HOA.md)).
 4. Trên điện thoại Zalo (*Cài đặt → Tài khoản và bảo mật → Lịch sử đăng nhập*), phiên máy tính trước đó còn hiệu lực hay đã bị đăng xuất thủ công.

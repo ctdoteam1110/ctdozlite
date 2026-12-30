@@ -1,6 +1,6 @@
 # Bắt đầu nhanh (Dành cho người dùng phổ thông)
 
-Chào mừng bạn đến với **ctdozlite** (`v0.1.7`) — ứng dụng nhắn tin Zalo trên máy tính được thiết kế gọn nhẹ tối đa, không cần gõ dòng lệnh hay am hiểu kỹ thuật vẫn cài đặt và sử dụng hằng ngày dễ dàng.
+Chào mừng bạn đến với **ctdozlite** (`v0.2.2-beta`) — ứng dụng nhắn tin Zalo trên máy tính được thiết kế gọn nhẹ tối đa, không cần gõ dòng lệnh hay am hiểu kỹ thuật vẫn cài đặt và sử dụng hằng ngày dễ dàng.
 
 > **Lưu ý minh bạch:** `ctdozlite` là dự án mã nguồn mở miễn phí, phát triển độc lập bởi cộng đồng để chạy nhẹ trên Windows, macOS và Linux; **không thuộc VNG Corporation hay Zalo**.
 
@@ -8,7 +8,7 @@ Chào mừng bạn đến với **ctdozlite** (`v0.1.7`) — ứng dụng nhắn
 
 ## 1. ctdozlite có gì khác so với Zalo PC thông thường?
 
-- **Siêu nhẹ (~97 MB RAM):** Tiết kiệm hơn **94% bộ nhớ** so với bản Zalo PC chạy nền trình duyệt (~1.900 MB), mở lên gần như tức thì (`< 0,15 giây`), phù hợp cả máy văn phòng cấu hình thấp hoặc laptop hay mở nhiều tab.
+- **Siêu nhẹ (~10,6–12,9 MB Private RAM; ~25–30 MB Working Set khi chờ):** Tiết kiệm hơn **95% bộ nhớ** so với bản Zalo PC chạy nền trình duyệt (~1.900 MB), mở lên gần như tức thì (`< 0,15 giây`), phù hợp cả máy văn phòng cấu hình thấp hoặc laptop hay mở nhiều tab.
 - **Giữ nguyên tin nhắn trên máy bạn:** Lịch sử trò chuyện và tệp đã tải nằm ngay trên ổ cứng máy tính, tách biệt từng tài khoản.
 - **Dùng nhiều tài khoản cùng lúc:** Chuyển đổi nhanh giữa tài khoản cá nhân và công việc ngay trong một cửa sổ mà không bị trộn lẫn tin nhắn.
 
@@ -16,7 +16,7 @@ Chào mừng bạn đến với **ctdozlite** (`v0.1.7`) — ứng dụng nhắn
 
 ## 2. Bước 1 — Tải về và mở ứng dụng
 
-Bạn tải bộ cài tại **[Trang tải về ctdozlite](https://ctdoteam1110.github.io/ctdozlite/#download)** hoặc trang **[GitHub Releases mới nhất](https://github.com/ctdoteam1110/ctdozlite/releases/latest)**:
+Bạn tải bộ cài tại **[Trang tải về ctdozlite](https://ctdozlite.ctdo.net/#download)** hoặc trang **[GitHub Releases mới nhất](https://github.com/ctdoteam1110/ctdozlite/releases/latest)**:
 
 ### Windows (Windows 10 / 11)
 - **Muốn cài vào máy như app bình thường:** Tải file `ctdozlite-<phiên-bản>-setup-windows-x86_64.exe`, nhấn đúp chuột để cài và mở từ màn hình Desktop / Start Menu.
@@ -72,9 +72,11 @@ Khi mới đăng nhập lần đầu, để kéo lịch sử tin nhắn cũ từ
 ## 6. Dùng nhiều tài khoản & Bảo vệ riêng tư
 
 - **Thêm / Chuyển nhiều tài khoản:** Ở thanh bên trái có nút quản lý tài khoản giúp bạn đăng nhập thêm số Zalo thứ hai và chuyển qua lại nhanh chóng. Dữ liệu và tin nhắn của từng tài khoản được tách biệt riêng, **không bị lẫn vào nhau**.
-- **Khóa màn hình bằng mã PIN 4 số:** Bật trong **Cài đặt → Quyền riêng tư**. Khi đứng dậy rời bàn làm việc, nhấn **`Ctrl + L`** (hoặc bấm biểu tượng ổ khóa trên thanh tiêu đề) để khóa app ngay lập tức — nội dung thông báo tin nhắn mới cũng được ẩn đi khi đang khóa.
+- **Khóa màn hình bằng mã PIN 4 số hoặc mật khẩu:** Bật trong **Cài đặt → Quyền riêng tư**. Khi đứng dậy rời bàn làm việc, nhấn **`Ctrl + L`** (hoặc bấm biểu tượng ổ khóa trên thanh tiêu đề) để khóa app ngay lập tức — nội dung thông báo tin nhắn mới cũng được ẩn đi khi đang khóa.
+- **Mã hóa lịch sử cục bộ `.ctdo` (tùy chọn):** Từ `v0.2.2-beta`, dữ liệu nhạy cảm (summary hội thoại, khóa đồng bộ, API key AI) tự động bọc AES-256-GCM trong `*_vault.ctdo` / `secrets.ctdo`. Bạn có thể bật mã hóa toàn bộ lịch sử chat sang `.ctdo` trong **Cài đặt → Quyền riêng tư → Mã hóa lịch sử cục bộ (.ctdo)** và giải mã về `.db` bất cứ lúc nào (xem [Bảo mật & Mã hóa (.ctdo)](BAO_MAT_VA_MA_HOA.md)).
+- **Chợ tiện ích & Chủ đề:** Tùy biến giao diện hoặc cài thêm tiện ích cộng đồng trực tiếp từ registry an toàn mà không làm nặng ứng dụng gốc (xem [Chợ tiện ích & Plugin](PLUGIN_MARKETPLACE.md)).
 - **Thu gọn xuống khay hệ thống (System Tray):** Khi bấm nút đóng `X`, bạn có thể bật chế độ cho app chạy ngầm ở góc taskbar (Windows / Linux) để vẫn nhận thông báo tin nhắn mới bình thường.
-- **An toàn tài khoản:** Tuyệt đối **không gửi thư mục dữ liệu hay tệp `session.json`** cho người lạ. Từ `v0.1.7`, phiên đăng nhập đã được mã hóa riêng theo máy tính của bạn; nếu nghi ngờ lộ phiên, mở ngay Zalo trên điện thoại (*Cài đặt → Tài khoản và bảo mật → Lịch sử đăng nhập*) để đăng xuất từ xa.
+- **An toàn tài khoản:** Tuyệt đối **không gửi thư mục dữ liệu, tệp `session.json` hay `*.ctdo*`** cho người lạ. Từ `v0.1.7`, phiên đăng nhập đã được mã hóa riêng theo máy tính của bạn; nếu nghi ngờ lộ phiên, mở ngay Zalo trên điện thoại (*Cài đặt → Tài khoản và bảo mật → Lịch sử đăng nhập*) để đăng xuất từ xa.
 
 ---
 
@@ -89,7 +91,7 @@ Khi mới đăng nhập lần đầu, để kéo lịch sử tin nhắn cũ từ
 
 - **Dùng ctdozlite có làm mất tin nhắn trên điện thoại không?**
   Không. Tin nhắn trên điện thoại vẫn giữ nguyên như khi bạn dùng Zalo Web hoặc Zalo PC.
-- **Những gì hiện chưa hỗ trợ?**
-  Hiện chưa ghi âm gửi **tin nhắn thoại** trực tiếp và chưa hỗ trợ sửa tin nhắn đã gửi. Để gọi video có hình ảnh cần máy có sẵn `ffmpeg` (chi tiết trạng thái từng tính năng xem tại [Tính năng & giới hạn](TINH_NANG.md)).
+- **Những gì hiện cần lưu ý hoặc còn hạn chế?**
+  **Tin nhắn thoại** và **chỉnh sửa tin nhắn đã gửi** hiện đã được hỗ trợ đầy đủ. Gọi video có hình ảnh khuyến nghị máy có sẵn `ffmpeg`; tệp media/cache tải về vẫn lưu gốc để xem nhanh (nên bật BitLocker / FileVault / LUKS nếu dùng máy chung). Chi tiết trạng thái từng tính năng xem tại [Tính năng & giới hạn](TINH_NANG.md).
 - **Gặp lỗi hoặc không đăng nhập được thì xem ở đâu?**
   Xem nhanh [Xử lý sự cố thường gặp](KHAC_PHUC_SU_CO.md), [Danh sách lỗi đã biết](DA_BIET.md), hoặc gửi báo lỗi tại [GitHub Issues](https://github.com/ctdoteam1110/ctdozlite/issues) *(nhớ xóa/che thông tin cá nhân khi chụp ảnh màn hình)*.

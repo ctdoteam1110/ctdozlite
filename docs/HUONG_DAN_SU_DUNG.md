@@ -66,12 +66,14 @@ Trên macOS và Linux, mở app từ menu ứng dụng hay từ terminal ở b�
 - **Tương tác trên tin nhắn:**
   - Rê chuột lên bong bóng tin nhắn để dùng nhanh nút **Thả tim (`❤️`)**, **Trả lời**, **Chuyển tiếp** hoặc mở menu mở rộng (`...`).
   - Nhấp chuột phải vào bong bóng tin nhắn để chọn đầy đủ cảm xúc (reaction), trả lời trích dẫn, chuyển tiếp, sao chép nội dung, ghim, đánh dấu sao, thu hồi tin nhắn với mọi người hoặc xóa ở phía cá nhân.
-  - Hỗ trợ dán ảnh trực tiếp từ clipboard (`Ctrl+V` trên Windows/Linux, `Cmd+V` & `NSImage` trên macOS `#273`), xem trước 40+ định dạng tài liệu (PDF/SVG/Office/tệp nén/mã nguồn), lưu tệp đúng thư mục `download_dir` (`#275`), thẻ OA `ZInstant`, bình chọn nhóm (Group Polls) và mở trình duyệt ảnh toàn hội thoại (`ImageViewerModal`).
+  - Hỗ trợ định dạng văn bản RTF (`Ctrl+Shift+X`), ghi âm & gửi **tin nhắn thoại** thuần Rust, **chỉnh sửa tin nhắn đã gửi** kèm xem lịch sử sửa, chế độ dán bảng tính **Excel** (`image`/`text`/`ask`), thẻ **Danh thiếp** & **Bản đồ** kiểu Zalo PC (có mirror dự phòng `CARTO Voyager`/`OSM DE`), dán ảnh trực tiếp (`Ctrl+V` / `Cmd+V` & `NSImage` trên macOS `#273`), xem trước 40+ định dạng (PDF/SVG/Office/tệp nén/mã nguồn), lưu tệp đúng thư mục `download_dir` (`#275`), thẻ OA `ZInstant`, bình chọn nhóm (Group Polls), **Trung tâm trạng thái** trên thanh tiêu đề và trình duyệt ảnh toàn hội thoại (`ImageViewerModal`).
 
-### 2.3. Bảo mật PIN 4 số, Đa tài khoản, Khay hệ thống & Bộ nhớ
-- **Khóa ứng dụng (App Lock PIN4):** Bật trong **Cài đặt → Quyền riêng tư** (hoặc modal thiết lập nhanh), hỗ trợ khóa tức thì bằng phím tắt `Ctrl+L` / nút ổ khóa trên thanh tiêu đề, tự động khóa khi không tương tác hoặc ngủ máy, ẩn nội dung thông báo và cách ly cuộc gọi khi đang khóa.
+### 2.3. Bảo mật `.ctdo`, App Lock, Chợ Plugin, Đa tài khoản & Khay hệ thống
+- **Mã hóa lịch sử cục bộ (`.ctdo` — opt-in):** Dữ liệu nhạy cảm (summary hội thoại, khóa đồng bộ, `llm_api_key`) tự động được bọc AES-256-GCM trong `accounts/<uin>_vault.ctdo` / `secrets.ctdo`. Bạn có thể bật mã hóa toàn bộ lịch sử SQLite/FTS5/WAL trong **Cài đặt → Quyền riêng tư → Mã hóa lịch sử cục bộ (.ctdo)** và giải mã về `.db` bất cứ lúc nào (xem [BAO_MAT_VA_MA_HOA.md](BAO_MAT_VA_MA_HOA.md)).
+- **Khóa ứng dụng (App Lock PIN 4 số / mật khẩu):** Bật trong **Cài đặt → Quyền riêng tư** (hỗ trợ PIN 4 số hoặc mật khẩu tùy chỉnh 4–32 ký tự), khóa tức thì bằng phím tắt `Ctrl+L` / nút ổ khóa trên thanh tiêu đề, tự khóa khi không tương tác hoặc ngủ máy, ẩn nội dung thông báo và cách ly cuộc gọi khi đang khóa.
+- **Chợ tiện ích & Plugin cộng đồng:** Duyệt, tìm kiếm, lọc danh mục và cài đặt chủ đề hoặc plugin theo OS trực tiếp từ trong ứng dụng mà không làm phình binary gốc (xem [PLUGIN_MARKETPLACE.md](PLUGIN_MARKETPLACE.md)).
 - **Quản lý bộ nhớ 3 tầng (Storage Manager):** Mở trong **Cài đặt → Lưu trữ** để xem dung lượng dữ liệu gốc, media, cache, dọn dẹp hoặc di chuyển thư mục lưu trữ.
-- **Đa tài khoản (Multi-Account Switcher):** Quản lý và chuyển đổi tức thì giữa các tài khoản đã đăng nhập với cơ sở dữ liệu SQLite v8 khóa theo UIN (`storage_meta`), snapshot JSON summary-only (`accounts/<uin>_threads.json`) và cài đặt ghim/nhãn riêng biệt.
+- **Đa tài khoản (Multi-Account Switcher):** Quản lý và chuyển đổi tức thì giữa các tài khoản đã đăng nhập với cơ sở dữ liệu SQLite v8 khóa theo UIN (`storage_meta`, `.db` hoặc `.ctdo`), vault `accounts/<uin>_vault.ctdo` và cài đặt ghim/nhãn riêng biệt.
 - **Thu gọn xuống khay hệ thống (Close-to-Tray) & Kênh Beta:** Bật Close-to-Tray trong Cài đặt trên Windows (`#213`) hoặc Linux X11 (`#166`). Trong **Cài đặt → Thông tin**, có thể bật tùy chọn **Nhận bản cập nhật thử nghiệm (Beta / Pre-release)** ngoài kênh ổn định mặc định.
 
 ### 2.4. Gọi thoại và gọi video 1-1

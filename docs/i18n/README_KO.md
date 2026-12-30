@@ -4,7 +4,7 @@
 
 Electron이나 Chromium 없이 순수 **Rust**(`eframe`/`egui` + `ratatui`)로 구현되어 Zalo Web/PC API 및 WebSocket과 직접 통신하는 초경량 데스크톱 클라이언트입니다.
 
-- **빠른 링크:** [공식 웹사이트](https://ctdozlite.ctdo.net/) · [GitHub Releases](https://github.com/ctdoteam1110/ctdozlite/releases) · [설치 가이드](../CAI_DAT.md)
+- **빠른 링크:** [공식 웹사이트](https://ctdozlite.ctdo.net/) · [GitHub Releases](https://github.com/ctdoteam1110/ctdozlite/releases) · [설치 가이드](../CAI_DAT.md) · [플러그인 마켓](../PLUGIN_MARKETPLACE.md) · [보안 및 `.ctdo` 가이드](../BAO_MAT_VA_MA_HOA.md)
 - **이슈 등록 전 확인:** [기능 및 제한 사항](../TINH_NANG.md) · [알려진 문제](../DA_BIET.md) · [문제 해결](../KHAC_PHUC_SU_CO.md)
 
 ![중요 법적 면책 조항 및 지식재산권 안내](../assets/warning-ko.svg)
@@ -16,19 +16,26 @@ Electron이나 Chromium 없이 순수 **Rust**(`eframe`/`egui` + `ratatui`)로 �
 
 ---
 
-## v0.1.8 주요 업데이트
+## v0.2.2-beta 주요 업데이트
 
-- **OpenH264 음성·영상 통화 전면 개편:** 수신 영상 및 PIP 네이티브 OpenH264 디코딩(세로 1080p 지원), GOP 내 P-frame 순서를 보장하는 저지연 `640×480 @ 24fps` 웹캠 송신, 오디오 지연 수정, RTCP `SR+SDES` · TWCC 피드백 · Audio/Video NACK 재전송 · Opus FEC 및 프로덕션 로그 비식별화.
-- **앱 내 직접 이미지 인쇄 창 (`#277`):** 실시간 WYSIWYG 미리보기, 회전/반전, DPI 추정, 8종 용지 규격, `1`/`2`/`4`/`9`분할 배치, 문서 모드, PNG 저장 및 Win32 GDI / CUPS `lp` 직접 인쇄 지원.
-- **동기화 · 기록 · UI 안정성 개선:** 그룹 ID 표준화 마이그레이션 ([#296](https://github.com/ctdoteam1110/ctdozlite/pull/296)), Sync V2 WebSocket 복구 및 `502` 중복 억제 ([#295](https://github.com/ctdoteam1110/ctdozlite/pull/295)), 재시작 후 그룹 대화 기록 복원 ([#264](https://github.com/ctdoteam1110/ctdozlite/pull/264)), 메시지 병합 시 스크롤 위치 유지 ([#270](https://github.com/ctdoteam1110/ctdozlite/pull/270)), 일반 텍스트 줄바꿈 유지 ([#292](https://github.com/ctdoteam1110/ctdozlite/pull/292)), 설정 폴더 선택 비동기 처리 ([#283](https://github.com/ctdoteam1110/ctdozlite/pull/283)).
-- **이전 `v0.1.7` 기반 기능:** 순수 Rust iOS Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274)), macOS `Cmd+V` 붙여넣기 ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273)), 알림 음소거 양방향 동기화 및 `download_dir` ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269), [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275)), `session_vault` 암호화, SQLite v8 격리, 40+ 포맷 미리보기.
+- **최신 프리릴리스 ([`v0.2.2-beta`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.2-beta) — `eframe`/`egui 0.38.1`):**
+  - **`.ctdo` AES-256-GCM 금고 & 순수 Rust SQLCipher 기록 암호화(선택) (`#446`):** 민감한 JSON(`*_threads.json`, 동기화 키, `llm_api_key`)을 검증 후 `.ctdo`로 자동 봉인합니다. 외부 OpenSSL 없이 SQLite/FTS5/WAL 전체를 4 KB 페이지 단위로 암호화하는 옵션을 제공하며, 언제든 `.db`로 복호화할 수 있습니다.
+  - **바이너리 비대화 없는 커뮤니티 플러그인 마켓 (`#466`):** 사이드카 플러그인용 OS별 `platform_packages`, semver/`min_app_version` 검사, 압축 해제 후 SHA-256 및 manifest/tier/권한 일치 검증, Linux/macOS `chmod +x`, `storage.json`을 보존하는 안전한 롤백, 검색/카테고리 필터/권한 배지 UI 및 `.zip` 커밋을 차단하는 CI 검증기를 제공합니다([플러그인 마켓 가이드](../PLUGIN_MARKETPLACE.md)).
+  - **선택형 P2P 보드게임 플러그인 (`#392`, `#465`):** Caro, Xiangqi, Chess를 `--features board-games` 뒤에 격리(기본 `default = []` 비활성, 릴리스 바이너리 **+0 KB**). 3계층 모두에서 그룹 초대를 차단하며 Linux CI로 검증합니다.
+  - **Zalo PC 연락처·지도 카드, 업로드 진행 링 & 상태 센터 (`#454`–`#458`):** 파란 배너·QR·전화번호 복사/메시지 버튼이 있는 연락처 카드, 전체 폭 지도 카드(`Maps ↗`), 2줄 지도 뷰어 헤더·플로팅 독 및 `CARTO Voyager`/`OSM DE` 타일 폴백, FluentFlyout 업로드 진행 링 및 타이틀바 상태 센터, 투표 모달·사이드바 탭·최근 검색·우측 정보 패널 정렬 수정.
+  - **메모리 최적화 및 안정성 수정 (`#445`, `#450`, `#459`, `#461`–`#463`):** 화면 밖 채팅 텍스처 해제 및 표시 크기 디코딩, `merge_thread_into` 통합, 높이 0으로 잘리던 이전 메시지 로드 버튼 복구, 그룹 아바타 즉시 갱신, `@Name ` 삽입 후 커서 위치 보정. 상세 내역: [Changelog v0.2.2-beta](../../CHANGELOG.md#022-beta---2026-12-30).
+- **이전 정식 릴리스 ([`v0.2.1`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.1) · [`v0.2.0`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.0)):**
+  - `v0.2.1`: 4청크 병렬 업로드 및 백그라운드 MD5, 순수 Rust `.jxl` 디코딩 및 PNG 디스크 캐시, CDN 리다이렉트(`dlfl.vn → flchat.vn`), 대화별 대기 첨부/음성 격리, 단조 증가 읽음 기준, 선명해진 PIN 잠금 모달, Excel 붙여넣기 모드(`image`/`text`/`ask`), 영어 UI 확장 및 Linux X11 대용량 이미지 클립보드 수정([Changelog v0.2.1](../../CHANGELOG.md#021---2026-12-29)).
+  - `v0.2.0`: `egui 0.38.1` 업그레이드(대기 Private RAM **~10.6 – 12.9 MB**), 테마 및 확장 엔진, RTF 서식(`Ctrl+Shift+X`), 클래식 Zalo 이모티콘 약 85종, Windows 11 WinRT 토스트(`#288`), 작업 표시줄/Dock 미읽음 배지(`#354`), 5초 실행 취소 바, 악센트 무시 FTS5 검색 및 네이티브 웹캠 스트리밍. 기존 `egui 0.29`는 [`legacy/egui-0.29`](https://github.com/ctdoteam1110/ctdozlite/tree/legacy/egui-0.29)에 보존됩니다([Changelog v0.2.0](../../CHANGELOG.md#020---2026-12-23)).
 
-## ⚡ 성능 요약 (`v0.1.8`)
+## ⚡ 성능 요약 (`v0.1.4` → `v0.2.2-beta`)
 
-| 항목 (Windows 11, `--release`) | 공식 Electron 앱 | `ctdozlite` (Rust Native) |
+| 항목 (Windows 11) | 공식 Electron 앱 | `ctdozlite` (Rust Native) |
 | :--- | :--- | :--- |
-| **대기 RAM (Working Set)** | 1,800 – 1,975 MB | **~97 MB** *(94% 이상 절감)* |
+| **대기 RAM (Private WS / 작업 관리자)** | 1,800 – 1,975 MB | **~10.6 – 12.9 MB** *(v0.2.0 `egui 0.38.1`; 사용 후 ~31 MB로 축소, 미디어 스크롤 최고 ~96.7 MB; `v0.2.2-beta` 화면 밖 텍스처 해제 `#445` — 95% 이상 절감)* |
+| **대기 RAM (Total Working Set)** | 1,800 – 1,975 MB | **~25.7 – 30 MB** 대기 · **~70.7 MB** 30초 평균 *(v0.1.8: ~97 MB)* |
 | **백그라운드 프로세스** | 7개 프로세스 | **단일 네이티브 프로세스 (1개)** |
+| **바이너리 크기** | ~136 MB | **~47.6 MB** *(strip 시 ~17.2 MB)* |
 | **창 초기 구동 시간** | 2.5 – 4.0초 | **~0.04 – 0.15초** |
 | **런타임 의존성** | Chromium + Node.js | **순수 네이티브 바이너리** (영상 통화 시 `ffmpeg` 선택) |
 
@@ -40,6 +47,7 @@ Electron이나 Chromium 없이 순수 **Rust**(`eframe`/`egui` + `ratatui`)로 �
 - **듀얼 모바일 대화 동기화:** 순수 Rust 기반 iOS Sync V2(`#274`, 기본 Wasmtime 불필요) 및 Android Sync V1(RSA-2048 + AES-256 + LZMA2) 자동 전환.
 - **3단계 스토리지 매니저 및 다중 계정:** 계정별 분리된 SQLite WAL(`accounts/<uin>_history.db`), **미디어 / 캐시 / 시스템** 용량 분리 관리, 원클릭 캐시 정리 및 저장 폴더 이동.
 - **4자리 PIN 앱 잠금 및 시스템 트레이:** 빠른 잠금(`Ctrl+L`), 유휴/절전 시 자동 잠금, 알림 내용 숨김, Windows/Linux 트레이 지원.
+- **바이너리 비대화 없는 플러그인 마켓 & 테마:** SHA-256 및 manifest 검증을 거친 레지스트리에서 OS별 사이드카 플러그인과 테마를 설치할 수 있습니다 — [docs/PLUGIN_MARKETPLACE.md](../PLUGIN_MARKETPLACE.md) 참고.
 - **순수 Rust 1:1 VoIP & 듀얼 UI:** ZRTP, Opus 오디오, H.264 영상 통화 및 데스크톱 GUI(`egui`) / 터미널 TUI(`ratatui`), 로컬 REST/MCP 서버, Rhai 스크립트, 텔레그램 양방향 브리지 지원.
 
 ---
@@ -68,6 +76,8 @@ Electron이나 Chromium 없이 순수 **Rust**(`eframe`/`egui` + `ratatui`)로 �
 git clone https://github.com/ctdoteam1110/ctdozlite.git
 cd ctdozlite
 CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
+# 선택형 P2P 보드게임 플러그인 포함 빌드 (기본 비활성):
+# CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --features board-games --bin ctdozlite
 ```
 </details>
 
@@ -78,8 +88,17 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 ![보안 경고 — 세션 인증키 및 개인정보 보호](../assets/security-ko.svg)
 
 > [!CAUTION]
-> - **세션 파일 유출 주의 ([`SESSION_SECURITY.md`](../../SESSION_SECURITY.md)):** `session.json`은 `v0.1.7`부터 `session_vault`로 디스크 암호화되며(Windows DPAPI; macOS/Linux 기기·사용자 결합 AEAD 키), 재로그인 없이 계정에 접근할 수 있는 `zpw_sek`, `zpw_enk` 키가 포함되어 있습니다. `session.json`, `*.db`, `app_settings.json`, `*.log` 파일을 **절대 공유하거나 이슈에 첨부·Git에 커밋하지 마십시오**. 유출 시 즉시 모바일 Zalo 앱에서 원격 로그아웃하십시오.
+> - **세션 파일 유출 주의 ([`SESSION_SECURITY.md`](../../SESSION_SECURITY.md)):** `session.json`은 `v0.1.7`부터 `session_vault`로 디스크 암호화되며(Windows DPAPI; macOS/Linux 기기·사용자 결합 AEAD 키), 재로그인 없이 계정에 접근할 수 있는 `zpw_sek`, `zpw_enk` 키가 포함되어 있습니다. `session.json`, `*.ctdo*`, `*.db*`, `app_settings.json`, `*.log` 파일을 **절대 공유하거나 이슈에 첨부·Git에 커밋하지 마십시오**. 유출 시 즉시 모바일 Zalo 앱에서 원격 로그아웃하십시오.
 > - **로컬 우선 프라이버시:** 기본적으로 공식 Zalo 서버에만 연결되며, 사용자가 **AI 어시스턴트** 또는 **텔레그램 브리지**를 직접 활성화한 경우에만 지정한 서비스로 데이터가 전달됩니다.
+
+### 로컬 `.ctdo` 암호화 (AES-256-GCM + 순수 Rust SQLCipher 4.21)
+
+- **민감한 JSON 자동 암호화 (`accounts/<uin>_vault.ctdo` & `secrets.ctdo`):** 대화 요약, Sync V1/V2 식별 키, `llm_api_key`를 **AES-256-GCM**(저장마다 새 256비트 DEK + 12바이트 IV, UIN/용도 결합 AAD, DPAPI / Keychain / Secret Service 보호)으로 봉인합니다. 기존 평문 파일은 다시 읽어 검증한 뒤에만 삭제됩니다.
+- **원클릭 대화 기록 DB 암호화(선택):** **설정(`⚙`) → 개인정보 보호 → 로컬 기록 암호화(`.ctdo`)**에서 **`.ctdo` 기록 암호화 켜기**를 누르면 모든 메시지, 악센트 무시 베트남어 **FTS5** 검색, **WAL**이 순수 Rust SQLCipher 4.21(**외부 OpenSSL 없음**)로 암호화되며 언제든 일반 `.db`로 복호화할 수 있습니다.
+
+<img src="../assets/ctdo-vault-settings.png" width="760" alt="ctdozlite 로컬 기록 암호화(.ctdo) 설정">
+
+👉 상세 가이드(베트남어), 무결성 검증 절차 및 위협 모델: **[docs/BAO_MAT_VA_MA_HOA.md](../BAO_MAT_VA_MA_HOA.md)**.
 
 ---
 

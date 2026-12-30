@@ -4,7 +4,7 @@
 
 纯 **Rust**（`eframe`/`egui` + `ratatui`）编写的超轻量 Zalo 桌面客户端，直接连接 Zalo Web/PC API 与 WebSocket —— **无 Electron、无 Chromium、无 Node.js**。
 
-- **快捷入口：** [项目官网](https://ctdozlite.ctdo.net/) · [GitHub Releases](https://github.com/ctdoteam1110/ctdozlite/releases) · [安装指南](../CAI_DAT.md)
+- **快捷入口：** [项目官网](https://ctdozlite.ctdo.net/) · [GitHub Releases](https://github.com/ctdoteam1110/ctdozlite/releases) · [安装指南](../CAI_DAT.md) · [插件市场](../PLUGIN_MARKETPLACE.md) · [安全与 `.ctdo` 指南](../BAO_MAT_VA_MA_HOA.md)
 - **提交 Issue 前请查阅：** [功能与限制](../TINH_NANG.md) · [已知问题](../DA_BIET.md) · [故障排除](../KHAC_PHUC_SU_CO.md)
 
 ![重要声明 —— 免责条款与知识产权说明](../assets/warning-zh.svg)
@@ -16,19 +16,26 @@
 
 ---
 
-## v0.1.8 更新亮点
+## v0.2.2-beta 更新亮点
 
-- **OpenH264 音视频通话全面升级：** 接收视频与画中画采用原生 OpenH264 解码（支持最高 1080p 竖屏），低延迟 `640×480 @ 24fps` 严格 FIFO 推流队列，修复收发音频延迟并新增 RTCP `SR+SDES`、TWCC 反馈、Audio/Video NACK 重传、Opus FEC 及正式版通话日志脱敏。
-- **内置直接打印图片窗口 (`#277`)：** 支持所见即所得预览、旋转/翻转、DPI 估算、8 种纸张尺寸、`1`/`2`/`4`/`9` 宫格排版、文档增强模式、导出 PNG 以及 Win32 GDI / CUPS `lp` 原生打印。
-- **同步、历史与界面稳定性修复：** 统一群组标识 `group_wire_id` 迁移 ([#296](https://github.com/ctdoteam1110/ctdozlite/pull/296))、Sync V2 WebSocket 重连恢复与 `502` 错误去重 ([#295](https://github.com/ctdoteam1110/ctdozlite/pull/295))、修复重启后群组历史隐藏问题 ([#264](https://github.com/ctdoteam1110/ctdozlite/pull/264))、消息合并时保持聊天滚动位置稳定 ([#270](https://github.com/ctdoteam1110/ctdozlite/pull/270))、保留纯文本气泡换行 ([#292](https://github.com/ctdoteam1110/ctdozlite/pull/292)) 及设置目录选择器后台线程化 ([#283](https://github.com/ctdoteam1110/ctdozlite/pull/283))。
-- **前置 `v0.1.7` 核心底座：** 纯 Rust iOS Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274))、macOS `Cmd+V` 剪贴板修复 ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273))、免打扰双向同步与 `download_dir` ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269), [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275))、`session_vault` 本地加密、SQLite v8 隔离与 40+ 格式预览。
+- **最新预览版 ([`v0.2.2-beta`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.2-beta) — `eframe`/`egui 0.38.1`):**
+  - **`.ctdo` AES-256-GCM 保险箱与可选纯 Rust SQLCipher 历史加密 (`#446`):** 在写入校验通过后自动将敏感 JSON（`*_threads.json`、同步密钥、`llm_api_key`）封装为 `.ctdo`；支持一键以 4 KB 页加密全部 SQLite/FTS5/WAL（**零外部 OpenSSL 依赖**，可随时解密回 `.db`）。
+  - **零膨胀社区插件市场 (`#466`):** 为 sidecar 插件提供分平台 `platform_packages`、semver/`min_app_version` 校验、解压后 SHA-256 与 manifest/tier/权限一致性核验、Linux/macOS 自动 `chmod +x`、保留 `storage.json` 的安全回滚，以及搜索/分类筛选/权限徽章 UI 与拒绝提交 `.zip` 的 CI 校验脚本（[插件市场指南](../PLUGIN_MARKETPLACE.md)）。
+  - **可选 P2P 桌游插件 (`#392`, `#465`):** Caro、中国象棋与国际象棋置于 `--features board-games` 下（`default = []` 默认关闭，发行二进制 **+0 KB**），在三层同时拦截群邀请并由 Linux CI 校验。
+  - **Zalo PC 风格名片/地图卡片、上传进度环与状态中心 (`#454`–`#458`):** 蓝色横幅名片（含 QR 与发消息/复制号码）、全幅地图卡片（`Maps ↗`）、双行地图查看器头部＋浮动工具栏与 `CARTO Voyager`/`OSM DE` 瓦片备源；FluentFlyout 上传进度环与标题栏状态中心；修复投票弹窗塌陷、侧边栏标签、最近搜索与右侧群信息面板对齐。
+  - **内存优化与稳定性修复 (`#445`, `#450`, `#459`, `#461`–`#463`):** 释放视口外聊天纹理并按显示尺寸解码、统一 `merge_thread_into`、修复高度被裁为 0 的加载更早消息按钮、即时刷新群头像及修复插入 `@Name ` 后的光标位置。详见 [Changelog v0.2.2-beta](../../CHANGELOG.md#022-beta---2026-12-30)。
+- **此前正式版 ([`v0.2.1`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.1) · [`v0.2.0`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.0)):**
+  - `v0.2.1`: 4 分片并发上传与后台 MD5、纯 Rust `.jxl` 解码与 PNG 磁盘缓存、CDN 重定向（`dlfl.vn → flchat.vn`）、按会话隔离待发附件/语音、单调已读水位、锐利 PIN 锁弹窗、Excel 粘贴模式（`image`/`text`/`ask`）、英文界面扩充与 Linux X11 大图剪贴板修复（[Changelog v0.2.1](../../CHANGELOG.md#021---2026-12-29)）。
+  - `v0.2.0`: 升级至 `egui 0.38.1`（待机 Private RAM **~10.6 – 12.9 MB**）、主题与扩展引擎、RTF 格式（`Ctrl+Shift+X`）、约 85 个经典 Zalo 表情、Windows 11 WinRT 通知（`#288`）、任务栏/Dock 未读角标（`#354`）、5 秒撤回撤销栏、无音调 FTS5 搜索与原生摄像头推流。旧版 `egui 0.29` 保留于 [`legacy/egui-0.29`](https://github.com/ctdoteam1110/ctdozlite/tree/legacy/egui-0.29)（[Changelog v0.2.0](../../CHANGELOG.md#020---2026-12-23)）。
 
-## ⚡ 实测性能对比 (`v0.1.8`)
+## ⚡ 实测性能对比 (`v0.1.4` → `v0.2.2-beta`)
 
-| 指标 (Windows 11, `--release`) | 官方 Electron 客户端 | `ctdozlite` (Rust 原生) |
+| 指标 (Windows 11) | 官方 Electron 客户端 | `ctdozlite` (Rust 原生) |
 | :--- | :--- | :--- |
-| **待机内存 (Working Set)** | 1,800 – 1,975 MB | **~97 MB** *(节省 >94%)* |
+| **待机内存 (Private WS / 任务管理器)** | 1,800 – 1,975 MB | **~10.6 – 12.9 MB** *(v0.2.0 `egui 0.38.1`; 操作后自动回落至 ~31 MB，浏览媒体峰值 ~96.7 MB; `v0.2.2-beta` 释放视口外纹理 `#445` — 节省 >95%)* |
+| **待机内存 (Total Working Set)** | 1,800 – 1,975 MB | **~25.7 – 30 MB** 待机 · **~70.7 MB** 30 秒均值 *(v0.1.8: ~97 MB)* |
 | **后台进程数** | 7 个进程 | **单一原生进程 (1 个)** |
+| **二进制体积** | ~136 MB | **~47.6 MB** *(strip 后 ~17.2 MB)* |
 | **窗口冷启动耗时** | 2.5 – 4.0 秒 | **~0.04 – 0.15 秒** |
 | **运行时依赖** | Chromium + Node.js | **纯原生二进制**（仅视频通话可选依赖 `ffmpeg`） |
 
@@ -40,6 +47,7 @@
 - **双端历史消息同步：** 纯 Rust 实现的 iOS Sync V2（`#274`，默认无需 Wasmtime），超时自动回退至 Android Sync V1（RSA-2048 + AES-256 + LZMA2）。
 - **三层存储管理与多账号：** 按账号隔离 SQLite WAL（`accounts/<uin>_history.db`），清晰拆分 **媒体 / 缓存 / 系统数据** 占用，支持一键清理缓存与迁移存储目录。
 - **4 位 PIN 应用锁与系统托盘：** 快捷锁定（`Ctrl+L`）、空闲/休眠自动上锁、锁屏隐藏通知内容，支持 Windows 与 Linux 原生托盘。
+- **零膨胀插件市场与主题：** 通过经 SHA-256 与 manifest 校验的注册表按需安装主题与分平台 sidecar 插件，不增大主程序体积 — 详见 [docs/PLUGIN_MARKETPLACE.md](../PLUGIN_MARKETPLACE.md)。
 - **纯 Rust 音视频通话与双界面：** 原生 ZRTP、Opus 音频与 H.264 视频通话；同时提供 `egui` 桌面界面与 `ratatui` 终端界面、本地 REST/MCP 服务、Rhai 脚本及 Telegram 双向桥接。
 
 ---
@@ -68,6 +76,8 @@
 git clone https://github.com/ctdoteam1110/ctdozlite.git
 cd ctdozlite
 CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
+# 可选包含 P2P 桌游插件（默认关闭以保持精简体积）：
+# CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --features board-games --bin ctdozlite
 ```
 </details>
 
@@ -78,8 +88,17 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 ![安全警告 —— 会话密钥保护与本地数据隐私](../assets/security-zh.svg)
 
 > [!CAUTION]
-> - **保护会话凭证 ([`SESSION_SECURITY.md`](../../SESSION_SECURITY.md))：** 从 `v0.1.7` 起 `session.json` 由 `session_vault` 加密落盘（Windows DPAPI；macOS/Linux 绑定机器与用户的 AEAD 密钥），内含免密访问账号的 `zpw_sek`、`zpw_enk` 密钥。**严禁分享、附带至 Issue 或向 Git 提交** `session.json`、`*.db`、`app_settings.json`、`*.log`。若意外泄露，请立即在手机端 Zalo 远程退出登录。
+> - **保护会话凭证 ([`SESSION_SECURITY.md`](../../SESSION_SECURITY.md))：** 从 `v0.1.7` 起 `session.json` 由 `session_vault` 加密落盘（Windows DPAPI；macOS/Linux 绑定机器与用户的 AEAD 密钥），内含免密访问账号的 `zpw_sek`、`zpw_enk` 密钥。**严禁分享、附带至 Issue 或向 Git 提交** `session.json`、`*.ctdo*`、`*.db*`、`app_settings.json`、`*.log`。若意外泄露，请立即在手机端 Zalo 远程退出登录。
 > - **本地优先隐私：** 默认仅连接 Zalo 官方服务器；仅当您主动启用 **AI 助手** 或 **Telegram 桥接** 时，对应数据才会发往您自行配置的服务。
+
+### 本地 `.ctdo` 加密 (AES-256-GCM + 纯 Rust SQLCipher 4.21)
+
+- **敏感 JSON 自动加密 (`accounts/<uin>_vault.ctdo` & `secrets.ctdo`)：** 会话摘要、Sync V1/V2 身份密钥与 `llm_api_key` 均使用 **AES-256-GCM**（每次保存新生成 256-bit DEK + 12B IV，绑定 UIN/用途 AAD，由 DPAPI / Keychain / Secret Service 保护）封装。旧明文文件仅在读回校验成功后才删除。
+- **一键加密历史数据库（可选）：** 打开 **设置(`⚙`) → 隐私 → 本地历史加密(`.ctdo`)**，点击 **开启 `.ctdo` 历史加密**，即可用纯 Rust SQLCipher 4.21（**零外部 OpenSSL**）加密全部消息、无音调越南语 **FTS5** 索引与 **WAL**，并可随时解密回 `.db`。
+
+<img src="../assets/ctdo-vault-settings.png" width="760" alt="ctdozlite 本地历史加密(.ctdo)设置">
+
+👉 完整指南（越南语）、完整性校验流程与威胁模型：**[docs/BAO_MAT_VA_MA_HOA.md](../BAO_MAT_VA_MA_HOA.md)**。
 
 ---
 

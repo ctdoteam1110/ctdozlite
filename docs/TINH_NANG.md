@@ -2,7 +2,7 @@
 
 Trang này cho biết **cái gì đang chạy, cái gì chạy một phần, cái gì chưa có** — để bạn không mất thời gian báo lại những lỗi đã biết.
 
-> **Kiểm chứng trên nhánh `main` (v0.1.7).** Bảng này được cập nhật mỗi lần release.
+> **Kiểm chứng trên nhánh `main` (v0.2.2-beta).** Bảng này được cập nhật mỗi lần release.
 > Nếu bạn đang dùng bản build cũ hơn, một số dòng có thể đã khác.
 
 ## Cách đọc
@@ -27,8 +27,9 @@ Cột **Issue** trỏ tới nơi đang theo dõi. Nếu issue đã đóng, tính
 | Đăng nhập bằng số điện thoại + mật khẩu | ✅ | `--phone`, `--pass` | |
 | Tự khôi phục phiên từ `session.json` | ✅ | Mã hoá cục bộ qua `session_vault` (Windows DPAPI; macOS/Linux theo máy/user), giữ nguyên phiên khi lỗi mạng/404 tạm thời và tự failover qua nhiều host | [#21](https://github.com/ctdoteam1110/ctdozlite/issues/21), [#27](https://github.com/ctdoteam1110/ctdozlite/issues/27) |
 | Đăng xuất | ✅ | Chỉ xoá phiên xác thực, giữ nguyên lịch sử cục bộ `accounts/<uin>_history.db` | [#21](https://github.com/ctdoteam1110/ctdozlite/issues/21) |
-| Nhiều tài khoản / thư mục dữ liệu riêng | ✅ | Cô lập hoàn toàn SQLite v8 (`storage_meta` khóa theo UIN), snapshot summary-only `accounts/<uin>_threads.json`, cấu hình ghim/nhãn/thư mục theo tài khoản và phạm vi `(account, epoch)` | [#30](https://github.com/ctdoteam1110/ctdozlite/issues/30) |
-| Khóa ứng dụng PIN 4 số (App Lock) | ✅ | Khóa nhanh `Ctrl+L`, modal thiết lập nhanh, tự khóa idle/sleep, ẩn thông báo & cách ly cuộc gọi khi khóa | [#110](https://github.com/ctdoteam1110/ctdozlite/issues/110), [#211](https://github.com/ctdoteam1110/ctdozlite/issues/211) |
+| Nhiều tài khoản / thư mục dữ liệu riêng | ✅ | Cô lập hoàn toàn SQLite v8 (`storage_meta` khóa theo UIN, tệp `accounts/<uin>_history.db` hoặc `.ctdo`), vault `accounts/<uin>_vault.ctdo` (tự động migrate từ `_threads.json`), cấu hình ghim/nhãn/thư mục theo tài khoản và phạm vi `(account, epoch)` | [#30](https://github.com/ctdoteam1110/ctdozlite/issues/30) |
+| Mã hóa cục bộ `.ctdo` (AES-256-GCM vault + SQLCipher thuần Rust) | ✅ | Tự động bọc JSON nhạy cảm (`accounts/<uin>_vault.ctdo`, `secrets.ctdo`); tùy chọn opt-in mã hóa toàn bộ SQLite/FTS5/WAL theo từng trang 4 KB (**0 OpenSSL ngoài**, giải mã ngược về `.db` bất cứ lúc nào) — xem [BAO_MAT_VA_MA_HOA.md](BAO_MAT_VA_MA_HOA.md) | [#446](https://github.com/ctdoteam1110/ctdozlite/pull/446) |
+| Khóa ứng dụng PIN 4 số / mật khẩu (App Lock) | ✅ | Hỗ trợ PIN 4 số hoặc mật khẩu tùy chỉnh (4–32 ký tự), khóa nhanh `Ctrl+L`, modal sắc nét (chấm PIN vector + footer ghim đáy), tự khóa idle/sleep, ẩn thông báo & cách ly cuộc gọi khi khóa | [#110](https://github.com/ctdoteam1110/ctdozlite/issues/110), [#211](https://github.com/ctdoteam1110/ctdozlite/issues/211), [#440](https://github.com/ctdoteam1110/ctdozlite/issues/440) |
 | Chặn mở trùng cửa sổ (Single-Instance) | ✅ | Đã hỗ trợ theo thư mục dữ liệu trên Linux/macOS (`PR #182`); Windows (khóa file + sự kiện hiển thị cửa sổ) mới bổ sung, ít được kiểm thử thực tế | [#182](https://github.com/ctdoteam1110/ctdozlite/pull/182) |
 
 ---
@@ -52,10 +53,13 @@ Cột **Issue** trỏ tới nơi đang theo dõi. Nếu issue đã đóng, tính
 | Gửi sticker, Twemoji & Open Sans | ✅ | Có kho sticker + `custom_stickers.json` + emoji màu Twemoji (`twemoji72.pack`) & font Open Sans | [#7](https://github.com/ctdoteam1110/ctdozlite/issues/7), [#189](https://github.com/ctdoteam1110/ctdozlite/pull/189) |
 | Dán ảnh trực tiếp (`Ctrl+V` / `Cmd+V`) | ✅ | Đã hỗ trợ đầy đủ trên Windows, Linux và macOS (Clipboard DIB / `NSImage` + phím tắt `Cmd+V`) | [#165](https://github.com/ctdoteam1110/ctdozlite/pull/165), [#273](https://github.com/ctdoteam1110/ctdozlite/pull/273) |
 | Chụp màn hình toàn cục (`Ctrl+Alt+S`) & chú thích | ✅ (Windows) | Overlay đóng băng màn hình ngoài cửa sổ app, làm tối ngoài vùng chọn, vẽ khung đỏ/mũi tên, nhập chữ trực tiếp không viền tại chỗ (tự giãn ngang, chỉ xuống dòng khi bấm Enter), bấm lại để sửa chữ, kéo di chuyển được, `Ctrl+Z` hoàn tác nhanh (kể cả di chuyển/sửa chữ), **Sao chép** ảnh hoặc **Vào chat** để đưa vào composer của hội thoại đang mở (không tự gửi); giữ phím tắt cũ `Alt+A`, `Ctrl+Shift+A` và nút Camera | [#361](https://github.com/ctdoteam1110/ctdozlite/issues/361) |
-| Thẻ OA (`ZInstant`), Business Box & Bản đồ vị trí | ✅ | Hiển thị hero banner, badge, nút CTA/mở OA từ Business Box và xem bản đồ vị trí gửi trong chat | [#253](https://github.com/ctdoteam1110/ctdozlite/pull/253) |
+| Thẻ OA (`ZInstant`), Danh thiếp Zalo PC & Bản đồ vị trí | ✅ | Hiển thị hero banner/CTA OA, thẻ Danh thiếp kiểu Zalo PC (banner xanh + QR + `Nhắn Tin`/`Sao chép SĐT`, `#456`), thẻ Bản đồ full-bleed `Maps ↗` kèm trình xem header 2 dòng + dock nổi + mirror dự phòng `CARTO Voyager`/`OSM DE` (`#457`) | [#253](https://github.com/ctdoteam1110/ctdozlite/pull/253), [#456](https://github.com/ctdoteam1110/ctdozlite/pull/456), [#457](https://github.com/ctdoteam1110/ctdozlite/pull/457) |
+| Định dạng văn bản RTF (`Ctrl+Shift+X`) & ~85 mã cảm xúc Zalo cổ điển | ✅ | In đậm/nghiêng/gạch chân/màu chữ theo vùng chọn ngay trong khung nhập + đầy đủ `:B`, `:D`, `:)`, `/-beer`… | [#398](https://github.com/ctdoteam1110/ctdozlite/issues/398), [#431](https://github.com/ctdoteam1110/ctdozlite/issues/431) |
+| Upload song song 4 chunk, vòng tiến trình FluentFlyout & Giải mã JXL thuần Rust | ✅ | Upload đa luồng kèm MD5 chạy nền, hỗ trợ CDN redirect (`dlfl.vn → flchat.vn`), decode `.jxl` không cần `ffmpeg`, khay đính kèm đồng bộ & vòng tiến trình FluentFlyout | [#436](https://github.com/ctdoteam1110/ctdozlite/issues/436), [#439](https://github.com/ctdoteam1110/ctdozlite/pull/439), [#455](https://github.com/ctdoteam1110/ctdozlite/pull/455) |
+| Chế độ dán bảng tính Excel & In ảnh trực tiếp | ✅ | Tôn trọng `excel_paste_mode` (`image`/`text`/`ask`) kèm modal chọn; cửa sổ in ảnh WYSIWYG trực tiếp qua Win32 GDI / CUPS `lp` | [#277](https://github.com/ctdoteam1110/ctdozlite/pull/277), [#401](https://github.com/ctdoteam1110/ctdozlite/issues/401) |
 | Xem trước liên kết (OpenGraph) | ✅ | | |
-| Tin nhắn thoại | ⛔ | Chưa ghi âm và gửi được tin nhắn thoại | |
-| Chỉnh sửa tin nhắn đã gửi | ⛔ | | |
+| Tin nhắn thoại | ✅ | Ghi âm & phát thuần Rust (`#285`), giữ bản ghi chờ gửi đúng hội thoại khi đổi chat (`#384`) | [#285](https://github.com/ctdoteam1110/ctdozlite/pull/285), [#384](https://github.com/ctdoteam1110/ctdozlite/issues/384) |
+| Chỉnh sửa tin nhắn đã gửi | ✅ | Chỉnh sửa kèm lịch sử sửa (`message_edits`) và bảo vệ nội dung gốc nếu thu hồi cũ thất bại | [#385](https://github.com/ctdoteam1110/ctdozlite/issues/385), [#389](https://github.com/ctdoteam1110/ctdozlite/issues/389), [#397](https://github.com/ctdoteam1110/ctdozlite/issues/397) |
 
 ---
 
@@ -84,6 +88,8 @@ Cột **Issue** trỏ tới nơi đang theo dõi. Nếu issue đã đóng, tính
 | Model Context Protocol (MCP Server) | ✅ | Chạy `--mcp` (stdio JSON-RPC 2.0) hoặc gọi `POST /api/v1/mcp` để tích hợp Claude Desktop / Cursor / AI Agent | [#35](https://github.com/ctdoteam1110/ctdozlite/issues/35) |
 | Kịch bản tự động Rhai (`ThreadScript`) & LLM Agent | ✅ | Chạy script Rhai theo từng hội thoại (`src/thread_script.rs`) & TUI LLM Agent loop (`src/agent.rs`, `src/llm.rs`) | [#137](https://github.com/ctdoteam1110/ctdozlite/pull/137), [#144](https://github.com/ctdoteam1110/ctdozlite/pull/144) |
 | Cầu nối 2 chiều Telegram ↔ Zalo | ✅ | Đồng bộ tin nhắn hai chiều giữa Telegram bot và Zalo kèm LRU echo-guard (`src/tg_bridge.rs`) | [#143](https://github.com/ctdoteam1110/ctdozlite/pull/143) |
+| Chợ tiện ích & Plugin cộng đồng (Zero-bloat) | ✅ | Cài chủ đề/plugin sidecar theo OS qua registry kiểm chứng SHA-256 & manifest, rollback an toàn giữ `storage.json` — xem [PLUGIN_MARKETPLACE.md](PLUGIN_MARKETPLACE.md) | [#466](https://github.com/ctdoteam1110/ctdozlite/pull/466) |
+| Plugin trò chơi bàn cờ P2P (`Caro`, `Cờ Tướng`, `Cờ Vua`) | 🟡 | Tùy chọn biên dịch `--features board-games` (tắt mặc định, +0 KB cho binary phát hành), chặn lời mời nhóm ở cả 3 tầng | [#392](https://github.com/ctdoteam1110/ctdozlite/pull/392), [#465](https://github.com/ctdoteam1110/ctdozlite/pull/465) |
 
 ---
 
@@ -119,8 +125,9 @@ Cột **Issue** trỏ tới nơi đang theo dõi. Nếu issue đã đóng, tính
 | Nhập mật khẩu CLI ẩn ký tự (`*`) | ✅ | Ẩn ký tự khi nhập mật khẩu trực tiếp trên terminal (hỗ trợ `--pass-stdin`) | |
 | Hiển thị tiếng Việt và tiếng Trung (CJK) | ✅ | Tự nạp font hệ thống đa ngôn ngữ + fallback Noto Sans CJK | [#6](https://github.com/ctdoteam1110/ctdozlite/issues/6), [#5](https://github.com/ctdoteam1110/ctdozlite/issues/5) |
 | Khay hệ thống (System Tray & Close-to-Tray) | 🟡 | Đầy đủ trên Windows (`PR #213`) & Linux X11 (`ksni`, Wayland tự thoát khi đóng `PR #207`); macOS chưa có icon menu bar riêng | [#213](https://github.com/ctdoteam1110/ctdozlite/pull/213), [#207](https://github.com/ctdoteam1110/ctdozlite/pull/207) |
-| Thông báo hệ điều hành & Corner Popup | ✅ | Corner popup tùy chỉnh chỉ bật trên Windows (`PR #208`); Linux/macOS dùng thông báo gốc OS, ẩn nội dung khi khóa PIN4 | [#208](https://github.com/ctdoteam1110/ctdozlite/pull/208) |
-| Tối ưu RAM (`mem_compact.rs`) | ✅ | Working Set ~97 MB trên Windows 11 (`v0.1.7`), tiết kiệm >94% so với Electron | |
+| Đa ngôn ngữ giao diện (`Tiếng Việt` / `English`) | ✅ | Hỗ trợ chuyển ngôn ngữ `UiLang::En` cho thanh bên, hội thoại, trạng thái & thanh thông tin phải | [#407](https://github.com/ctdoteam1110/ctdozlite/issues/407) |
+| Thông báo hệ điều hành, WinRT Toast & Trung tâm trạng thái | ✅ | Windows 11 WinRT Toast (`#288`), huy hiệu chưa đọc trên Taskbar/Dock (`#354`), Trung tâm trạng thái trên thanh tiêu đề (`#455`), ẩn nội dung khi khóa | [#208](https://github.com/ctdoteam1110/ctdozlite/pull/208), [#288](https://github.com/ctdoteam1110/ctdozlite/pull/288), [#354](https://github.com/ctdoteam1110/ctdozlite/pull/354), [#455](https://github.com/ctdoteam1110/ctdozlite/pull/455) |
+| Tối ưu RAM (`mem_compact.rs`) | ✅ | ~10,6 – 12,9 MB Private WS (~25,7 – 30 MB Total WS) trên Windows 11 (`egui 0.38.1` + giải phóng texture ngoài viewport `#445`), tiết kiệm >95% so với Electron | [#445](https://github.com/ctdoteam1110/ctdozlite/pull/445) |
 | Tự động kiểm tra & cập nhật phiên bản mới | ✅ | Kiểm tra qua GitHub Releases & `latest.json` kèm xác thực SHA-256; hỗ trợ bật tùy chọn **Kênh Beta / Pre-release** trong **Cài đặt → Thông tin** | [#12](https://github.com/ctdoteam1110/ctdozlite/issues/12), [#29](https://github.com/ctdoteam1110/ctdozlite/issues/29) |
 | Đóng gói đa nền tảng Desktop (Windows / macOS / Linux) | ✅ | `.exe` (setup + portable), `.dmg` (Apple Silicon + Intel + Universal), `.deb`/`.rpm`/`.AppImage`/`.tar.gz` + Legacy `glibc 2.31` | |
 | iOS (Sắp có) | 🟡 | Hoạt động dưới dạng phiên phụ (`zpw_type=30`), sẽ phát hành gói `.ipa` trong bản cập nhật tới | |

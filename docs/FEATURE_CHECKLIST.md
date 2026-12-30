@@ -3,7 +3,9 @@
 Mọi thay đổi trước khi merge phải pass các kiểm tra tự động và không làm hỏng bất kỳ mục cốt lõi nào dưới đây.
 
 ## 1. Cổng tự động bắt buộc (Automated Gates)
-- [ ] `python scripts/check_invariants.py` — 0 vi phạm (`R1`..`R8`, không nới ratchet)
+- [ ] `python -B scripts/check_invariants.py` — 0 vi phạm (`R1`..`R13`, không nới ratchet)
+- [ ] `python -B tests/check_invariants_rules.py` — toàn bộ unit test kiểm chứng rule invariants đều pass
+- [ ] `python -B scripts/validate_plugin_registry.py` — bắt buộc pass khi chỉnh sửa `registry/**`
 - [ ] Không chèn module `#[cfg(test)]` hoặc mock data trong `src/` — mọi test đặt trong `tests/`
 - [ ] `cargo clippy --locked --lib --bin ctdozlite -j 1` — 0 lỗi (`[lints.clippy]` deny `dbg_macro`, `todo`, `unimplemented`)
 - [ ] Chạy toàn bộ integration & lib test suites (`cargo test --locked -j 1`) — 0 thất bại
@@ -13,7 +15,9 @@ Mọi thay đổi trước khi merge phải pass các kiểm tra tự động v�
 - [ ] Khởi động lại app giữ nguyên session, mã hoá `session.json` qua `session_vault` và không bắt quét QR lại khi session còn hạn
 - [ ] Chuyển đổi / thêm tài khoản cô lập hoàn toàn SQLite v8 (`storage_meta` theo UIN), summary-only `accounts/<uin>_threads.json`, avatar, `active_uin`, `AppSettings` và guard `(account, epoch)`
 - [ ] Đồng bộ tin nhắn từ điện thoại (Pure-Rust iOS V2 `#274` & Android V1 fallback) không đè mất dữ liệu acc khác
-- [ ] App Lock PIN 4 số (`Ctrl+L`, auto-lock idle/sleep): không rewind con trỏ ô PIN, ẩn thông báo và cách ly cuộc gọi khi khóa
+- [ ] App Lock PIN 4 số / mật khẩu (`Ctrl+L`, auto-lock idle/sleep): không rewind con trỏ ô PIN, ẩn thông báo và cách ly cuộc gọi khi khóa
+- [ ] Mã hóa `.ctdo` (`accounts/<uin>_vault.ctdo`, `secrets.ctdo` & opt-in SQLCipher `accounts/<uin>_history.ctdo`): xác minh toàn vẹn trước khi xóa bản cũ và giải mã ngược về `.db` an toàn (`BAO_MAT_VA_MA_HOA.md`)
+- [ ] Chợ tiện ích & Plugin cộng đồng (`PLUGIN_MARKETPLACE.md`): kiểm khớp SHA-256/manifest/tier/quyền, không commit `.zip` mới vào git, rollback giữ nguyên `storage.json`
 
 ## 3. Nhắn tin, Album, Media & Bộ gõ / Cuộn chuột
 - [ ] Bộ gõ tiếng Việt trên Windows (`EVKey` / `UniKey`): nhấn `Enter` 1 lần gửi ngay (không nuốt Enter như CJK IME, không bôi đen khó chịu)
