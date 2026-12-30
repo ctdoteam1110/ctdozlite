@@ -735,6 +735,23 @@ pub fn replace_active_mention_in_text(
     Some((new_text, new_cursor_char))
 }
 
+/// Prepends a reply tag (`@reply_name `) to the composer draft when the user
+/// replies to another member's message in a group. Returns the new text and
+/// the char cursor position immediately after the inserted tag (including its
+/// trailing space), so the caret lands after the tag instead of keeping its
+/// old index in front of it.
+pub fn prepend_reply_mention_tag(text: &str, reply_name: &str) -> (String, usize) {
+    let rest = text.trim_start();
+    let tag = format!("@{reply_name} ");
+    let cursor_char = tag.chars().count();
+    let new_text = if rest.is_empty() {
+        tag
+    } else {
+        format!("{tag}{rest}")
+    };
+    (new_text, cursor_char)
+}
+
 /// One message hit surfaced in the sidebar global search results.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarSearchHit {
@@ -11030,12 +11047,36 @@ impl ZaloGuiApp {
                                         if !reply_name.is_empty()
                                             && !self.input_message.contains(&format!("@{reply_name}"))
                                         {
-                                            let rest = self.input_message.trim_start();
-                                            self.input_message = if rest.is_empty() {
-                                                format!("@{reply_name} ")
-                                            } else {
-                                                format!("@{reply_name} {rest}")
-                                            };
+                                            let prev_before = self.input_message.clone();
+                                            let (new_text, new_cursor_char) =
+                                                prepend_reply_mention_tag(
+                                                    &self.input_message,
+                                                    &reply_name,
+                                                );
+                                            self.input_message = new_text;
+                                            self.composer_text_effect
+                                                .adjust_spans_for_text_edit(
+                                                    &prev_before,
+                                                    &self.input_message,
+                                                );
+                                            crate::chat::adjust_composer_mentions_for_text_edit(
+                                                &mut self.composer_mentions,
+                                                &prev_before,
+                                                &self.input_message,
+                                            );
+                                            self.composer_prev_text =
+                                                self.input_message.clone();
+                                            if let Some(mut st) = egui::TextEdit::load_state(
+                                                ui.ctx(),
+                                                composer_id,
+                                            ) {
+                                                let cc =
+                                                    egui::text::CCursor::new(new_cursor_char);
+                                                st.cursor.set_char_range(Some(
+                                                    egui::text::CCursorRange::one(cc),
+                                                ));
+                                                st.store(ui.ctx(), composer_id);
+                                            }
                                         }
                                     }
                                     self.replying_to = Some(m);

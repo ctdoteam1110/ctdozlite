@@ -14662,6 +14662,26 @@ impl ZaloGuiApp {
                 let char_start = self.input_message.chars().count();
                 self.input_message.push_str(&tag);
                 self.composer_prev_text = self.input_message.clone();
+                // Keep the caret after the appended tag instead of at its old
+                // index (in front of the tag name).
+                let composer_tid = if !sheet.thread_id.trim().is_empty() {
+                    sheet.thread_id.clone()
+                } else {
+                    self.threads
+                        .get(self.selected_thread_index)
+                        .map(|t| t.id.clone())
+                        .unwrap_or_default()
+                };
+                if !composer_tid.is_empty() {
+                    let composer_id = Id::new(("chat_composer_input", composer_tid));
+                    if let Some(mut st) = egui::TextEdit::load_state(ctx, composer_id) {
+                        let end_char = self.input_message.chars().count();
+                        let cc = egui::text::CCursor::new(end_char);
+                        st.cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(cc)));
+                        st.store(ctx, composer_id);
+                    }
+                }
                 if !sheet.uid.trim().is_empty() {
                     self.composer_mentions.push(crate::chat::ComposerMention {
                         uid: sheet.uid.clone(),
