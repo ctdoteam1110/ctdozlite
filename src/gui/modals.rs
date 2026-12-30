@@ -17263,11 +17263,8 @@ impl ZaloGuiApp {
 
                 ui.add_space(12.0);
 
-                let active_row_bg = if pal.is_dark {
-                    Color32::from_rgb(28, 56, 98) // Solid dark Zalo blue highlight (like Zalo PC screenshot)
-                } else {
-                    Color32::from_rgb(229, 241, 255)
-                };
+                let (active_row_bg, active_row_border, active_icon_fg, active_label_fg) =
+                    pal.contacts_active_nav_colors();
 
                 for (tab, icon, label) in [
                     (ContactsSubTab::Friends, lucide::USER, "Danh sách bạn bè"),
@@ -17293,6 +17290,18 @@ impl ZaloGuiApp {
                     if active {
                         ui.painter()
                             .rect_filled(row_r, CornerRadius::same(8), active_row_bg);
+                        ui.painter().rect_stroke(
+                            row_r,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0_f32, active_row_border),
+                            egui::StrokeKind::Middle,
+                        );
+                        let pill_rect = Rect::from_min_size(
+                            Pos2::new(row_r.left() + 3.0, row_r.center().y - 10.0),
+                            Vec2::new(3.0, 20.0),
+                        );
+                        ui.painter()
+                            .rect_filled(pill_rect, CornerRadius::same(2), pal.primary);
                     } else if row_resp.hovered() {
                         ui.painter()
                             .rect_filled(row_r, CornerRadius::same(8), pal.bg_hover);
@@ -17303,7 +17312,7 @@ impl ZaloGuiApp {
                         icon,
                         17.0,
                         if active {
-                            Color32::WHITE
+                            active_icon_fg
                         } else {
                             pal.text_secondary
                         },
@@ -17312,9 +17321,13 @@ impl ZaloGuiApp {
                         Pos2::new(row_r.left() + 44.0, row_r.center().y),
                         egui::Align2::LEFT_CENTER,
                         label,
-                        FontId::proportional(13.5),
                         if active {
-                            Color32::WHITE
+                            FontId::new(13.5, font_family_semibold())
+                        } else {
+                            FontId::proportional(13.5)
+                        },
+                        if active {
+                            active_label_fg
                         } else {
                             pal.text_primary
                         },
@@ -17818,19 +17831,25 @@ impl ZaloGuiApp {
                                 Vec2::new(ui.available_width(), 52.0),
                                 Sense::click(),
                             );
+                            let (active_bg, active_border, _, active_label_fg) =
+                                pal.contacts_active_nav_colors();
                             if is_sel {
-                                let active_bg = if pal.is_dark {
-                                    Color32::from_rgb(28, 56, 98)
-                                } else {
-                                    pal.primary.linear_multiply(0.16)
-                                };
                                 ui.painter()
                                     .rect_filled(row_rect, CornerRadius::same(8), active_bg);
                                 ui.painter().rect_stroke(
                                     row_rect,
                                     CornerRadius::same(8),
-                                    Stroke::new(1.0_f32, pal.primary.linear_multiply(0.55)),
+                                    Stroke::new(1.0_f32, active_border),
                                     egui::StrokeKind::Middle,
+                                );
+                                let pill_rect = Rect::from_min_size(
+                                    Pos2::new(row_rect.left() + 3.0, row_rect.center().y - 10.0),
+                                    Vec2::new(3.0, 20.0),
+                                );
+                                ui.painter().rect_filled(
+                                    pill_rect,
+                                    CornerRadius::same(2),
+                                    pal.primary,
                                 );
                             } else if row_resp.hovered() {
                                 ui.painter().rect_filled(
@@ -17855,8 +17874,8 @@ impl ZaloGuiApp {
                                 egui::Align2::LEFT_CENTER,
                                 truncate_chars(&resolved_name, 22),
                                 FontId::proportional(13.2),
-                                if is_sel && pal.is_dark {
-                                    Color32::WHITE
+                                if is_sel {
+                                    active_label_fg
                                 } else {
                                     pal.text_primary
                                 },
@@ -17875,11 +17894,7 @@ impl ZaloGuiApp {
                                 egui::Align2::LEFT_CENTER,
                                 sub_line,
                                 FontId::proportional(11.3),
-                                if is_sel && pal.is_dark {
-                                    Color32::from_rgb(190, 212, 248)
-                                } else {
-                                    pal.text_secondary
-                                },
+                                pal.text_secondary,
                             );
                             if row_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                                 self.feed_target_uid = prof.uid.clone();

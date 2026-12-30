@@ -65,6 +65,33 @@ impl ThemePalette {
         accent.gamma_multiply(if self.is_dark { 0.42 } else { 0.30 })
     }
 
+    /// Semantic colors for active navigation rows in Contacts and Feed sidebars (#473).
+    /// Returns `(bg_fill, border_color, icon_fg, label_fg)`.
+    pub(super) fn contacts_active_nav_colors(&self) -> (Color32, Color32, Color32, Color32) {
+        let icon_fg = if self.is_dark {
+            self.primary_hover
+        } else {
+            self.primary
+        };
+        let label_fg = if contrast_ratio(self.text_primary, self.bg_selected) >= 4.5 {
+            self.text_primary
+        } else {
+            let dark = Color32::from_rgb(15, 23, 42);
+            let light = Color32::WHITE;
+            if contrast_ratio(dark, self.bg_selected) >= contrast_ratio(light, self.bg_selected) {
+                dark
+            } else {
+                light
+            }
+        };
+        (
+            self.bg_selected,
+            self.soft_stroke(self.primary),
+            icon_fg,
+            label_fg,
+        )
+    }
+
     pub(super) fn stranger_fg(&self) -> Color32 {
         if self.is_dark {
             Color32::from_rgb(251, 146, 60)
@@ -451,6 +478,18 @@ impl ThemePalette {
                 } else {
                     Color32::from_rgb(15, 23, 42)
                 };
+                let tint_alpha = if self.is_dark { 0.22_f32 } else { 0.14_f32 };
+                let eff_alpha = (c.a() as f32 / 255.0) * tint_alpha;
+                let mix = |f: u8, b: u8| -> u8 {
+                    ((f as f32 * eff_alpha) + (b as f32 * (1.0 - eff_alpha)))
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                self.bg_selected = Color32::from_rgb(
+                    mix(c.r(), self.bg_sidebar.r()),
+                    mix(c.g(), self.bg_sidebar.g()),
+                    mix(c.b(), self.bg_sidebar.b()),
+                );
             }
         }
         if let Some(hex) = accent_hex {

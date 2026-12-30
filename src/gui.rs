@@ -206,6 +206,17 @@ pub use theme::{
     clickable_row_with_bg, emoji_to_tex_key, load_app_icon, load_app_icon_with_badge, lucide,
     render_tray_icon_with_badge, rounded_rect_perimeter_points, REACTION_LIST,
 };
+
+/// Resolve `(bg_fill, border_color, icon_fg, label_fg)` for active Contacts/Feed sidebar rows (#473).
+pub fn contacts_active_nav_colors_for_theme(
+    dark_mode: bool,
+    plugin: Option<&crate::theme_plugin::ThemePluginManifest>,
+    custom_primary: Option<&str>,
+) -> (Color32, Color32, Color32, Color32) {
+    let mut pal = ThemePalette::load_for_plugin(dark_mode, plugin);
+    pal.apply_custom_colors(custom_primary, None, None, None);
+    pal.contacts_active_nav_colors()
+}
 pub use worker::{decode_jxl_image, execute_edit_commit, EditCommitOutcome, WorkerCmd};
 #[cfg(windows)]
 pub use worker::{
