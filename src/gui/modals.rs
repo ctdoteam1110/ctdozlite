@@ -14706,15 +14706,16 @@ impl ZaloGuiApp {
                 self.input_message.push_str(&tag);
                 self.composer_prev_text = self.input_message.clone();
                 // Keep the caret after the appended tag instead of at its old
-                // index (in front of the tag name).
-                let composer_tid = if !sheet.thread_id.trim().is_empty() {
-                    sheet.thread_id.clone()
-                } else {
-                    self.threads
-                        .get(self.selected_thread_index)
-                        .map(|t| t.id.clone())
-                        .unwrap_or_default()
-                };
+                // index (in front of the tag name). Target the thread that
+                // owns the modified draft (the selected thread): `sheet` may
+                // still reference the previous thread if the user switched
+                // threads while it was open (e.g. via a Windows notification).
+                let composer_tid = self
+                    .threads
+                    .get(self.selected_thread_index)
+                    .map(|t| t.id.clone())
+                    .filter(|tid| !tid.trim().is_empty())
+                    .unwrap_or_else(|| sheet.thread_id.clone());
                 if !composer_tid.is_empty() {
                     let composer_id = Id::new(("chat_composer_input", composer_tid));
                     if let Some(mut st) = egui::TextEdit::load_state(ctx, composer_id) {

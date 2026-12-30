@@ -11090,10 +11090,15 @@ impl ZaloGuiApp {
                                                     &prev_before,
                                                     &self.input_message,
                                                 );
-                                            crate::chat::adjust_composer_mentions_for_text_edit(
+                                            // Cursor-aware: insertions sharing a prefix
+                                            // with an existing tag (e.g. "@Mai ..." ->
+                                            // "@Minh @Mai ...") must keep that tag's
+                                            // committed UID instead of dropping it.
+                                            crate::chat::adjust_composer_mentions_for_text_edit_with_cursor(
                                                 &mut self.composer_mentions,
                                                 &prev_before,
                                                 &self.input_message,
+                                                Some(new_cursor_char),
                                             );
                                             self.composer_prev_text =
                                                 self.input_message.clone();
@@ -14864,7 +14869,21 @@ impl ZaloGuiApp {
                                                 glyph,
                                             )
                                         {
+                                            let prev_before = self.input_message.clone();
                                             self.input_message = new_text;
+                                            self.composer_text_effect
+                                                .adjust_spans_for_text_edit(
+                                                    &prev_before,
+                                                    &self.input_message,
+                                                );
+                                            crate::chat::adjust_composer_mentions_for_text_edit_with_cursor(
+                                                &mut self.composer_mentions,
+                                                &prev_before,
+                                                &self.input_message,
+                                                Some(new_cursor_char),
+                                            );
+                                            self.composer_prev_text =
+                                                self.input_message.clone();
                                             if let Some(mut st) =
                                                 egui::TextEdit::load_state(ui.ctx(), composer_id)
                                             {
@@ -15239,7 +15258,20 @@ impl ZaloGuiApp {
                                 &glyph,
                             )
                         {
+                            let prev_before = self.input_message.clone();
                             self.input_message = new_text;
+                            self.composer_text_effect
+                                .adjust_spans_for_text_edit(
+                                    &prev_before,
+                                    &self.input_message,
+                                );
+                            crate::chat::adjust_composer_mentions_for_text_edit_with_cursor(
+                                &mut self.composer_mentions,
+                                &prev_before,
+                                &self.input_message,
+                                Some(new_cursor_char),
+                            );
+                            self.composer_prev_text = self.input_message.clone();
                             if let Some(mut st) =
                                 egui::TextEdit::load_state(ui.ctx(), composer_id)
                             {
