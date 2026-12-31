@@ -681,6 +681,32 @@ pub fn image_viewer_fetch_exhausted(
     has_any && thumb_done && hd_done
 }
 
+/// Returns `true` when the image viewer should request its HD texture.
+///
+/// Independent of thumbnail texture availability or loading state so restoring from the tray
+/// (or evicting the HD texture while the thumbnail remains) always reloads full resolution
+/// without looping while already loading or blocked.
+pub fn image_viewer_should_request_hd(
+    hd_tex_key: Option<&str>,
+    full_url: &str,
+    sticker_textures: &HashMap<String, TextureHandle>,
+    loading_stickers: &HashSet<String>,
+    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
+    now: std::time::Instant,
+) -> bool {
+    if full_url.is_empty() {
+        return false;
+    }
+    match hd_tex_key {
+        Some(hk) => {
+            !sticker_textures.contains_key(hk)
+                && !loading_stickers.contains(hk)
+                && crate::gui::can_attempt_sticker_fetch(failed_stickers, hk, now)
+        }
+        None => true,
+    }
+}
+
 /// Zoom change per wheel notch in the image viewer, the same step as the toolbar buttons.
 pub const IMAGE_VIEWER_WHEEL_ZOOM_STEP: f32 = 0.25;
 
@@ -14712,15 +14738,16 @@ impl ZaloGuiApp {
                 self.input_message.push_str(&tag);
                 self.composer_prev_text = self.input_message.clone();
                 // Keep the caret after the appended tag instead of at its old
-                // index (in front of the tag name).
-                let composer_tid = if !sheet.thread_id.trim().is_empty() {
-                    sheet.thread_id.clone()
-                } else {
-                    self.threads
-                        .get(self.selected_thread_index)
-                        .map(|t| t.id.clone())
-                        .unwrap_or_default()
-                };
+                // index (in front of the tag name). Target the thread that
+                // owns the modified draft (the selected thread): `sheet` may
+                // still reference the previous thread if the user switched
+                // threads while it was open (e.g. via a Windows notification).
+                let composer_tid = self
+                    .threads
+                    .get(self.selected_thread_index)
+                    .map(|t| t.id.clone())
+                    .filter(|tid| !tid.trim().is_empty())
+                    .unwrap_or_else(|| sheet.thread_id.clone());
                 if !composer_tid.is_empty() {
                     let composer_id = Id::new(("chat_composer_input", composer_tid));
                     if let Some(mut st) = egui::TextEdit::load_state(ctx, composer_id) {
@@ -14855,6 +14882,27 @@ impl ZaloGuiApp {
             screen_rect.max,
         );
         let mut should_close = false;
+
+        if image_viewer_should_request_hd(
+            viewer.hd_tex_key.as_deref(),
+            &viewer.full_url,
+            &self.sticker_textures,
+            &self.loading_stickers,
+            &self.failed_stickers,
+            crate::clock::monotonic_now(),
+        ) {
+            viewer.hd_tex_key = self.request_hd_texture(&viewer.full_url);
+        }
+        if !self.sticker_textures.contains_key(&viewer.tex_key) {
+            if let Some(thumb_url) = viewer
+                .gallery
+                .get(viewer.gallery_index)
+                .filter(|g| g.tex_key == viewer.tex_key && !g.thumb_url.is_empty())
+                .map(|g| g.thumb_url.as_str())
+            {
+                self.request_sticker_image(viewer.tex_key.clone(), thumb_url.to_string());
+            }
+        }
 
         // Without an HD file (expired link, unsupported host) show the saved preview at full
         // size: the chat texture is only as large as the bubble.
@@ -15026,32 +15074,39 @@ impl ZaloGuiApp {
                         );
                         if retry_resp.clicked() {
                             self.failed_stickers.remove(&viewer.tex_key);
+                            self.failed_sticker_deadlines.remove(&viewer.tex_key);
                             self.loading_stickers.remove(&viewer.tex_key);
                             self.failed_stickers.remove(&preview_key);
+                            self.failed_sticker_deadlines.remove(&preview_key);
                             self.loading_stickers.remove(&preview_key);
                             if let Some(hk) = viewer.hd_tex_key.take() {
                                 self.failed_stickers.remove(&hk);
+                                self.failed_sticker_deadlines.remove(&hk);
                                 self.loading_stickers.remove(&hk);
                             }
-                            if let Some(g) = viewer
+                            let matching_thumb_url = viewer
                                 .gallery
                                 .get(viewer.gallery_index)
-                                .filter(|g| !g.thumb_url.is_empty())
-                            {
-                                self.request_sticker_image(
+                                .filter(|g| g.tex_key == viewer.tex_key && !g.thumb_url.is_empty())
+                                .map(|g| g.thumb_url.clone());
+                            if let Some(ref thumb_url) = matching_thumb_url {
+                                self.request_sticker_image_retry(
                                     viewer.tex_key.clone(),
-                                    g.thumb_url.clone(),
+                                    thumb_url.clone(),
                                 );
                             }
-                            viewer.hd_tex_key = self.request_hd_texture(&viewer.full_url);
+                            viewer.hd_tex_key =
+                                self.request_hd_texture_with_retry(&viewer.full_url, true);
+                            if viewer.hd_tex_key.is_none() {
+                                let preview_url = matching_thumb_url
+                                    .unwrap_or_else(|| crate::gui::SAVED_PREVIEW_URL.to_string());
+                                self.request_sticker_image_retry(
+                                    preview_key.clone(),
+                                    preview_url,
+                                );
+                            }
                         }
                     } else {
-                        if viewer.hd_tex_key.is_none()
-                            && !viewer.full_url.is_empty()
-                            && !self.loading_stickers.contains(&viewer.tex_key)
-                        {
-                            viewer.hd_tex_key = self.request_hd_texture(&viewer.full_url);
-                        }
                         painter.text(
                             img_rect.center(),
                             egui::Align2::CENTER_CENTER,
@@ -17269,11 +17324,8 @@ impl ZaloGuiApp {
 
                 ui.add_space(12.0);
 
-                let active_row_bg = if pal.is_dark {
-                    Color32::from_rgb(28, 56, 98) // Solid dark Zalo blue highlight (like Zalo PC screenshot)
-                } else {
-                    Color32::from_rgb(229, 241, 255)
-                };
+                let (active_row_bg, active_row_border, active_icon_fg, active_label_fg) =
+                    pal.contacts_active_nav_colors();
 
                 for (tab, icon, label) in [
                     (ContactsSubTab::Friends, lucide::USER, "Danh sách bạn bè"),
@@ -17299,6 +17351,18 @@ impl ZaloGuiApp {
                     if active {
                         ui.painter()
                             .rect_filled(row_r, CornerRadius::same(8), active_row_bg);
+                        ui.painter().rect_stroke(
+                            row_r,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0_f32, active_row_border),
+                            egui::StrokeKind::Middle,
+                        );
+                        let pill_rect = Rect::from_min_size(
+                            Pos2::new(row_r.left() + 3.0, row_r.center().y - 10.0),
+                            Vec2::new(3.0, 20.0),
+                        );
+                        ui.painter()
+                            .rect_filled(pill_rect, CornerRadius::same(2), pal.primary);
                     } else if row_resp.hovered() {
                         ui.painter()
                             .rect_filled(row_r, CornerRadius::same(8), pal.bg_hover);
@@ -17309,7 +17373,7 @@ impl ZaloGuiApp {
                         icon,
                         17.0,
                         if active {
-                            Color32::WHITE
+                            active_icon_fg
                         } else {
                             pal.text_secondary
                         },
@@ -17318,9 +17382,13 @@ impl ZaloGuiApp {
                         Pos2::new(row_r.left() + 44.0, row_r.center().y),
                         egui::Align2::LEFT_CENTER,
                         label,
-                        FontId::proportional(13.5),
                         if active {
-                            Color32::WHITE
+                            FontId::new(13.5, font_family_semibold())
+                        } else {
+                            FontId::proportional(13.5)
+                        },
+                        if active {
+                            active_label_fg
                         } else {
                             pal.text_primary
                         },
@@ -17824,19 +17892,25 @@ impl ZaloGuiApp {
                                 Vec2::new(ui.available_width(), 52.0),
                                 Sense::click(),
                             );
+                            let (active_bg, active_border, _, active_label_fg) =
+                                pal.contacts_active_nav_colors();
                             if is_sel {
-                                let active_bg = if pal.is_dark {
-                                    Color32::from_rgb(28, 56, 98)
-                                } else {
-                                    pal.primary.linear_multiply(0.16)
-                                };
                                 ui.painter()
                                     .rect_filled(row_rect, CornerRadius::same(8), active_bg);
                                 ui.painter().rect_stroke(
                                     row_rect,
                                     CornerRadius::same(8),
-                                    Stroke::new(1.0_f32, pal.primary.linear_multiply(0.55)),
+                                    Stroke::new(1.0_f32, active_border),
                                     egui::StrokeKind::Middle,
+                                );
+                                let pill_rect = Rect::from_min_size(
+                                    Pos2::new(row_rect.left() + 3.0, row_rect.center().y - 10.0),
+                                    Vec2::new(3.0, 20.0),
+                                );
+                                ui.painter().rect_filled(
+                                    pill_rect,
+                                    CornerRadius::same(2),
+                                    pal.primary,
                                 );
                             } else if row_resp.hovered() {
                                 ui.painter().rect_filled(
@@ -17861,8 +17935,8 @@ impl ZaloGuiApp {
                                 egui::Align2::LEFT_CENTER,
                                 truncate_chars(&resolved_name, 22),
                                 FontId::proportional(13.2),
-                                if is_sel && pal.is_dark {
-                                    Color32::WHITE
+                                if is_sel {
+                                    active_label_fg
                                 } else {
                                     pal.text_primary
                                 },
@@ -17881,11 +17955,7 @@ impl ZaloGuiApp {
                                 egui::Align2::LEFT_CENTER,
                                 sub_line,
                                 FontId::proportional(11.3),
-                                if is_sel && pal.is_dark {
-                                    Color32::from_rgb(190, 212, 248)
-                                } else {
-                                    pal.text_secondary
-                                },
+                                pal.text_secondary,
                             );
                             if row_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                                 self.feed_target_uid = prof.uid.clone();
@@ -18036,6 +18106,7 @@ impl ZaloGuiApp {
                                 let _ = tx.send(WorkerCmd::FetchStickerImage {
                                     key: ckey.clone(),
                                     url: prof.cover_url.clone(),
+                                    force_retry: false,
                                     account_epoch: crate::account_manager::account_epoch(),
                                 });
                             }
@@ -18343,6 +18414,7 @@ impl ZaloGuiApp {
                                     let _ = tx.send(WorkerCmd::FetchStickerImage {
                                         key: mkey.clone(),
                                         url: m.thumbnail.clone(),
+                                        force_retry: false,
                                         account_epoch: crate::account_manager::account_epoch(),
                                     });
                                 }
@@ -18453,6 +18525,7 @@ impl ZaloGuiApp {
                                                     let _ = tx.send(WorkerCmd::FetchStickerImage {
                                                         key: mkey.clone(),
                                                         url: m.thumbnail.clone(),
+                                                        force_retry: false,
                                                         account_epoch: crate::account_manager::account_epoch(),
                                                     });
                                                 }
@@ -18713,6 +18786,7 @@ impl ZaloGuiApp {
                                 let _ = tx.send(WorkerCmd::FetchStickerImage {
                                     key: tkey.clone(),
                                     url: item.thumbnail.clone(),
+                                    force_retry: false,
                                     account_epoch: crate::account_manager::account_epoch(),
                                 });
                             }

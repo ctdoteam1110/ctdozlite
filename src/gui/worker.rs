@@ -1036,6 +1036,7 @@ pub enum WorkerCmd {
         paths: Vec<std::path::PathBuf>,
         caption: String,
         original_hd: bool,
+        quoted: Option<crate::chat::ChatMessage>,
     },
     TriggerScreenshot { thread_id: String, generation: u64 },
     SendVoice {
@@ -1064,6 +1065,7 @@ pub enum WorkerCmd {
     FetchStickerImage {
         key: String,
         url: String,
+        force_retry: bool,
         /// `account_epoch()` when the request was made.
         account_epoch: u64,
     },
@@ -3975,6 +3977,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 ));
                 let media_fetch_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
                 let video_thumb_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+                let failed_image_decodes = std::sync::Arc::new(std::sync::Mutex::new(
+                    FailedImageDecodeCache::new(
+                        MAX_FAILED_IMAGE_DECODE_ENTRIES,
+                        FAILED_IMAGE_DECODE_COOLDOWN,
+                    ),
+                ));
                 #[derive(Clone, Copy)]
                 struct HistoryLoadRequest {
                     is_group: bool,
@@ -8091,20 +8099,27 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let old_id = old_msg.id.clone();
                                 let old_ts = old_msg.ts;
                                 let old_text = old_msg.text.clone();
-                                let client_id = crate::chat::next_client_message_id();
+                                let fallback_client_id = crate::chat::next_client_message_id();
+                                let sent_client_id =
+                                    std::sync::atomic::AtomicU64::new(fallback_client_id);
                                 let outcome = execute_edit_commit(
                                     &old_id,
-                                    client_id,
+                                    fallback_client_id,
                                     || crate::chat::recall_message(&s, &to_id, is_group, &old_msg),
                                     || async {
+                                        let send_cid = crate::chat::next_client_message_id();
+                                        sent_client_id.store(
+                                            send_cid,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                         if is_group {
                                             crate::chat::send_group_message_with_client_id(
-                                                &s, &to_id, &new_text, client_id,
+                                                &s, &to_id, &new_text, send_cid,
                                             )
                                             .await
                                         } else {
                                             crate::chat::send_message_with_client_id(
-                                                &s, &to_id, &new_text, client_id,
+                                                &s, &to_id, &new_text, send_cid,
                                             )
                                             .await
                                         }
@@ -8113,12 +8128,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 .await;
                                 match outcome {
                                     EditCommitOutcome::Edited { new_msg_id } => {
+                                        let final_cid = sent_client_id
+                                            .load(std::sync::atomic::Ordering::SeqCst);
                                         let _ = gui_tx_clone.send(GuiEvent::MessageEdited {
                                             thread_id: to_id,
                                             old_msg_id: old_id,
                                             old_text,
                                             new_text,
                                             new_msg_id,
+                                            client_message_id: final_cid.to_string(),
                                             new_ts: chrono::Utc::now().timestamp_millis(),
                                         });
                                     }
@@ -8333,6 +8351,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key: format!("zinst_{msg_id}"),
                                         permanent: false,
+                                        retry_after: None,
                                     });
                                 }
                                 ctx_clone.request_repaint();
@@ -8363,12 +8382,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx.request_repaint();
                             });
                         }
-                        WorkerCmd::FetchStickerImage { key, url, account_epoch } => {
+                        WorkerCmd::FetchStickerImage {
+                            key,
+                            url,
+                            force_retry,
+                            account_epoch,
+                        } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             let decode_sem = media_decode_sem.clone();
                             let fetch_sem = media_fetch_sem.clone();
+                            let failed_decode_cache = failed_image_decodes.clone();
                             if key.starts_with("stk_99901_") {
                                 if let Some(sid) = key
                                     .strip_prefix("stk_99901_")
@@ -8397,6 +8422,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                 }
                             }
+                            if force_retry {
+                                failed_decode_cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clear_key(&key);
+                            } else if let Some(retry_after) = failed_decode_suppression_deadline(
+                                &failed_decode_cache,
+                                &key,
+                                crate::clock::monotonic_now(),
+                            ) {
+                                let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                    key,
+                                    permanent: true,
+                                    retry_after: Some(retry_after),
+                                });
+                                ctx_clone.request_repaint();
+                                continue;
+                            }
                             tokio::spawn(async move {
                                 let cache_dir = if key.starts_with("hd_") {
                                     crate::storage_manager::ensure_media_category_dir(
@@ -8408,264 +8451,43 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 };
                                 let cache_path =
                                     cache_dir.join(format!("{}.png", preview_cache_key(&key)));
-
-                                let local_photo = preview_cache_key(&key).starts_with("thumb_")
-                                    && !url.starts_with("http://")
-                                    && !url.starts_with("https://");
-                                let cache_read_path = cache_path.clone();
-                                let cached_disk = tokio::task::spawn_blocking(move || {
-                                    if local_photo {
-                                        return None;
-                                    }
-                                    std::fs::read(&cache_read_path).ok()
-                                })
-                                .await
-                                .ok()
-                                .flatten();
-                                let (bytes_opt, from_network, permanent_fail, decode_hint) =
-                                    if let Some(disk_bytes) = cached_disk {
-                                        (Some(disk_bytes), false, false, url.clone())
-                                    } else if !url.starts_with("http://")
-                                        && !url.starts_with("https://")
-                                    {
-                                        let file_path = url
-                                            .strip_prefix("local://")
-                                            .unwrap_or(&url)
-                                            .to_string();
-                                        let local_copy = local_photo.then(|| cache_path.clone());
-                                        let local_bytes = tokio::task::spawn_blocking(move || {
-                                            read_local_photo(
-                                                std::path::Path::new(&file_path),
-                                                local_copy.as_deref(),
-                                            )
-                                        })
-                                        .await
-                                        .ok()
-                                        .flatten();
-                                        (local_bytes, false, false, url.clone())
-                                    } else {
-                                        let Ok(_fetch_permit) = fetch_sem.acquire_owned().await else {
-                                            return;
-                                        };
-                                        let client = session_clone.lock().await.http.clone();
-                                        let fetch_url = crate::store::jxl_to_jpg_url(&url);
-                                        let photo_preview = key.starts_with("thumb_");
-                                        let log_response = |status: reqwest::StatusCode| {
-                                            if photo_preview {
-                                                crate::logger::log_sync(&format!(
-                                                    "image preview request failed: HTTP {}",
-                                                    status.as_u16()
-                                                ));
-                                            }
-                                        };
-                                        let mut permanent = false;
-                                        let mut hint = fetch_url.clone();
-                                        let mut body = match client
-                                            .get(&fetch_url)
-                                            .timeout(std::time::Duration::from_secs(12))
-                                            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-                                            .header("Referer", crate::endpoints::CHAT_REFERER)
-                                            .send()
-                                            .await
-                                        {
-                                            Ok(resp) if resp.status().is_success() => {
-                                                resp.bytes().await.ok()
-                                            }
-                                            Ok(resp) => {
-                                                log_response(resp.status());
-                                                if matches!(resp.status().as_u16(), 403 | 404 | 410) {
-                                                    permanent = true;
-                                                }
-                                                None
-                                            }
-                                            Err(err) => {
-                                                if photo_preview {
-                                                    crate::logger::log_sync(if err.is_timeout() {
-                                                        "image preview request timed out"
-                                                    } else {
-                                                        "image preview request failed before HTTP response"
-                                                    });
-                                                }
-                                                None
-                                            }
-                                        };
-                                        if body.is_none() && fetch_url != url {
-                                            hint = url.clone();
-                                            body = match client
-                                                .get(&url)
-                                                .timeout(std::time::Duration::from_secs(12))
-                                                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-                                                .header("Referer", crate::endpoints::CHAT_REFERER)
-                                                .send()
-                                                .await
-                                            {
-                                                Ok(resp) if resp.status().is_success() => {
-                                                    permanent = false;
-                                                    resp.bytes().await.ok()
-                                                }
-                                                Ok(resp) => {
-                                                    log_response(resp.status());
-                                                    if !matches!(resp.status().as_u16(), 403 | 404 | 410) {
-                                                        permanent = false;
-                                                    }
-                                                    None
-                                                }
-                                                Err(_) => {
-                                                    permanent = false;
-                                                    None
-                                                }
-                                            };
-                                        }
-                                        (body.map(|b| b.to_vec()), true, permanent, hint)
-                                    };
-                                let Some(bytes) = bytes_opt else {
-                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
-                                        key,
-                                        permanent: permanent_fail,
-                                    });
-                                    ctx_clone.request_repaint();
-                                    return;
-                                };
-
-                                let Ok(_decode_permit) = decode_sem.acquire_owned().await else {
-                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
-                                        key,
-                                        permanent: false,
-                                    });
-                                    ctx_clone.request_repaint();
-                                    return;
-                                };
-                                let fail_tx = gui_tx_clone.clone();
-                                let fail_ctx = ctx_clone.clone();
-                                let fail_key = key.clone();
-                                let join_res = tokio::task::spawn_blocking(move || {
-                                    let _permit_guard = _decode_permit;
-                                    let is_svg = bytes.len() >= 5
-                                        && (bytes.starts_with(b"<svg")
-                                            || bytes.starts_with(b"<?xml")
-                                            || bytes.windows(5).any(|w| w == b"<svg "));
-                                    if is_svg {
-                                        // SVG không decode được bằng image crate: fail vĩnh viễn,
-                                        // không xoá cache, bubble hiển thị link fallback (#5508).
-                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
-                                            key,
-                                            permanent: true,
-                                        });
-                                        ctx_clone.request_repaint();
-                                        return;
-                                    }
-                                    let decoded = decode_image_with_fallback(&bytes, &decode_hint)
-                                        .or_else(|| {
-                                            // The original was damaged after sending.
-                                            let copy = local_photo
-                                                .then(|| std::fs::read(&cache_path).ok())
-                                                .flatten()?;
-                                            decode_image_with_fallback(&copy, "")
-                                        });
-                                    let Some((mut dyn_img, transcoded_png)) = decoded else {
-                                        if key.starts_with("thumb_") {
-                                            crate::logger::log_sync("image preview decode failed");
-                                        }
-                                        if !from_network && !local_photo {
-                                            let _ = std::fs::remove_file(&cache_path);
-                                        }
-                                        // Decode failures stay transient: the photo selector
-                                        // falls back at once while bounded retries continue (#432).
-                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
-                                            key,
-                                            permanent: false,
-                                        });
-                                        ctx_clone.request_repaint();
-                                        return;
-                                    };
-                                    if from_network {
-                                        let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
-                                        write_cache_bytes_atomically(&cache_path, to_cache);
-                                    } else if let Some(png_bytes) =
-                                        transcoded_png.as_deref().filter(|_| !local_photo)
-                                    {
-                                        // Upgrade legacy JXL cache entries to PNG (#432).
-                                        write_cache_bytes_atomically(&cache_path, png_bytes);
-                                    }
-                                    let density = ctx_clone.pixels_per_point();
-                                    let max_dim = target_decode_max_dim(&key);
-                                    let oversized =
-                                        dyn_img.width() > max_dim || dyn_img.height() > max_dim;
-                                    if key.starts_with("thumb_") {
-                                        if local_photo {
-                                            let copy = if oversized {
-                                                dyn_img.thumbnail(max_dim, max_dim)
-                                            } else {
-                                                dyn_img.clone()
-                                            };
-                                            keep_local_photo_copy(&cache_path, &copy, account_epoch);
-                                        }
-                                        dyn_img =
-                                            fit_chat_preview(dyn_img, density);
-                                    } else if oversized && !key.starts_with("ava_") {
-                                        dyn_img = dyn_img.thumbnail(max_dim, max_dim);
-                                    }
-                                    {
-                                        let mut rgba = dyn_img.to_rgba8();
-                                        // Apply smooth anti-aliased circular alpha mask for avatar textures (`ava_*`)
-                                        if key.starts_with("ava_") {
-                                            let side = rgba.width().min(rgba.height()).clamp(32, 160);
-                                            let x0 = (rgba.width() - side) / 2;
-                                            let y0 = (rgba.height() - side) / 2;
-                                            let cropped = image::imageops::crop_imm(
-                                                &rgba, x0, y0, side, side,
-                                            )
-                                            .to_image();
-                                            rgba = if side > 128 {
-                                                image::imageops::resize(
-                                                    &cropped,
-                                                    128,
-                                                    128,
-                                                    image::imageops::FilterType::Triangle,
-                                                )
-                                            } else {
-                                                cropped
-                                            };
-                                            let w = rgba.width() as f32;
-                                            let h = rgba.height() as f32;
-                                            let cx = (w - 1.0) * 0.5;
-                                            let cy = (h - 1.0) * 0.5;
-                                            let r = w.min(h) * 0.5;
-                                            for (x, y, px) in rgba.enumerate_pixels_mut() {
-                                                let dx = x as f32 - cx;
-                                                let dy = y as f32 - cy;
-                                                let dist = (dx * dx + dy * dy).sqrt();
-                                                if dist > r {
-                                                    px[3] = 0;
-                                                } else if dist > r - 1.4 {
-                                                    let cov = ((r - dist) / 1.4).clamp(0.0, 1.0);
-                                                    px[3] = (px[3] as f32 * cov) as u8;
-                                                }
-                                            }
-                                        }
-                                        let size =
-                                            [rgba.width() as usize, rgba.height() as usize];
-                                        let pixels = rgba.as_flat_samples();
-                                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                                            size,
-                                            pixels.as_slice(),
-                                        );
+                                let density = ctx_clone.pixels_per_point();
+                                let outcome = fetch_and_decode_image_preview(
+                                    ImagePreviewFetchContext {
+                                        http_client: PreviewHttpClient::Session(session_clone),
+                                        cache_path,
+                                        key: key.clone(),
+                                        url,
+                                        force_retry,
+                                        account_epoch,
+                                        pixels_per_point: density,
+                                        decode_sem,
+                                        fetch_sem,
+                                        failed_decode_cache,
+                                    },
+                                    || crate::logger::log_sync("image preview decode failed"),
+                                )
+                                .await;
+                                match outcome {
+                                    ImagePreviewFetchOutcome::Ready(image) => {
                                         let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
                                             key,
-                                            image: color_img,
+                                            image,
                                             decoded_for: Some(density),
                                         });
-                                        ctx_clone.request_repaint();
                                     }
-                                })
-                                .await;
-                                if join_res.is_err() {
-                                    let _ = fail_tx.send(GuiEvent::StickerImageFailed {
-                                        key: fail_key,
-                                        permanent: false,
-                                    });
-                                    fail_ctx.request_repaint();
+                                    ImagePreviewFetchOutcome::Failed {
+                                        permanent,
+                                        retry_after,
+                                    } => {
+                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                            key,
+                                            permanent,
+                                            retry_after,
+                                        });
+                                    }
                                 }
+                                ctx_clone.request_repaint();
                             });
                         }
                         WorkerCmd::FetchMapPreview {
@@ -9005,6 +8827,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             paths,
                             caption,
                             original_hd,
+                            quoted,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -9122,36 +8945,65 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 if caption_idx.is_none() && !caption.trim().is_empty() {
                                     let s = session_clone.lock().await.clone();
                                     let client_id = crate::chat::next_client_message_id();
-                                    let res = if is_group {
-                                        crate::chat::send_group_message_with_client_id(
-                                            &s, &to_id, &caption, client_id,
+                                    if let Some(quoted) = quoted {
+                                        match crate::chat::send_quote_message_with_mentions_and_client_id(
+                                            &s, &to_id, &caption, &quoted, is_group, &[], client_id,
                                         )
                                         .await
-                                    } else {
-                                        crate::chat::send_message_with_client_id(
-                                            &s, &to_id, &caption, client_id,
-                                        )
-                                        .await
-                                    };
-                                    match res {
-                                        Ok(resp) => {
-                                            let _ = gui_tx_clone.send(GuiEvent::MessageSent {
-                                                client_message_id: client_id.to_string(),
-                                                thread_id: to_id,
-                                                text: caption,
-                                                msg_id: extract_msg_id(&resp),
-                                                mentions: Vec::new(),
-                                            });
+                                        {
+                                            Ok(resp) => {
+                                                let _ = gui_tx_clone.send(GuiEvent::QuoteSent {
+                                                    client_message_id: client_id.to_string(),
+                                                    thread_id: to_id,
+                                                    text: caption,
+                                                    msg_id: extract_msg_id(&resp),
+                                                    quoted,
+                                                    mentions: Vec::new(),
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let err_s = e.to_string();
+                                                crate::logger::log_error("gui::send_caption_quote", &err_s);
+                                                let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                                    thread_id: to_id,
+                                                    text: caption,
+                                                    error: err_s,
+                                                    mentions: Vec::new(),
+                                                });
+                                            }
                                         }
-                                        Err(e) => {
-                                            let err_s = e.to_string();
-                                            crate::logger::log_error("gui::send_caption", &err_s);
-                                            let _ = gui_tx_clone.send(GuiEvent::SendFailed {
-                                                thread_id: to_id,
-                                                text: caption,
-                                                error: err_s,
-                                                mentions: Vec::new(),
-                                            });
+                                    } else {
+                                        let res = if is_group {
+                                            crate::chat::send_group_message_with_client_id(
+                                                &s, &to_id, &caption, client_id,
+                                            )
+                                            .await
+                                        } else {
+                                            crate::chat::send_message_with_client_id(
+                                                &s, &to_id, &caption, client_id,
+                                            )
+                                            .await
+                                        };
+                                        match res {
+                                            Ok(resp) => {
+                                                let _ = gui_tx_clone.send(GuiEvent::MessageSent {
+                                                    client_message_id: client_id.to_string(),
+                                                    thread_id: to_id,
+                                                    text: caption,
+                                                    msg_id: extract_msg_id(&resp),
+                                                    mentions: Vec::new(),
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let err_s = e.to_string();
+                                                crate::logger::log_error("gui::send_caption", &err_s);
+                                                let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                                    thread_id: to_id,
+                                                    text: caption,
+                                                    error: err_s,
+                                                    mentions: Vec::new(),
+                                                });
+                                            }
                                         }
                                     }
                                     ctx_clone.request_repaint();
@@ -10724,23 +10576,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     crate::doc_preview::MAX_PREVIEW_PAGES,
                                                 )
                                             };
-                                            let thumb = page_pngs.first().and_then(|png| {
-                                                let dyn_img = image::load_from_memory(png).ok()?;
-                                                let small = if dyn_img.width() > 360 || dyn_img.height() > 480 {
-                                                    dyn_img.thumbnail(360, 480)
-                                                } else {
-                                                    dyn_img
-                                                };
-                                                let rgba = small.to_rgba8();
-                                                let size = [
-                                                    rgba.width() as usize,
-                                                    rgba.height() as usize,
-                                                ];
-                                                Some(egui::ColorImage::from_rgba_unmultiplied(
-                                                    size,
-                                                    rgba.as_flat_samples().as_slice(),
-                                                ))
-                                            });
+                                            let thumb = page_pngs
+                                                .first()
+                                                .and_then(|png| {
+                                                    super::decode_doc_preview_thumb_from_png(png)
+                                                });
                                             let pages_png: Vec<Box<[u8]>> = page_pngs
                                                 .into_iter()
                                                 .map(Vec::into_boxed_slice)
@@ -10827,6 +10667,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
                                         permanent: false,
+                                        retry_after: None,
                                     });
                                     ctx_clone.request_repaint();
                                     return;
@@ -10835,6 +10676,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
                                         permanent: false,
+                                        retry_after: None,
                                     });
                                     ctx_clone.request_repaint();
                                     return;
@@ -10916,6 +10758,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
                                         permanent: permanent_fail,
+                                        retry_after: None,
                                     });
                                     ctx_clone.request_repaint();
                                     return;
@@ -10925,6 +10768,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
                                         permanent: false,
+                                        retry_after: None,
                                     });
                                     ctx_clone.request_repaint();
                                     return;
@@ -10946,6 +10790,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
                                         permanent: false,
+                                        retry_after: None,
                                     });
                                     ctx_clone.request_repaint();
                                     return;
@@ -11881,6 +11726,887 @@ pub(crate) fn target_decode_max_dim(key: &str) -> u32 {
     }
 }
 
+/// Maximum number of failed-decode image preview keys tracked in worker memory.
+const MAX_FAILED_IMAGE_DECODE_ENTRIES: usize = 512;
+/// Suppression window before a key whose downloaded payload failed to decode may be retried.
+const FAILED_IMAGE_DECODE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+#[derive(Clone, Copy, Debug)]
+struct FailedDecodeEntry {
+    failed_at: std::time::Instant,
+    touch_seq: u64,
+    logged: bool,
+}
+
+/// Bounded LRU suppression table for image previews whose payload failed to decode.
+///
+/// Prevents repeated re-download, re-decode (including `ffmpeg` spawns), and log spam for
+/// corrupted or unsupported image formats while keeping worker memory strictly bounded.
+#[doc(hidden)]
+pub struct FailedImageDecodeCache {
+    max_entries: usize,
+    cooldown: std::time::Duration,
+    next_seq: u64,
+    entries: std::collections::HashMap<String, FailedDecodeEntry>,
+    order: std::collections::VecDeque<(String, u64)>,
+}
+
+impl FailedImageDecodeCache {
+    pub fn new(max_entries: usize, cooldown: std::time::Duration) -> Self {
+        Self {
+            max_entries,
+            cooldown,
+            next_seq: 0,
+            entries: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        let limit = self.max_entries.saturating_mul(4).max(16);
+        if self.order.len() > limit {
+            self.order.retain(|(k, seq)| {
+                self.entries
+                    .get(k)
+                    .is_some_and(|entry| entry.touch_seq == *seq)
+            });
+        }
+    }
+
+    /// Returns the expiry deadline while `key` is within its failed-decode suppression window,
+    /// refreshing its LRU recency so hot failing keys remain suppressed.
+    pub fn suppression_deadline(
+        &mut self,
+        key: &str,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        let &entry = self.entries.get(key)?;
+        if now.saturating_duration_since(entry.failed_at) >= self.cooldown {
+            self.entries.remove(key);
+            return None;
+        }
+        let seq = self.bump_seq();
+        if let Some(slot) = self.entries.get_mut(key) {
+            slot.touch_seq = seq;
+        }
+        self.order.push_back((key.to_owned(), seq));
+        self.compact_order_if_needed();
+        entry.failed_at.checked_add(self.cooldown)
+    }
+
+    /// Returns `true` while `key` is within its failed-decode suppression window,
+    /// refreshing its LRU recency so hot failing keys remain suppressed.
+    pub fn is_suppressed(&mut self, key: &str, now: std::time::Instant) -> bool {
+        self.suppression_deadline(key, now).is_some()
+    }
+
+    /// Records a decode failure for `key`, evicting the least-recently-used entry if at capacity.
+    ///
+    /// Returns `(should_log, retry_after)` where `should_log` is true at most once per suppression
+    /// window and `retry_after` is the deadline when this suppression window expires.
+    pub fn record_failure_with_deadline(
+        &mut self,
+        key: &str,
+        now: std::time::Instant,
+    ) -> (bool, Option<std::time::Instant>) {
+        if self.max_entries == 0 || self.cooldown.is_zero() {
+            return (true, None);
+        }
+        let seq = self.bump_seq();
+        if let Some(existing) = self.entries.get_mut(key) {
+            let within_cooldown = now.saturating_duration_since(existing.failed_at) < self.cooldown;
+            let should_log = !within_cooldown || !existing.logged;
+            if !within_cooldown {
+                existing.failed_at = now;
+            }
+            let deadline = existing.failed_at.checked_add(self.cooldown);
+            existing.logged = true;
+            existing.touch_seq = seq;
+            self.order.push_back((key.to_owned(), seq));
+            self.compact_order_if_needed();
+            return (should_log, deadline);
+        }
+
+        while self.entries.len() >= self.max_entries {
+            if let Some((candidate_key, candidate_seq)) = self.order.pop_front() {
+                if self
+                    .entries
+                    .get(&candidate_key)
+                    .is_some_and(|entry| entry.touch_seq == candidate_seq)
+                {
+                    self.entries.remove(&candidate_key);
+                }
+            } else if let Some(any_key) = self.entries.keys().next().cloned() {
+                self.entries.remove(&any_key);
+            } else {
+                break;
+            }
+        }
+
+        self.entries.insert(
+            key.to_owned(),
+            FailedDecodeEntry {
+                failed_at: now,
+                touch_seq: seq,
+                logged: true,
+            },
+        );
+        self.order.push_back((key.to_owned(), seq));
+        self.compact_order_if_needed();
+        (true, now.checked_add(self.cooldown))
+    }
+
+    /// Records a decode failure for `key`, evicting the least-recently-used entry if at capacity.
+    ///
+    /// Returns `true` when the failure should be logged (at most once per suppression window).
+    pub fn record_failure(&mut self, key: &str, now: std::time::Instant) -> bool {
+        self.record_failure_with_deadline(key, now).0
+    }
+
+    pub fn clear_key(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn order_len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageBytesSource {
+    DiskCache,
+    LocalFile,
+    Network,
+}
+
+#[doc(hidden)]
+pub struct PreviewDecodeRequest<'a> {
+    pub key: &'a str,
+    pub bytes: &'a [u8],
+    pub decode_hint: &'a str,
+    pub source: ImageBytesSource,
+}
+
+#[doc(hidden)]
+pub enum PreviewDecodeOutcome {
+    Ready {
+        image: image::DynamicImage,
+        transcoded_png: Option<Vec<u8>>,
+    },
+    Suppressed {
+        retry_after: Option<std::time::Instant>,
+    },
+    Failed {
+        permanent: bool,
+        should_log: bool,
+        retry_after: Option<std::time::Instant>,
+    },
+}
+
+/// Returns `true` only when the payload's opening markup is an SVG document (allowing an optional
+/// UTF-8 BOM, leading ASCII whitespace, XML declaration/processing instructions, comments, and
+/// `<!DOCTYPE ...>` prolog before the root `<svg` element). Binary raster formats containing
+/// `<svg ` inside EXIF/XMP/PNG text metadata fail immediately on byte 0.
+#[doc(hidden)]
+pub fn is_svg_payload(bytes: &[u8]) -> bool {
+    let mut s = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if s.len() > 4096 {
+        s = &s[..4096];
+    }
+    loop {
+        while let Some((&b, rest)) = s.split_first() {
+            if b.is_ascii_whitespace() {
+                s = rest;
+            } else {
+                break;
+            }
+        }
+        if s.len() < 4 || s[0] != b'<' {
+            return false;
+        }
+        if s[..4].eq_ignore_ascii_case(b"<svg") {
+            return s
+                .get(4)
+                .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/');
+        }
+        if s.starts_with(b"<?") {
+            let Some(end) = s[2..].windows(2).position(|w| w == b"?>") else {
+                return false;
+            };
+            s = &s[2 + end + 2..];
+            continue;
+        }
+        if s.starts_with(b"<!--") {
+            let Some(end) = s[4..].windows(3).position(|w| w == b"-->") else {
+                return false;
+            };
+            s = &s[4 + end + 3..];
+            continue;
+        }
+        if s.len() >= 9 && s[..9].eq_ignore_ascii_case(b"<!doctype") {
+            let mut i = 9;
+            let mut in_brackets = false;
+            let mut found_end = false;
+            while i < s.len() {
+                match s[i] {
+                    b'[' => in_brackets = true,
+                    b']' => in_brackets = false,
+                    b'>' if !in_brackets => {
+                        s = &s[i + 1..];
+                        found_end = true;
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if found_end {
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+}
+
+#[doc(hidden)]
+pub fn failed_decode_suppression_deadline(
+    failed_cache: &std::sync::Mutex<FailedImageDecodeCache>,
+    key: &str,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    failed_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .suppression_deadline(key, now)
+}
+
+#[doc(hidden)]
+pub fn is_failed_decode_suppressed(
+    failed_cache: &std::sync::Mutex<FailedImageDecodeCache>,
+    key: &str,
+    now: std::time::Instant,
+) -> bool {
+    failed_decode_suppression_deadline(failed_cache, key, now).is_some()
+}
+
+#[doc(hidden)]
+pub fn decode_preview_with_suppression<F>(
+    failed_cache: &std::sync::Mutex<FailedImageDecodeCache>,
+    req: PreviewDecodeRequest<'_>,
+    now: std::time::Instant,
+    decode_fn: F,
+) -> PreviewDecodeOutcome
+where
+    F: FnOnce(&[u8], &str) -> Option<(image::DynamicImage, Option<Vec<u8>>)>,
+{
+    if let Some(deadline) = failed_decode_suppression_deadline(failed_cache, req.key, now) {
+        return PreviewDecodeOutcome::Suppressed {
+            retry_after: Some(deadline),
+        };
+    }
+    if is_svg_payload(req.bytes) {
+        let mut guard = failed_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, retry_after) = guard.record_failure_with_deadline(req.key, now);
+        return PreviewDecodeOutcome::Failed {
+            permanent: true,
+            should_log: false,
+            retry_after,
+        };
+    }
+    if let Some((image, transcoded_png)) = decode_fn(req.bytes, req.decode_hint) {
+        failed_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_key(req.key);
+        return PreviewDecodeOutcome::Ready {
+            image,
+            transcoded_png,
+        };
+    }
+    match req.source {
+        ImageBytesSource::Network | ImageBytesSource::LocalFile => {
+            let (should_log, retry_after) = failed_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_failure_with_deadline(req.key, now);
+            PreviewDecodeOutcome::Failed {
+                permanent: true,
+                should_log,
+                retry_after,
+            }
+        }
+        ImageBytesSource::DiskCache => PreviewDecodeOutcome::Failed {
+            permanent: false,
+            should_log: false,
+            retry_after: None,
+        },
+    }
+}
+
+fn finalize_preview_color_image(
+    key: &str,
+    mut dyn_img: image::DynamicImage,
+    pixels_per_point: f32,
+    local_photo_copy: Option<(&std::path::Path, u64)>,
+) -> egui::ColorImage {
+    let max_dim = target_decode_max_dim(key);
+    let oversized = dyn_img.width() > max_dim || dyn_img.height() > max_dim;
+    if key.starts_with("thumb_") {
+        if let Some((cache_path, account_epoch)) = local_photo_copy {
+            let copy = if oversized {
+                dyn_img.thumbnail(max_dim, max_dim)
+            } else {
+                dyn_img.clone()
+            };
+            keep_local_photo_copy(cache_path, &copy, account_epoch);
+        }
+        dyn_img = fit_chat_preview(dyn_img, pixels_per_point);
+    } else if oversized && !key.starts_with("ava_") {
+        dyn_img = dyn_img.thumbnail(max_dim, max_dim);
+    }
+    let mut rgba = dyn_img.to_rgba8();
+    if key.starts_with("ava_") {
+        let min_dim = rgba.width().min(rgba.height());
+        let side = min_dim.min(160);
+        if side > 0 {
+            let x0 = (rgba.width() - side) / 2;
+            let y0 = (rgba.height() - side) / 2;
+            let cropped = image::imageops::crop_imm(&rgba, x0, y0, side, side).to_image();
+            rgba = if side > 128 {
+                image::imageops::resize(&cropped, 128, 128, image::imageops::FilterType::Triangle)
+            } else {
+                cropped
+            };
+            let w = rgba.width() as f32;
+            let h = rgba.height() as f32;
+            let cx = (w - 1.0) * 0.5;
+            let cy = (h - 1.0) * 0.5;
+            let r = w.min(h) * 0.5;
+            for (x, y, px) in rgba.enumerate_pixels_mut() {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist > r {
+                    px[3] = 0;
+                } else if dist > r - 1.4 {
+                    let cov = ((r - dist) / 1.4).clamp(0.0, 1.0);
+                    px[3] = (px[3] as f32 * cov) as u8;
+                }
+            }
+        }
+    }
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let pixels = rgba.as_flat_samples();
+    egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice())
+}
+
+enum PreviewHttpClient {
+    Session(std::sync::Arc<tokio::sync::Mutex<Session>>),
+    Direct(reqwest::Client),
+}
+
+impl PreviewHttpClient {
+    async fn client(&self) -> reqwest::Client {
+        match self {
+            Self::Session(session) => session.lock().await.http.clone(),
+            Self::Direct(client) => client.clone(),
+        }
+    }
+}
+
+struct ImagePreviewFetchContext {
+    http_client: PreviewHttpClient,
+    cache_path: std::path::PathBuf,
+    key: String,
+    url: String,
+    force_retry: bool,
+    account_epoch: u64,
+    pixels_per_point: f32,
+    decode_sem: std::sync::Arc<tokio::sync::Semaphore>,
+    fetch_sem: std::sync::Arc<tokio::sync::Semaphore>,
+    failed_decode_cache: std::sync::Arc<std::sync::Mutex<FailedImageDecodeCache>>,
+}
+
+#[doc(hidden)]
+pub struct ImagePreviewFetchParams {
+    pub client: reqwest::Client,
+    pub cache_path: std::path::PathBuf,
+    pub key: String,
+    pub url: String,
+    pub force_retry: bool,
+    pub failed_decode_cache: std::sync::Arc<std::sync::Mutex<FailedImageDecodeCache>>,
+}
+
+#[doc(hidden)]
+pub enum ImagePreviewFetchOutcome {
+    Ready(egui::ColorImage),
+    Failed {
+        permanent: bool,
+        retry_after: Option<std::time::Instant>,
+    },
+}
+
+#[doc(hidden)]
+pub async fn fetch_and_decode_image_preview_with_client(
+    params: ImagePreviewFetchParams,
+    on_decode_failed: impl FnMut(),
+) -> ImagePreviewFetchOutcome {
+    fetch_and_decode_image_preview(
+        ImagePreviewFetchContext {
+            http_client: PreviewHttpClient::Direct(params.client),
+            cache_path: params.cache_path,
+            key: params.key,
+            url: params.url,
+            force_retry: params.force_retry,
+            account_epoch: crate::account_manager::account_epoch(),
+            pixels_per_point: 1.0,
+            decode_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            fetch_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            failed_decode_cache: params.failed_decode_cache,
+        },
+        on_decode_failed,
+    )
+    .await
+}
+
+enum DiskCacheDecodeStep {
+    Done(ImagePreviewFetchOutcome, bool),
+    RefetchFromNetwork,
+}
+
+/// Returns a failed preview outcome while preserving any active decode-suppression deadline
+/// concurrently recorded for `key`, keeping the failure transient when no active deadline exists.
+fn failed_preview_outcome_preserving_suppression(
+    failed_decode_cache: &std::sync::Arc<std::sync::Mutex<FailedImageDecodeCache>>,
+    key: &str,
+    permanent: bool,
+) -> ImagePreviewFetchOutcome {
+    if let Some(retry_after) = failed_decode_suppression_deadline(
+        failed_decode_cache,
+        key,
+        crate::clock::monotonic_now(),
+    ) {
+        return ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(retry_after),
+        };
+    }
+    ImagePreviewFetchOutcome::Failed {
+        permanent,
+        retry_after: None,
+    }
+}
+
+async fn fetch_and_decode_image_preview(
+    ctx: ImagePreviewFetchContext,
+    mut on_decode_failed: impl FnMut(),
+) -> ImagePreviewFetchOutcome {
+    if ctx.force_retry {
+        ctx.failed_decode_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_key(&ctx.key);
+    } else if let Some(deadline) = failed_decode_suppression_deadline(
+        &ctx.failed_decode_cache,
+        &ctx.key,
+        crate::clock::monotonic_now(),
+    ) {
+        return ImagePreviewFetchOutcome::Failed {
+            permanent: true,
+            retry_after: Some(deadline),
+        };
+    }
+
+    let is_http = ctx.url.starts_with("http://") || ctx.url.starts_with("https://");
+    let local_photo = preview_cache_key(&ctx.key).starts_with("thumb_") && !is_http;
+    let cache_read_path = ctx.cache_path.clone();
+    let cached_disk = tokio::task::spawn_blocking(move || {
+        if local_photo {
+            return None;
+        }
+        std::fs::read(&cache_read_path).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(disk_bytes) = cached_disk {
+        let Ok(decode_permit) = ctx.decode_sem.clone().acquire_owned().await else {
+            return failed_preview_outcome_preserving_suppression(
+                &ctx.failed_decode_cache,
+                &ctx.key,
+                false,
+            );
+        };
+        let failed_cache = ctx.failed_decode_cache.clone();
+        let key = ctx.key.clone();
+        let hint = ctx.url.clone();
+        let cache_path = ctx.cache_path.clone();
+        let force_retry = ctx.force_retry;
+        let pixels_per_point = ctx.pixels_per_point;
+        let step_res = tokio::task::spawn_blocking(move || {
+            let _permit_guard = decode_permit;
+            let now = crate::clock::monotonic_now();
+            if force_retry {
+                failed_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear_key(&key);
+            }
+            match decode_preview_with_suppression(
+                &failed_cache,
+                PreviewDecodeRequest {
+                    key: &key,
+                    bytes: &disk_bytes,
+                    decode_hint: &hint,
+                    source: ImageBytesSource::DiskCache,
+                },
+                now,
+                decode_image_with_fallback,
+            ) {
+                PreviewDecodeOutcome::Ready {
+                    image,
+                    transcoded_png,
+                } => {
+                    if let Some(png_bytes) = transcoded_png.as_deref() {
+                        // Upgrade legacy JXL cache entries to PNG (#432).
+                        write_cache_bytes_atomically(&cache_path, png_bytes);
+                    }
+                    DiskCacheDecodeStep::Done(
+                        ImagePreviewFetchOutcome::Ready(finalize_preview_color_image(
+                            &key,
+                            image,
+                            pixels_per_point,
+                            None,
+                        )),
+                        false,
+                    )
+                }
+                PreviewDecodeOutcome::Suppressed { retry_after } => DiskCacheDecodeStep::Done(
+                    ImagePreviewFetchOutcome::Failed {
+                        permanent: true,
+                        retry_after,
+                    },
+                    false,
+                ),
+                PreviewDecodeOutcome::Failed {
+                    permanent: true,
+                    should_log,
+                    retry_after,
+                } => DiskCacheDecodeStep::Done(
+                    ImagePreviewFetchOutcome::Failed {
+                        permanent: true,
+                        retry_after,
+                    },
+                    should_log,
+                ),
+                PreviewDecodeOutcome::Failed {
+                    permanent: false, ..
+                } => {
+                    if is_http {
+                        // Best-effort cleanup: a file lock, permission error, or concurrent
+                        // removal must not block HTTP recovery.
+                        let _ = std::fs::remove_file(&cache_path);
+                        DiskCacheDecodeStep::RefetchFromNetwork
+                    } else {
+                        let (should_log, retry_after) = failed_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_failure_with_deadline(&key, now);
+                        DiskCacheDecodeStep::Done(
+                            ImagePreviewFetchOutcome::Failed {
+                                permanent: true,
+                                retry_after,
+                            },
+                            should_log,
+                        )
+                    }
+                }
+            }
+        })
+        .await;
+
+        match step_res {
+            Ok(DiskCacheDecodeStep::Done(outcome, should_log)) => {
+                if should_log && ctx.key.starts_with("thumb_") {
+                    on_decode_failed();
+                }
+                return outcome;
+            }
+            Ok(DiskCacheDecodeStep::RefetchFromNetwork) => {}
+            Err(_) => {
+                return failed_preview_outcome_preserving_suppression(
+                    &ctx.failed_decode_cache,
+                    &ctx.key,
+                    false,
+                );
+            }
+        }
+    }
+
+    let (bytes_opt, source, permanent_fail, prior_candidate_transient, decode_hint) = if !is_http {
+        let file_path = ctx
+            .url
+            .strip_prefix("local://")
+            .unwrap_or(&ctx.url)
+            .to_string();
+        let local_copy = local_photo.then(|| ctx.cache_path.clone());
+        let local_bytes = tokio::task::spawn_blocking(move || {
+            read_local_photo(std::path::Path::new(&file_path), local_copy.as_deref())
+        })
+        .await
+        .ok()
+        .flatten();
+        (
+            local_bytes,
+            ImageBytesSource::LocalFile,
+            false,
+            false,
+            ctx.url.clone(),
+        )
+    } else {
+        let Ok(_fetch_permit) = ctx.fetch_sem.clone().acquire_owned().await else {
+            return failed_preview_outcome_preserving_suppression(
+                &ctx.failed_decode_cache,
+                &ctx.key,
+                false,
+            );
+        };
+        let client = ctx.http_client.client().await;
+        let fetch_url = crate::store::jxl_to_jpg_url(&ctx.url);
+        let photo_preview = ctx.key.starts_with("thumb_");
+        let log_response = |status: reqwest::StatusCode| {
+            if photo_preview {
+                crate::logger::log_sync(&format!(
+                    "image preview request failed: HTTP {}",
+                    status.as_u16()
+                ));
+            }
+        };
+        let mut permanent = false;
+        let mut prior_candidate_transient = false;
+        let mut hint = fetch_url.clone();
+        let mut body = match client
+            .get(&fetch_url)
+            .timeout(std::time::Duration::from_secs(12))
+            .header(
+                "Accept",
+                "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            )
+            .header("Referer", crate::endpoints::CHAT_REFERER)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp.bytes().await.ok(),
+            Ok(resp) => {
+                log_response(resp.status());
+                if matches!(resp.status().as_u16(), 403 | 404 | 410) {
+                    permanent = true;
+                }
+                None
+            }
+            Err(err) => {
+                if photo_preview {
+                    crate::logger::log_sync(if err.is_timeout() {
+                        "image preview request timed out"
+                    } else {
+                        "image preview request failed before HTTP response"
+                    });
+                }
+                None
+            }
+        };
+        if body.is_none() && fetch_url != ctx.url {
+            prior_candidate_transient = !permanent;
+            hint = ctx.url.clone();
+            body = match client
+                .get(&ctx.url)
+                .timeout(std::time::Duration::from_secs(12))
+                .header(
+                    "Accept",
+                    "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                )
+                .header("Referer", crate::endpoints::CHAT_REFERER)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    permanent = false;
+                    resp.bytes().await.ok()
+                }
+                Ok(resp) => {
+                    log_response(resp.status());
+                    permanent = permanent && matches!(resp.status().as_u16(), 403 | 404 | 410);
+                    None
+                }
+                Err(_) => {
+                    permanent = false;
+                    None
+                }
+            };
+        }
+        (
+            body.map(|b| b.to_vec()),
+            ImageBytesSource::Network,
+            permanent,
+            prior_candidate_transient,
+            hint,
+        )
+    };
+
+    let Some(bytes) = bytes_opt else {
+        return failed_preview_outcome_preserving_suppression(
+            &ctx.failed_decode_cache,
+            &ctx.key,
+            permanent_fail,
+        );
+    };
+
+    let Ok(decode_permit) = ctx.decode_sem.acquire_owned().await else {
+        return failed_preview_outcome_preserving_suppression(
+            &ctx.failed_decode_cache,
+            &ctx.key,
+            false,
+        );
+    };
+    let failed_cache = ctx.failed_decode_cache.clone();
+    let key = ctx.key.clone();
+    let cache_path = ctx.cache_path;
+    let force_retry = ctx.force_retry;
+    let account_epoch = ctx.account_epoch;
+    let pixels_per_point = ctx.pixels_per_point;
+    let photo_preview = key.starts_with("thumb_");
+    let join_res = tokio::task::spawn_blocking(move || {
+        let _permit_guard = decode_permit;
+        if force_retry {
+            failed_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_key(&key);
+        }
+        if prior_candidate_transient {
+            if !is_svg_payload(&bytes) {
+                if let Some((image, transcoded_png)) =
+                    decode_image_with_fallback(&bytes, &decode_hint)
+                {
+                    failed_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_key(&key);
+                    if source == ImageBytesSource::Network {
+                        let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
+                        write_cache_bytes_atomically(&cache_path, to_cache);
+                    }
+                    return (
+                        ImagePreviewFetchOutcome::Ready(finalize_preview_color_image(
+                            &key,
+                            image,
+                            pixels_per_point,
+                            None,
+                        )),
+                        false,
+                    );
+                }
+            }
+            return (
+                failed_preview_outcome_preserving_suppression(&failed_cache, &key, false),
+                false,
+            );
+        }
+        match decode_preview_with_suppression(
+            &failed_cache,
+            PreviewDecodeRequest {
+                key: &key,
+                bytes: &bytes,
+                decode_hint: &decode_hint,
+                source,
+            },
+            crate::clock::monotonic_now(),
+            |bytes, hint| {
+                decode_image_with_fallback(bytes, hint).or_else(|| {
+                    // The original was damaged after sending.
+                    let copy = local_photo
+                        .then(|| std::fs::read(&cache_path).ok())
+                        .flatten()?;
+                    decode_image_with_fallback(&copy, "")
+                })
+            },
+        ) {
+            PreviewDecodeOutcome::Suppressed { retry_after } => (
+                ImagePreviewFetchOutcome::Failed {
+                    permanent: true,
+                    retry_after,
+                },
+                false,
+            ),
+            PreviewDecodeOutcome::Failed {
+                permanent,
+                should_log,
+                retry_after,
+            } => (
+                ImagePreviewFetchOutcome::Failed {
+                    permanent,
+                    retry_after,
+                },
+                should_log,
+            ),
+            PreviewDecodeOutcome::Ready {
+                image,
+                transcoded_png,
+            } => {
+                if source == ImageBytesSource::Network {
+                    let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
+                    write_cache_bytes_atomically(&cache_path, to_cache);
+                }
+                let local_photo_copy = local_photo.then_some((cache_path.as_path(), account_epoch));
+                (
+                    ImagePreviewFetchOutcome::Ready(finalize_preview_color_image(
+                        &key,
+                        image,
+                        pixels_per_point,
+                        local_photo_copy,
+                    )),
+                    false,
+                )
+            }
+        }
+    })
+    .await;
+
+    match join_res {
+        Ok((outcome, should_log)) => {
+            if should_log && photo_preview {
+                on_decode_failed();
+            }
+            outcome
+        }
+        Err(_) => failed_preview_outcome_preserving_suppression(
+            &ctx.failed_decode_cache,
+            &ctx.key,
+            false,
+        ),
+    }
+}
+
 /// Returns `true` when `bytes` carry a JPEG XL codestream or container signature.
 pub(crate) fn is_jxl_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xff, 0x0a])
@@ -11955,6 +12681,9 @@ pub fn decode_image_with_fallback(
     bytes: &[u8],
     hint_url_or_path: &str,
 ) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
+    if bytes.is_empty() {
+        return None;
+    }
     if let Ok(img) = image::load_from_memory(bytes) {
         return Some((img, None));
     }
@@ -12490,3 +13219,4 @@ fn export_print_page_png_blocking(
 
     Ok((final_name, dest_path.display().to_string()))
 }
+

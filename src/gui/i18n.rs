@@ -500,6 +500,39 @@ impl UiLang {
         self.pick("Đã xem", "Seen")
     }
 
+    pub const fn seen_dialog_title(self) -> &'static str {
+        self.pick("Người đã xem", "Seen by")
+    }
+
+    pub fn seen_section_seen(self, count: usize) -> String {
+        match self {
+            Self::Vi => format!("Đã xem ({count})"),
+            Self::En => format!("Seen ({count})"),
+        }
+    }
+
+    pub fn seen_section_unseen(self, count: usize) -> String {
+        match self {
+            Self::Vi => format!("Chưa xem ({count})"),
+            Self::En => format!("Not seen yet ({count})"),
+        }
+    }
+
+    pub const fn seen_tooltip_prefix(self) -> &'static str {
+        self.pick("Đã xem", "Seen by")
+    }
+
+    pub const fn seen_no_detail_note(self) -> &'static str {
+        self.pick(
+            "Chưa có danh sách chi tiết người xem cho tin nhắn này.",
+            "Detailed viewer list is not available for this message.",
+        )
+    }
+
+    pub const fn seen_unknown_user(self) -> &'static str {
+        self.pick("Người dùng Zalo", "Zalo user")
+    }
+
     pub const fn msg_delivered(self) -> &'static str {
         self.pick("Đã nhận", "Delivered")
     }

@@ -42,7 +42,8 @@ static DECODER_DICT: LazyLock<zstd::dict::DecoderDictionary<'static>> =
 
 /// Compress `data` using the pre-seeded Zstd dictionary at [`DEFAULT_ZSTD_LEVEL`].
 pub fn compress_zstd_dict(data: &[u8]) -> Option<Vec<u8>> {
-    let mut enc = zstd::stream::Encoder::with_prepared_dictionary(Vec::new(), &ENCODER_DICT).ok()?;
+    let mut enc =
+        zstd::stream::Encoder::with_prepared_dictionary(Vec::new(), &ENCODER_DICT).ok()?;
     std::io::Write::write_all(&mut enc, data).ok()?;
     enc.finish().ok()
 }
@@ -81,10 +82,7 @@ pub fn decompress_zstd(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
 #[derive(Clone, Debug)]
 pub enum CompactText {
     Plain(Box<[u8]>),
-    ZstdDict {
-        raw_len: usize,
-        bytes: Box<[u8]>,
-    },
+    ZstdDict { raw_len: usize, bytes: Box<[u8]> },
 }
 
 impl CompactText {
@@ -162,12 +160,18 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
     /// Insert or replace `key`, evicting oldest entries until entry and byte budgets hold.
     /// Returns the number of evicted entries.
     pub fn insert(&mut self, key: K, value: V, bytes: usize) -> usize {
+        self.insert_returning_evicted(key, value, bytes).len()
+    }
+
+    /// Insert or replace `key`, evicting oldest entries until entry and byte budgets hold,
+    /// and return the evicted keys so callers can invalidate dependent caches.
+    pub fn insert_returning_evicted(&mut self, key: K, value: V, bytes: usize) -> Vec<K> {
         self.remove(&key);
         self.used_bytes = self.used_bytes.saturating_add(bytes);
         self.entries.insert(key.clone(), (value, bytes));
         self.order.push_back(key);
 
-        let mut evicted = 0usize;
+        let mut evicted = Vec::new();
         while self.entries.len() > self.max_entries
             || (self.used_bytes > self.max_bytes && self.entries.len() > 1)
         {
@@ -176,7 +180,7 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
             };
             if let Some((_, sz)) = self.entries.remove(&oldest) {
                 self.used_bytes = self.used_bytes.saturating_sub(sz);
-                evicted += 1;
+                evicted.push(oldest);
             }
         }
         self.maybe_shrink();
@@ -185,6 +189,10 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
 
     pub fn get(&self, key: &K) -> Option<&V> {
         self.entries.get(key).map(|(v, _)| v)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.entries.keys()
     }
 
     pub fn contains_key(&self, key: &K) -> bool {
@@ -470,8 +478,401 @@ pub fn configure_allocator() {
     }
 }
 
-/// Ask the OS allocator / virtual memory manager to reclaim cold working-set pages
-/// (e.g. idle GPU shader compiler DLLs and freed heap arenas) without losing data.
+/// Default abnormal `PrivateUsage` growth threshold while parked in tray (64 MiB).
+pub const DEFAULT_PARKED_GROWTH_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default minimum interval between parked memory samples (30 seconds).
+pub const DEFAULT_PARKED_SAMPLE_INTERVAL_SECS: u64 = 30;
+
+/// Default cooldown between abnormal parked-growth warnings and fallback trims (5 minutes).
+pub const DEFAULT_PARKED_ALERT_COOLDOWN_SECS: u64 = 300;
+
+/// Optional environment override for [`ParkedMemoryConfig::growth_threshold_bytes`] in MiB.
+pub const ENV_PARKED_GROWTH_MB: &str = "CTDOZLITE_PARKED_MEM_GROWTH_MB";
+
+/// Optional environment override for [`ParkedMemoryConfig::sample_interval_secs`] in seconds.
+pub const ENV_PARKED_SAMPLE_SECS: &str = "CTDOZLITE_PARKED_MEM_SAMPLE_SECS";
+
+/// Optional environment override for [`ParkedMemoryConfig::alert_cooldown_secs`] in seconds.
+pub const ENV_PARKED_COOLDOWN_SECS: &str = "CTDOZLITE_PARKED_MEM_COOLDOWN_SECS";
+
+/// Configuration for detecting abnormal private memory growth while parked in the system tray.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParkedMemoryConfig {
+    pub growth_threshold_bytes: u64,
+    pub sample_interval_secs: u64,
+    pub alert_cooldown_secs: u64,
+}
+
+impl Default for ParkedMemoryConfig {
+    fn default() -> Self {
+        Self {
+            growth_threshold_bytes: DEFAULT_PARKED_GROWTH_THRESHOLD_BYTES,
+            sample_interval_secs: DEFAULT_PARKED_SAMPLE_INTERVAL_SECS,
+            alert_cooldown_secs: DEFAULT_PARKED_ALERT_COOLDOWN_SECS,
+        }
+    }
+}
+
+impl ParkedMemoryConfig {
+    /// Load configuration from process environment variables, falling back to defaults on
+    /// missing, non-numeric, or zero values.
+    pub fn from_env() -> Self {
+        Self::from_env_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Pure parser for environment overrides so tests can exercise config parsing without
+    /// mutating process-global environment variables.
+    pub fn from_env_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut cfg = Self::default();
+        if let Some(mb) = parse_positive_u64(lookup(ENV_PARKED_GROWTH_MB)) {
+            cfg.growth_threshold_bytes = mb.saturating_mul(1024 * 1024);
+        }
+        if let Some(secs) = parse_positive_u64(lookup(ENV_PARKED_SAMPLE_SECS)) {
+            cfg.sample_interval_secs = secs;
+        }
+        if let Some(secs) = parse_positive_u64(lookup(ENV_PARKED_COOLDOWN_SECS)) {
+            cfg.alert_cooldown_secs = secs;
+        }
+        cfg
+    }
+}
+
+fn parse_positive_u64(raw: Option<String>) -> Option<u64> {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+}
+
+/// Diagnostic payload emitted when private memory exceeds the parked growth budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParkedMemoryAlert {
+    pub baseline_bytes: u64,
+    pub current_bytes: u64,
+    pub growth_bytes: u64,
+    pub threshold_bytes: u64,
+    pub alert_count: u32,
+}
+
+/// Result of evaluating a parked process memory sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParkedMemoryCheck {
+    /// Monitor is not parked, sampling interval has not elapsed, or the OS counter is unavailable.
+    Skipped,
+    /// Sampled memory is within budget (or an abnormal-growth alert is currently in cooldown).
+    Normal {
+        baseline_bytes: u64,
+        current_bytes: u64,
+        growth_bytes: u64,
+    },
+    /// Private memory grew at or above the threshold while parked; warning logged and caller
+    /// should run fallback cache/texture cleanup followed by `trim_process_memory(true)`.
+    AbnormalGrowth(ParkedMemoryAlert),
+}
+
+impl ParkedMemoryCheck {
+    /// Returns `true` when callers should run fallback cache/texture cleanup and process trim.
+    pub fn needs_fallback(&self) -> bool {
+        matches!(self, Self::AbnormalGrowth(_))
+    }
+}
+
+/// Format an English diagnostic warning line for an abnormal parked-memory alert.
+pub fn format_parked_growth_warning(alert: ParkedMemoryAlert) -> String {
+    let to_mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+    format!(
+        "[mem_compact] abnormal parked PrivateUsage growth detected (#{}): baseline={:.1} MiB current={:.1} MiB delta=+{:.1} MiB (threshold={:.1} MiB); triggering fallback trim",
+        alert.alert_count,
+        to_mib(alert.baseline_bytes),
+        to_mib(alert.current_bytes),
+        to_mib(alert.growth_bytes),
+        to_mib(alert.threshold_bytes),
+    )
+}
+
+/// Tracks process private memory baseline while parked in the tray, detects abnormal growth,
+/// emits rate-limited diagnostic warnings, and signals callers to run fallback cleanup and trim.
+#[derive(Clone, Debug)]
+pub struct ParkedMemoryMonitor {
+    config: ParkedMemoryConfig,
+    parked: bool,
+    origin: std::time::Instant,
+    baseline_bytes: Option<u64>,
+    last_sample_secs: Option<u64>,
+    last_alert_secs: Option<u64>,
+    alert_count: u32,
+}
+
+impl Default for ParkedMemoryMonitor {
+    fn default() -> Self {
+        Self::new(ParkedMemoryConfig::default())
+    }
+}
+
+impl ParkedMemoryMonitor {
+    /// Create a monitor with an explicit [`ParkedMemoryConfig`].
+    pub fn new(mut config: ParkedMemoryConfig) -> Self {
+        config.growth_threshold_bytes = config.growth_threshold_bytes.max(1);
+        Self {
+            config,
+            parked: false,
+            origin: crate::clock::monotonic_now(),
+            baseline_bytes: None,
+            last_sample_secs: None,
+            last_alert_secs: None,
+            alert_count: 0,
+        }
+    }
+
+    /// Create a monitor configured from environment variables with safe defaults.
+    pub fn from_env() -> Self {
+        Self::new(ParkedMemoryConfig::from_env())
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    pub fn baseline_bytes(&self) -> Option<u64> {
+        self.baseline_bytes
+    }
+
+    pub fn alert_count(&self) -> u32 {
+        self.alert_count
+    }
+
+    pub fn config(&self) -> ParkedMemoryConfig {
+        self.config
+    }
+
+    /// Mark the window as parked in the tray and capture the initial `PrivateUsage` baseline.
+    /// Idempotent while already parked so repeated calls do not erase the baseline.
+    pub fn on_park(&mut self) {
+        if self.parked {
+            return;
+        }
+        let now_secs = self.elapsed_secs();
+        self.record_park(query_process_private_bytes(), now_secs);
+    }
+
+    /// Clear parked-tracking state when the window is restored from the tray.
+    pub fn on_unpark(&mut self) {
+        self.record_unpark();
+    }
+
+    /// Poll process private memory while parked (rate-limited by `sample_interval_secs`).
+    /// On abnormal growth, logs a diagnostic warning and returns
+    /// [`ParkedMemoryCheck::AbnormalGrowth`] so the caller can free caches/textures and run a
+    /// single `trim_process_memory(true)` afterwards.
+    pub fn check_while_parked(&mut self) -> ParkedMemoryCheck {
+        let now_secs = self.elapsed_secs();
+        if !self.should_sample_at(now_secs) {
+            return ParkedMemoryCheck::Skipped;
+        }
+        let outcome = self.evaluate_sample(query_process_private_bytes(), now_secs);
+        if let ParkedMemoryCheck::AbnormalGrowth(alert) = outcome {
+            let msg = format_parked_growth_warning(alert);
+            crate::logger::log_sync(&msg);
+            crate::logger::log_error("mem_compact::parked_growth", &msg);
+            eprintln!("{msg}");
+        }
+        outcome
+    }
+
+    /// Convenience entrypoint for tick loops: syncs parked state and polls when `is_parked`.
+    pub fn tick_parked(&mut self, is_parked: bool) -> ParkedMemoryCheck {
+        if is_parked {
+            self.on_park();
+            self.check_while_parked()
+        } else {
+            self.on_unpark();
+            ParkedMemoryCheck::Skipped
+        }
+    }
+
+    /// Pure state transition for entering the parked state with an explicit baseline and clock.
+    pub fn record_park(&mut self, baseline_bytes: Option<u64>, now_secs: u64) {
+        if self.parked {
+            return;
+        }
+        self.parked = true;
+        self.baseline_bytes = baseline_bytes;
+        self.last_sample_secs = Some(now_secs);
+        self.last_alert_secs = None;
+        self.alert_count = 0;
+    }
+
+    /// Pure state transition for leaving the parked state.
+    pub fn record_unpark(&mut self) {
+        self.parked = false;
+        self.baseline_bytes = None;
+        self.last_sample_secs = None;
+        self.last_alert_secs = None;
+        self.alert_count = 0;
+    }
+
+    /// Returns `true` when parked and enough monotonic time has elapsed for the next OS query.
+    pub fn should_sample_at(&self, now_secs: u64) -> bool {
+        if !self.parked {
+            return false;
+        }
+        self.last_sample_secs
+            .is_none_or(|prev| now_secs.saturating_sub(prev) >= self.config.sample_interval_secs)
+    }
+
+    /// Pure evaluation step for a sampled `PrivateUsage` value at monotonic second `now_secs`.
+    pub fn evaluate_sample(
+        &mut self,
+        sample_bytes: Option<u64>,
+        now_secs: u64,
+    ) -> ParkedMemoryCheck {
+        if !self.should_sample_at(now_secs) {
+            return ParkedMemoryCheck::Skipped;
+        }
+        self.last_sample_secs = Some(now_secs);
+        let Some(current_bytes) = sample_bytes else {
+            return ParkedMemoryCheck::Skipped;
+        };
+
+        let baseline_bytes = match self.baseline_bytes {
+            Some(base) => {
+                if current_bytes < base {
+                    self.baseline_bytes = Some(current_bytes);
+                    current_bytes
+                } else {
+                    base
+                }
+            }
+            None => {
+                self.baseline_bytes = Some(current_bytes);
+                return ParkedMemoryCheck::Normal {
+                    baseline_bytes: current_bytes,
+                    current_bytes,
+                    growth_bytes: 0,
+                };
+            }
+        };
+
+        let growth_bytes = current_bytes.saturating_sub(baseline_bytes);
+        if growth_bytes >= self.config.growth_threshold_bytes {
+            let cooldown_active = self.last_alert_secs.is_some_and(|last| {
+                now_secs.saturating_sub(last) < self.config.alert_cooldown_secs
+            });
+            if !cooldown_active {
+                self.last_alert_secs = Some(now_secs);
+                self.alert_count = self.alert_count.saturating_add(1);
+                return ParkedMemoryCheck::AbnormalGrowth(ParkedMemoryAlert {
+                    baseline_bytes,
+                    current_bytes,
+                    growth_bytes,
+                    threshold_bytes: self.config.growth_threshold_bytes,
+                    alert_count: self.alert_count,
+                });
+            }
+        }
+
+        ParkedMemoryCheck::Normal {
+            baseline_bytes,
+            current_bytes,
+            growth_bytes,
+        }
+    }
+
+    fn elapsed_secs(&self) -> u64 {
+        self.origin.elapsed().as_secs()
+    }
+}
+
+/// Query current process private memory usage in bytes.
+///
+/// On Windows, queries `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage` via `K32GetProcessMemoryInfo`.
+/// On Linux, reads `RssAnon` (falling back to `VmRSS`) from `/proc/self/status`.
+pub fn query_process_private_bytes() -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = Default::default();
+        let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        counters.cb = cb;
+        // SAFETY: `PROCESS_MEMORY_COUNTERS_EX` is `#[repr(C)]` with an identical prefix layout
+        // to `PROCESS_MEMORY_COUNTERS`; `K32GetProcessMemoryInfo` checks `cb` before writing
+        // `PrivateUsage`.
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                std::ptr::from_mut(&mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+                cb,
+            )
+        };
+        (ok != 0).then_some(counters.PrivateUsage as u64)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let content = std::fs::read_to_string("/proc/self/status").ok()?;
+        parse_proc_status_private_bytes(&content)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Parse private anonymous memory (preferring `RssAnon:`, falling back to `VmRSS:`) from Linux
+/// `/proc/self/status` text in bytes.
+#[doc(hidden)]
+pub fn parse_proc_status_private_bytes(content: &str) -> Option<u64> {
+    parse_proc_status_kb(content, "RssAnon:")
+        .or_else(|| parse_proc_status_kb(content, "VmRSS:"))
+        .map(|kb| kb.saturating_mul(1024))
+}
+
+fn parse_proc_status_kb(content: &str, prefix: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            if let Some(token) = rest.split_whitespace().next() {
+                if let Ok(kb) = token.parse::<u64>() {
+                    return Some(kb);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Compact the default Windows process heap, returning the largest committed free block size
+/// (or `0` if the heap handle is unavailable or nothing was compacted).
+///
+/// Both Rust's `std::alloc::System` allocator and Windows Universal CRT allocate from the
+/// serialized default process heap returned by `GetProcessHeap()`. Private third-party DLL
+/// heaps from `GetProcessHeaps` are intentionally not touched because they may be created with
+/// `HEAP_NO_SERIALIZE` or destroyed concurrently on another thread.
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub fn compact_windows_process_heap() -> usize {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+
+    // SAFETY: `GetProcessHeap()` returns the serialized default process heap for the lifetime
+    // of the process, and we reject null/invalid handles before calling `HeapCompact(heap, 0)`.
+    unsafe {
+        let heap = GetProcessHeap();
+        if heap.is_null() || heap == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        HeapCompact(heap, 0)
+    }
+}
+
+/// Ask the OS allocator / virtual memory manager to reclaim freed heap pages and cold
+/// working-set pages without losing data.
 /// Rate-limited to at most once every 15 seconds unless `force` is `true`.
 pub fn trim_process_memory(force: bool) {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -491,9 +892,8 @@ pub fn trim_process_memory(force: bool) {
 
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, SetProcessWorkingSetSize,
-        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        let _ = compact_windows_process_heap();
         // SAFETY: Passing `usize::MAX` for both min and max asks Windows to trim cold pages
         // from the current process working set into the standby/compressed memory pool.
         unsafe {

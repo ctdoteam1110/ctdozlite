@@ -104,3 +104,268 @@ fn resource_lru_shrinks_without_evicting_protected_entries() {
     assert_eq!(evicted, vec!["oldest", "newest"]);
     assert_eq!(lru.used(), 40);
 }
+
+const MIB: u64 = 1024 * 1024;
+
+#[test]
+fn trim_process_memory_succeeds_safely_forced_and_rate_limited() {
+    zalo_rust::mem_compact::trim_process_memory(true);
+    zalo_rust::mem_compact::trim_process_memory(false);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_trim_and_private_usage_query_succeed_safely() {
+    let _ = zalo_rust::mem_compact::compact_windows_process_heap();
+    zalo_rust::mem_compact::trim_process_memory(true);
+    let usage = zalo_rust::mem_compact::query_process_private_bytes();
+    assert!(usage.is_some_and(|bytes| bytes > 0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_private_usage_query_reads_proc_self_status() {
+    let usage = zalo_rust::mem_compact::query_process_private_bytes();
+    assert!(usage.is_some_and(|bytes| bytes > 0));
+}
+
+#[test]
+fn proc_status_parser_prefers_rss_anon_and_falls_back_to_vm_rss() {
+    let with_anon = "Name:\tctdozlite\nVmRSS:\t2048 kB\nRssAnon:\t512 kB\n";
+    assert_eq!(
+        zalo_rust::mem_compact::parse_proc_status_private_bytes(with_anon),
+        Some(512 * 1024)
+    );
+
+    let without_anon = "Name:\tctdozlite\nVmRSS:\t1024 kB\n";
+    assert_eq!(
+        zalo_rust::mem_compact::parse_proc_status_private_bytes(without_anon),
+        Some(1024 * 1024)
+    );
+
+    assert_eq!(
+        zalo_rust::mem_compact::parse_proc_status_private_bytes("Name:\tctdozlite\n"),
+        None
+    );
+}
+
+#[test]
+fn parked_memory_config_from_env_parses_overrides_and_ignores_invalid() {
+    use zalo_rust::mem_compact::{
+        ParkedMemoryConfig, ENV_PARKED_COOLDOWN_SECS, ENV_PARKED_GROWTH_MB, ENV_PARKED_SAMPLE_SECS,
+    };
+
+    let cfg = ParkedMemoryConfig::from_env_lookup(|key| match key {
+        ENV_PARKED_GROWTH_MB => Some("96".to_string()),
+        ENV_PARKED_SAMPLE_SECS => Some("45".to_string()),
+        ENV_PARKED_COOLDOWN_SECS => Some("120".to_string()),
+        _ => None,
+    });
+    assert_eq!(cfg.growth_threshold_bytes, 96 * MIB);
+    assert_eq!(cfg.sample_interval_secs, 45);
+    assert_eq!(cfg.alert_cooldown_secs, 120);
+
+    let fallback = ParkedMemoryConfig::from_env_lookup(|key| match key {
+        ENV_PARKED_GROWTH_MB => Some("0".to_string()),
+        ENV_PARKED_SAMPLE_SECS => Some("not-a-number".to_string()),
+        ENV_PARKED_COOLDOWN_SECS => Some("-5".to_string()),
+        _ => None,
+    });
+    assert_eq!(fallback, ParkedMemoryConfig::default());
+}
+
+#[test]
+fn parked_monitor_skips_when_unparked_or_within_sample_interval() {
+    use zalo_rust::mem_compact::{ParkedMemoryCheck, ParkedMemoryConfig, ParkedMemoryMonitor};
+
+    let mut mon = ParkedMemoryMonitor::new(ParkedMemoryConfig {
+        growth_threshold_bytes: 32 * MIB,
+        sample_interval_secs: 30,
+        alert_cooldown_secs: 300,
+    });
+
+    assert_eq!(
+        mon.evaluate_sample(Some(500 * MIB), 100),
+        ParkedMemoryCheck::Skipped
+    );
+
+    mon.record_park(Some(100 * MIB), 100);
+    assert!(mon.is_parked());
+    assert_eq!(mon.baseline_bytes(), Some(100 * MIB));
+
+    assert_eq!(
+        mon.evaluate_sample(Some(200 * MIB), 129),
+        ParkedMemoryCheck::Skipped
+    );
+    assert_eq!(mon.alert_count(), 0);
+}
+
+#[test]
+fn parked_monitor_tracks_low_water_baseline_and_triggers_alert_on_growth() {
+    use zalo_rust::mem_compact::{
+        ParkedMemoryAlert, ParkedMemoryCheck, ParkedMemoryConfig, ParkedMemoryMonitor,
+    };
+
+    let mut mon = ParkedMemoryMonitor::new(ParkedMemoryConfig {
+        growth_threshold_bytes: 64 * MIB,
+        sample_interval_secs: 30,
+        alert_cooldown_secs: 300,
+    });
+
+    mon.record_park(Some(150 * MIB), 0);
+    let lowered = mon.evaluate_sample(Some(90 * MIB), 30);
+    assert_eq!(
+        lowered,
+        ParkedMemoryCheck::Normal {
+            baseline_bytes: 90 * MIB,
+            current_bytes: 90 * MIB,
+            growth_bytes: 0,
+        }
+    );
+    assert_eq!(mon.baseline_bytes(), Some(90 * MIB));
+
+    let normal = mon.evaluate_sample(Some(153 * MIB), 60);
+    assert!(!normal.needs_fallback());
+    assert_eq!(
+        normal,
+        ParkedMemoryCheck::Normal {
+            baseline_bytes: 90 * MIB,
+            current_bytes: 153 * MIB,
+            growth_bytes: 63 * MIB,
+        }
+    );
+
+    let alert = mon.evaluate_sample(Some(154 * MIB), 90);
+    assert!(alert.needs_fallback());
+    assert_eq!(
+        alert,
+        ParkedMemoryCheck::AbnormalGrowth(ParkedMemoryAlert {
+            baseline_bytes: 90 * MIB,
+            current_bytes: 154 * MIB,
+            growth_bytes: 64 * MIB,
+            threshold_bytes: 64 * MIB,
+            alert_count: 1,
+        })
+    );
+}
+
+#[test]
+fn parked_monitor_enforces_alert_cooldown_and_rearms_after_cooldown() {
+    use zalo_rust::mem_compact::{
+        ParkedMemoryAlert, ParkedMemoryCheck, ParkedMemoryConfig, ParkedMemoryMonitor,
+    };
+
+    let mut mon = ParkedMemoryMonitor::new(ParkedMemoryConfig {
+        growth_threshold_bytes: 32 * MIB,
+        sample_interval_secs: 30,
+        alert_cooldown_secs: 180,
+    });
+
+    mon.record_park(Some(100 * MIB), 0);
+    let first = mon.evaluate_sample(Some(140 * MIB), 30);
+    assert!(first.needs_fallback());
+    assert_eq!(mon.alert_count(), 1);
+
+    let suppressed = mon.evaluate_sample(Some(160 * MIB), 180);
+    assert!(!suppressed.needs_fallback());
+    assert_eq!(
+        suppressed,
+        ParkedMemoryCheck::Normal {
+            baseline_bytes: 100 * MIB,
+            current_bytes: 160 * MIB,
+            growth_bytes: 60 * MIB,
+        }
+    );
+    assert_eq!(mon.alert_count(), 1);
+
+    let second = mon.evaluate_sample(Some(170 * MIB), 210);
+    assert_eq!(
+        second,
+        ParkedMemoryCheck::AbnormalGrowth(ParkedMemoryAlert {
+            baseline_bytes: 100 * MIB,
+            current_bytes: 170 * MIB,
+            growth_bytes: 70 * MIB,
+            threshold_bytes: 32 * MIB,
+            alert_count: 2,
+        })
+    );
+}
+
+#[test]
+fn parked_monitor_handles_delayed_baseline_idempotent_park_and_unpark_reset() {
+    use zalo_rust::mem_compact::{ParkedMemoryCheck, ParkedMemoryConfig, ParkedMemoryMonitor};
+
+    let mut mon = ParkedMemoryMonitor::new(ParkedMemoryConfig {
+        growth_threshold_bytes: 16 * MIB,
+        sample_interval_secs: 10,
+        alert_cooldown_secs: 60,
+    });
+
+    mon.record_park(None, 0);
+    mon.record_park(Some(500 * MIB), 5);
+    assert_eq!(mon.baseline_bytes(), None);
+
+    assert_eq!(mon.evaluate_sample(None, 10), ParkedMemoryCheck::Skipped);
+
+    assert_eq!(
+        mon.evaluate_sample(Some(80 * MIB), 20),
+        ParkedMemoryCheck::Normal {
+            baseline_bytes: 80 * MIB,
+            current_bytes: 80 * MIB,
+            growth_bytes: 0,
+        }
+    );
+
+    let triggered = mon.evaluate_sample(Some(100 * MIB), 30);
+    assert!(triggered.needs_fallback());
+    assert_eq!(mon.alert_count(), 1);
+
+    mon.record_unpark();
+    assert!(!mon.is_parked());
+    assert_eq!(mon.baseline_bytes(), None);
+    assert_eq!(mon.alert_count(), 0);
+    assert_eq!(
+        mon.evaluate_sample(Some(500 * MIB), 40),
+        ParkedMemoryCheck::Skipped
+    );
+
+    mon.record_park(Some(120 * MIB), 50);
+    assert_eq!(mon.baseline_bytes(), Some(120 * MIB));
+    assert_eq!(mon.alert_count(), 0);
+}
+
+#[test]
+fn format_parked_growth_warning_includes_english_diagnostics() {
+    use zalo_rust::mem_compact::{format_parked_growth_warning, ParkedMemoryAlert};
+
+    let msg = format_parked_growth_warning(ParkedMemoryAlert {
+        baseline_bytes: 100 * MIB,
+        current_bytes: 180 * MIB,
+        growth_bytes: 80 * MIB,
+        threshold_bytes: 64 * MIB,
+        alert_count: 2,
+    });
+    assert!(msg.contains("abnormal parked PrivateUsage growth"));
+    assert!(msg.contains("#2"));
+    assert!(msg.contains("baseline=100.0 MiB"));
+    assert!(msg.contains("current=180.0 MiB"));
+    assert!(msg.contains("delta=+80.0 MiB"));
+    assert!(msg.contains("threshold=64.0 MiB"));
+}
+
+#[test]
+fn check_while_parked_defers_trim_process_memory_to_caller_after_cache_cleanup() {
+    const MEM_COMPACT_SRC: &str = include_str!("../src/mem_compact.rs");
+    let src = MEM_COMPACT_SRC.replace("\r\n", "\n");
+    let start = src
+        .find("    pub fn check_while_parked(")
+        .expect("check_while_parked must exist");
+    let end = src[start..]
+        .find("\n    }\n")
+        .expect("check_while_parked must end");
+    let body = &src[start..start + end];
+    assert!(
+        !body.contains("trim_process_memory("),
+        "check_while_parked must not call trim_process_memory before callers free caches and textures"
+    );
+}

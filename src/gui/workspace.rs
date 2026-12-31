@@ -1092,6 +1092,14 @@ impl ZaloGuiApp {
     /// Start loading the full-resolution texture the image viewer shows. Message bubbles and
     /// the media grid keep a 480 px copy; the `hd_` key keeps this one (and its disk cache) apart.
     pub(super) fn request_hd_texture(&mut self, full_url: &str) -> Option<String> {
+        self.request_hd_texture_with_retry(full_url, false)
+    }
+
+    pub(super) fn request_hd_texture_with_retry(
+        &mut self,
+        full_url: &str,
+        force_retry: bool,
+    ) -> Option<String> {
         let lower_u = full_url.to_lowercase();
         let is_direct_img = crate::chat::is_zalo_photo_cdn_url(full_url)
             || crate::chat::is_safe_external_image_url(full_url)
@@ -1100,7 +1108,11 @@ impl ZaloGuiApp {
             return None;
         }
         let hk = super::hd_cache_key(full_url);
-        self.request_sticker_image(hk.clone(), full_url.to_string());
+        if force_retry {
+            self.request_sticker_image_retry(hk.clone(), full_url.to_string());
+        } else {
+            self.request_sticker_image(hk.clone(), full_url.to_string());
+        }
         Some(hk)
     }
 
@@ -1662,6 +1674,7 @@ impl ZaloGuiApp {
             self.render_forward_dialog(ctx, pal);
             self.render_mention_profile_sheet(ctx, pal);
             self.render_reactions_dialog(ctx, pal);
+            self.render_seen_dialog(ctx, pal);
             self.render_call_overlay(ctx, pal);
             self.render_image_viewer_modal(ctx, pal);
             self.render_image_print_modal(ctx, pal);
@@ -1684,6 +1697,7 @@ impl ZaloGuiApp {
             self.render_forward_dialog(ctx, pal);
             self.render_mention_profile_sheet(ctx, pal);
             self.render_reactions_dialog(ctx, pal);
+            self.render_seen_dialog(ctx, pal);
             self.render_call_overlay(ctx, pal);
             self.render_image_viewer_modal(ctx, pal);
             self.render_image_print_modal(ctx, pal);
@@ -1706,9 +1720,14 @@ impl ZaloGuiApp {
         let sidebar_default_w = if sidebar_is_rail {
             68.0_f32
         } else {
-            (screen_w * 0.30).clamp(sidebar_min_w, sidebar_safe_max_w)
+            crate::gui::resolve_sidebar_width(
+                self.settings.sidebar_width,
+                screen_w,
+                sidebar_min_w,
+                sidebar_safe_max_w,
+            )
         };
-        egui::Panel::left(sidebar_id)
+        let sidebar_resp = egui::Panel::left(sidebar_id)
             .resizable(!sidebar_is_rail)
             .default_size(sidebar_default_w)
             .size_range(sidebar_min_w..=sidebar_safe_max_w)
@@ -1769,6 +1788,8 @@ impl ZaloGuiApp {
                                         self.expand_window_from_narrow(ctx);
                                     } else {
                                         self.sidebar_collapsed = false;
+                                        self.settings.sidebar_collapsed = false;
+                                        self.settings.save();
                                         ctx.request_repaint();
                                     }
                                 }
@@ -2105,6 +2126,8 @@ impl ZaloGuiApp {
                                         .clicked()
                                     {
                                         self.sidebar_collapsed = true;
+                                        self.settings.sidebar_collapsed = true;
+                                        self.settings.save();
                                         ctx.request_repaint();
                                     }
                                 }
@@ -4605,6 +4628,34 @@ impl ZaloGuiApp {
                 t.vanish.clone(),
             )
         });
+        if !sidebar_is_rail {
+            let cur_w = sidebar_resp.response.rect.width();
+            let same_viewport = (screen_w - self.last_sidebar_screen_w).abs() < 0.5;
+            if let Some(prev_w) = self.last_sidebar_width {
+                if same_viewport && (cur_w - prev_w).abs() >= 0.5 {
+                    self.sidebar_width_dirty = true;
+                }
+            }
+            self.last_sidebar_width = Some(cur_w);
+            self.last_sidebar_screen_w = screen_w;
+            if self.sidebar_width_dirty && !ctx.input(|i| i.pointer.any_down()) {
+                self.sidebar_width_dirty = false;
+                if let Some(norm_w) = crate::gui::normalize_persisted_sidebar_width(
+                    cur_w,
+                    sidebar_min_w,
+                    sidebar_safe_max_w,
+                ) {
+                    if self
+                        .settings
+                        .sidebar_width
+                        .is_none_or(|prev| (prev - norm_w).abs() >= 0.5)
+                    {
+                        self.settings.sidebar_width = Some(norm_w);
+                        self.settings.save();
+                    }
+                }
+            }
+        }
         let mut selected_is_oa = self
             .threads
             .get(self.selected_thread_index)
@@ -9922,7 +9973,7 @@ impl ZaloGuiApp {
                         0.0
                     } else {
                         (if self.replying_to.is_some() { 52.0 } else { 0.0 })
-                            + (if self.editing_message.is_some() { 52.0 } else { 0.0 })
+                            + (if self.editing_message.is_some() { 68.0 } else { 0.0 })
                             + (if self.voice_recorder.is_some() { 46.0 } else { 0.0 })
                             + (if has_typing_banner { 36.0 } else { 0.0 })
                             + compute_pending_attachments_reserve(self.pending_attachments.len())
@@ -10566,6 +10617,22 @@ impl ZaloGuiApp {
                                                                 .as_ref()
                                                                 .map_or(100, crate::audio::VoicePlaybackHandle::speed_x100),
                                                         };
+                                                    let show_seen_ui =
+                                                        crate::seen_state::should_display_seen_ui(
+                                                            self.settings.show_seen_status,
+                                                            self.settings.block_seen,
+                                                        );
+                                                    if !self.doc_preview_thumbs.contains_key(&msg.id)
+                                                        && self.doc_preview_blobs.contains_key(&msg.id)
+                                                    {
+                                                        crate::gui::rebuild_doc_preview_thumb(
+                                                            ui.ctx(),
+                                                            &msg.id,
+                                                            &mut self.doc_preview_thumbs,
+                                                            &mut self.doc_preview_blobs,
+                                                            &mut self.doc_previews,
+                                                        );
+                                                    }
                                                     if let Some(action) = render_chat_bubble(
                                                         ui,
                                                         msg,
@@ -10603,8 +10670,157 @@ impl ZaloGuiApp {
                                                         },
                                                         Some(&voice_playback_view),
                                                         lang,
+                                                        show_seen_ui,
                                                     ) {
                                                         pending_action = Some((idx, action));
+                                                    }
+                                                    if show_seen_ui
+                                                        && msg.is_outgoing
+                                                        && is_latest_outgoing
+                                                        && msg.delivery
+                                                            == crate::message_model::DeliveryState::Read
+                                                    {
+                                                        let mut viewers = self
+                                                            .seen_tracker
+                                                            .viewers_for_message(&thread_id, msg.ts);
+                                                        if !is_group && viewers.is_empty() {
+                                                            viewers.push((thread_id.clone(), 0));
+                                                        }
+                                                        if is_group
+                                                            && !viewers.is_empty()
+                                                            && !self.group_members_map.contains_key(&thread_id)
+                                                            && self.fetching_group_members.insert(thread_id.clone())
+                                                        {
+                                                            if let Some(tx) = WORKER_TX.get() {
+                                                                let _ = tx.send(WorkerCmd::FetchGroupMembers {
+                                                                    group_id: thread_id.clone(),
+                                                                });
+                                                            }
+                                                        }
+                                                        if !viewers.is_empty() {
+                                                            let resolved: Vec<(String, Option<&str>)> = viewers
+                                                                .iter()
+                                                                .map(|(uid, _)| {
+                                                                    if !is_group && uid == &thread_id {
+                                                                        (
+                                                                            thread_name.clone(),
+                                                                            thread_avatar.as_deref(),
+                                                                        )
+                                                                    } else {
+                                                                        let name = member_name_by_uid
+                                                                            .get(uid.as_str())
+                                                                            .cloned()
+                                                                            .unwrap_or_else(|| {
+                                                                                lang.seen_unknown_user().to_string()
+                                                                            });
+                                                                        let ava = member_avatar_by_key
+                                                                            .get(uid.as_str())
+                                                                            .map(|s| s.as_str());
+                                                                        (name, ava)
+                                                                    }
+                                                                })
+                                                                .collect();
+                                                            let max_visible = 5_usize;
+                                                            let shown = resolved.len().min(max_visible);
+                                                            let overflow = resolved.len().saturating_sub(max_visible);
+                                                            let avatar_radius = 8.5_f32;
+                                                            let step_x = 13.0_f32;
+                                                            let extra_slots = if overflow > 0 { 1 } else { 0 };
+                                                            let total_slots = shown + extra_slots;
+                                                            let strip_w = avatar_radius * 2.0
+                                                                + step_x * (total_slots.saturating_sub(1) as f32);
+                                                            let strip_h = avatar_radius * 2.0 + 2.0;
+                                                            let tooltip = if resolved.len() == 1 {
+                                                                format!(
+                                                                    "{}: {}",
+                                                                    lang.seen_tooltip_prefix(),
+                                                                    resolved[0].0
+                                                                )
+                                                            } else {
+                                                                let names_joined = resolved
+                                                                    .iter()
+                                                                    .take(12)
+                                                                    .map(|(n, _)| n.as_str())
+                                                                    .collect::<Vec<_>>()
+                                                                    .join(", ");
+                                                                let suffix = if resolved.len() > 12 { "…" } else { "" };
+                                                                format!(
+                                                                    "{} ({}): {}{}",
+                                                                    lang.seen_tooltip_prefix(),
+                                                                    resolved.len(),
+                                                                    names_joined,
+                                                                    suffix
+                                                                )
+                                                            };
+                                                            ui.add_space(2.0);
+                                                            ui.horizontal(|ui| {
+                                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                                let left_pad =
+                                                                    (ui.available_width() - strip_w - 14.0).max(0.0);
+                                                                if left_pad > 0.0 {
+                                                                    ui.add_space(left_pad);
+                                                                }
+                                                                let (strip_rect, strip_resp) = ui.allocate_exact_size(
+                                                                    Vec2::new(strip_w, strip_h),
+                                                                    Sense::click(),
+                                                                );
+                                                                for (i, (v_name, v_ava)) in
+                                                                    resolved.iter().take(shown).enumerate()
+                                                                {
+                                                                    let cx = strip_rect.left()
+                                                                        + avatar_radius
+                                                                        + step_x * (i as f32);
+                                                                    let cy = strip_rect.center().y;
+                                                                    let center = Pos2::new(cx, cy);
+                                                                    ui.painter().circle_filled(
+                                                                        center,
+                                                                        avatar_radius + 1.5,
+                                                                        pal.bg_chat_canvas,
+                                                                    );
+                                                                    paint_user_avatar(
+                                                                        ui.painter(),
+                                                                        center,
+                                                                        avatar_radius,
+                                                                        v_name,
+                                                                        false,
+                                                                        *v_ava,
+                                                                        &self.sticker_textures,
+                                                                        &mut self.loading_stickers,
+                                                                    );
+                                                                }
+                                                                if overflow > 0 {
+                                                                    let cx = strip_rect.left()
+                                                                        + avatar_radius
+                                                                        + step_x * (shown as f32);
+                                                                    let cy = strip_rect.center().y;
+                                                                    let center = Pos2::new(cx, cy);
+                                                                    ui.painter().circle_filled(
+                                                                        center,
+                                                                        avatar_radius + 1.5,
+                                                                        pal.bg_chat_canvas,
+                                                                    );
+                                                                    ui.painter().circle_filled(
+                                                                        center,
+                                                                        avatar_radius,
+                                                                        pal.bg_input,
+                                                                    );
+                                                                    ui.painter().text(
+                                                                        center,
+                                                                        egui::Align2::CENTER_CENTER,
+                                                                        format!("+{overflow}"),
+                                                                        FontId::proportional(9.0),
+                                                                        pal.text_secondary,
+                                                                    );
+                                                                }
+                                                                let strip_resp = strip_resp
+                                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                                    .on_hover_text(tooltip);
+                                                                if strip_resp.clicked() {
+                                                                    self.seen_dialog =
+                                                                        Some((thread_id.clone(), msg.id.clone()));
+                                                                }
+                                                            });
+                                                        }
                                                     }
                                                     let has_badge = !msg.reactions.is_empty() || !msg.reaction_summaries.is_empty();
                                                     let is_card = msg.link_src.is_some()
@@ -11094,10 +11310,15 @@ impl ZaloGuiApp {
                                                     &prev_before,
                                                     &self.input_message,
                                                 );
-                                            crate::chat::adjust_composer_mentions_for_text_edit(
+                                            // Cursor-aware: insertions sharing a prefix
+                                            // with an existing tag (e.g. "@Mai ..." ->
+                                            // "@Minh @Mai ...") must keep that tag's
+                                            // committed UID instead of dropping it.
+                                            crate::chat::adjust_composer_mentions_for_text_edit_with_cursor(
                                                 &mut self.composer_mentions,
                                                 &prev_before,
                                                 &self.input_message,
+                                                Some(new_cursor_char),
                                             );
                                             self.composer_prev_text =
                                                 self.input_message.clone();
@@ -11194,6 +11415,9 @@ impl ZaloGuiApp {
                                 BubbleAction::ShowReactions => {
                                     self.reactions_dialog = Some((thread_id.clone(), m.id.clone()));
                                     self.reactions_tab = None;
+                                }
+                                BubbleAction::ShowSeenBy => {
+                                    self.seen_dialog = Some((thread_id.clone(), m.id.clone()));
                                 }
                                 BubbleAction::React(r) => {
                                     // The count is never edited locally: the server echoes our own
@@ -11322,12 +11546,32 @@ impl ZaloGuiApp {
                                     // Mở editor với text cũ; giữ draft trước đó trong `em.draft`.
                                     let now_ms = crate::login::unix_now() * 1000;
                                     if crate::chat::can_edit_message(&m, now_ms) {
-                                        let saved_draft = self
+                                        let (
+                                            saved_draft,
+                                            saved_attachments,
+                                            saved_mentions,
+                                            saved_reply,
+                                        ) = self
                                             .editing_message
                                             .take()
-                                            .map(|prev| prev.draft)
-                                            .unwrap_or_else(|| std::mem::take(&mut self.input_message));
+                                            .map(|prev| {
+                                                (
+                                                    prev.draft,
+                                                    prev.draft_attachments,
+                                                    prev.draft_mentions,
+                                                    prev.draft_reply,
+                                                )
+                                            })
+                                            .unwrap_or_else(|| {
+                                                (
+                                                    std::mem::take(&mut self.input_message),
+                                                    std::mem::take(&mut self.pending_attachments),
+                                                    std::mem::take(&mut self.composer_mentions),
+                                                    self.replying_to.take(),
+                                                )
+                                            });
                                         self.input_message = m.text.clone();
+                                        self.composer_prev_text = self.input_message.clone();
                                         self.editing_message = Some(EditingMessage {
                                             thread_id: thread_id.clone(),
                                             is_group,
@@ -11335,6 +11579,9 @@ impl ZaloGuiApp {
                                             msg_ts: m.ts,
                                             old_text: m.text.clone(),
                                             draft: saved_draft,
+                                            draft_attachments: saved_attachments,
+                                            draft_mentions: saved_mentions,
+                                            draft_reply: saved_reply,
                                         });
                                         self.composer_focus_pending = true;
                                     } else {
@@ -11591,8 +11838,9 @@ impl ZaloGuiApp {
                                 }
                                 BubbleAction::RetryMediaFetch { key, url } => {
                                     self.failed_stickers.remove(&key);
+                                    self.failed_sticker_deadlines.remove(&key);
                                     self.loading_stickers.remove(&key);
-                                    crate::gui::queue_sticker_fetch(
+                                    crate::gui::queue_sticker_retry(
                                         &self.sticker_textures,
                                         &mut self.loading_stickers,
                                         &self.failed_stickers,
@@ -12003,14 +12251,21 @@ impl ZaloGuiApp {
                                 truncate_chars(&em.old_text, 100).into_owned();
                             egui::Frame::NONE
                                 .fill(pal.bg_elevated)
-                                .inner_margin(Margin::symmetric(14, 6))
+                                .corner_radius(CornerRadius::same(10))
+                                .outer_margin(Margin {
+                                    left: 10,
+                                    right: 10,
+                                    top: 6,
+                                    bottom: 2,
+                                })
+                                .inner_margin(Margin::symmetric(12, 7))
                                 .stroke(Stroke::new(1.0_f32, pal.primary))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_centered(|ui| {
                                                 let (pen_r, _) = ui.allocate_exact_size(
-                                                    Vec2::new(12.0, 12.0),
+                                                    Vec2::new(12.0, 14.0),
                                                     Sense::hover(),
                                                 );
                                                 draw_icon_pencil(
@@ -12052,7 +12307,7 @@ impl ZaloGuiApp {
                         }
                         if cancel_edit || (mention_candidates.is_empty() && ui.input(|i| i.key_pressed(Key::Escape))) {
                             if let Some(em) = self.editing_message.take() {
-                                self.input_message = em.draft;
+                                self.restore_edit_draft(em);
                                 self.composer_focus_pending = true;
                             }
                         }
@@ -12225,23 +12480,48 @@ impl ZaloGuiApp {
                     if self.settings.show_typing_indicator {
                         if let Some((typing_who, until)) = self.typing_map.get(&thread_id) {
                             if *until > std::time::Instant::now() {
+                                let t_sec = ctx.input(|i| i.time);
                                 egui::Frame::NONE
                                     .fill(pal.bg_elevated)
-                                    .inner_margin(Margin::symmetric(14, 5))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .stroke(Stroke::new(1.0_f32, pal.primary.linear_multiply(0.4)))
+                                    .outer_margin(Margin {
+                                        left: 14,
+                                        right: 14,
+                                        top: 2,
+                                        bottom: 4,
+                                    })
+                                    .inner_margin(Margin::symmetric(10, 4))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let (dots_r, _) = ui.allocate_exact_size(
+                                                Vec2::new(22.0, 12.0),
+                                                Sense::hover(),
+                                            );
+                                            for idx in 0..3 {
+                                                let phase =
+                                                    (t_sec * 5.0 - idx as f64 * 0.9).sin() as f32;
+                                                let lift = phase.max(0.0) * 2.2;
+                                                let alpha = 0.45 + phase.max(0.0) * 0.55;
+                                                let cx = dots_r.left() + 4.0 + idx as f32 * 7.0;
+                                                let cy = dots_r.center().y + 1.0 - lift;
+                                                ui.painter().circle_filled(
+                                                    Pos2::new(cx, cy),
+                                                    2.3,
+                                                    pal.primary.linear_multiply(alpha),
+                                                );
+                                            }
                                             ui.label(
-                                                RichText::new(format!("✍  {typing_who} đang soạn thảo…"))
-                                                    .size(12.5)
-                                                    .italics()
-                                                    .color(pal.primary),
+                                                RichText::new(format!(
+                                                    "{typing_who} đang soạn tin"
+                                                ))
+                                                .size(12.0)
+                                                .color(pal.text_secondary),
                                             );
                                         });
                                     });
-                                ui.add_space(3.0);
-                                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                                ctx.request_repaint_after(std::time::Duration::from_millis(80));
                             }
                         }
                     }
@@ -12503,6 +12783,7 @@ impl ZaloGuiApp {
                                             paths: dropped,
                                             caption: String::new(),
                                             original_hd: self.send_hd_original,
+                                            quoted: None,
                                         });
                                         self.show_toast("Đang tải lên và gửi nhanh…");
                                     }
@@ -14868,7 +15149,21 @@ impl ZaloGuiApp {
                                                 glyph,
                                             )
                                         {
+                                            let prev_before = self.input_message.clone();
                                             self.input_message = new_text;
+                                            self.composer_text_effect
+                                                .adjust_spans_for_text_edit(
+                                                    &prev_before,
+                                                    &self.input_message,
+                                                );
+                                            crate::chat::adjust_composer_mentions_for_text_edit_with_cursor(
+                                                &mut self.composer_mentions,
+                                                &prev_before,
+                                                &self.input_message,
+                                                Some(new_cursor_char),
+                                            );
+                                            self.composer_prev_text =
+                                                self.input_message.clone();
                                             if let Some(mut st) =
                                                 egui::TextEdit::load_state(ui.ctx(), composer_id)
                                             {
@@ -14898,7 +15193,7 @@ impl ZaloGuiApp {
                                             || response.has_focus())
                                         && send_via_enter
                                         && !is_ime_busy;
-                                    if enter_pressed {
+                                    if enter_pressed && self.editing_message.is_none() {
                                         if let Some(sel) = self.composer_sticker_selected {
                                             if let Some(st) = contextual_stickers.get(sel) {
                                                 send_selected_sticker = Some(st.clone());
@@ -14906,7 +15201,8 @@ impl ZaloGuiApp {
                                         }
                                     }
                                     let can_send = !self.input_message.trim().is_empty()
-                                        || !self.pending_attachments.is_empty();
+                                        || (self.editing_message.is_none()
+                                            && !self.pending_attachments.is_empty());
 
                                     if let Some(chosen) = send_selected_sticker {
                                         self.input_message.clear();
@@ -14925,6 +15221,7 @@ impl ZaloGuiApp {
                                             });
                                         }
                                     } else if (send_clicked || enter_pressed)
+                                        && self.editing_message.is_none()
                                         && !self.pending_attachments.is_empty()
                                     {
                                         let drained: Vec<_> =
@@ -14958,6 +15255,8 @@ impl ZaloGuiApp {
                                             paths.push(att.path);
                                         }
                                         let cap = self.input_message.trim().to_string();
+                                        let quoted = self.replying_to.take();
+                                        self.draft_reply_map.remove(&thread_id);
                                         self.input_message.clear();
                                         self.composer_prev_text.clear();
                                         self.composer_mentions.clear();
@@ -14973,6 +15272,7 @@ impl ZaloGuiApp {
                                                 paths,
                                                 caption: cap,
                                                 original_hd: self.send_hd_original,
+                                                quoted,
                                             });
                                             self.show_toast(if count > 1 {
                                                 format!("⏳ Đang tải lên {count} tệp đính kèm…")
@@ -14981,7 +15281,6 @@ impl ZaloGuiApp {
                                             });
                                         }
                                     } else if (send_clicked || enter_pressed)
-                                        && can_send
                                         && self.editing_message.as_ref().is_some_and(|em| {
                                             edit_save_action(
                                                 &em.thread_id,
@@ -14992,7 +15291,7 @@ impl ZaloGuiApp {
                                         })
                                     {
                                         if let Some(em) = self.editing_message.take() {
-                                            self.input_message = em.draft;
+                                            self.restore_edit_draft(em);
                                             self.composer_focus_pending = true;
                                         }
                                     } else if (send_clicked || enter_pressed) && can_send {
@@ -15022,41 +15321,49 @@ impl ZaloGuiApp {
                                         // WaveA3: đang sửa → recall cũ + gửi mới.
                                         // Hết hạn/khác text rỗng → hủy sửa, gửi như thường.
                                         let editing = self.editing_message.take();
-                                        let quoted = self.replying_to.take();
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            if let Some(em) = editing {
-                                                let action = edit_save_action(
-                                                    &em.thread_id,
-                                                    &em.old_text,
-                                                    &thread_id,
-                                                    &text,
-                                                );
-                                                if action == EditSaveAction::Commit {
-                                                    let old_msg = self
-                                                        .threads
-                                                        .iter()
-                                                        .find(|t| t.id == em.thread_id)
-                                                        .and_then(|t| {
-                                                            t.messages.iter().find(|m| {
-                                                                m.id == em.msg_id
-                                                            })
-                                                        })
-                                                        .cloned()
-                                                        .unwrap_or(crate::chat::ChatMessage {
-                                                            id: em.msg_id.clone(),
-                                                            text: em.old_text.clone(),
-                                                            ts: em.msg_ts,
-                                                            is_outgoing: true,
-                                                            ..Default::default()
-                                                        });
+                                        let quoted = if editing.is_none() {
+                                            self.replying_to.take()
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(em) = editing {
+                                            let action = edit_save_action(
+                                                &em.thread_id,
+                                                &em.old_text,
+                                                &thread_id,
+                                                &text,
+                                            );
+                                            if action == EditSaveAction::Commit {
+                                                let old_msg = self
+                                                    .threads
+                                                    .iter()
+                                                    .find(|t| t.id == em.thread_id)
+                                                    .and_then(|t| {
+                                                        t.messages
+                                                            .iter()
+                                                            .find(|m| m.id == em.msg_id)
+                                                    })
+                                                    .cloned()
+                                                    .unwrap_or(crate::chat::ChatMessage {
+                                                        id: em.msg_id.clone(),
+                                                        text: em.old_text.clone(),
+                                                        ts: em.msg_ts,
+                                                        is_outgoing: true,
+                                                        ..Default::default()
+                                                    });
+                                                let em_is_group = em.is_group;
+                                                self.restore_edit_draft(em);
+                                                if let Some(tx) = WORKER_TX.get() {
                                                     let _ = tx.send(WorkerCmd::EditMessageCommit {
                                                         to_id: thread_id.clone(),
-                                                        is_group: em.is_group,
+                                                        is_group: em_is_group,
                                                         old_msg,
                                                         new_text: text,
                                                     });
                                                     self.show_toast("⏳ Đang lưu sửa đổi… (bên kia thấy thu hồi + tin mới)");
-                                                } else if action == EditSaveAction::SendNew {
+                                                }
+                                            } else if action == EditSaveAction::SendNew {
+                                                if let Some(tx) = WORKER_TX.get() {
                                                     let _ = tx.send(WorkerCmd::SendMessage {
                                                         to_id: thread_id.clone(),
                                                         text,
@@ -15064,7 +15371,9 @@ impl ZaloGuiApp {
                                                         mentions: resolved_mentions,
                                                     });
                                                 }
-                                            } else if let Some(quoted) = quoted {
+                                            }
+                                        } else if let Some(tx) = WORKER_TX.get() {
+                                            if let Some(quoted) = quoted {
                                                 self.sync_draft_maps_for_send(
                                                     &thread_id,
                                                     &text,
@@ -15243,7 +15552,20 @@ impl ZaloGuiApp {
                                 &glyph,
                             )
                         {
+                            let prev_before = self.input_message.clone();
                             self.input_message = new_text;
+                            self.composer_text_effect
+                                .adjust_spans_for_text_edit(
+                                    &prev_before,
+                                    &self.input_message,
+                                );
+                            crate::chat::adjust_composer_mentions_for_text_edit_with_cursor(
+                                &mut self.composer_mentions,
+                                &prev_before,
+                                &self.input_message,
+                                Some(new_cursor_char),
+                            );
+                            self.composer_prev_text = self.input_message.clone();
                             if let Some(mut st) =
                                 egui::TextEdit::load_state(ui.ctx(), composer_id)
                             {
@@ -15282,6 +15604,7 @@ impl ZaloGuiApp {
         self.render_forward_dialog(ctx, pal);
         self.render_mention_profile_sheet(ctx, pal);
         self.render_reactions_dialog(ctx, pal);
+        self.render_seen_dialog(ctx, pal);
         self.render_call_overlay(ctx, pal);
         self.render_image_viewer_modal(ctx, pal);
         self.render_image_print_modal(ctx, pal);
@@ -15508,6 +15831,9 @@ impl ZaloGuiApp {
                     );
                 }
                 self.drop_removed_thread_media(&del_tid, removed_open);
+                if removed_open {
+                    self.reset_in_chat_search();
+                }
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::DeleteThread {
                         thread_id: del_tid,
@@ -15620,6 +15946,9 @@ impl ZaloGuiApp {
                     );
                 }
                 self.drop_removed_thread_media(&del_tid, removed_open);
+                if removed_open {
+                    self.reset_in_chat_search();
+                }
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::LeaveGroup {
                         uin: self.user_uin.clone(),
