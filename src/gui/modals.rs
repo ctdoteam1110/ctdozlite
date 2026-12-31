@@ -2831,7 +2831,7 @@ impl ZaloGuiApp {
         let remaining_frac = (1.0 - (elapsed_ms as f32 / lifetime.max(1) as f32)).clamp(0.0, 1.0);
         let mut reveal_clicked = false;
         let mut dismiss_clicked = false;
-        let area = egui::Area::new(Id::new("floating_toast_notice"))
+        egui::Area::new(Id::new("floating_toast_notice"))
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, top_gap - slide_y))
             .interactable(true)
@@ -3006,15 +3006,6 @@ impl ZaloGuiApp {
                     self.show_toast(e);
                 }
                 return;
-            }
-        }
-        if ctx
-            .input(|i| i.pointer.hover_pos())
-            .is_some_and(|p| area.response.rect.contains(p))
-        {
-            // Pause auto-dismiss while the user hovers to read the toast.
-            if let Some((_, ts)) = self.toast_notice.as_mut() {
-                *ts = std::time::Instant::now() - Duration::from_millis(800);
             }
         }
         ctx.request_repaint_after(Duration::from_millis(60));
@@ -8641,7 +8632,10 @@ impl ZaloGuiApp {
                 }
             });
 
-        let card_w = (screen.width() - 48.0).clamp(420.0, 560.0);
+        let card_w = (screen.width() - 32.0).max(280.0).min(600.0);
+        let compact_card = card_w < 520.0;
+        let pad_x: i8 = if compact_card { 16 } else { 22 };
+        let pad_y: i8 = if compact_card { 14 } else { 18 };
         egui::Area::new(Id::new("update_modal_card"))
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -8656,9 +8650,9 @@ impl ZaloGuiApp {
                         spread: 0,
                         color: Color32::from_rgba_unmultiplied(0, 0, 0, 130),
                     })
-                    .inner_margin(Margin::symmetric(22, 18))
+                    .inner_margin(Margin::symmetric(pad_x, pad_y))
                     .show(ui, |ui| {
-                        let inner_w = card_w - 44.0;
+                        let inner_w = card_w - (pad_x as f32) * 2.0;
                         ui.set_width(inner_w);
 
                         ui.horizontal(|ui| {
@@ -8810,9 +8804,10 @@ impl ZaloGuiApp {
                                         .strong(),
                                     );
                                     ui.add_space(8.0);
+                                    let notes_max_h = (screen.height() - 340.0).clamp(72.0, 215.0);
                                     egui::ScrollArea::vertical()
                                         .id_salt("update_modal_notes_scroll")
-                                        .max_height(215.0)
+                                        .max_height(notes_max_h)
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             ui.add_space(2.0);
@@ -8873,54 +8868,188 @@ impl ZaloGuiApp {
                         }
 
                         // 4. Bottom Action Bar (Crisp high-contrast emerald primary button)
-                        ui.add_space(14.0);
-                        ui.horizontal(|ui| {
-                            if info.download_url.is_some() && info.asset_name.is_some() {
-                                let btn_lbl = if self.update_downloading {
-                                    "Đang cập nhật…".to_string()
-                                } else {
-                                    format!("Cập nhật ngay (v{})", info.latest_version)
-                                };
-                                let upd_btn = egui::Button::new(
-                                    RichText::new(btn_lbl)
-                                        .size(12.8)
-                                        .color(Color32::WHITE)
-                                        .strong(),
-                                )
-                                .fill(Color32::from_rgb(22, 163, 74))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 197, 94)))
-                                .corner_radius(CornerRadius::same(8))
-                                .min_size(Vec2::new(168.0, 36.0));
-                                if ui
-                                    .add_enabled(!self.update_downloading, upd_btn)
+                        ui.add_space(if compact_card { 10.0 } else { 14.0 });
+                        let has_direct_dl =
+                            info.download_url.is_some() && info.asset_name.is_some();
+                        let upd_btn_lbl = if self.update_downloading {
+                            "Đang cập nhật…".to_string()
+                        } else {
+                            format!("Cập nhật ngay (v{})", info.latest_version)
+                        };
+                        let gh_btn_lbl = format!("{}  Xem trên GitHub", lucide::GLOBE);
+                        let stacked_two_rows = inner_w < 530.0;
+                        if stacked_two_rows {
+                            let gap = 8.0_f32;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                if has_direct_dl {
+                                    let primary_w = ((inner_w - gap) * 0.56).max(150.0);
+                                    let gh_w = (inner_w - gap - primary_w).max(110.0);
+                                    let upd_btn = egui::Button::new(
+                                        RichText::new(&upd_btn_lbl)
+                                            .size(12.4)
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(Color32::from_rgb(22, 163, 74))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 197, 94)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(primary_w, 34.0));
+                                    if ui
+                                        .add_enabled(!self.update_downloading, upd_btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        trigger_download = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(&gh_btn_lbl)
+                                                    .size(12.0)
+                                                    .color(pal.text_primary),
+                                            )
+                                            .fill(pal.bg_input)
+                                            .stroke(Stroke::new(1.0_f32, pal.border))
+                                            .corner_radius(CornerRadius::same(8))
+                                            .min_size(Vec2::new(gh_w, 34.0)),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        if let Err(e) = open_external_url(&info.html_url) {
+                                            self.show_toast(format!("⚠️ {e}"));
+                                        }
+                                    }
+                                } else if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(&gh_btn_lbl)
+                                                .size(12.2)
+                                                .color(pal.text_primary),
+                                        )
+                                        .fill(pal.bg_input)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(inner_w, 34.0)),
+                                    )
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .clicked()
                                 {
-                                    trigger_download = true;
+                                    if let Err(e) = open_external_url(&info.html_url) {
+                                        self.show_toast(format!("⚠️ {e}"));
+                                    }
                                 }
-                            }
-
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("{}  Xem trên GitHub", lucide::GLOBE))
-                                            .size(12.2)
-                                            .color(pal.text_primary),
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                let half_w = ((inner_w - gap) * 0.5).max(96.0);
+                                if ui
+                                    .add_enabled(
+                                        !self.update_downloading,
+                                        egui::Button::new(
+                                            RichText::new("Bỏ qua bản này")
+                                                .size(11.8)
+                                                .color(pal.text_secondary),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            pal.border.linear_multiply(0.6),
+                                        ))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(half_w, 32.0)),
                                     )
-                                    .fill(pal.bg_input)
-                                    .stroke(Stroke::new(1.0_f32, pal.border))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .min_size(Vec2::new(134.0, 36.0)),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                if let Err(e) = open_external_url(&info.html_url) {
-                                    self.show_toast(format!("⚠️ {e}"));
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    skip_this_version = true;
                                 }
-                            }
+                                if ui
+                                    .add_enabled(
+                                        !self.update_downloading,
+                                        egui::Button::new(
+                                            RichText::new("Để sau")
+                                                .size(12.0)
+                                                .color(pal.text_primary),
+                                        )
+                                        .fill(pal.bg_input)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(half_w, 32.0)),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    remind_later = true;
+                                }
+                            });
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                if has_direct_dl {
+                                    let upd_btn = egui::Button::new(
+                                        RichText::new(&upd_btn_lbl)
+                                            .size(12.8)
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(Color32::from_rgb(22, 163, 74))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 197, 94)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(168.0, 36.0));
+                                    if ui
+                                        .add_enabled(!self.update_downloading, upd_btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        trigger_download = true;
+                                    }
+                                }
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(&gh_btn_lbl)
+                                                .size(12.2)
+                                                .color(pal.text_primary),
+                                        )
+                                        .fill(pal.bg_input)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(134.0, 36.0)),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    if let Err(e) = open_external_url(&info.html_url) {
+                                        self.show_toast(format!("⚠️ {e}"));
+                                    }
+                                }
+
+                                if ui
+                                    .add_enabled(
+                                        !self.update_downloading,
+                                        egui::Button::new(
+                                            RichText::new("Bỏ qua bản này")
+                                                .size(11.8)
+                                                .color(pal.text_secondary),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            pal.border.linear_multiply(0.5),
+                                        ))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(104.0, 36.0)),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    skip_this_version = true;
+                                }
+
                                 if ui
                                     .add_enabled(
                                         !self.update_downloading,
@@ -8932,32 +9061,15 @@ impl ZaloGuiApp {
                                         .fill(pal.bg_input)
                                         .stroke(Stroke::new(1.0_f32, pal.border))
                                         .corner_radius(CornerRadius::same(8))
-                                        .min_size(Vec2::new(68.0, 34.0)),
+                                        .min_size(Vec2::new(68.0, 36.0)),
                                     )
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .clicked()
                                 {
                                     remind_later = true;
                                 }
-                                if ui
-                                    .add_enabled(
-                                        !self.update_downloading,
-                                        egui::Button::new(
-                                            RichText::new("Bỏ qua bản này")
-                                                .size(11.8)
-                                                .color(pal.text_secondary),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(Vec2::new(104.0, 34.0)),
-                                    )
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    skip_this_version = true;
-                                }
                             });
-                        });
+                        }
                     });
             });
         if trigger_download {
@@ -10084,6 +10196,7 @@ impl ZaloGuiApp {
             }
         }
         if changed {
+            self.thread_list_cache = None;
             self.settings.save();
         }
         if !open {
@@ -17452,12 +17565,61 @@ impl ZaloGuiApp {
                                     ContactsSubTab::Friends | ContactsSubTab::Groups => {
                                         let want_group =
                                             self.contacts_sub_tab == ContactsSubTab::Groups;
+                                        let sort_state_id =
+                                            Id::new(("contacts_sort_desc", want_group));
+                                        let filter_state_id =
+                                            Id::new(("contacts_label_filter", want_group));
+                                        let mut sort_desc: bool = ui
+                                            .ctx()
+                                            .data(|d| d.get_temp::<bool>(sort_state_id))
+                                            .unwrap_or(false);
+                                        let mut label_filter: String = ui
+                                            .ctx()
+                                            .data(|d| d.get_temp::<String>(filter_state_id))
+                                            .unwrap_or_default();
+
+                                        let mut available_labels: Vec<String> = self
+                                            .settings
+                                            .thread_labels
+                                            .values()
+                                            .cloned()
+                                            .collect();
+                                        available_labels.sort();
+                                        available_labels.dedup();
+
                                         let mut items: Vec<(String, String, Option<String>, bool)> =
                                             self.threads
                                                 .iter()
                                                 .filter(|t| {
-                                                    t.is_group == want_group
-                                                        && !t.name.contains("Cloud của tôi")
+                                                    let matches_tab = if want_group {
+                                                        t.is_group
+                                                    } else {
+                                                        crate::chat::is_contacts_friend_thread(
+                                                            t,
+                                                            &self.friend_ids,
+                                                            &self.send2me_id,
+                                                            &self.user_uin,
+                                                        )
+                                                    };
+                                                    let matches_filter = match label_filter.as_str() {
+                                                        "" => true,
+                                                        "__pinned__" => self
+                                                            .settings
+                                                            .pinned_threads
+                                                            .iter()
+                                                            .any(|p| p == &t.id),
+                                                        "__unlabeled__" => !self
+                                                            .settings
+                                                            .thread_labels
+                                                            .contains_key(&t.id),
+                                                        lbl => self
+                                                            .settings
+                                                            .thread_labels
+                                                            .get(&t.id)
+                                                            .is_some_and(|v| v == lbl),
+                                                    };
+                                                    matches_tab
+                                                        && matches_filter
                                                         && matches_vn_query(
                                                             &t.name, &q_low, &q_fold,
                                                         )
@@ -17472,7 +17634,9 @@ impl ZaloGuiApp {
                                                 })
                                                 .collect();
                                         items.sort_by(|a, b| {
-                                            fold_vn_search(&a.1).cmp(&fold_vn_search(&b.1))
+                                            let ord =
+                                                fold_vn_search(&a.1).cmp(&fold_vn_search(&b.1));
+                                            if sort_desc { ord.reverse() } else { ord }
                                         });
 
                                         ui.label(
@@ -17555,33 +17719,150 @@ impl ZaloGuiApp {
                                                         .desired_width(fb_edit.width()),
                                                     );
 
-                                                    for pill_txt in [
-                                                        format!(
-                                                            "Tên (A-Z)  {}",
-                                                            lucide::CHEVRON_DOWN
-                                                        ),
-                                                        format!(
-                                                            "{}  Tất cả  {}",
-                                                            lucide::SLIDERS,
-                                                            lucide::CHEVRON_DOWN
-                                                        ),
-                                                    ] {
-                                                        let btn = egui::Button::new(
-                                                            RichText::new(pill_txt)
-                                                                .size(12.2)
-                                                                .color(pal.text_primary),
+                                                    let sort_label = if sort_desc {
+                                                        format!("Tên (Z-A)  {}", lucide::CHEVRON_DOWN)
+                                                    } else {
+                                                        format!("Tên (A-Z)  {}", lucide::CHEVRON_DOWN)
+                                                    };
+                                                    let sort_resp = ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(sort_label)
+                                                                    .size(12.2)
+                                                                    .color(pal.text_primary),
+                                                            )
+                                                            .fill(pal.bg_input)
+                                                            .stroke(Stroke::new(1.0_f32, pal.border))
+                                                            .corner_radius(CornerRadius::same(8))
+                                                            .min_size(Vec2::new(126.0, 34.0)),
                                                         )
-                                                        .fill(pal.bg_input)
-                                                        .stroke(Stroke::new(1.0_f32, pal.border))
-                                                        .corner_radius(CornerRadius::same(8))
-                                                        .min_size(Vec2::new(126.0, 34.0));
-                                                        let _ = ui.add(btn);
-                                                    }
+                                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                                    egui::Popup::from_toggle_button_response(&sort_resp)
+                                                        .id(Id::new(("contacts_sort_popup", want_group)))
+                                                        .close_behavior(
+                                                            egui::PopupCloseBehavior::CloseOnClick,
+                                                        )
+                                                        .show(|ui| {
+                                                            ui.set_min_width(148.0);
+                                                            for (desc_opt, text) in [
+                                                                (false, "Tên (A-Z)"),
+                                                                (true, "Tên (Z-A)"),
+                                                            ] {
+                                                                let selected = sort_desc == desc_opt;
+                                                                let lbl = if selected {
+                                                                    format!("{}  {text}", lucide::CHECK)
+                                                                } else {
+                                                                    text.to_string()
+                                                                };
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        selected,
+                                                                        RichText::new(lbl).size(12.2),
+                                                                    )
+                                                                    .on_hover_cursor(
+                                                                        CursorIcon::PointingHand,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    sort_desc = desc_opt;
+                                                                    ui.ctx().data_mut(|d| {
+                                                                        d.insert_temp(
+                                                                            sort_state_id,
+                                                                            sort_desc,
+                                                                        );
+                                                                    });
+                                                                }
+                                                            }
+                                                        });
+
+                                                    let filter_disp = match label_filter.as_str() {
+                                                        "" => "Tất cả".to_string(),
+                                                        "__pinned__" => "Đã ghim".to_string(),
+                                                        "__unlabeled__" => {
+                                                            "Chưa phân loại".to_string()
+                                                        }
+                                                        other => truncate_chars(other, 14).into_owned(),
+                                                    };
+                                                    let filter_btn_txt = format!(
+                                                        "{}  {}  {}",
+                                                        lucide::SLIDERS,
+                                                        filter_disp,
+                                                        lucide::CHEVRON_DOWN
+                                                    );
+                                                    let filter_resp = ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(filter_btn_txt)
+                                                                    .size(12.2)
+                                                                    .color(pal.text_primary),
+                                                            )
+                                                            .fill(pal.bg_input)
+                                                            .stroke(Stroke::new(1.0_f32, pal.border))
+                                                            .corner_radius(CornerRadius::same(8))
+                                                            .min_size(Vec2::new(126.0, 34.0)),
+                                                        )
+                                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                                    egui::Popup::from_toggle_button_response(
+                                                        &filter_resp,
+                                                    )
+                                                    .id(Id::new((
+                                                        "contacts_filter_popup",
+                                                        want_group,
+                                                    )))
+                                                    .close_behavior(
+                                                        egui::PopupCloseBehavior::CloseOnClick,
+                                                    )
+                                                    .show(|ui| {
+                                                        ui.set_min_width(168.0);
+                                                        let mut opts: Vec<(String, String)> = vec![
+                                                            (String::new(), "Tất cả".to_string()),
+                                                            (
+                                                                "__pinned__".to_string(),
+                                                                "Đã ghim".to_string(),
+                                                            ),
+                                                            (
+                                                                "__unlabeled__".to_string(),
+                                                                "Chưa phân loại".to_string(),
+                                                            ),
+                                                        ];
+                                                        for lbl in &available_labels {
+                                                            opts.push((lbl.clone(), lbl.clone()));
+                                                        }
+                                                        for (key, disp) in opts {
+                                                            let selected = label_filter == key;
+                                                            let row_lbl = if selected {
+                                                                format!("{}  {disp}", lucide::CHECK)
+                                                            } else {
+                                                                disp
+                                                            };
+                                                            if ui
+                                                                .selectable_label(
+                                                                    selected,
+                                                                    RichText::new(row_lbl)
+                                                                        .size(12.2),
+                                                                )
+                                                                .on_hover_cursor(
+                                                                    CursorIcon::PointingHand,
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                label_filter = key;
+                                                                ui.ctx().data_mut(|d| {
+                                                                    d.insert_temp(
+                                                                        filter_state_id,
+                                                                        label_filter.clone(),
+                                                                    );
+                                                                });
+                                                            }
+                                                        }
+                                                    });
                                                 });
 
                                                 ui.add_space(10.0);
 
                                                 let mut current_letter = String::new();
+                                                let mut pin_toggle_tid: Option<String> = None;
+                                                let mut copy_name_text: Option<String> = None;
                                                 for (tid, tname, tava, is_grp) in items {
                                                     let first_ch = tname
                                                         .trim()
@@ -17603,11 +17884,52 @@ impl ZaloGuiApp {
                                                     }
 
                                                     let row_w = ui.available_width();
-                                                    let (r, resp) = ui.allocate_exact_size(
+                                                    let (r, _) = ui.allocate_exact_size(
                                                         Vec2::new(row_w, 60.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    let more_popup_id = Id::new((
+                                                        "contact_row_more_popup",
+                                                        want_group,
+                                                        &tid,
+                                                    ));
+                                                    let more_open = egui::Popup::is_id_open(
+                                                        ui.ctx(),
+                                                        more_popup_id,
+                                                    );
+                                                    if !more_open && !ui.is_rect_visible(r) {
+                                                        continue;
+                                                    }
+                                                    let more_rect = Rect::from_center_size(
+                                                        Pos2::new(r.right() - 22.0, r.center().y),
+                                                        Vec2::new(32.0, 32.0),
+                                                    );
+                                                    let row_click_rect = Rect::from_min_max(
+                                                        r.min,
+                                                        Pos2::new(
+                                                            (more_rect.left() - 6.0)
+                                                                .max(r.left() + 1.0),
+                                                            r.max.y,
+                                                        ),
+                                                    );
+                                                    let row_resp = ui.interact(
+                                                        row_click_rect,
+                                                        ui.id().with(("contact_row_open", &tid)),
                                                         Sense::click(),
                                                     );
-                                                    if resp.hovered() {
+                                                    let more_resp = ui
+                                                        .interact(
+                                                            more_rect,
+                                                            ui.id()
+                                                                .with(("contact_row_more", &tid)),
+                                                            Sense::click(),
+                                                        )
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .on_hover_text("Tùy chọn");
+                                                    if row_resp.hovered()
+                                                        || more_resp.hovered()
+                                                        || more_open
+                                                    {
                                                         ui.painter().rect_filled(
                                                             r,
                                                             CornerRadius::same(8),
@@ -17631,12 +17953,23 @@ impl ZaloGuiApp {
                                                         FontId::proportional(14.2),
                                                         pal.text_primary,
                                                     );
+                                                    if more_resp.hovered() || more_open {
+                                                        ui.painter().rect_filled(
+                                                            more_rect,
+                                                            CornerRadius::same(6),
+                                                            pal.bg_input,
+                                                        );
+                                                    }
                                                     ui.painter().text(
-                                                        Pos2::new(r.right() - 16.0, r.center().y),
-                                                        egui::Align2::RIGHT_CENTER,
+                                                        more_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
                                                         "•••",
                                                         FontId::proportional(13.0),
-                                                        pal.text_muted,
+                                                        if more_resp.hovered() || more_open {
+                                                            pal.text_primary
+                                                        } else {
+                                                            pal.text_muted
+                                                        },
                                                     );
                                                     ui.painter().line_segment(
                                                         [
@@ -17648,13 +17981,92 @@ impl ZaloGuiApp {
                                                             pal.border.linear_multiply(0.45),
                                                         ),
                                                     );
-                                                    if resp
+                                                    let is_pinned = self
+                                                        .settings
+                                                        .pinned_threads
+                                                        .iter()
+                                                        .any(|p| p == &tid);
+                                                    egui::Popup::from_toggle_button_response(
+                                                        &more_resp,
+                                                    )
+                                                    .id(more_popup_id)
+                                                    .close_behavior(
+                                                        egui::PopupCloseBehavior::CloseOnClick,
+                                                    )
+                                                    .show(|ui| {
+                                                        ui.set_min_width(168.0);
+                                                        if ui
+                                                            .selectable_label(
+                                                                false,
+                                                                RichText::new("Nhắn tin")
+                                                                    .size(12.2),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                CursorIcon::PointingHand,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            open_thread_id =
+                                                                Some((tid.clone(), is_grp));
+                                                        }
+                                                        let pin_txt = if is_pinned {
+                                                            "Bỏ ghim hội thoại"
+                                                        } else {
+                                                            "Ghim hội thoại"
+                                                        };
+                                                        if ui
+                                                            .selectable_label(
+                                                                false,
+                                                                RichText::new(pin_txt).size(12.2),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                CursorIcon::PointingHand,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            pin_toggle_tid = Some(tid.clone());
+                                                        }
+                                                        if ui
+                                                            .selectable_label(
+                                                                false,
+                                                                RichText::new("Sao chép tên")
+                                                                    .size(12.2),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                CursorIcon::PointingHand,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            copy_name_text = Some(tname.clone());
+                                                        }
+                                                    });
+                                                    if row_resp
                                                         .on_hover_cursor(CursorIcon::PointingHand)
                                                         .on_hover_text("Bấm để mở cuộc trò chuyện")
                                                         .clicked()
                                                     {
                                                         open_thread_id = Some((tid, is_grp));
                                                     }
+                                                }
+                                                if let Some(pin_tid) = pin_toggle_tid {
+                                                    if let Some(pos) = self
+                                                        .settings
+                                                        .pinned_threads
+                                                        .iter()
+                                                        .position(|p| p == &pin_tid)
+                                                    {
+                                                        self.settings.pinned_threads.remove(pos);
+                                                        self.show_toast("Đã bỏ ghim hội thoại");
+                                                    } else {
+                                                        self.settings.pinned_threads.push(pin_tid);
+                                                        self.show_toast("Đã ghim hội thoại");
+                                                    }
+                                                    self.thread_list_cache = None;
+                                                    self.settings.save();
+                                                }
+                                                if let Some(name_txt) = copy_name_text {
+                                                    ui.ctx().copy_text(name_txt);
+                                                    self.show_toast("Đã sao chép tên");
                                                 }
                                             });
                                     }
