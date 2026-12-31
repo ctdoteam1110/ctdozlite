@@ -17456,8 +17456,17 @@ impl ZaloGuiApp {
                                             self.threads
                                                 .iter()
                                                 .filter(|t| {
-                                                    t.is_group == want_group
-                                                        && !t.name.contains("Cloud của tôi")
+                                                    let matches_tab = if want_group {
+                                                        t.is_group
+                                                    } else {
+                                                        crate::chat::is_contacts_friend_thread(
+                                                            t,
+                                                            &self.friend_ids,
+                                                            &self.send2me_id,
+                                                            &self.user_uin,
+                                                        )
+                                                    };
+                                                    matches_tab
                                                         && matches_vn_query(
                                                             &t.name, &q_low, &q_fold,
                                                         )
