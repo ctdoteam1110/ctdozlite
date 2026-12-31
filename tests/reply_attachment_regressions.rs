@@ -10,7 +10,10 @@ fn send_attachments_consumes_replying_to_and_forwards_quote_to_worker() {
     let send_idx = ws_src
         .find("let cap = self.input_message.trim().to_string();")
         .expect("composer SendAttachments branch must exist");
-    let send_block = &ws_src[send_idx..send_idx + 1200];
+    let send_end = ws_src[send_idx..]
+        .find("} else if (send_clicked || enter_pressed)")
+        .expect("next send branch follows SendAttachments");
+    let send_block = &ws_src[send_idx..send_idx + send_end];
 
     assert!(
         send_block.contains("let quoted = self.replying_to.take();"),
