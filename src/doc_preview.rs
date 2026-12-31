@@ -951,6 +951,16 @@ fn collect_structured_xml_text(xml: &str) -> String {
                     out.push_str(&text_content(&e));
                 }
             }
+            // `&amp;`, `&#8217;` and the like arrive as their own events.
+            Ok(Event::GeneralRef(e)) => {
+                if in_t {
+                    let reference = format!("&{};", e.xml10_content());
+                    match quick_xml::escape::unescape(&reference) {
+                        Ok(s) => out.push_str(&s),
+                        Err(_) => out.push_str(&reference),
+                    }
+                }
+            }
             Ok(Event::End(e)) => {
                 if end_name_eq(&e, "t") {
                     in_t = false;
