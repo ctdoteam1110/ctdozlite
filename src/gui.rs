@@ -1478,6 +1478,7 @@ pub struct LocalHistoryRequest {
     thread_id: String,
     epoch: u64,
     sequence: u64,
+    target_msg_id: Option<String>,
 }
 
 impl LocalHistoryRequest {
@@ -1487,7 +1488,20 @@ impl LocalHistoryRequest {
             thread_id: thread_id.into(),
             epoch,
             sequence,
+            target_msg_id: None,
         }
+    }
+
+    pub fn with_target_msg_id(mut self, target_msg_id: Option<String>) -> Self {
+        self.target_msg_id = target_msg_id.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        });
+        self
+    }
+
+    pub fn target_msg_id(&self) -> Option<&str> {
+        self.target_msg_id.as_deref()
     }
 
     pub fn is_current(
@@ -7672,6 +7686,10 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn load_selected_local_history(&mut self) {
+        self.load_selected_local_history_for_target(None);
+    }
+
+    pub(super) fn load_selected_local_history_for_target(&mut self, target_msg_id: Option<String>) {
         if !self.is_logged_in {
             return;
         }
@@ -7682,10 +7700,11 @@ impl ZaloGuiApp {
             return;
         };
         let epoch = crate::account_manager::account_epoch();
-        if self
-            .local_history_request
-            .as_ref()
-            .is_some_and(|r| r.targets(&self.user_uin, &thread.id, epoch))
+        if target_msg_id.is_none()
+            && self
+                .local_history_request
+                .as_ref()
+                .is_some_and(|r| r.targets(&self.user_uin, &thread.id, epoch))
         {
             return;
         }
@@ -7695,7 +7714,8 @@ impl ZaloGuiApp {
             &thread.id,
             epoch,
             self.local_history_sequence,
-        );
+        )
+        .with_target_msg_id(target_msg_id);
         if worker.send(WorkerCmd::LoadLocalHistory(request.clone())).is_ok() {
             self.local_history_request = Some(request);
             self.local_history_failed = false;
@@ -9851,6 +9871,35 @@ impl ZaloGuiApp {
                                 );
                             }
                             self.reconcile_draft_reply_quotes();
+                            if let Some(target_ref) = request.target_msg_id() {
+                                if let Some(selected) =
+                                    self.threads.get(self.selected_thread_index)
+                                {
+                                    if let Some(target_idx) =
+                                        crate::message_navigation::unique_reference_index(
+                                            &selected.messages,
+                                            target_ref,
+                                        )
+                                    {
+                                        if self.chat_render_window.0 != selected.id {
+                                            self.chat_render_window =
+                                                (selected.id.clone(), CHAT_RENDER_STEP);
+                                        }
+                                        self.chat_render_window.1 =
+                                            crate::message_navigation::render_limit_for_target(
+                                                self.chat_render_window.1,
+                                                selected.messages.len(),
+                                                target_idx,
+                                            );
+                                        self.force_scroll_to_bottom = false;
+                                        self.quote_jump = Some(QuoteJump::new(
+                                            selected.id.clone(),
+                                            target_ref.to_string(),
+                                            Duration::from_secs(3),
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     } else {
                         self.local_history_failed = true;

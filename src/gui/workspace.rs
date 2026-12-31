@@ -4344,19 +4344,24 @@ impl ZaloGuiApp {
                     self.in_chat_search_focus_pending = true;
                     self.in_chat_search_query = q_str;
                     if !msg_id.is_empty() {
-                        if let Some(thread) = self.threads.get(self.selected_thread_index) {
-                            if crate::message_navigation::unique_reference_index(
-                                &thread.messages,
-                                &msg_id,
-                            )
-                            .is_some()
-                            {
-                                self.quote_jump = Some(QuoteJump::new(
-                                    thread.id.clone(),
-                                    msg_id,
-                                    Duration::from_secs(3),
-                                ));
-                            }
+                        let already_loaded = self
+                            .threads
+                            .get(self.selected_thread_index)
+                            .and_then(|thread| {
+                                crate::message_navigation::unique_reference_index(
+                                    &thread.messages,
+                                    &msg_id,
+                                )
+                                .map(|_| thread.id.clone())
+                            });
+                        if let Some(tid) = already_loaded {
+                            self.force_scroll_to_bottom = false;
+                            self.quote_jump =
+                                Some(QuoteJump::new(tid, msg_id, Duration::from_secs(3)));
+                        } else {
+                            self.force_scroll_to_bottom = false;
+                            self.local_history_request = None;
+                            self.load_selected_local_history_for_target(Some(msg_id));
                         }
                     }
                 }
