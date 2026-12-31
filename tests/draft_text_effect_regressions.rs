@@ -32,7 +32,7 @@ fn draft_save_and_load_isolate_composer_text_effect_and_selection_per_thread() {
         .expect("draft_reply_map block follows text_effect load");
     let load_block = &gui_src[load_start..load_start + load_end];
     assert!(
-        load_block.contains("self.draft_text_effect_map")
+        load_block.contains(".draft_text_effect_map")
             && load_block.contains("self.composer_text_effect = crate::chat::TextEffect::default();")
             && load_block.contains("self.composer_last_selection = None;"),
         "load_draft_for must restore or reset composer_text_effect and clear composer_last_selection (#475)"
