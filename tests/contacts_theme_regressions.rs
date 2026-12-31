@@ -129,17 +129,19 @@ fn active_nav_colors_follow_theme_and_meet_wcag_aa() {
 
 #[test]
 fn modals_has_no_hardcoded_contacts_active_blue() {
-    let modals_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("gui")
-        .join("modals.rs");
-    let source = std::fs::read_to_string(&modals_path).expect("read src/gui/modals.rs");
-    assert!(
-        !source.contains("Color32::from_rgb(28, 56, 98)"),
-        "src/gui/modals.rs must not contain hardcoded dark active blue (28, 56, 98)"
-    );
-    assert!(
-        !source.contains("Color32::from_rgb(229, 241, 255)"),
-        "src/gui/modals.rs must not contain hardcoded light active blue (229, 241, 255)"
-    );
+    for rel in ["modals.rs", "contacts_feed.rs"] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("gui")
+            .join(rel);
+        let source = std::fs::read_to_string(&path).expect("read gui source");
+        assert!(
+            !source.contains("Color32::from_rgb(28, 56, 98)"),
+            "src/gui/{rel} must not contain hardcoded dark active blue (28, 56, 98)"
+        );
+        assert!(
+            !source.contains("Color32::from_rgb(229, 241, 255)"),
+            "src/gui/{rel} must not contain hardcoded light active blue (229, 241, 255)"
+        );
+    }
 }

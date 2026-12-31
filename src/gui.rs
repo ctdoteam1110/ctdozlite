@@ -25,10 +25,13 @@ mod app_lock_ui;
 pub(crate) mod attachments;
 #[cfg(feature = "board-games")]
 mod board_games_ui;
+mod call_overlay;
 mod color_emoji;
+mod contacts_feed;
 mod extension_ui;
 pub mod i18n;
 pub mod emoji_suggest;
+mod image_print_modal;
 pub(crate) mod messages;
 mod modals;
 mod poll_card;
@@ -41,6 +44,7 @@ pub mod texture_sizes;
 mod theme;
 #[cfg(target_os = "linux")]
 mod tray;
+mod video_player_modal;
 #[cfg(windows)]
 mod windows_tray;
 pub(crate) mod worker;
@@ -203,9 +207,11 @@ use poll_card::*;
 use stickers::*;
 use theme::*;
 pub use crate::media::run_bounded_pipe_command;
+pub use call_overlay::{
+    call_bottom_panel_height, compute_call_incoming_columns, compute_call_top_bar_layout,
+};
 pub use modals::{
-    call_bottom_panel_height, clamp_progress_fraction, compute_call_incoming_columns,
-    compute_call_top_bar_layout, image_viewer_display_size, image_viewer_fetch_exhausted,
+    clamp_progress_fraction, image_viewer_display_size, image_viewer_fetch_exhausted,
     image_viewer_fit_base_size, image_viewer_should_request_hd, image_viewer_wheel_zoom,
     parse_saved_due_edit, resolve_schedule_modal_target, toast_has_leading_icon,
     IMAGE_VIEWER_WHEEL_ZOOM_STEP,

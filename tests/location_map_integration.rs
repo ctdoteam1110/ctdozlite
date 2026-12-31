@@ -1539,9 +1539,9 @@ fn map_viewer_toolbar_truncates_and_splits_controls_into_dock() {
         .find("fn render_map_viewer_modal")
         .expect("render_map_viewer_modal present");
     let end = src[start..]
-        .find("fn render_video_player_modal")
+        .find("pub(super) fn resolve_composer_link_preview")
         .map(|off| start + off)
-        .unwrap_or(src.len());
+        .expect("resolve_composer_link_preview follows render_map_viewer_modal");
     let body = &src[start..end];
     assert!(body.contains("map_viewer_toolbar"));
     assert!(body.contains("map_viewer_dock"));
