@@ -1718,9 +1718,14 @@ impl ZaloGuiApp {
         let sidebar_default_w = if sidebar_is_rail {
             68.0_f32
         } else {
-            (screen_w * 0.30).clamp(sidebar_min_w, sidebar_safe_max_w)
+            crate::gui::resolve_sidebar_width(
+                self.settings.sidebar_width,
+                screen_w,
+                sidebar_min_w,
+                sidebar_safe_max_w,
+            )
         };
-        egui::Panel::left(sidebar_id)
+        let sidebar_resp = egui::Panel::left(sidebar_id)
             .resizable(!sidebar_is_rail)
             .default_size(sidebar_default_w)
             .size_range(sidebar_min_w..=sidebar_safe_max_w)
@@ -1781,6 +1786,8 @@ impl ZaloGuiApp {
                                         self.expand_window_from_narrow(ctx);
                                     } else {
                                         self.sidebar_collapsed = false;
+                                        self.settings.sidebar_collapsed = false;
+                                        self.settings.save();
                                         ctx.request_repaint();
                                     }
                                 }
@@ -2117,6 +2124,8 @@ impl ZaloGuiApp {
                                         .clicked()
                                     {
                                         self.sidebar_collapsed = true;
+                                        self.settings.sidebar_collapsed = true;
+                                        self.settings.save();
                                         ctx.request_repaint();
                                     }
                                 }
@@ -4613,6 +4622,34 @@ impl ZaloGuiApp {
                 t.vanish.clone(),
             )
         });
+        if !sidebar_is_rail {
+            let cur_w = sidebar_resp.response.rect.width();
+            let same_viewport = (screen_w - self.last_sidebar_screen_w).abs() < 0.5;
+            if let Some(prev_w) = self.last_sidebar_width {
+                if same_viewport && (cur_w - prev_w).abs() >= 0.5 {
+                    self.sidebar_width_dirty = true;
+                }
+            }
+            self.last_sidebar_width = Some(cur_w);
+            self.last_sidebar_screen_w = screen_w;
+            if self.sidebar_width_dirty && !ctx.input(|i| i.pointer.any_down()) {
+                self.sidebar_width_dirty = false;
+                if let Some(norm_w) = crate::gui::normalize_persisted_sidebar_width(
+                    cur_w,
+                    sidebar_min_w,
+                    sidebar_safe_max_w,
+                ) {
+                    if self
+                        .settings
+                        .sidebar_width
+                        .is_none_or(|prev| (prev - norm_w).abs() >= 0.5)
+                    {
+                        self.settings.sidebar_width = Some(norm_w);
+                        self.settings.save();
+                    }
+                }
+            }
+        }
         let mut selected_is_oa = self
             .threads
             .get(self.selected_thread_index)

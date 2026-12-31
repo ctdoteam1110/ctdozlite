@@ -2968,6 +2968,10 @@ pub(crate) struct AppSettings {
     #[serde(default)]
     pub(crate) print_options: crate::image_print::PrintOptions,
     info_drawer_open: bool,
+    #[serde(default)]
+    pub(crate) sidebar_width: Option<f32>,
+    #[serde(default)]
+    pub(crate) sidebar_collapsed: bool,
     #[serde(skip)]
     preferences_owner_uin: String,
 }
@@ -3069,6 +3073,8 @@ impl Default for AppSettings {
             llm_model: String::new(),
             print_options: crate::image_print::PrintOptions::default(),
             info_drawer_open: false,
+            sidebar_width: None,
+            sidebar_collapsed: false,
             preferences_owner_uin: String::new(),
         }
     }
@@ -4040,6 +4046,9 @@ pub struct ZaloGuiApp {
 
     info_drawer_open: bool,
     sidebar_collapsed: bool,
+    last_sidebar_width: Option<f32>,
+    last_sidebar_screen_w: f32,
+    sidebar_width_dirty: bool,
     last_sidebar_rail: bool,
     sidebar_search_mode: bool,
     /// Sidebar list cache (query, filter, len, fingerprint, selected, indices, at).
@@ -5028,7 +5037,10 @@ impl ZaloGuiApp {
             video_player: None,
             status_msg: "Trực tuyến · Sẵn sàng".into(),
             info_drawer_open: loaded_settings.info_drawer_open,
-            sidebar_collapsed: false,
+            sidebar_collapsed: loaded_settings.sidebar_collapsed,
+            last_sidebar_width: None,
+            last_sidebar_screen_w: 0.0,
+            sidebar_width_dirty: false,
             last_sidebar_rail: false,
             sidebar_search_mode: false,
             thread_list_cache: None,
@@ -15083,7 +15095,11 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn expand_window_from_narrow(&mut self, ctx: &egui::Context) {
-        self.sidebar_collapsed = false;
+        if self.sidebar_collapsed {
+            self.sidebar_collapsed = false;
+            self.settings.sidebar_collapsed = false;
+            self.settings.save();
+        }
         #[cfg(target_os = "windows")]
         {
             let hwnd = self.resolve_windows_hwnd();
@@ -18453,6 +18469,35 @@ pub fn windows_close_action(quit: bool, close_to_tray: bool, active_call: bool) 
     } else {
         WindowsCloseAction::Park
     }
+}
+
+/// Resolve the initial conversation sidebar width from a saved preference, clamped to the live viewport range.
+pub fn resolve_sidebar_width(
+    saved_width: Option<f32>,
+    screen_w: f32,
+    min_w: f32,
+    max_w: f32,
+) -> f32 {
+    let safe_max = max_w.max(min_w);
+    match saved_width {
+        Some(w) if w.is_finite() && w > 0.0 => w.clamp(min_w, safe_max),
+        _ => (screen_w * 0.30).clamp(min_w, safe_max),
+    }
+}
+
+/// Normalize a user-dragged sidebar width before persisting it to `app_settings.json`.
+pub fn normalize_persisted_sidebar_width(width: f32, min_w: f32, max_w: f32) -> Option<f32> {
+    if !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+    let safe_max = max_w.max(min_w);
+    Some(width.clamp(min_w, safe_max).round())
+}
+
+/// Deserialize `(sidebar_width, sidebar_collapsed)` from raw `app_settings.json` text (regression test helper).
+pub fn parse_sidebar_settings_json(raw: &str) -> Result<(Option<f32>, bool), serde_json::Error> {
+    let parsed: AppSettings = serde_json::from_str(raw)?;
+    Ok((parsed.sidebar_width, parsed.sidebar_collapsed))
 }
 
 #[cfg(test)]
