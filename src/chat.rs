@@ -17491,6 +17491,35 @@ pub fn is_stranger_thread(
     }
 }
 
+/// Returns `true` when `thread` belongs in **Danh bạ → Danh sách bạn bè**:
+/// a 1-1 confirmed friend (never a group, self, Cloud của tôi, OA/system account, or stranger).
+pub fn is_contacts_friend_thread(
+    thread: &Thread,
+    friend_ids: &std::collections::HashSet<String>,
+    send2me_id: &str,
+    own_uin: &str,
+) -> bool {
+    if thread.is_group || thread.id.is_empty() || thread.id == "0" {
+        return false;
+    }
+    if !own_uin.is_empty() && thread.id == own_uin {
+        return false;
+    }
+    if is_cloud_thread(thread, send2me_id) || is_oa_or_system_thread(thread) {
+        return false;
+    }
+    if thread.presentation.is_friend == Some(false) {
+        return false;
+    }
+    if thread.presentation.is_friend == Some(true) {
+        return true;
+    }
+    if !friend_ids.is_empty() {
+        return friend_ids.contains(&thread.id);
+    }
+    !is_stranger_thread(thread, friend_ids, send2me_id, own_uin)
+}
+
 /// Returns `true` when the local user has sent at least one message in `thread`.
 pub fn thread_responded_by_me(thread: &Thread) -> bool {
     thread.presentation.last_outgoing || thread.messages.iter().any(|m| m.is_outgoing)

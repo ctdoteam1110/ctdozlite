@@ -17479,8 +17479,16 @@ impl ZaloGuiApp {
                                             self.threads
                                                 .iter()
                                                 .filter(|t| {
-                                                    let matches_tab = t.is_group == want_group
-                                                        && !t.name.contains("Cloud của tôi");
+                                                    let matches_tab = if want_group {
+                                                        t.is_group
+                                                    } else {
+                                                        crate::chat::is_contacts_friend_thread(
+                                                            t,
+                                                            &self.friend_ids,
+                                                            &self.send2me_id,
+                                                            &self.user_uin,
+                                                        )
+                                                    };
                                                     let matches_filter = match label_filter.as_str() {
                                                         "" => true,
                                                         "__pinned__" => self
