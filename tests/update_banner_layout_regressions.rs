@@ -13,7 +13,7 @@ fn update_notification_lives_in_title_bar_and_collapses_to_icon_on_narrow_window
         "duplicate in-chat update banner must be removed (#500)"
     );
 
-    let gui = include_str!("../src/gui.rs");
+    let gui = include_str!("../src/gui/window_chrome.rs");
     let start = gui
         .find("if title_bar_shows_update_pill(")
         .expect("title_bar_shows_update_pill call must exist");
