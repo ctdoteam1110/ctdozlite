@@ -11795,7 +11795,7 @@ impl ZaloGuiApp {
                                 map_key,
                                 (
                                     name,
-                                    std::time::Instant::now() + std::time::Duration::from_secs(4),
+                                    std::time::Instant::now() + std::time::Duration::from_secs(10),
                                 ),
                             );
                         } else {
