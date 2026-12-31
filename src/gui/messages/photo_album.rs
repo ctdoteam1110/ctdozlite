@@ -55,6 +55,7 @@ pub(super) struct AlbumRenderCtx<'a, 'b> {
     pub loading_stickers: &'b mut HashSet<String>,
     pub failed_stickers: &'a HashMap<String, (u8, std::time::Instant)>,
     pub emoji_textures: &'a HashMap<String, TextureHandle>,
+    pub lang: crate::gui::UiLang,
 }
 
 /// Egui memory id of an album, derived from its first photo in display order so the grid and
@@ -436,6 +437,7 @@ fn render_album_tile(
         sticker_textures,
         failed_stickers,
         emoji_textures,
+        lang,
         ..
     } = *cx;
     let loading_stickers = &mut *cx.loading_stickers;
@@ -543,6 +545,7 @@ fn render_album_tile(
         true,
         sender_label,
         false,
+        lang,
     )
     .map(|a| BubbleAction::AlbumMember {
         idx: tile.member_idx,

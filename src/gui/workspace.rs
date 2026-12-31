@@ -10133,14 +10133,21 @@ impl ZaloGuiApp {
                     if self.multi_select_mode {
                         let composer_id_check = Id::new(("chat_composer_input", &thread_id));
                         let composer_focused_now = ui.memory(|m| m.has_focus(composer_id_check));
-                        if !composer_focused_now
-                            && !self.multi_select_ids.is_empty()
-                            && ui.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::COMMAND, Key::C)
+                        if !composer_focused_now && !self.multi_select_ids.is_empty() {
+                            let mut copied_event = false;
+                            ui.input_mut(|i| {
+                                let before = i.events.len();
+                                i.events.retain(|ev| !matches!(ev, egui::Event::Copy));
+                                if i.events.len() != before
+                                    || i.consume_key(egui::Modifiers::COMMAND, Key::C)
                                     || i.consume_key(egui::Modifiers::CTRL, Key::C)
-                            })
-                        {
-                            copy_selected_now = true;
+                                {
+                                    copied_event = true;
+                                }
+                            });
+                            if copied_event {
+                                copy_selected_now = true;
+                            }
                         }
                         let selected_count = self.multi_select_ids.len();
                         let mut cancel_select = false;
@@ -11418,9 +11425,15 @@ impl ZaloGuiApp {
                                                     && !sel_blocked_by_modal
                                                     && !is_system_notice_message(msg)
                                                 {
+                                                    let sel_over_foreground = sel_pointer_pos
+                                                        .and_then(|p| ui.ctx().layer_id_at(p))
+                                                        .is_some_and(|layer| {
+                                                            layer.order > ui.layer_id().order
+                                                        });
                                                     let visible_row_rect =
                                                         row.response.rect.intersect(ui.clip_rect());
-                                                    if visible_row_rect.is_positive()
+                                                    if !sel_over_foreground
+                                                        && visible_row_rect.is_positive()
                                                         && sel_pointer_pos
                                                             .is_some_and(|p| visible_row_rect.contains(p))
                                                     {
@@ -16524,6 +16537,7 @@ impl ZaloGuiApp {
                 self.drop_removed_thread_media(&del_tid, removed_open);
                 if removed_open {
                     self.reset_in_chat_search();
+                    self.clear_multi_select();
                 }
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::DeleteThread {
@@ -16639,6 +16653,7 @@ impl ZaloGuiApp {
                 self.drop_removed_thread_media(&del_tid, removed_open);
                 if removed_open {
                     self.reset_in_chat_search();
+                    self.clear_multi_select();
                 }
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::LeaveGroup {

@@ -7900,6 +7900,7 @@ impl ZaloGuiApp {
         self.invalidate_screenshot_capture();
         self.reset_board_games_state();
         self.clear_pending_attachments();
+        self.clear_multi_select();
         self.pending_unpin_confirm = None;
         self.reset_backup_ui();
         self.phone_sync_progress = 0.0;
@@ -8745,6 +8746,7 @@ impl ZaloGuiApp {
                     if !is_refresh {
                         self.invalidate_screenshot_capture();
                         self.clear_pending_attachments();
+                        self.clear_multi_select();
                     }
                     if self.user_uin != uin {
                         self.reset_board_games_state();
@@ -9868,6 +9870,7 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::LocalDataWiped { wipe_gen } => {
                     self.reset_board_games_state();
+                    self.clear_multi_select();
                     self.local_wipe_gen = wipe_gen;
                     self.clear_map_cache_and_viewer();
                     self.reset_backup_ui();
@@ -9961,6 +9964,7 @@ impl ZaloGuiApp {
                     self.invalidate_screenshot_capture();
                     self.reset_board_games_state();
                     self.clear_pending_attachments();
+                    self.clear_multi_select();
                     let prev_uin = self.user_uin.clone();
                     self.flush_group_note_pending();
                     self.clear_map_cache_and_viewer();
@@ -15529,6 +15533,7 @@ impl ZaloGuiApp {
         self.is_logged_in = false;
         self.invalidate_screenshot_capture();
         self.clear_pending_attachments();
+        self.clear_multi_select();
         self.cancel_voice_recording();
         self.account_switch_in_flight = false;
         self.clear_map_cache_and_viewer();

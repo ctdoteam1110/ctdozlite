@@ -2898,6 +2898,7 @@ pub(super) fn render_message_body(
                 loading_stickers,
                 failed_stickers,
                 emoji_textures,
+                lang,
             },
         );
     }
