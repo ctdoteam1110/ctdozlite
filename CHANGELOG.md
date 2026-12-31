@@ -5,6 +5,10 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+### Tính năng mới
+
+- **Thêm nhà cung cấp AI `aiapi-network` (AI API, aiapi.network) vào `VENDOR_REGISTRY`.**
+
 ## [0.2.2-beta] - 2026-12-30
 
 > **Bản thử nghiệm `v0.2.2-beta`:** Tổng hợp loạt nâng cấp bảo mật, chợ tiện ích cộng đồng không phình binary, plugin trò chơi bàn cờ tùy chọn, cải tiến thẻ Danh thiếp/Bản đồ kiểu Zalo PC, khay đính kèm & Trung tâm trạng thái, sửa UI khung thông tin nhóm/bình chọn và các bản vá sau `v0.2.1`.

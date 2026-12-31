@@ -53,6 +53,31 @@ fn martllm_starter_models_are_listed() {
 }
 
 #[test]
+fn aiapi_network_vendor_is_registered() {
+    let v = vendor_def("aiapi-network").expect("aiapi-network must be in VENDOR_REGISTRY");
+    assert_eq!(v.base_url, "https://api.aiapi.network/v1");
+    assert_eq!(v.env_key, "AI_API_KEY");
+    assert!(v.models.contains(&"deepseek-v4.1-flash"));
+}
+
+#[test]
+fn aiapi_network_lookup_is_case_insensitive_and_has_env_key() {
+    assert!(vendor_def("  AIAPI-Network ").is_some());
+    assert_eq!(
+        env_key_for_provider("aiapi-network").as_deref(),
+        Some("AI_API_KEY")
+    );
+}
+
+#[test]
+fn aiapi_network_starter_models_are_listed() {
+    let all = list_models();
+    assert!(all.iter().any(|(disp, _url, id)| {
+        disp == "aiapi-network/deepseek-v4.1-flash" && id == "deepseek-v4.1-flash"
+    }));
+}
+
+#[test]
 fn resolve_key_for_prefers_vendor_env_key() {
     std::env::set_var("MARTLLM_API_KEY", "ull_test_key");
     let (key, src) = zalo_rust::auth::resolve_key_for("", Some("MARTLLM_API_KEY"));

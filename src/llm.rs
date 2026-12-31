@@ -365,6 +365,12 @@ pub const VENDOR_REGISTRY: &[VendorDef] = &[
         models: &["deepseek/deepseek-v4-flash", "google/gemini-3.8-flash"],
     },
     VendorDef {
+        name: "aiapi-network",
+        base_url: "https://api.aiapi.network/v1",
+        env_key: "AI_API_KEY",
+        models: &["deepseek-v4.1-flash", "glm-5.3-flash"],
+    },
+    VendorDef {
         name: "xai",
         base_url: "https://api.x.ai/v1",
         env_key: "XAI_API_KEY",
