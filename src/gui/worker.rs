@@ -6371,9 +6371,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 ..Default::default()
                                             };
                                             store
-                                                .hydrate_thread_page(
+                                                .hydrate_thread_for_local_request(
                                                     &mut thread,
-                                                    crate::store::MessageStore::PRELOAD_MSGS,
+                                                    req_clone.target_msg_id(),
                                                 )
                                                 .ok()
                                                 .map(|_| thread)

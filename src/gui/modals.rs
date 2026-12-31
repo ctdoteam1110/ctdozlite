@@ -2586,7 +2586,7 @@ impl ZaloGuiApp {
         let remaining_frac = (1.0 - (elapsed_ms as f32 / lifetime.max(1) as f32)).clamp(0.0, 1.0);
         let mut reveal_clicked = false;
         let mut dismiss_clicked = false;
-        let area = egui::Area::new(Id::new("floating_toast_notice"))
+        egui::Area::new(Id::new("floating_toast_notice"))
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, top_gap - slide_y))
             .interactable(true)
@@ -2761,15 +2761,6 @@ impl ZaloGuiApp {
                     self.show_toast(e);
                 }
                 return;
-            }
-        }
-        if ctx
-            .input(|i| i.pointer.hover_pos())
-            .is_some_and(|p| area.response.rect.contains(p))
-        {
-            // Pause auto-dismiss while the user hovers to read the toast.
-            if let Some((_, ts)) = self.toast_notice.as_mut() {
-                *ts = std::time::Instant::now() - Duration::from_millis(800);
             }
         }
         ctx.request_repaint_after(Duration::from_millis(60));
@@ -8396,7 +8387,10 @@ impl ZaloGuiApp {
                 }
             });
 
-        let card_w = (screen.width() - 48.0).clamp(420.0, 560.0);
+        let card_w = (screen.width() - 32.0).max(280.0).min(600.0);
+        let compact_card = card_w < 520.0;
+        let pad_x: i8 = if compact_card { 16 } else { 22 };
+        let pad_y: i8 = if compact_card { 14 } else { 18 };
         egui::Area::new(Id::new("update_modal_card"))
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -8411,9 +8405,9 @@ impl ZaloGuiApp {
                         spread: 0,
                         color: Color32::from_rgba_unmultiplied(0, 0, 0, 130),
                     })
-                    .inner_margin(Margin::symmetric(22, 18))
+                    .inner_margin(Margin::symmetric(pad_x, pad_y))
                     .show(ui, |ui| {
-                        let inner_w = card_w - 44.0;
+                        let inner_w = card_w - (pad_x as f32) * 2.0;
                         ui.set_width(inner_w);
 
                         ui.horizontal(|ui| {
@@ -8565,9 +8559,10 @@ impl ZaloGuiApp {
                                         .strong(),
                                     );
                                     ui.add_space(8.0);
+                                    let notes_max_h = (screen.height() - 340.0).clamp(72.0, 215.0);
                                     egui::ScrollArea::vertical()
                                         .id_salt("update_modal_notes_scroll")
-                                        .max_height(215.0)
+                                        .max_height(notes_max_h)
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             ui.add_space(2.0);
@@ -8628,54 +8623,188 @@ impl ZaloGuiApp {
                         }
 
                         // 4. Bottom Action Bar (Crisp high-contrast emerald primary button)
-                        ui.add_space(14.0);
-                        ui.horizontal(|ui| {
-                            if info.download_url.is_some() && info.asset_name.is_some() {
-                                let btn_lbl = if self.update_downloading {
-                                    "Đang cập nhật…".to_string()
-                                } else {
-                                    format!("Cập nhật ngay (v{})", info.latest_version)
-                                };
-                                let upd_btn = egui::Button::new(
-                                    RichText::new(btn_lbl)
-                                        .size(12.8)
-                                        .color(Color32::WHITE)
-                                        .strong(),
-                                )
-                                .fill(Color32::from_rgb(22, 163, 74))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 197, 94)))
-                                .corner_radius(CornerRadius::same(8))
-                                .min_size(Vec2::new(168.0, 36.0));
-                                if ui
-                                    .add_enabled(!self.update_downloading, upd_btn)
+                        ui.add_space(if compact_card { 10.0 } else { 14.0 });
+                        let has_direct_dl =
+                            info.download_url.is_some() && info.asset_name.is_some();
+                        let upd_btn_lbl = if self.update_downloading {
+                            "Đang cập nhật…".to_string()
+                        } else {
+                            format!("Cập nhật ngay (v{})", info.latest_version)
+                        };
+                        let gh_btn_lbl = format!("{}  Xem trên GitHub", lucide::GLOBE);
+                        let stacked_two_rows = inner_w < 530.0;
+                        if stacked_two_rows {
+                            let gap = 8.0_f32;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                if has_direct_dl {
+                                    let primary_w = ((inner_w - gap) * 0.56).max(150.0);
+                                    let gh_w = (inner_w - gap - primary_w).max(110.0);
+                                    let upd_btn = egui::Button::new(
+                                        RichText::new(&upd_btn_lbl)
+                                            .size(12.4)
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(Color32::from_rgb(22, 163, 74))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 197, 94)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(primary_w, 34.0));
+                                    if ui
+                                        .add_enabled(!self.update_downloading, upd_btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        trigger_download = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(&gh_btn_lbl)
+                                                    .size(12.0)
+                                                    .color(pal.text_primary),
+                                            )
+                                            .fill(pal.bg_input)
+                                            .stroke(Stroke::new(1.0_f32, pal.border))
+                                            .corner_radius(CornerRadius::same(8))
+                                            .min_size(Vec2::new(gh_w, 34.0)),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        if let Err(e) = open_external_url(&info.html_url) {
+                                            self.show_toast(format!("⚠️ {e}"));
+                                        }
+                                    }
+                                } else if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(&gh_btn_lbl)
+                                                .size(12.2)
+                                                .color(pal.text_primary),
+                                        )
+                                        .fill(pal.bg_input)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(inner_w, 34.0)),
+                                    )
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .clicked()
                                 {
-                                    trigger_download = true;
+                                    if let Err(e) = open_external_url(&info.html_url) {
+                                        self.show_toast(format!("⚠️ {e}"));
+                                    }
                                 }
-                            }
-
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("{}  Xem trên GitHub", lucide::GLOBE))
-                                            .size(12.2)
-                                            .color(pal.text_primary),
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                let half_w = ((inner_w - gap) * 0.5).max(96.0);
+                                if ui
+                                    .add_enabled(
+                                        !self.update_downloading,
+                                        egui::Button::new(
+                                            RichText::new("Bỏ qua bản này")
+                                                .size(11.8)
+                                                .color(pal.text_secondary),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            pal.border.linear_multiply(0.6),
+                                        ))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(half_w, 32.0)),
                                     )
-                                    .fill(pal.bg_input)
-                                    .stroke(Stroke::new(1.0_f32, pal.border))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .min_size(Vec2::new(134.0, 36.0)),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                if let Err(e) = open_external_url(&info.html_url) {
-                                    self.show_toast(format!("⚠️ {e}"));
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    skip_this_version = true;
                                 }
-                            }
+                                if ui
+                                    .add_enabled(
+                                        !self.update_downloading,
+                                        egui::Button::new(
+                                            RichText::new("Để sau")
+                                                .size(12.0)
+                                                .color(pal.text_primary),
+                                        )
+                                        .fill(pal.bg_input)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(half_w, 32.0)),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    remind_later = true;
+                                }
+                            });
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                if has_direct_dl {
+                                    let upd_btn = egui::Button::new(
+                                        RichText::new(&upd_btn_lbl)
+                                            .size(12.8)
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(Color32::from_rgb(22, 163, 74))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 197, 94)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(168.0, 36.0));
+                                    if ui
+                                        .add_enabled(!self.update_downloading, upd_btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        trigger_download = true;
+                                    }
+                                }
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(&gh_btn_lbl)
+                                                .size(12.2)
+                                                .color(pal.text_primary),
+                                        )
+                                        .fill(pal.bg_input)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(134.0, 36.0)),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    if let Err(e) = open_external_url(&info.html_url) {
+                                        self.show_toast(format!("⚠️ {e}"));
+                                    }
+                                }
+
+                                if ui
+                                    .add_enabled(
+                                        !self.update_downloading,
+                                        egui::Button::new(
+                                            RichText::new("Bỏ qua bản này")
+                                                .size(11.8)
+                                                .color(pal.text_secondary),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            pal.border.linear_multiply(0.5),
+                                        ))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(104.0, 36.0)),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    skip_this_version = true;
+                                }
+
                                 if ui
                                     .add_enabled(
                                         !self.update_downloading,
@@ -8687,32 +8816,15 @@ impl ZaloGuiApp {
                                         .fill(pal.bg_input)
                                         .stroke(Stroke::new(1.0_f32, pal.border))
                                         .corner_radius(CornerRadius::same(8))
-                                        .min_size(Vec2::new(68.0, 34.0)),
+                                        .min_size(Vec2::new(68.0, 36.0)),
                                     )
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .clicked()
                                 {
                                     remind_later = true;
                                 }
-                                if ui
-                                    .add_enabled(
-                                        !self.update_downloading,
-                                        egui::Button::new(
-                                            RichText::new("Bỏ qua bản này")
-                                                .size(11.8)
-                                                .color(pal.text_secondary),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(Vec2::new(104.0, 34.0)),
-                                    )
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    skip_this_version = true;
-                                }
                             });
-                        });
+                        }
                     });
             });
         if trigger_download {
@@ -9839,6 +9951,7 @@ impl ZaloGuiApp {
             }
         }
         if changed {
+            self.thread_list_cache = None;
             self.settings.save();
         }
         if !open {

@@ -169,7 +169,7 @@ fn unpin_all_three_paths_route_to_confirmation_modal_434() {
     let banner_handler = slice_between(
         &workspace_src,
         "if let Some((uidx, msg_id, topic_id, banner_preview)) = unpin_banner_req {",
-        "if let Some(upd) = self.update_info.clone() {",
+        "if self.filter_starred_only {",
     );
     assert!(
         banner_handler.contains("self.pending_unpin_confirm = Some(PendingUnpinAction"),

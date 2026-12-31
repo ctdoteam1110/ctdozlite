@@ -4942,6 +4942,24 @@ impl MessageStore {
         self.hydrate_single_thread(thread, limit)
     }
 
+    /// Hydrate `thread` for a local-history load request: when `target_msg_id` is present and
+    /// exists in SQLite, loads down to `context_before` messages before that target (so clicking a
+    /// sidebar search hit outside the newest 20 messages lands on it immediately); otherwise falls
+    /// back to `hydrate_thread_page(thread, Self::PRELOAD_MSGS)`.
+    pub fn hydrate_thread_for_local_request(
+        &self,
+        thread: &mut Thread,
+        target_msg_id: Option<&str>,
+    ) -> Result<()> {
+        if let Some(reference) = target_msg_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if self.hydrate_thread_for_reference(thread, reference, 30)? {
+                return Ok(());
+            }
+        }
+        self.hydrate_thread_page(thread, Self::PRELOAD_MSGS)?;
+        Ok(())
+    }
+
     /// Look up a message in `thread.id` by exact `msg_id` or `cli_msg_id` in SQLite.
     ///
     /// If found, hydrates the thread down to (and including) `context_before` messages preceding

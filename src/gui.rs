@@ -1484,6 +1484,7 @@ pub struct LocalHistoryRequest {
     thread_id: String,
     epoch: u64,
     sequence: u64,
+    target_msg_id: Option<String>,
 }
 
 impl LocalHistoryRequest {
@@ -1493,7 +1494,20 @@ impl LocalHistoryRequest {
             thread_id: thread_id.into(),
             epoch,
             sequence,
+            target_msg_id: None,
         }
+    }
+
+    pub fn with_target_msg_id(mut self, target_msg_id: Option<String>) -> Self {
+        self.target_msg_id = target_msg_id.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        });
+        self
+    }
+
+    pub fn target_msg_id(&self) -> Option<&str> {
+        self.target_msg_id.as_deref()
     }
 
     pub fn is_current(
@@ -3823,9 +3837,9 @@ fn title_bar_shows_saved_history_btn(
 fn title_bar_shows_update_pill(
     app_locked: bool,
     has_update: bool,
-    compact_title_bar: bool,
+    _compact_title_bar: bool,
 ) -> bool {
-    !app_locked && has_update && !compact_title_bar
+    !app_locked && has_update
 }
 
 /// Decide whether the Quick-Lock button appears in the custom title bar.
@@ -7678,6 +7692,10 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn load_selected_local_history(&mut self) {
+        self.load_selected_local_history_for_target(None);
+    }
+
+    pub(super) fn load_selected_local_history_for_target(&mut self, target_msg_id: Option<String>) {
         if !self.is_logged_in {
             return;
         }
@@ -7688,10 +7706,11 @@ impl ZaloGuiApp {
             return;
         };
         let epoch = crate::account_manager::account_epoch();
-        if self
-            .local_history_request
-            .as_ref()
-            .is_some_and(|r| r.targets(&self.user_uin, &thread.id, epoch))
+        if target_msg_id.is_none()
+            && self
+                .local_history_request
+                .as_ref()
+                .is_some_and(|r| r.targets(&self.user_uin, &thread.id, epoch))
         {
             return;
         }
@@ -7701,7 +7720,8 @@ impl ZaloGuiApp {
             &thread.id,
             epoch,
             self.local_history_sequence,
-        );
+        )
+        .with_target_msg_id(target_msg_id);
         if worker.send(WorkerCmd::LoadLocalHistory(request.clone())).is_ok() {
             self.local_history_request = Some(request);
             self.local_history_failed = false;
@@ -9857,6 +9877,35 @@ impl ZaloGuiApp {
                                 );
                             }
                             self.reconcile_draft_reply_quotes();
+                            if let Some(target_ref) = request.target_msg_id() {
+                                if let Some(selected) =
+                                    self.threads.get(self.selected_thread_index)
+                                {
+                                    if let Some(target_idx) =
+                                        crate::message_navigation::unique_reference_index(
+                                            &selected.messages,
+                                            target_ref,
+                                        )
+                                    {
+                                        if self.chat_render_window.0 != selected.id {
+                                            self.chat_render_window =
+                                                (selected.id.clone(), CHAT_RENDER_STEP);
+                                        }
+                                        self.chat_render_window.1 =
+                                            crate::message_navigation::render_limit_for_target(
+                                                self.chat_render_window.1,
+                                                selected.messages.len(),
+                                                target_idx,
+                                            );
+                                        self.force_scroll_to_bottom = false;
+                                        self.quote_jump = Some(QuoteJump::new(
+                                            selected.id.clone(),
+                                            target_ref.to_string(),
+                                            Duration::from_secs(3),
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     } else {
                         self.local_history_failed = true;
@@ -15936,7 +15985,14 @@ impl ZaloGuiApp {
                                     compact_title_bar,
                                 ) {
                                     ui.add_space(6.0);
-                                    let badge_txt = if self.update_downloading {
+                                    let icon_only_update = bar_rect.width() < 760.0;
+                                    let badge_txt = if icon_only_update {
+                                        if self.update_downloading {
+                                            lucide::REFRESH.to_string()
+                                        } else {
+                                            lucide::SPARKLES.to_string()
+                                        }
+                                    } else if self.update_downloading {
                                         let (dl, tot) = self.update_progress.unwrap_or((0, 0));
                                         if tot > 0 {
                                             let pct = ((dl as f64 / tot as f64) * 100.0).clamp(0.0, 100.0);
@@ -15947,14 +16003,17 @@ impl ZaloGuiApp {
                                     } else {
                                         format!("{} Cập nhật mới v{}", lucide::SPARKLES, upd.latest_version)
                                     };
-                                    let upd_pill = egui::Button::new(
+                                    let mut upd_pill = egui::Button::new(
                                         RichText::new(badge_txt)
-                                            .size(11.2)
+                                            .size(if icon_only_update { 12.5 } else { 11.2 })
                                             .color(pal.primary_fg)
                                             .strong(),
                                     )
                                     .fill(pal.primary)
                                     .corner_radius(CornerRadius::same(5));
+                                    if icon_only_update {
+                                        upd_pill = upd_pill.min_size(Vec2::new(26.0, 22.0));
+                                    }
                                     let r = ui
                                         .add(upd_pill)
                                         .on_hover_cursor(CursorIcon::PointingHand)
