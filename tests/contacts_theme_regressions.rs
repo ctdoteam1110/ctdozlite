@@ -129,7 +129,7 @@ fn active_nav_colors_follow_theme_and_meet_wcag_aa() {
 
 #[test]
 fn modals_has_no_hardcoded_contacts_active_blue() {
-    for rel in ["modals.rs", "contacts_feed.rs"] {
+    for rel in ["modals.rs", "modals/settings.rs", "contacts_feed.rs"] {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("gui")

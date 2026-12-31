@@ -18,11 +18,15 @@ fn issue215_progress_fraction_is_safely_clamped_and_bars_do_not_animate_overlap(
     assert!((clamp_progress_fraction(0.37) - 0.37).abs() < 1e-6);
     assert_eq!(clamp_progress_fraction(1.5), 1.0);
 
-    let modals_src = include_str!("../src/gui/modals.rs");
-    assert!(
-        !modals_src.contains(".animate(true)"),
-        "ProgressBar spinner animation overlaps overlay text (#215)"
-    );
+    for modals_src in [
+        include_str!("../src/gui/modals.rs"),
+        include_str!("../src/gui/modals/settings.rs"),
+    ] {
+        assert!(
+            !modals_src.contains(".animate(true)"),
+            "ProgressBar spinner animation overlaps overlay text (#215)"
+        );
+    }
 }
 
 #[test]
