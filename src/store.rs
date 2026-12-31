@@ -19,7 +19,16 @@ pub enum GuardedDbRead<T> {
     Stale,
 }
 
-/// Acquire `wipe_gate`, verify `wipe_gen == expected_wipe_gen` and `scope.is_current()`,
+/// Scope policy for reading an existing SQLite store under the wipe barrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbReadAccess {
+    /// Require the requested account to currently be the active online account.
+    ActiveOnly,
+    /// Allow reading while signed out (`ACTIVE_UIN == ""`) at the same epoch (offline saved history).
+    ActiveOrSignedOut,
+}
+
+/// Acquire `wipe_gate`, verify `wipe_gen == expected_wipe_gen` and `scope` according to `access`,
 /// and open `db_path` only when it already exists on disk so read-only queries never recreate
 /// a wiped SQLite database.
 pub fn read_existing_store_under_wipe_barrier<T, F>(
@@ -27,6 +36,7 @@ pub fn read_existing_store_under_wipe_barrier<T, F>(
     wipe_gen: &std::sync::atomic::AtomicU64,
     expected_wipe_gen: u64,
     scope: &crate::account_manager::AccountScope,
+    access: DbReadAccess,
     db_path: &str,
     read_fn: F,
 ) -> Result<GuardedDbRead<T>>
@@ -34,12 +44,14 @@ where
     F: FnOnce(&MessageStore) -> Result<T>,
 {
     let _wipe_guard = wipe_gate.lock().unwrap_or_else(|e| e.into_inner());
-    if wipe_gen.load(std::sync::atomic::Ordering::SeqCst) != expected_wipe_gen
-        || !scope.is_current()
-    {
+    let scope_ok = match access {
+        DbReadAccess::ActiveOnly => scope.is_current(),
+        DbReadAccess::ActiveOrSignedOut => scope.is_current_or_signed_out(),
+    };
+    if wipe_gen.load(std::sync::atomic::Ordering::SeqCst) != expected_wipe_gen || !scope_ok {
         return Ok(GuardedDbRead::Stale);
     }
-    if db_path != ":memory:" && !std::path::Path::new(db_path).exists() {
+    if db_path != ":memory:" && !std::path::Path::new(db_path).try_exists()? {
         return Ok(GuardedDbRead::MissingDb);
     }
     let store = MessageStore::open(db_path)?;

@@ -6410,6 +6410,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         &wipe_gen_inner,
                                         admission_wipe_gen,
                                         &req_scope,
+                                        crate::store::DbReadAccess::ActiveOrSignedOut,
                                         &db_path,
                                         |store| {
                                             let mut thread = Thread {
@@ -6615,6 +6616,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 &wipe_gen_read,
                                                 admission_wipe_gen,
                                                 &scope_read,
+                                                crate::store::DbReadAccess::ActiveOnly,
                                                 &db_path_read,
                                                 |store| {
                                                     let raw_rows = store

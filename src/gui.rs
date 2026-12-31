@@ -10718,15 +10718,12 @@ impl ZaloGuiApp {
                     self.status_msg = format!("Trực tuyến · Cập nhật {}", crate::ui::clock());
                 }
                 GuiEvent::SessionExpired { scope, reason } => {
-                    let in_flight_target_expired = self.account_switch_in_flight
-                        && crate::account_manager::active_uin().is_empty()
-                        && crate::account_manager::account_epoch() == scope.epoch.saturating_add(1);
-                    if !scope.applies_to_logged_in_session(
+                    if !scope.applies_to_gui_expiry(
                         self.is_logged_in,
                         &self.user_uin,
                         self.active_account_epoch,
-                    ) && !in_flight_target_expired
-                    {
+                        self.account_switch_in_flight,
+                    ) {
                         continue;
                     }
                     self.account_switch_in_flight = false;

@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use zalo_rust::account_manager::{self, AccountScope};
 use zalo_rust::session::{LoginInfo, Session};
 use zalo_rust::store::{
-    read_existing_store_under_wipe_barrier, write_store_under_wipe_barrier, GuardedDbRead,
-    MessageStore,
+    read_existing_store_under_wipe_barrier, write_store_under_wipe_barrier, DbReadAccess,
+    GuardedDbRead, MessageStore,
 };
 
 static ACCOUNT_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -156,12 +156,32 @@ fn stale_same_account_previous_epoch_cannot_hijack_after_roundtrip_switch() {
 
 #[test]
 fn account_scope_rejects_empty_uin_and_mismatched_gui_states() {
+    let _guard = ACCOUNT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _uin_reset = ActiveUinResetGuard;
+
     assert!(AccountScope::new("", 1).is_none());
     let scope = AccountScope::new("10001", 7).expect("valid scope");
     assert!(scope.applies_to_logged_in_session(true, "10001", 7));
     assert!(!scope.applies_to_logged_in_session(false, "10001", 7));
     assert!(!scope.applies_to_logged_in_session(true, "20002", 7));
     assert!(!scope.applies_to_logged_in_session(true, "10001", 8));
+
+    // Offline saved-history open -> worker re-logins U at E then expires immediately (ACTIVE_UIN="" at E+1):
+    // applies_to_gui_expiry must recover UI for U even if GUI still holds an older epoch.
+    account_manager::set_active_uin("10001");
+    let live_scope = AccountScope::current().expect("scope");
+    account_manager::set_active_uin("");
+    assert!(live_scope.applies_to_gui_expiry(true, "10001", live_scope.epoch - 1, false));
+    assert!(live_scope.applies_to_gui_expiry(true, "20002", live_scope.epoch - 1, true));
+    assert!(!live_scope.applies_to_gui_expiry(true, "20002", live_scope.epoch - 1, false));
+    assert!(!live_scope.applies_to_gui_expiry(false, "10001", live_scope.epoch - 1, false));
+
+    // Control: once another account B activates, the old expiry no longer applies.
+    account_manager::set_active_uin("20002");
+    assert!(!live_scope.applies_to_gui_expiry(true, "10001", live_scope.epoch - 1, false));
+    assert!(!live_scope.applies_to_gui_expiry(true, "20002", live_scope.epoch - 1, true));
 }
 
 #[test]
@@ -210,6 +230,7 @@ fn wipe_barrier_prevents_post_wipe_ghost_db_recreation_on_read_and_write() {
         &wipe_gen,
         0,
         &scope_a,
+        DbReadAccess::ActiveOnly,
         &db_path,
         |_store| Ok(1usize),
     )
@@ -226,6 +247,7 @@ fn wipe_barrier_prevents_post_wipe_ghost_db_recreation_on_read_and_write() {
         &wipe_gen,
         1,
         &scope_a,
+        DbReadAccess::ActiveOnly,
         &db_path,
         |_store| Ok(1usize),
     )
@@ -283,11 +305,58 @@ fn wipe_barrier_prevents_post_wipe_ghost_db_recreation_on_read_and_write() {
         &wipe_gen,
         1,
         &scope_a_fresh,
+        DbReadAccess::ActiveOnly,
         &db_path,
         |_store| Ok(42usize),
     )
     .expect("loaded read");
     assert_eq!(loaded_read, GuardedDbRead::Loaded(42));
+
+    // Signed-out offline saved-history read (`ActiveOrSignedOut`) succeeds at matching epoch,
+    // while `ActiveOnly` rejects it and switching to B rejects both.
+    account_manager::set_active_uin("");
+    let offline_scope =
+        AccountScope::new("10001", account_manager::account_epoch()).expect("offline scope");
+    assert_eq!(
+        read_existing_store_under_wipe_barrier(
+            &wipe_gate,
+            &wipe_gen,
+            1,
+            &offline_scope,
+            DbReadAccess::ActiveOnly,
+            &db_path,
+            |_store| Ok(99usize),
+        )
+        .expect("active-only signed-out read"),
+        GuardedDbRead::Stale
+    );
+    assert_eq!(
+        read_existing_store_under_wipe_barrier(
+            &wipe_gate,
+            &wipe_gen,
+            1,
+            &offline_scope,
+            DbReadAccess::ActiveOrSignedOut,
+            &db_path,
+            |_store| Ok(99usize),
+        )
+        .expect("offline saved-history read"),
+        GuardedDbRead::Loaded(99)
+    );
+    account_manager::set_active_uin("20002");
+    assert_eq!(
+        read_existing_store_under_wipe_barrier(
+            &wipe_gate,
+            &wipe_gen,
+            1,
+            &offline_scope,
+            DbReadAccess::ActiveOrSignedOut,
+            &db_path,
+            |_store| Ok(99usize),
+        )
+        .expect("cross-account offline read"),
+        GuardedDbRead::Stale
+    );
 }
 
 #[test]
@@ -330,7 +399,7 @@ fn worker_and_gui_enforce_scoped_expiry_flush_and_wipe_barrier_wiring() {
 
     assert!(
         gui.contains("GuiEvent::SessionExpired { scope, reason } => {")
-            && gui.contains("scope.applies_to_logged_in_session("),
+            && gui.contains("scope.applies_to_gui_expiry("),
         "GUI SessionExpired handler must validate AccountScope before logging out active UI"
     );
 

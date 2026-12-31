@@ -221,6 +221,21 @@ impl AccountScope {
             .unwrap_or(false)
     }
 
+    /// Returns `true` iff `epoch` still matches and the active account is either `self.uin`
+    /// or signed out (`""`), allowing authorized offline saved-history reads while still
+    /// blocking cross-account reads and post-switch stale requests.
+    pub fn is_current_or_signed_out(&self) -> bool {
+        if self.uin.is_empty() {
+            return false;
+        }
+        ACTIVE_UIN
+            .read()
+            .map(|guard| {
+                (guard.as_str() == self.uin || guard.is_empty()) && account_epoch() == self.epoch
+            })
+            .unwrap_or(false)
+    }
+
     /// Returns `true` iff this scope matches `(uin, epoch)`.
     pub fn matches(&self, uin: &str, epoch: u64) -> bool {
         !self.uin.is_empty() && self.uin == uin && self.epoch == epoch
@@ -234,6 +249,28 @@ impl AccountScope {
         active_epoch: u64,
     ) -> bool {
         is_logged_in && self.matches(active_uin, active_epoch)
+    }
+
+    /// Returns `true` iff a committed worker expiry for `self` should transition the GUI back
+    /// to QR recovery: either the GUI directly displays `self`, or this expiry is still the
+    /// latest worker transition (`ACTIVE_UIN == ""` at `self.epoch + 1`) while the GUI is
+    /// waiting on an account switch or displaying a workspace for `self.uin`.
+    pub fn applies_to_gui_expiry(
+        &self,
+        is_logged_in: bool,
+        gui_uin: &str,
+        gui_epoch: u64,
+        account_switch_in_flight: bool,
+    ) -> bool {
+        if self.applies_to_logged_in_session(is_logged_in, gui_uin, gui_epoch) {
+            return true;
+        }
+        let is_latest_worker_expiry = ACTIVE_UIN
+            .read()
+            .map(|guard| guard.is_empty() && account_epoch() == self.epoch.saturating_add(1))
+            .unwrap_or(false);
+        is_latest_worker_expiry
+            && (account_switch_in_flight || (is_logged_in && gui_uin == self.uin))
     }
 }
 
