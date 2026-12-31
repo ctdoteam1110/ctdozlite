@@ -14739,13 +14739,14 @@ impl ZaloGuiApp {
         {
             let total_unread =
                 self.global_unread_count() + self.background_unread.values().sum::<usize>();
+            let hwnd = self.resolve_windows_hwnd();
+            if hwnd != 0 {
+                crate::os_notify::apply_windows_native_window_icons(hwnd);
+            }
             if let Some(tray) = &mut self.windows_tray {
                 tray.set_unread(total_unread);
-            } else {
-                let hwnd = self.resolve_windows_hwnd();
-                if hwnd != 0 {
-                    crate::os_notify::set_windows_taskbar_badge(hwnd, total_unread);
-                }
+            } else if hwnd != 0 {
+                crate::os_notify::set_windows_taskbar_badge(hwnd, total_unread);
             }
         }
         if self
@@ -15269,6 +15270,7 @@ impl ZaloGuiApp {
             self.global_unread_count() + self.background_unread.values().sum::<usize>();
         if self.last_synced_icon_unread != Some(total_unread) {
             self.last_synced_icon_unread = Some(total_unread);
+            #[cfg(not(target_os = "windows"))]
             if let Some(icon) = crate::gui::theme::load_app_icon_with_badge(total_unread) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
             }

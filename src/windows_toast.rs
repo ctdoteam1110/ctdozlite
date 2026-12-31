@@ -148,16 +148,17 @@ pub fn path_to_file_uri(raw: &str) -> String {
     format!("file:///{encoded}")
 }
 
-/// Ensure the embedded `ctdozlite` PNG icon exists on disk and return its absolute local path.
+/// Ensure the embedded multi-resolution `ctdozlite` ICO icon (`16..256px`) exists on disk and
+/// return its absolute local path for `AppUserModelId\IconUri` so Windows picks the exact DPI frame.
 #[cfg(target_os = "windows")]
 fn ensure_toast_app_icon_path() -> Option<String> {
-    const ICON_PNG: &[u8] = include_bytes!("assets/app_icon.png");
-    let path = std::env::temp_dir().join("ctdozlite_toast_icon.png");
+    const ICON_ICO: &[u8] = include_bytes!("assets/app_icon.ico");
+    let path = std::env::temp_dir().join("ctdozlite_toast_icon_v2.ico");
     let needs_write = std::fs::metadata(&path)
-        .map(|m| m.len() != ICON_PNG.len() as u64)
+        .map(|m| m.len() != ICON_ICO.len() as u64)
         .unwrap_or(true);
     if needs_write {
-        let _ = std::fs::write(&path, ICON_PNG);
+        let _ = std::fs::write(&path, ICON_ICO);
     }
     if !path.is_file() {
         return None;
@@ -168,6 +169,22 @@ fn ensure_toast_app_icon_path() -> Option<String> {
         .unwrap_or(path);
     let s = abs.to_string_lossy();
     Some(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
+}
+
+/// Deterministic WinRT toast `Tag` (<= 64 chars) per thread and monotonic sequence number so
+/// Windows 11 replaces the previous toast cleanly (`RemoveGroupedTagWithId` on `seq - 1`, then
+/// `Show` with `seq`) without hitting Win11's same-tag live-dismiss quirk.
+pub fn toast_tag_for_thread_seq(thread_id: &str, seq: u64) -> String {
+    let trimmed = thread_id.trim();
+    if trimmed.is_empty() {
+        return format!("chat_default_{seq}");
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in trimmed.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("t_{hash:016x}_{seq}")
 }
 
 /// Map the first meaningful character of `title` to an uppercase ASCII glyph (`A`-`Z`, `0`-`9`).
@@ -402,8 +419,10 @@ pub fn show_chat_toast(req: &ToastRequest) -> Result<(), String> {
             .spawn(move || {
                 init_aumid();
                 let mut cached_notifier: Option<windows::UI::Notifications::ToastNotifier> = None;
+                let mut thread_toast_seq: std::collections::HashMap<String, u64> =
+                    std::collections::HashMap::new();
                 while let Ok(req) = rx.recv() {
-                    let _ = post_toast_sync(&req, &mut cached_notifier);
+                    let _ = post_toast_sync(&req, &mut cached_notifier, &mut thread_toast_seq);
                 }
             });
         tx
@@ -416,6 +435,7 @@ pub fn show_chat_toast(req: &ToastRequest) -> Result<(), String> {
 fn post_toast_sync(
     req: &ToastRequest,
     cached_notifier: &mut Option<windows::UI::Notifications::ToastNotifier>,
+    thread_toast_seq: &mut std::collections::HashMap<String, u64>,
 ) -> Result<(), String> {
     use windows::core::{Interface, HSTRING};
     use windows::Data::Xml::Dom::XmlDocument;
@@ -435,6 +455,26 @@ fn post_toast_sync(
 
     let toast = ToastNotification::CreateToastNotification(&doc)
         .map_err(|e| format!("CreateToastNotification failed: {e}"))?;
+    let seq_entry = thread_toast_seq
+        .entry(effective.thread_id.clone())
+        .or_insert(0);
+    let prev_seq = *seq_entry;
+    let next_seq = prev_seq.wrapping_add(1);
+    *seq_entry = next_seq;
+    let group_h = HSTRING::from("chat");
+    if prev_seq > 0 {
+        let prev_tag = toast_tag_for_thread_seq(&effective.thread_id, prev_seq);
+        if let Ok(history) = ToastNotificationManager::History() {
+            let _ = history.RemoveGroupedTagWithId(
+                &HSTRING::from(prev_tag),
+                &group_h,
+                &HSTRING::from(APP_USER_MODEL_ID),
+            );
+        }
+    }
+    let next_tag = toast_tag_for_thread_seq(&effective.thread_id, next_seq);
+    let _ = toast.SetTag(&HSTRING::from(next_tag));
+    let _ = toast.SetGroup(&group_h);
 
     let handler = TypedEventHandler::<ToastNotification, windows::core::IInspectable>::new(
         |_sender, args| {

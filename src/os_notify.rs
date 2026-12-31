@@ -1171,117 +1171,199 @@ pub fn set_macos_dock_badge(unread_count: usize) {
 /// Side length in pixels of the generated Windows Taskbar overlay badge icon.
 pub const TASKBAR_BADGE_SIZE: usize = 32;
 
-/// Compact 5x7 monochrome bitmap font for unread badge digits (`0`-`9`) and `+`.
-fn badge_glyph_5x7(ch: char) -> [u8; 7] {
+/// Append clean rounded vector strokes for one badge character (`0`–`9`, `+`) into `pb`
+/// inside the bounding box `[x, x + w] x [y, y + h]`.
+fn push_badge_glyph_vector(
+    pb: &mut resvg::tiny_skia::PathBuilder,
+    ch: char,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) {
+    let mid_x = x + w * 0.5;
+    let mid_y = y + h * 0.5;
+    let r = x + w;
+    let b = y + h;
+    let c = (w * 0.42).min(h * 0.24);
     match ch {
-        '0' => [
-            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
-        ],
-        '1' => [
-            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
-        ],
-        '2' => [
-            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
-        ],
-        '3' => [
-            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
-        ],
-        '4' => [
-            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
-        ],
-        '5' => [
-            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
-        ],
-        '6' => [
-            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
-        ],
-        '7' => [
-            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
-        ],
-        '8' => [
-            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
-        ],
-        '9' => [
-            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
-        ],
-        '+' => [
-            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
-        ],
-        _ => [0; 7],
+        '0' => {
+            pb.move_to(x + c, y);
+            pb.line_to(r - c, y);
+            pb.quad_to(r, y, r, y + c);
+            pb.line_to(r, b - c);
+            pb.quad_to(r, b, r - c, b);
+            pb.line_to(x + c, b);
+            pb.quad_to(x, b, x, b - c);
+            pb.line_to(x, y + c);
+            pb.quad_to(x, y, x + c, y);
+        }
+        '1' => {
+            pb.move_to(x + w * 0.18, y + h * 0.22);
+            pb.line_to(mid_x + w * 0.04, y);
+            pb.line_to(mid_x + w * 0.04, b);
+            pb.move_to(x + w * 0.12, b);
+            pb.line_to(r - w * 0.08, b);
+        }
+        '2' => {
+            pb.move_to(x, y + h * 0.24);
+            pb.quad_to(x, y, mid_x, y);
+            pb.quad_to(r, y, r, y + h * 0.25);
+            pb.quad_to(r, y + h * 0.46, x, b);
+            pb.line_to(r, b);
+        }
+        '3' => {
+            pb.move_to(x + w * 0.06, y + h * 0.16);
+            pb.quad_to(x + w * 0.2, y, mid_x, y);
+            pb.quad_to(r, y, r, y + h * 0.23);
+            pb.quad_to(r, mid_y, mid_x - w * 0.08, mid_y);
+            pb.move_to(mid_x - w * 0.08, mid_y);
+            pb.quad_to(r, mid_y, r, y + h * 0.76);
+            pb.quad_to(r, b, mid_x, b);
+            pb.quad_to(x + w * 0.16, b, x + w * 0.04, y + h * 0.84);
+        }
+        '4' => {
+            pb.move_to(r - w * 0.22, b);
+            pb.line_to(r - w * 0.22, y);
+            pb.line_to(x, y + h * 0.66);
+            pb.line_to(r, y + h * 0.66);
+        }
+        '5' => {
+            pb.move_to(r, y);
+            pb.line_to(x + w * 0.08, y);
+            pb.line_to(x + w * 0.04, y + h * 0.45);
+            pb.quad_to(mid_x, y + h * 0.36, r, y + h * 0.52);
+            pb.quad_to(r, b, mid_x, b);
+            pb.quad_to(x + w * 0.15, b, x, y + h * 0.86);
+        }
+        '6' => {
+            pb.move_to(r - w * 0.08, y + h * 0.12);
+            pb.quad_to(mid_x, y - h * 0.02, x + w * 0.1, y + h * 0.24);
+            pb.quad_to(x, y + h * 0.45, x, y + h * 0.68);
+            pb.quad_to(x, b, mid_x, b);
+            pb.quad_to(r, b, r, y + h * 0.72);
+            pb.quad_to(r, y + h * 0.44, mid_x, y + h * 0.44);
+            pb.quad_to(x + w * 0.1, y + h * 0.44, x, y + h * 0.62);
+        }
+        '7' => {
+            pb.move_to(x, y);
+            pb.line_to(r, y);
+            pb.line_to(x + w * 0.28, b);
+        }
+        '8' => {
+            pb.move_to(mid_x, y);
+            pb.quad_to(r, y, r, y + h * 0.23);
+            pb.quad_to(r, mid_y, mid_x, mid_y);
+            pb.quad_to(x, mid_y, x, y + h * 0.23);
+            pb.quad_to(x, y, mid_x, y);
+            pb.move_to(mid_x, mid_y);
+            pb.quad_to(r, mid_y, r, y + h * 0.76);
+            pb.quad_to(r, b, mid_x, b);
+            pb.quad_to(x, b, x, y + h * 0.76);
+            pb.quad_to(x, mid_y, mid_x, mid_y);
+        }
+        '9' => {
+            pb.move_to(x + w * 0.08, y + h * 0.88);
+            pb.quad_to(mid_x, b + h * 0.02, r - w * 0.1, y + h * 0.76);
+            pb.quad_to(r, y + h * 0.55, r, y + h * 0.32);
+            pb.quad_to(r, y, mid_x, y);
+            pb.quad_to(x, y, x, y + h * 0.28);
+            pb.quad_to(x, y + h * 0.56, mid_x, y + h * 0.56);
+            pb.quad_to(r - w * 0.1, y + h * 0.56, r, y + h * 0.38);
+        }
+        '+' => {
+            let arm = (w * 0.48).min(h * 0.30);
+            pb.move_to(mid_x - arm, mid_y);
+            pb.line_to(mid_x + arm, mid_y);
+            pb.move_to(mid_x, mid_y - arm);
+            pb.line_to(mid_x, mid_y + arm);
+        }
+        _ => {}
     }
 }
 
-/// Render a 32x32 top-down premultiplied BGRA unread badge icon (red circle + white count).
+/// Render a 32x32 top-down premultiplied BGRA unread badge icon (anti-aliased red circle,
+/// crisp white rim, and bold rounded vector digits).
 ///
 /// Returns `None` when `unread_count == 0`. Cross-platform so unit tests verify rendering on all OSes.
 #[must_use]
 pub fn render_taskbar_badge_bgra(unread_count: usize) -> Option<Vec<u8>> {
+    use resvg::tiny_skia::{
+        Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+    };
+
     let label = format_dock_badge_label(unread_count)?;
     let size = TASKBAR_BADGE_SIZE;
-    let mut buf = vec![0u8; size * size * 4];
+    let mut pixmap = Pixmap::new(size as u32, size as u32)?;
     let center = (size as f32) * 0.5;
-    let radius = center - 1.0;
+    let outer_r = center - 0.75;
+    let inner_r = outer_r - 1.35;
 
-    for y in 0..size {
-        for x in 0..size {
-            let dx = (x as f32 + 0.5) - center;
-            let dy = (y as f32 + 0.5) - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let cov = (radius + 0.6 - dist).clamp(0.0, 1.0);
-            if cov <= 0.0 {
-                continue;
-            }
-            let a = (cov * 255.0).round() as u8;
-            let (r, g, b) = if dist >= radius - 1.25 {
-                (255.0_f32, 92.0_f32, 92.0_f32)
-            } else {
-                (229.0_f32, 37.0_f32, 42.0_f32)
-            };
-            let idx = (y * size + x) * 4;
-            buf[idx] = (b * cov).round() as u8;
-            buf[idx + 1] = (g * cov).round() as u8;
-            buf[idx + 2] = (r * cov).round() as u8;
-            buf[idx + 3] = a;
-        }
+    let mut white_paint = Paint::default();
+    white_paint.set_color(Color::WHITE);
+    white_paint.anti_alias = true;
+    if let Some(outer_circle) = PathBuilder::from_circle(center, center, outer_r) {
+        pixmap.fill_path(
+            &outer_circle,
+            &white_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    let mut red_paint = Paint::default();
+    red_paint.set_color_rgba8(229, 37, 42, 255);
+    red_paint.anti_alias = true;
+    if let Some(inner_circle) = PathBuilder::from_circle(center, center, inner_r) {
+        pixmap.fill_path(
+            &inner_circle,
+            &red_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 
     let chars: Vec<char> = label.chars().collect();
-    let (scale_x, scale_y, gap) = match chars.len() {
-        1 => (3usize, 3usize, 0usize),
-        2 => (2usize, 2usize, 2usize),
-        _ => (1usize, 2usize, 1usize),
+    let (glyph_w, glyph_h, gap, stroke_w) = match chars.len() {
+        1 => (8.4_f32, 13.6_f32, 0.0_f32, 2.8_f32),
+        2 => (6.6_f32, 11.4_f32, 2.8_f32, 2.4_f32),
+        _ => (4.8_f32, 9.2_f32, 2.1_f32, 2.0_f32),
     };
-    let glyph_w = 5 * scale_x;
-    let glyph_h = 7 * scale_y;
-    let total_w = chars.len() * glyph_w + chars.len().saturating_sub(1) * gap;
-    let start_x = size.saturating_sub(total_w) / 2;
-    let start_y = size.saturating_sub(glyph_h) / 2;
+    let total_w = (chars.len() as f32) * glyph_w
+        + (chars.len().saturating_sub(1) as f32) * gap;
+    let start_x = center - total_w * 0.5;
+    let start_y = center - glyph_h * 0.5;
 
-    for (ci, ch) in chars.iter().enumerate() {
-        let rows = badge_glyph_5x7(*ch);
-        let ox = start_x + ci * (glyph_w + gap);
-        for (ry, bits) in rows.iter().enumerate() {
-            for rx in 0..5usize {
-                if (bits >> (4 - rx)) & 1 == 0 {
-                    continue;
-                }
-                for sy in 0..scale_y {
-                    for sx in 0..scale_x {
-                        let px = ox + rx * scale_x + sx;
-                        let py = start_y + ry * scale_y + sy;
-                        if px < size && py < size {
-                            let idx = (py * size + px) * 4;
-                            buf[idx] = 255;
-                            buf[idx + 1] = 255;
-                            buf[idx + 2] = 255;
-                            buf[idx + 3] = 255;
-                        }
-                    }
-                }
-            }
-        }
+    let mut pb = PathBuilder::new();
+    for (idx, ch) in chars.iter().enumerate() {
+        let gx = start_x + (idx as f32) * (glyph_w + gap);
+        push_badge_glyph_vector(&mut pb, *ch, gx, start_y, glyph_w, glyph_h);
+    }
+    if let Some(glyph_path) = pb.finish() {
+        let stroke = Stroke {
+            width: stroke_w,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(
+            &glyph_path,
+            &white_paint,
+            &stroke,
+            Transform::identity(),
+            None,
+        );
     }
 
+    let mut buf = Vec::with_capacity(size * size * 4);
+    for px in pixmap.pixels() {
+        buf.push(px.blue());
+        buf.push(px.green());
+        buf.push(px.red());
+        buf.push(px.alpha());
+    }
     Some(buf)
 }
 
@@ -1299,8 +1381,11 @@ mod windows_taskbar_badge {
     use windows_sys::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
     };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, DestroyIcon, HICON, ICONINFO,
+        CreateIconIndirect, DestroyIcon, GetSystemMetrics, LoadImageW, SendMessageW, HICON,
+        ICONINFO, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, SM_CXICON,
+        SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
     };
 
     const RPC_E_CHANGED_MODE: i32 = -2147417850;
@@ -1324,10 +1409,63 @@ mod windows_taskbar_badge {
 
     static LAST_BADGE: AtomicUsize = AtomicUsize::new(usize::MAX);
     static LAST_HWND: AtomicUsize = AtomicUsize::new(0);
+    static LAST_WINDOW_ICON_HWND: AtomicUsize = AtomicUsize::new(0);
 
     pub(super) fn reset_cache() {
         LAST_BADGE.store(usize::MAX, Ordering::Relaxed);
         LAST_HWND.store(0, Ordering::Relaxed);
+        LAST_WINDOW_ICON_HWND.store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn apply_native_window_icons(hwnd: usize) {
+        if hwnd == 0 || LAST_WINDOW_ICON_HWND.load(Ordering::Relaxed) == hwnd {
+            return;
+        }
+        unsafe {
+            let hinst = GetModuleHandleW(null());
+            if hinst.is_null() {
+                return;
+            }
+            let res_id = 1_usize as *const u16;
+            let big_w = GetSystemMetrics(SM_CXICON).max(32);
+            let big_h = GetSystemMetrics(SM_CYICON).max(32);
+            let small_w = GetSystemMetrics(SM_CXSMICON).max(16);
+            let small_h = GetSystemMetrics(SM_CYSMICON).max(16);
+            let hicon_big = LoadImageW(
+                hinst,
+                res_id,
+                IMAGE_ICON,
+                big_w,
+                big_h,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            );
+            let hicon_small = LoadImageW(
+                hinst,
+                res_id,
+                IMAGE_ICON,
+                small_w,
+                small_h,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            );
+            let target_hwnd = hwnd as HWND;
+            let mut applied = false;
+            if !hicon_big.is_null() {
+                SendMessageW(target_hwnd, WM_SETICON, ICON_BIG as usize, hicon_big as isize);
+                applied = true;
+            }
+            if !hicon_small.is_null() {
+                SendMessageW(
+                    target_hwnd,
+                    WM_SETICON,
+                    ICON_SMALL as usize,
+                    hicon_small as isize,
+                );
+                applied = true;
+            }
+            if applied {
+                LAST_WINDOW_ICON_HWND.store(hwnd, Ordering::Relaxed);
+            }
+        }
     }
 
     pub(crate) unsafe fn create_hicon_from_bgra(bgra: &[u8], size: i32) -> HICON {
@@ -1436,6 +1574,13 @@ mod windows_taskbar_badge {
 /// Shared with the notification-area icon.
 #[cfg(target_os = "windows")]
 pub(crate) use windows_taskbar_badge::create_hicon_from_bgra;
+
+/// Bind crisp DPI-matched `ICON_BIG` and `ICON_SMALL` frames from the embedded PE `RT_GROUP_ICON`
+/// (`src/assets/app_icon.ico`) so Windows Taskbar never downscales a single 256px or 64px bitmap.
+#[cfg(target_os = "windows")]
+pub fn apply_windows_native_window_icons(hwnd: usize) {
+    windows_taskbar_badge::apply_native_window_icons(hwnd);
+}
 
 /// Sync the Windows Taskbar overlay badge icon with the current unread message count.
 #[cfg(target_os = "windows")]
