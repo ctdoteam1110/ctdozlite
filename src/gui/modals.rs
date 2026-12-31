@@ -2831,7 +2831,7 @@ impl ZaloGuiApp {
         let remaining_frac = (1.0 - (elapsed_ms as f32 / lifetime.max(1) as f32)).clamp(0.0, 1.0);
         let mut reveal_clicked = false;
         let mut dismiss_clicked = false;
-        let area = egui::Area::new(Id::new("floating_toast_notice"))
+        egui::Area::new(Id::new("floating_toast_notice"))
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, top_gap - slide_y))
             .interactable(true)
@@ -3006,15 +3006,6 @@ impl ZaloGuiApp {
                     self.show_toast(e);
                 }
                 return;
-            }
-        }
-        if ctx
-            .input(|i| i.pointer.hover_pos())
-            .is_some_and(|p| area.response.rect.contains(p))
-        {
-            // Pause auto-dismiss while the user hovers to read the toast.
-            if let Some((_, ts)) = self.toast_notice.as_mut() {
-                *ts = std::time::Instant::now() - Duration::from_millis(800);
             }
         }
         ctx.request_repaint_after(Duration::from_millis(60));
@@ -17897,6 +17888,18 @@ impl ZaloGuiApp {
                                                         Vec2::new(row_w, 60.0),
                                                         Sense::hover(),
                                                     );
+                                                    let more_popup_id = Id::new((
+                                                        "contact_row_more_popup",
+                                                        want_group,
+                                                        &tid,
+                                                    ));
+                                                    let more_open = egui::Popup::is_id_open(
+                                                        ui.ctx(),
+                                                        more_popup_id,
+                                                    );
+                                                    if !more_open && !ui.is_rect_visible(r) {
+                                                        continue;
+                                                    }
                                                     let more_rect = Rect::from_center_size(
                                                         Pos2::new(r.right() - 22.0, r.center().y),
                                                         Vec2::new(32.0, 32.0),
@@ -17923,15 +17926,6 @@ impl ZaloGuiApp {
                                                         )
                                                         .on_hover_cursor(CursorIcon::PointingHand)
                                                         .on_hover_text("Tùy chọn");
-                                                    let more_popup_id = Id::new((
-                                                        "contact_row_more_popup",
-                                                        want_group,
-                                                        &tid,
-                                                    ));
-                                                    let more_open = egui::Popup::is_id_open(
-                                                        ui.ctx(),
-                                                        more_popup_id,
-                                                    );
                                                     if row_resp.hovered()
                                                         || more_resp.hovered()
                                                         || more_open
