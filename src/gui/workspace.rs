@@ -2694,6 +2694,44 @@ impl ZaloGuiApp {
                     }
                     self.settings.pinned_threads.hash(&mut h);
                     self.settings.active_chat_folder.hash(&mut h);
+                    if !self.settings.active_chat_folder.is_empty() {
+                        if let Some(active_f) = self
+                            .settings
+                            .chat_folders
+                            .iter()
+                            .find(|f| f.name == self.settings.active_chat_folder)
+                        {
+                            active_f.only_direct.hash(&mut h);
+                            active_f.only_groups.hash(&mut h);
+                            active_f.only_unread.hash(&mut h);
+                            active_f.labels.hash(&mut h);
+                            active_f.thread_ids.hash(&mut h);
+                            if active_f.only_unread {
+                                let mut unread_acc: u64 = 0;
+                                for (tid, cnt) in &self.unread_counts {
+                                    if *cnt > 0 {
+                                        let mut eh = std::collections::hash_map::DefaultHasher::new();
+                                        tid.hash(&mut eh);
+                                        cnt.hash(&mut eh);
+                                        unread_acc = unread_acc.wrapping_add(eh.finish());
+                                    }
+                                }
+                                self.unread_counts.len().hash(&mut h);
+                                unread_acc.hash(&mut h);
+                            }
+                            if !active_f.labels.is_empty() {
+                                let mut label_acc: u64 = 0;
+                                for (tid, lbl) in &self.settings.thread_labels {
+                                    let mut eh = std::collections::hash_map::DefaultHasher::new();
+                                    tid.hash(&mut eh);
+                                    lbl.hash(&mut eh);
+                                    label_acc = label_acc.wrapping_add(eh.finish());
+                                }
+                                self.settings.thread_labels.len().hash(&mut h);
+                                label_acc.hash(&mut h);
+                            }
+                        }
+                    }
                     self.settings.show_all_contacts.hash(&mut h);
                     self.active_account_epoch.hash(&mut h);
                     self.friend_ids.len().hash(&mut h);
@@ -4455,6 +4493,7 @@ impl ZaloGuiApp {
                                 self.settings.thread_labels.remove(&tid);
                                 self.show_toast("Đã bỏ thẻ phân loại");
                             }
+                            self.thread_list_cache = None;
                             self.settings.save();
                         }
                         ThreadCtxAction::AssignFolder(tid, fname, add) => {
@@ -4478,6 +4517,7 @@ impl ZaloGuiApp {
                                     ));
                                 }
                             }
+                            self.thread_list_cache = None;
                             self.settings.save();
                         }
                         ThreadCtxAction::OpenFolderModal => {
@@ -4514,6 +4554,7 @@ impl ZaloGuiApp {
                                 self.reaction_unread_counts.remove(&tid);
                                 self.sync_window_title_unread(ctx);
                             }
+                            self.thread_list_cache = None;
                             if sync_server {
                                 if let Some(tx) = WORKER_TX.get() {
                                     let _ = tx.send(WorkerCmd::MarkThreadUnread {
@@ -18373,18 +18414,23 @@ impl ZaloGuiApp {
 
     /// Tổng unread của mọi thread lọt folder (badge trên tab).
     pub(super) fn folder_unread_count(&self, f: &crate::gui::ChatFolder) -> usize {
+        if self.unread_counts.is_empty() {
+            return 0;
+        }
         let now_unix = crate::login::unix_now() as i64;
         self.threads
             .iter()
-            .filter(|t| self.thread_matches_folder(t, f))
-            .map(|t| {
+            .filter_map(|t| {
                 let count = self.unread_counts.get(&t.id).copied().unwrap_or(0);
-                crate::unread::thread_global_unread_contribution(
+                if count == 0 || !self.thread_matches_folder(t, f) {
+                    return None;
+                }
+                Some(crate::unread::thread_global_unread_contribution(
                     t,
                     count,
                     &self.settings.muted_threads,
                     now_unix,
-                )
+                ))
             })
             .sum()
     }

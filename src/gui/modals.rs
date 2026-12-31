@@ -10084,6 +10084,7 @@ impl ZaloGuiApp {
             }
         }
         if changed {
+            self.thread_list_cache = None;
             self.settings.save();
         }
         if !open {
