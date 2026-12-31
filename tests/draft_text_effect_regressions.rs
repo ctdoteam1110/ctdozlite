@@ -27,7 +27,10 @@ fn draft_save_and_load_isolate_composer_text_effect_and_selection_per_thread() {
     );
 
     let load_start = save_idx + load_idx;
-    let load_block = &gui_src[load_start..load_start + 900];
+    let load_end = gui_src[load_start..]
+        .find("if let Some(ref_id) = self.draft_reply_map")
+        .expect("draft_reply_map block follows text_effect load");
+    let load_block = &gui_src[load_start..load_start + load_end];
     assert!(
         load_block.contains("self.draft_text_effect_map")
             && load_block.contains("self.composer_text_effect = crate::chat::TextEffect::default();")
