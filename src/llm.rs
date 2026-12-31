@@ -367,7 +367,7 @@ pub const VENDOR_REGISTRY: &[VendorDef] = &[
     VendorDef {
         name: "aiapi-network",
         base_url: "https://api.aiapi.network/v1",
-        env_key: "AI_API_KEY",
+        env_key: "AIAPI_NETWORK_API_KEY",
         models: &["deepseek-v4.1-flash", "glm-5.3-flash"],
     },
     VendorDef {

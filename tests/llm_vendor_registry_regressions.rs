@@ -56,7 +56,7 @@ fn martllm_starter_models_are_listed() {
 fn aiapi_network_vendor_is_registered() {
     let v = vendor_def("aiapi-network").expect("aiapi-network must be in VENDOR_REGISTRY");
     assert_eq!(v.base_url, "https://api.aiapi.network/v1");
-    assert_eq!(v.env_key, "AI_API_KEY");
+    assert_eq!(v.env_key, "AIAPI_NETWORK_API_KEY");
     assert!(v.models.contains(&"deepseek-v4.1-flash"));
 }
 
@@ -65,7 +65,7 @@ fn aiapi_network_lookup_is_case_insensitive_and_has_env_key() {
     assert!(vendor_def("  AIAPI-Network ").is_some());
     assert_eq!(
         env_key_for_provider("aiapi-network").as_deref(),
-        Some("AI_API_KEY")
+        Some("AIAPI_NETWORK_API_KEY")
     );
 }
 
