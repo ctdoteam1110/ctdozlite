@@ -8641,7 +8641,7 @@ impl ZaloGuiApp {
                 }
             });
 
-        let card_w = (screen.width() - 48.0).clamp(420.0, 560.0);
+        let card_w = (screen.width() - 32.0).max(280.0).min(600.0);
         egui::Area::new(Id::new("update_modal_card"))
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -8810,9 +8810,10 @@ impl ZaloGuiApp {
                                         .strong(),
                                     );
                                     ui.add_space(8.0);
+                                    let notes_max_h = (screen.height() - 320.0).clamp(80.0, 215.0);
                                     egui::ScrollArea::vertical()
                                         .id_salt("update_modal_notes_scroll")
-                                        .max_height(215.0)
+                                        .max_height(notes_max_h)
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             ui.add_space(2.0);
@@ -8874,7 +8875,8 @@ impl ZaloGuiApp {
 
                         // 4. Bottom Action Bar (Crisp high-contrast emerald primary button)
                         ui.add_space(14.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                             if info.download_url.is_some() && info.asset_name.is_some() {
                                 let btn_lbl = if self.update_downloading {
                                     "Đang cập nhật…".to_string()
@@ -8920,43 +8922,43 @@ impl ZaloGuiApp {
                                 }
                             }
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add_enabled(
-                                        !self.update_downloading,
-                                        egui::Button::new(
-                                            RichText::new("Để sau")
-                                                .size(12.2)
-                                                .color(pal.text_primary),
-                                        )
-                                        .fill(pal.bg_input)
-                                        .stroke(Stroke::new(1.0_f32, pal.border))
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(Vec2::new(68.0, 34.0)),
+                            if ui
+                                .add_enabled(
+                                    !self.update_downloading,
+                                    egui::Button::new(
+                                        RichText::new("Bỏ qua bản này")
+                                            .size(11.8)
+                                            .color(pal.text_secondary),
                                     )
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    remind_later = true;
-                                }
-                                if ui
-                                    .add_enabled(
-                                        !self.update_downloading,
-                                        egui::Button::new(
-                                            RichText::new("Bỏ qua bản này")
-                                                .size(11.8)
-                                                .color(pal.text_secondary),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(Vec2::new(104.0, 34.0)),
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0_f32, pal.border.linear_multiply(0.5)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(104.0, 36.0)),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                skip_this_version = true;
+                            }
+
+                            if ui
+                                .add_enabled(
+                                    !self.update_downloading,
+                                    egui::Button::new(
+                                        RichText::new("Để sau")
+                                            .size(12.2)
+                                            .color(pal.text_primary),
                                     )
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    skip_this_version = true;
-                                }
-                            });
+                                    .fill(pal.bg_input)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(68.0, 36.0)),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                remind_later = true;
+                            }
                         });
                     });
             });
