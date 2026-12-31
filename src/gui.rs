@@ -3831,9 +3831,9 @@ fn title_bar_shows_saved_history_btn(
 fn title_bar_shows_update_pill(
     app_locked: bool,
     has_update: bool,
-    compact_title_bar: bool,
+    _compact_title_bar: bool,
 ) -> bool {
-    !app_locked && has_update && !compact_title_bar
+    !app_locked && has_update
 }
 
 /// Decide whether the Quick-Lock button appears in the custom title bar.
@@ -15979,7 +15979,14 @@ impl ZaloGuiApp {
                                     compact_title_bar,
                                 ) {
                                     ui.add_space(6.0);
-                                    let badge_txt = if self.update_downloading {
+                                    let icon_only_update = bar_rect.width() < 760.0;
+                                    let badge_txt = if icon_only_update {
+                                        if self.update_downloading {
+                                            lucide::REFRESH.to_string()
+                                        } else {
+                                            lucide::SPARKLES.to_string()
+                                        }
+                                    } else if self.update_downloading {
                                         let (dl, tot) = self.update_progress.unwrap_or((0, 0));
                                         if tot > 0 {
                                             let pct = ((dl as f64 / tot as f64) * 100.0).clamp(0.0, 100.0);
@@ -15990,14 +15997,17 @@ impl ZaloGuiApp {
                                     } else {
                                         format!("{} Cập nhật mới v{}", lucide::SPARKLES, upd.latest_version)
                                     };
-                                    let upd_pill = egui::Button::new(
+                                    let mut upd_pill = egui::Button::new(
                                         RichText::new(badge_txt)
-                                            .size(11.2)
+                                            .size(if icon_only_update { 12.5 } else { 11.2 })
                                             .color(pal.primary_fg)
                                             .strong(),
                                     )
                                     .fill(pal.primary)
                                     .corner_radius(CornerRadius::same(5));
+                                    if icon_only_update {
+                                        upd_pill = upd_pill.min_size(Vec2::new(26.0, 22.0));
+                                    }
                                     let r = ui
                                         .add(upd_pill)
                                         .on_hover_cursor(CursorIcon::PointingHand)
