@@ -6584,25 +6584,13 @@ impl ZaloGuiApp {
             return;
         };
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == pending.thread_id) {
-            if pending.is_recall {
-                if let Some(slot) = t.messages.iter_mut().find(|m| {
-                    (!pending.msg.id.is_empty() && m.id == pending.msg.id)
-                        || (!pending.msg.client_message_id.is_empty()
-                            && m.client_message_id == pending.msg.client_message_id)
-                        || (pending.msg.id.is_empty()
-                            && pending.msg.ts > 0
-                            && m.ts == pending.msg.ts)
-                }) {
-                    *slot = pending.msg;
-                } else {
-                    let pos = pending.original_index.min(t.messages.len());
-                    t.messages.insert(pos, pending.msg);
-                }
-            } else {
-                let pos = pending.original_index.min(t.messages.len());
-                t.messages.insert(pos, pending.msg);
-            }
-            t.preview = pending.original_preview;
+            apply_restore_pending_delete(
+                t,
+                pending.msg,
+                pending.original_index,
+                pending.original_preview,
+                pending.is_recall,
+            );
         }
         self.show_toast("Đã khôi phục tin nhắn");
     }
@@ -9755,6 +9743,11 @@ impl ZaloGuiApp {
                         self.intercept_board_game_threads(&mut pages, false);
                         if let Some(page) = pages.pop() {
                             ensure_cjk_font(ctx, thread_texts(std::slice::from_ref(&page)));
+                            let pending_del = self
+                                .pending_message_action
+                                .as_ref()
+                                .filter(|p| !p.is_recall)
+                                .map(|p| (p.thread_id.clone(), p.msg.clone()));
                             let renamed = if let Some(selected) = self
                                 .threads
                                 .iter_mut()
@@ -9762,6 +9755,9 @@ impl ZaloGuiApp {
                             {
                                 let old_id = selected.id.clone();
                                 crate::chat::merge_thread_into(selected, page, true);
+                                if let Some((ref ptid, ref pmsg)) = pending_del {
+                                    strip_pending_deleted_from_thread(selected, ptid, pmsg, false);
+                                }
                                 Some((old_id, selected.id.clone()))
                             } else {
                                 None
@@ -18468,6 +18464,66 @@ pub fn windows_close_action(quit: bool, close_to_tray: bool, active_call: bool) 
         WindowsCloseAction::Minimize
     } else {
         WindowsCloseAction::Park
+    }
+}
+
+/// Match a message against a pending undo-delete/recall target by server ID, client ID, or timestamp.
+fn pending_action_matches_msg(m: &crate::chat::ChatMessage, target: &crate::chat::ChatMessage) -> bool {
+    (!target.id.is_empty() && m.id == target.id)
+        || (!target.client_message_id.is_empty()
+            && m.client_message_id == target.client_message_id)
+        || (target.id.is_empty() && target.ts > 0 && m.ts == target.ts)
+}
+
+/// Remove a message whose local-only deletion is still in the 5-second undo window after a history reload (#476).
+pub fn strip_pending_deleted_from_thread(
+    thread: &mut Thread,
+    pending_thread_id: &str,
+    pending_msg: &crate::chat::ChatMessage,
+    is_recall: bool,
+) {
+    if is_recall || thread.id != pending_thread_id {
+        return;
+    }
+    let before = thread.messages.len();
+    thread
+        .messages
+        .retain(|m| !pending_action_matches_msg(m, pending_msg));
+    if thread.messages.len() != before {
+        thread.preview = thread
+            .messages
+            .last()
+            .map(|m| m.text.clone())
+            .unwrap_or_default();
+    }
+}
+
+/// Restore a pending deleted/recalled message without duplicating an existing entry or clobbering a newer preview (#476).
+pub fn apply_restore_pending_delete(
+    thread: &mut Thread,
+    msg: crate::chat::ChatMessage,
+    original_index: usize,
+    original_preview: String,
+    _is_recall: bool,
+) {
+    if let Some(slot) = thread
+        .messages
+        .iter_mut()
+        .find(|m| pending_action_matches_msg(m, &msg))
+    {
+        *slot = msg.clone();
+    } else {
+        let pos = original_index.min(thread.messages.len());
+        thread.messages.insert(pos, msg.clone());
+    }
+    if let Some(last) = thread.messages.last() {
+        if pending_action_matches_msg(last, &msg) {
+            thread.preview = original_preview;
+        } else if !last.text.trim().is_empty() {
+            thread.preview = last.text.clone();
+        }
+    } else {
+        thread.preview = original_preview;
     }
 }
 
