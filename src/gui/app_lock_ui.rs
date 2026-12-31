@@ -2044,7 +2044,7 @@ impl ZaloGuiApp {
                     self.app_lock_ui.corrupted_config = false;
                     self.app_lock_ui.confirm_forgot_open = false;
                     self.app_lock_ui.focus_requested = false;
-                    self.app_lock_ui.last_activity_ui_time = ctx.input(|i| i.time);
+                    self.app_lock_ui.record_activity(ctx.input(|i| i.time));
                     show_unlock_passcode = false;
                     ctx.request_repaint();
                 }

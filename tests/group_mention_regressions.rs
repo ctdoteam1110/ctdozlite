@@ -697,3 +697,55 @@ fn composer_cursor_after_reply_tag_insertion() {
     );
     assert_eq!(text, "@Minh Quân X");
 }
+
+/// Review follow-up (#463): prepending a reply tag that shares the `@M`
+/// prefix with an existing committed mention must keep that mention's
+/// selected UID (shifted), not drop it as overlapping the edit region.
+#[test]
+fn reply_prepend_keeps_existing_mention_uid_with_cursor_aware_adjust() {
+    let prev = "@Mai xin chào";
+    let mut mentions = vec![cm_at("uid-mai", "Mai", 0)];
+    let (new_text, cursor) = prepend_reply_mention_tag(prev, "Minh");
+    assert_eq!(new_text, "@Minh @Mai xin chào");
+    adjust_composer_mentions_for_text_edit_with_cursor(
+        &mut mentions,
+        prev,
+        &new_text,
+        Some(cursor),
+    );
+    assert_eq!(mentions.len(), 1);
+    assert_eq!(mentions[0].uid, "uid-mai");
+    assert_eq!(mentions[0].char_start, Some(cursor));
+}
+
+/// Review follow-up (#463): accepting an emoji suggestion must reconcile
+/// mention offsets immediately, so a Reply prepend in the next frame keeps
+/// the mention after the emoji instead of dropping it.
+#[test]
+fn emoji_accept_then_reply_prepend_keeps_mention_offset() {
+    // ":smile @Mai" with Mai committed at char 7; accepting :smile replaces
+    // the token with a single glyph char, moving @Mai to char 2.
+    let prev = ":smile @Mai";
+    let mut mentions = vec![cm_at("uid-mai", "Mai", 7)];
+    let after_emoji = "😄 @Mai";
+    adjust_composer_mentions_for_text_edit_with_cursor(
+        &mut mentions,
+        prev,
+        after_emoji,
+        Some("😄".chars().count()),
+    );
+    assert_eq!(mentions.len(), 1);
+    assert_eq!(mentions[0].char_start, Some(2));
+
+    let (after_reply, cursor) = prepend_reply_mention_tag(after_emoji, "Minh");
+    assert_eq!(after_reply, "@Minh 😄 @Mai");
+    adjust_composer_mentions_for_text_edit_with_cursor(
+        &mut mentions,
+        after_emoji,
+        &after_reply,
+        Some(cursor),
+    );
+    assert_eq!(mentions.len(), 1);
+    assert_eq!(mentions[0].uid, "uid-mai");
+    assert_eq!(mentions[0].char_start, Some("@Minh 😄 ".chars().count()));
+}

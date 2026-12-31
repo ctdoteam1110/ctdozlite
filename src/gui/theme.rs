@@ -65,6 +65,33 @@ impl ThemePalette {
         accent.gamma_multiply(if self.is_dark { 0.42 } else { 0.30 })
     }
 
+    /// Semantic colors for active navigation rows in Contacts and Feed sidebars (#473).
+    /// Returns `(bg_fill, border_color, icon_fg, label_fg)`.
+    pub(super) fn contacts_active_nav_colors(&self) -> (Color32, Color32, Color32, Color32) {
+        let icon_fg = if self.is_dark {
+            self.primary_hover
+        } else {
+            self.primary
+        };
+        let label_fg = if contrast_ratio(self.text_primary, self.bg_selected) >= 4.5 {
+            self.text_primary
+        } else {
+            let dark = Color32::from_rgb(15, 23, 42);
+            let light = Color32::WHITE;
+            if contrast_ratio(dark, self.bg_selected) >= contrast_ratio(light, self.bg_selected) {
+                dark
+            } else {
+                light
+            }
+        };
+        (
+            self.bg_selected,
+            self.soft_stroke(self.primary),
+            icon_fg,
+            label_fg,
+        )
+    }
+
     pub(super) fn stranger_fg(&self) -> Color32 {
         if self.is_dark {
             Color32::from_rgb(251, 146, 60)
@@ -451,6 +478,18 @@ impl ThemePalette {
                 } else {
                     Color32::from_rgb(15, 23, 42)
                 };
+                let tint_alpha = if self.is_dark { 0.22_f32 } else { 0.14_f32 };
+                let eff_alpha = (c.a() as f32 / 255.0) * tint_alpha;
+                let mix = |f: u8, b: u8| -> u8 {
+                    ((f as f32 * eff_alpha) + (b as f32 * (1.0 - eff_alpha)))
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                self.bg_selected = Color32::from_rgb(
+                    mix(c.r(), self.bg_sidebar.r()),
+                    mix(c.g(), self.bg_sidebar.g()),
+                    mix(c.b(), self.bg_sidebar.b()),
+                );
             }
         }
         if let Some(hex) = accent_hex {
@@ -1318,6 +1357,7 @@ pub(super) fn paint_single_circle_avatar(
                     let _ = tx.send(WorkerCmd::FetchStickerImage {
                         key,
                         url: fetch_url,
+                        force_retry: false,
                         account_epoch: crate::account_manager::account_epoch(),
                     });
                 }
@@ -2328,8 +2368,8 @@ pub(crate) fn is_cjk(c: char) -> bool {
         | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF)
 }
 
-/// Load the CJK fallback the first time Han / Kana / Hangul text shows up. msyh.ttc alone is
-/// ~20 MB held in memory for the whole run, which a Vietnamese-only user never needs.
+/// Load the CJK fallback the first time Han / Kana / Hangul text shows up; a Vietnamese-only
+/// user never needs it.
 pub(super) fn ensure_cjk_font<'a>(ctx: &egui::Context, mut texts: impl Iterator<Item = &'a str>) {
     use std::sync::atomic::Ordering;
     if CJK_LOADED.load(Ordering::Relaxed) || !texts.any(|t| t.chars().any(is_cjk)) {
@@ -2349,6 +2389,36 @@ pub(super) fn setup_custom_fonts_with_choice(ctx: &egui::Context, font_choice: &
     }
     let with_cjk = CJK_LOADED.load(std::sync::atomic::Ordering::Relaxed);
     build_fonts(ctx, font_choice, with_cjk);
+}
+
+/// Load a system font, mapped instead of copied to the heap when only root can change the file.
+/// Only the glyphs in use are then loaded, the pages are shared with other programs, and the OS
+/// can drop them under memory pressure.
+pub fn load_system_font(path: impl AsRef<std::path::Path>) -> Option<egui::FontData> {
+    let mut file = std::fs::File::open(path).ok()?;
+    #[cfg(unix)]
+    if let Some(map) = map_root_only_file(&file) {
+        return Some(egui::FontData::from_blob(std::sync::Arc::new(map), 0));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+    Some(egui::FontData::from_owned(bytes))
+}
+
+/// Rewriting or truncating a mapped file in place is undefined behavior or a SIGBUS crash, so a
+/// file that this user or any other non-root user can write to is never mapped.
+#[cfg(unix)]
+fn map_root_only_file(file: &std::fs::File) -> Option<memmap2::Mmap> {
+    use std::os::unix::fs::MetadataExt;
+    const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & GROUP_OR_OTHER_WRITE != 0 {
+        return None;
+    }
+    // SAFETY: the mapping is read-only and only root can write to the file. Package managers
+    // replace fonts with a new file, which leaves this mapping intact; root rewriting the font in
+    // place while the app runs is the remaining risk, and we accept it.
+    unsafe { memmap2::Mmap::map(file) }.ok()
 }
 
 /// Build egui fonts; the bundled sans bytes are shared with `screen_capture`.
@@ -2391,10 +2461,10 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
                 "/usr/share/fonts/truetype/segoeui.ttf",
             ];
             for path in candidates {
-                if let Ok(font_data) = std::fs::read(path) {
+                if let Some(font_data) = load_system_font(path) {
                     fonts.font_data.insert(
                         "selected_font".to_owned(),
-                        std::sync::Arc::new(egui::FontData::from_owned(font_data)),
+                        std::sync::Arc::new(font_data),
                     );
                     selected_font_loaded = true;
                     break;
@@ -2410,10 +2480,10 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             ];
             for path in candidates {
-                if let Ok(font_data) = std::fs::read(path) {
+                if let Some(font_data) = load_system_font(path) {
                     fonts.font_data.insert(
                         "selected_font".to_owned(),
-                        std::sync::Arc::new(egui::FontData::from_owned(font_data)),
+                        std::sync::Arc::new(font_data),
                     );
                     selected_font_loaded = true;
                     break;
@@ -2426,10 +2496,10 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
                 "/System/Library/Fonts/Supplemental/Tahoma.ttf",
             ];
             for path in candidates {
-                if let Ok(font_data) = std::fs::read(path) {
+                if let Some(font_data) = load_system_font(path) {
                     fonts.font_data.insert(
                         "selected_font".to_owned(),
-                        std::sync::Arc::new(egui::FontData::from_owned(font_data)),
+                        std::sync::Arc::new(font_data),
                     );
                     selected_font_loaded = true;
                     break;
@@ -2484,10 +2554,10 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
     ];
 
     for path in font_candidates {
-        if let Ok(font_data) = std::fs::read(path) {
+        if let Some(font_data) = load_system_font(path) {
             fonts.font_data.insert(
                 "vietnamese_font".to_owned(),
-                std::sync::Arc::new(egui::FontData::from_owned(font_data)),
+                std::sync::Arc::new(font_data),
             );
             break;
         }
@@ -2507,10 +2577,10 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
         "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
     ];
     for path in cjk_candidates.into_iter().filter(|_| with_cjk) {
-        if let Ok(font_data) = std::fs::read(path) {
+        if let Some(font_data) = load_system_font(path) {
             fonts
                 .font_data
-                .insert("cjk_font".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(font_data)));
+                .insert("cjk_font".to_owned(), std::sync::Arc::new(font_data));
             break;
         }
     }
@@ -2568,10 +2638,8 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
 
     let load_os_font_first = |fonts: &mut egui::FontDefinitions, key: &str, paths: &[&str]| {
         for p in paths {
-            if let Ok(bytes) = std::fs::read(p) {
-                fonts
-                    .font_data
-                    .insert(key.to_owned(), egui::FontData::from_owned(bytes).into());
+            if let Some(font_data) = load_system_font(p) {
+                fonts.font_data.insert(key.to_owned(), font_data.into());
                 return true;
             }
         }
@@ -2857,3 +2925,31 @@ mod emoji_layout_tests {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod system_font_tests {
+    use eframe::egui;
+
+    /// Checks whichever of these fonts the machine has; both are first in their candidate list.
+    /// GitHub runners make /usr/share world-writable, so there the fonts must be copied.
+    #[test]
+    fn build_fonts_maps_only_root_only_system_fonts() {
+        use std::os::unix::fs::MetadataExt;
+        let ctx = egui::Context::default();
+        super::build_fonts(&ctx, "default", true);
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read memory maps");
+        for path in [
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ] {
+            let Ok(meta) = std::fs::metadata(path) else {
+                continue;
+            };
+            let root_only = meta.uid() == 0 && meta.mode() & 0o022 == 0;
+            assert_eq!(
+                maps.contains(path),
+                root_only,
+                "{path}: map it only if root alone can write to it; use load_system_font()"
+            );
+        }
+    }
+}

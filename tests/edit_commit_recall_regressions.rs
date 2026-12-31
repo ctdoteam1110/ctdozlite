@@ -117,3 +117,40 @@ async fn local_only_message_skips_recall_and_sends_replacement() {
         }
     );
 }
+
+#[test]
+fn recall_and_edit_replacement_never_share_client_id_and_match_zalo_timeline() {
+    let chat_src = include_str!("../src/chat.rs");
+    let recall_idx = chat_src
+        .find("pub async fn recall_message(")
+        .expect("recall_message must exist");
+    let recall_block = &chat_src[recall_idx..recall_idx + 500];
+    assert!(
+        recall_block.contains("let now = next_client_message_id();"),
+        "recall_message must allocate a monotonic clientId via next_client_message_id()"
+    );
+
+    let worker_src = include_str!("../src/gui/worker.rs");
+    let commit_idx = worker_src
+        .find("WorkerCmd::EditMessageCommit {")
+        .expect("EditMessageCommit handler must exist");
+    let commit_block = &worker_src[commit_idx..commit_idx + 1800];
+    assert!(
+        commit_block.contains("let send_cid = crate::chat::next_client_message_id();"),
+        "EditMessageCommit must allocate a fresh monotonic clientId inside send_new after recall"
+    );
+
+    let gui_src = include_str!("../src/gui.rs");
+    let edited_idx = gui_src
+        .find("GuiEvent::MessageEdited {")
+        .expect("GuiEvent::MessageEdited handler must exist");
+    let edited_end = gui_src[edited_idx..]
+        .find("GuiEvent::MessageEditFailed {")
+        .expect("MessageEditFailed follows MessageEdited");
+    let edited_block = &gui_src[edited_idx..edited_idx + edited_end];
+    assert!(
+        edited_block.contains("crate::chat::apply_recall_merge(old_m, \"[Tin nhắn đã thu hồi]\")")
+            && edited_block.contains("t.messages.push(new_msg);"),
+        "MessageEdited must recall the original bubble and append the replacement message to match Zalo"
+    );
+}
