@@ -7616,11 +7616,16 @@ impl ZaloGuiApp {
             .threads
             .get(self.selected_thread_index)
             .map(|thread| thread.id.clone());
-        for thread_id in crate::mem_compact::trim_inactive_threads(
-            &mut self.threads,
+        // Borrow the data directly: compaction that trims nothing must not advance the search revision.
+        let trimmed = crate::mem_compact::trim_inactive_threads(
+            &mut self.threads.data,
             active_tid.as_deref(),
             80,
-        ) {
+        );
+        if !trimmed.is_empty() {
+            self.threads.revision = self.threads.revision.wrapping_add(1);
+        }
+        for thread_id in trimmed {
             self.history_reached_start.remove(&thread_id);
         }
         crate::mem_compact::cap_hash_map(&mut self.link_metadata_cache, 192, None);

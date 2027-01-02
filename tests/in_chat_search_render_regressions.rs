@@ -237,11 +237,13 @@ pub fn search_frames() {
     let top_num: usize = top_tag.trim_start_matches('#').parse().unwrap();
     assert!(top_num > 100 && top_num < 1900, "expected middle row, got {top_tag}");
 
-    // Advance revision with unchanged matches (periodic compaction path).
+    // Periodic compaction trims nothing here, so the cached result stays.
+    MATCHES.store(0, Relaxed);
     app.compact_session_memory();
     let (after_compact_y, after_compact_tag) = top_visible(&frame_items(&mut app));
     assert_eq!(after_compact_tag, top_tag, "compaction jumped from {top_tag} to {after_compact_tag}");
     assert!((after_compact_y - top_y).abs() <= 1.0, "compaction shifted y: {top_y} -> {after_compact_y}");
+    assert_eq!(MATCHES.load(Relaxed), 0, "compaction that trims nothing must not search again");
     let _ = app.threads.as_mut_slice();
     let (after_rev_y, after_rev_tag) = top_visible(&frame_items(&mut app));
     assert_eq!(after_rev_tag, top_tag, "revision bump jumped from {top_tag} to {after_rev_tag}");
