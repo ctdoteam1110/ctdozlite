@@ -2776,6 +2776,46 @@ pub(super) struct PendingUnpinAction {
     pub preview: String,
 }
 
+/// All mutable access (including edits through indexing) advances the search revision.
+#[derive(Default)]
+struct ConversationThreads {
+    data: Vec<Thread>,
+    revision: u64,
+}
+
+impl std::ops::Deref for ConversationThreads {
+    type Target = Vec<Thread>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl std::ops::DerefMut for ConversationThreads {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.revision = self.revision.wrapping_add(1);
+        &mut self.data
+    }
+}
+
+impl<'a> IntoIterator for &'a ConversationThreads {
+    type Item = &'a Thread;
+    type IntoIter = std::slice::Iter<'a, Thread>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut ConversationThreads {
+    type Item = &'a mut Thread;
+    type IntoIter = std::slice::IterMut<'a, Thread>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
 pub struct ZaloGuiApp {
     dark_mode: bool,
     theme_dirty: bool,
@@ -2840,7 +2880,8 @@ pub struct ZaloGuiApp {
     qr_timeout_secs: u64,
     qr_status: String,
 
-    threads: Vec<Thread>,
+    threads: ConversationThreads,
+    chat_search_result: Option<workspace::ChatSearchResult>,
     friend_ids: HashSet<String>,
     send2me_id: String,
     /// Event ledger for reaction counts (see `reactions::ReactionInbox`).
@@ -3842,7 +3883,8 @@ impl ZaloGuiApp {
             qr_expires_at_ui_time: None,
             qr_timeout_secs: 180,
             qr_status: "Đang tạo mã QR đăng nhập…".into(),
-            threads,
+            threads: ConversationThreads { data: threads, revision: 0 },
+            chat_search_result: None,
             friend_ids,
             send2me_id,
             reaction_inbox: crate::reactions::ReactionInbox::default(),
@@ -6315,6 +6357,7 @@ impl ZaloGuiApp {
 
     /// Clear in-conversation search state when leaving the active thread or locking.
     pub(super) fn reset_in_chat_search(&mut self) {
+        self.chat_search_result = None;
         self.in_chat_search_open = false;
         self.in_chat_search_query.clear();
         self.in_chat_search_focus_pending = false;
@@ -6389,11 +6432,16 @@ impl ZaloGuiApp {
             .threads
             .get(self.selected_thread_index)
             .map(|thread| thread.id.clone());
-        for thread_id in crate::mem_compact::trim_inactive_threads(
-            &mut self.threads,
+        // Borrow the data directly: compaction that trims nothing must not advance the search revision.
+        let trimmed = crate::mem_compact::trim_inactive_threads(
+            &mut self.threads.data,
             active_tid.as_deref(),
             80,
-        ) {
+        );
+        if !trimmed.is_empty() {
+            self.threads.revision = self.threads.revision.wrapping_add(1);
+        }
+        for thread_id in trimmed {
             self.history_reached_start.remove(&thread_id);
         }
         crate::mem_compact::cap_hash_map(&mut self.link_metadata_cache, 192, None);
@@ -6606,6 +6654,7 @@ impl ZaloGuiApp {
             }
             self.refresh_draft_reminder_cache();
             self.filter_starred_only = false;
+            self.chat_search_result = None;
             self.in_chat_search_open = false;
             self.in_chat_search_query.clear();
             self.quote_jump = Some(QuoteJump::new(
@@ -7677,6 +7726,7 @@ impl ZaloGuiApp {
         self.local_wipe_gen = worker::storage_wipe_gen();
         self.settings.save();
         self.background_unread.clear();
+        self.reset_in_chat_search();
         self.threads.clear();
         self.friend_ids.clear();
         self.send2me_id.clear();
@@ -8565,6 +8615,7 @@ impl ZaloGuiApp {
                         self.user_avatar = avatar;
                     }
                     if !is_refresh {
+                        self.reset_in_chat_search();
                         self.threads.clear();
                         self.friend_ids.clear();
                         self.send2me_id.clear();
@@ -9628,6 +9679,7 @@ impl ZaloGuiApp {
                     set_backup_media_scope(&self.user_uin);
                     self.image_viewer = None;
                     self.image_print_modal = None;
+                    self.reset_in_chat_search();
                     self.threads.clear();
                     self.unread_counts.clear();
                     self.reaction_unread_counts.clear();
@@ -9759,7 +9811,8 @@ impl ZaloGuiApp {
                     self.unread_counts = unread_counts_from_read_points(&threads);
                     self.user_name = name.clone();
                     self.user_avatar = avatar;
-                    self.threads = threads;
+                    self.reset_in_chat_search();
+                    *self.threads = threads;
                     self.refresh_vanish_watch();
                     self.selected_thread_index = 0;
                     self.user_engaged_active_thread = false;
@@ -15398,6 +15451,7 @@ impl ZaloGuiApp {
         }
         self.reset_archived_chat_state(None);
         self.sidebar_search_mode = false;
+        self.reset_in_chat_search();
         self.threads.clear();
         self.selected_thread_index = 0;
         self.user_engaged_active_thread = false;
