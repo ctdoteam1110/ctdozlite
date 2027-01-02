@@ -31,14 +31,15 @@ fn embedded_app_icon_ico_contains_crisp_taskbar_resolutions() {
 #[test]
 fn windows_taskbar_icon_uses_native_ico_and_avoids_double_badge_overwrite() {
     let gui_src = include_str!("../src/gui.rs");
+    let window_chrome_src = include_str!("../src/gui/window_chrome.rs");
 
-    let title_bar_idx = gui_src
+    let title_bar_idx = window_chrome_src
         .find("fn render_custom_title_bar(&mut self, ui: &mut egui::Ui, pal: &ThemePalette)")
         .expect("render_custom_title_bar must exist");
-    let panel_idx = gui_src[title_bar_idx..]
+    let panel_idx = window_chrome_src[title_bar_idx..]
         .find("egui::Panel::top(\"custom_title_bar\")")
         .expect("custom_title_bar panel follows unread icon sync");
-    let sync_block = &gui_src[title_bar_idx..title_bar_idx + panel_idx];
+    let sync_block = &window_chrome_src[title_bar_idx..title_bar_idx + panel_idx];
     assert!(
         sync_block.contains("#[cfg(not(target_os = \"windows\"))]")
             && sync_block.contains("ViewportCommand::Icon"),
