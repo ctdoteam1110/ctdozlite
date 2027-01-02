@@ -3817,16 +3817,10 @@ impl ZaloGuiApp {
                                 );
                                 ui.painter().circle_filled(
                                     react_dot,
-                                    5.5,
+                                    6.0,
                                     Color32::from_rgb(236, 72, 153),
                                 );
-                                ui.painter().text(
-                                    react_dot,
-                                    egui::Align2::CENTER_CENTER,
-                                    "\u{2764}",
-                                    FontId::proportional(7.5),
-                                    Color32::WHITE,
-                                );
+                                paint_mini_heart(ui.painter(), react_dot, 3.2, Color32::WHITE);
                             }
                             if !sidebar_is_rail {
                                 let text_left = row_rect.left() + 58.0;
@@ -4033,7 +4027,13 @@ impl ZaloGuiApp {
                                 };
                                 let mention_w = if has_unread_mention { 22.0 } else { 0.0 };
                                 let react_w = if react_n > 0 {
-                                    if react_n >= 10 { 28.0 } else { 24.0 }
+                                    if react_n > 99 {
+                                        44.0
+                                    } else if react_n >= 10 {
+                                        38.0
+                                    } else {
+                                        34.0
+                                    }
                                 } else {
                                     0.0
                                 };
@@ -4160,7 +4160,13 @@ impl ZaloGuiApp {
                                     } else {
                                         react_n.to_string()
                                     };
-                                    let rw = if react_n >= 10 { 22.0 } else { 18.0 };
+                                    let rw = if react_n > 99 {
+                                        38.0
+                                    } else if react_n >= 10 {
+                                        32.0
+                                    } else {
+                                        28.0
+                                    };
                                     let msg_bw = if unread_n >= 10 { 22.0 } else { 18.0 };
                                     let x_off = if unread_n > 0 { msg_bw + 6.0 } else { 0.0 }
                                         + if has_unread_mention { 22.0 } else { 0.0 };
@@ -4173,19 +4179,18 @@ impl ZaloGuiApp {
                                     );
                                     ui.painter().rect_filled(
                                         r_rect,
-                                        CornerRadius::same(8),
+                                        CornerRadius::same(9),
                                         Color32::from_rgb(236, 72, 153),
                                     );
-                                    ui.painter().text(
-                                        r_rect.center() + Vec2::new(-5.0, 0.0),
-                                        egui::Align2::CENTER_CENTER,
-                                        "\u{2764}",
-                                        FontId::proportional(9.0),
+                                    paint_mini_heart(
+                                        ui.painter(),
+                                        Pos2::new(r_rect.left() + 8.5, r_rect.center().y),
+                                        3.5,
                                         Color32::WHITE,
                                     );
                                     ui.painter().text(
-                                        r_rect.center() + Vec2::new(4.5, 0.0),
-                                        egui::Align2::CENTER_CENTER,
+                                        Pos2::new(r_rect.right() - 5.5, r_rect.center().y),
+                                        egui::Align2::RIGHT_CENTER,
                                         react_txt,
                                         FontId::proportional(10.2),
                                         Color32::WHITE,
@@ -17496,6 +17501,25 @@ impl ZaloGuiApp {
         }
     }
 
+}
+
+/// Crisp vector heart glyph for sidebar unread reaction badges (never falls back to color emoji).
+fn paint_mini_heart(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    let lobe_r = r * 0.56;
+    let lx = center.x - r * 0.44;
+    let rx = center.x + r * 0.44;
+    let ly = center.y - r * 0.24;
+    painter.circle_filled(Pos2::new(lx, ly), lobe_r, color);
+    painter.circle_filled(Pos2::new(rx, ly), lobe_r, color);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x - r * 0.96, ly + lobe_r * 0.28),
+            Pos2::new(center.x + r * 0.96, ly + lobe_r * 0.28),
+            Pos2::new(center.x, center.y + r * 0.98),
+        ],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 /// Tallest the stack of download notices may grow (about three rows); more downloads scroll.

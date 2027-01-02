@@ -11090,6 +11090,21 @@ pub(crate) async fn fetch_github_latest_release(
     })
 }
 
+/// Build unique PID-stamped sibling staging/backup paths for Windows in-place `.exe` swap
+/// so a locked leftover `.exe.old` from a previous update never blocks future updates.
+pub(crate) fn windows_portable_swap_paths(
+    exe_path: &std::path::Path,
+    pid: u32,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let fname = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ctdozlite.exe");
+    let new_path = exe_path.with_file_name(format!("{fname}.new.{pid}"));
+    let old_path = exe_path.with_file_name(format!("{fname}.old.{pid}"));
+    (new_path, old_path)
+}
+
 /// Start the updated executable with the arguments of this process. The new process waits until
 /// this one has closed and released the instance lock.
 fn launch_updated(exe: &std::path::Path) -> Result<(), String> {
@@ -11187,11 +11202,16 @@ async fn apply_github_release_update(
         if let Ok(exe_path) = exe_path {
             #[cfg(target_os = "windows")]
             {
-                // On Windows a running .exe cannot be overwritten directly, so rename current exe
-                // to `.exe.old` and atomically place the new portable binary at `exe_path`.
-                let new_path = exe_path.with_extension("exe.new");
-                let old_path = exe_path.with_extension("exe.old");
-                if std::fs::write(&new_path, &bytes).is_ok() {
+                let (new_path, old_path) =
+                    windows_portable_swap_paths(&exe_path, std::process::id());
+                let wrote_ok = (|| -> std::io::Result<()> {
+                    use std::io::Write;
+                    let mut f = std::fs::File::create(&new_path)?;
+                    f.write_all(&bytes)?;
+                    f.sync_all()
+                })()
+                .is_ok();
+                if wrote_ok {
                     let _ = std::fs::remove_file(&old_path);
                     if std::fs::rename(&exe_path, &old_path).is_ok() {
                         if std::fs::rename(&new_path, &exe_path).is_ok() {
@@ -11240,10 +11260,14 @@ async fn apply_github_release_update(
         |installer_path| {
             #[cfg(target_os = "windows")]
             {
-                std::process::Command::new(installer_path)
-                    .spawn()
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                if is_portable_bin {
+                    launch_updated(installer_path)
+                } else {
+                    std::process::Command::new(installer_path)
+                        .spawn()
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
             }
             #[cfg(target_os = "macos")]
             {
@@ -11262,6 +11286,9 @@ async fn apply_github_release_update(
             }
         },
     )?;
+    if cfg!(target_os = "windows") && is_portable_bin {
+        return Ok(true);
+    }
     if cfg!(target_os = "linux") {
         return Err(format!(
             "không tự thay được bản đang chạy. Bản mới đã lưu ở {}, thoát ứng dụng rồi mở file đó",
