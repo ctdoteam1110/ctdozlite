@@ -1730,6 +1730,43 @@ fn default_theme_plugin_id() -> String {
     crate::theme_plugin::DEFAULT_THEME_ID.to_string()
 }
 
+/// One customizable conversation label (name + RGB color) persisted per account (#447).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ChatLabel {
+    pub name: String,
+    pub color: [u8; 3],
+}
+
+/// Default 6 conversation labels matching the original built-in categories.
+pub(crate) fn default_chat_labels() -> Vec<ChatLabel> {
+    vec![
+        ChatLabel {
+            name: "Khách hàng".to_string(),
+            color: [239, 68, 68],
+        },
+        ChatLabel {
+            name: "Gia đình".to_string(),
+            color: [34, 197, 94],
+        },
+        ChatLabel {
+            name: "Công việc".to_string(),
+            color: [249, 115, 22],
+        },
+        ChatLabel {
+            name: "Bạn bè".to_string(),
+            color: [168, 85, 247],
+        },
+        ChatLabel {
+            name: "Trả lời sau".to_string(),
+            color: [234, 179, 8],
+        },
+        ChatLabel {
+            name: "Đồng nghiệp".to_string(),
+            color: [59, 130, 246],
+        },
+    ]
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct AppSettings {
@@ -1822,6 +1859,9 @@ pub(crate) struct AppSettings {
     /// Nhãn phân loại thread (WaveA3 gán tay chuột phải). Sibling đang dùng nhưng thiếu khai báo.
     #[serde(default)]
     thread_labels: HashMap<String, String>,
+    /// Danh sách phân loại tuỳ chỉnh (thêm/sửa/xoá, mặc định 6 nhãn gốc #447).
+    #[serde(default = "default_chat_labels")]
+    pub(crate) custom_labels: Vec<ChatLabel>,
     #[serde(default)]
     chat_folders: Vec<ChatFolder>,
     /// Folder đang active ("" = Tất cả). Lưu cùng settings.
@@ -1835,6 +1875,8 @@ pub(crate) struct AppSettings {
     hidden_threads_by_uin: HashMap<String, HashSet<String>>,
     #[serde(default)]
     thread_labels_by_uin: HashMap<String, HashMap<String, String>>,
+    #[serde(default)]
+    custom_labels_by_uin: HashMap<String, Vec<ChatLabel>>,
     #[serde(default)]
     chat_folders_by_uin: HashMap<String, Vec<ChatFolder>>,
     #[serde(default)]
@@ -1942,12 +1984,14 @@ impl Default for AppSettings {
             muted_threads: HashMap::new(),
             hidden_threads: HashSet::new(),
             thread_labels: HashMap::new(),
+            custom_labels: default_chat_labels(),
             chat_folders: Vec::new(),
             active_chat_folder: String::new(),
             pinned_threads_by_uin: HashMap::new(),
             muted_threads_by_uin: HashMap::new(),
             hidden_threads_by_uin: HashMap::new(),
             thread_labels_by_uin: HashMap::new(),
+            custom_labels_by_uin: HashMap::new(),
             chat_folders_by_uin: HashMap::new(),
             active_chat_folder_by_uin: HashMap::new(),
             auto_check_updates: true,
@@ -1974,6 +2018,104 @@ impl AppSettings {
         } else {
             self.font_scale.clamp(0.5, 3.0)
         }
+    }
+
+    /// Resolve RGB color for a conversation label name (falls back to blue if unknown).
+    pub(crate) fn label_color(&self, name: &str) -> Color32 {
+        if let Some(lbl) = self.custom_labels.iter().find(|l| l.name == name) {
+            return Color32::from_rgb(lbl.color[0], lbl.color[1], lbl.color[2]);
+        }
+        Color32::from_rgb(59, 130, 246)
+    }
+
+    /// Add a new custom conversation label (rejects empty, >32 chars, or duplicate names).
+    pub(crate) fn add_custom_label(
+        &mut self,
+        name: &str,
+        color: [u8; 3],
+    ) -> Result<(), &'static str> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Tên phân loại không được để trống");
+        }
+        if trimmed.chars().count() > 32 {
+            return Err("Tên phân loại tối đa 32 ký tự");
+        }
+        let lower = trimmed.to_lowercase();
+        if self
+            .custom_labels
+            .iter()
+            .any(|l| l.name.to_lowercase() == lower)
+        {
+            return Err("Phân loại này đã tồn tại");
+        }
+        self.custom_labels.push(ChatLabel {
+            name: trimmed.to_string(),
+            color,
+        });
+        Ok(())
+    }
+
+    /// Rename and/or recolor an existing label, cascading name updates to `thread_labels`.
+    pub(crate) fn update_custom_label(
+        &mut self,
+        index: usize,
+        new_name: &str,
+        new_color: [u8; 3],
+    ) -> Result<(), &'static str> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Tên phân loại không được để trống");
+        }
+        if trimmed.chars().count() > 32 {
+            return Err("Tên phân loại tối đa 32 ký tự");
+        }
+        let Some(existing) = self.custom_labels.get(index) else {
+            return Err("Không tìm thấy phân loại");
+        };
+        let old_name = existing.name.clone();
+        let lower = trimmed.to_lowercase();
+        if self
+            .custom_labels
+            .iter()
+            .enumerate()
+            .any(|(i, l)| i != index && l.name.to_lowercase() == lower)
+        {
+            return Err("Phân loại này đã tồn tại");
+        }
+        if let Some(slot) = self.custom_labels.get_mut(index) {
+            slot.name = trimmed.to_string();
+            slot.color = new_color;
+        }
+        if old_name != trimmed {
+            for val in self.thread_labels.values_mut() {
+                if val == &old_name {
+                    *val = trimmed.to_string();
+                }
+            }
+            if self.active_chat_folder == old_name {
+                self.active_chat_folder = trimmed.to_string();
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete a label by index and clear orphaned assignments in `thread_labels`.
+    pub(crate) fn delete_custom_label(&mut self, index: usize) -> Option<String> {
+        if index >= self.custom_labels.len() {
+            return None;
+        }
+        let removed = self.custom_labels.remove(index);
+        self.thread_labels.retain(|_, v| v != &removed.name);
+        if self.active_chat_folder == removed.name {
+            self.active_chat_folder.clear();
+        }
+        Some(removed.name)
+    }
+
+    /// Restore the 6 default conversation labels.
+    pub(crate) fn reset_custom_labels(&mut self) {
+        self.custom_labels = default_chat_labels();
     }
 
     pub(crate) fn normalized_animation_speed(&self) -> f32 {
@@ -2052,6 +2194,8 @@ impl AppSettings {
             .insert(uin_key.clone(), self.hidden_threads.clone());
         self.thread_labels_by_uin
             .insert(uin_key.clone(), self.thread_labels.clone());
+        self.custom_labels_by_uin
+            .insert(uin_key.clone(), self.custom_labels.clone());
         self.chat_folders_by_uin
             .insert(uin_key.clone(), self.chat_folders.clone());
         self.active_chat_folder_by_uin
@@ -2074,6 +2218,7 @@ impl AppSettings {
                 || self.muted_threads_by_uin.contains_key(next_uin)
                 || self.hidden_threads_by_uin.contains_key(next_uin)
                 || self.thread_labels_by_uin.contains_key(next_uin)
+                || self.custom_labels_by_uin.contains_key(next_uin)
                 || self.chat_folders_by_uin.contains_key(next_uin)
                 || self.active_chat_folder_by_uin.contains_key(next_uin)
                 || self.recent_searches_by_uin.contains_key(next_uin);
@@ -2081,6 +2226,7 @@ impl AppSettings {
                 && self.muted_threads_by_uin.is_empty()
                 && self.hidden_threads_by_uin.is_empty()
                 && self.thread_labels_by_uin.is_empty()
+                && self.custom_labels_by_uin.is_empty()
                 && self.chat_folders_by_uin.is_empty()
                 && self.active_chat_folder_by_uin.is_empty()
                 && self.recent_searches_by_uin.is_empty();
@@ -2105,6 +2251,11 @@ impl AppSettings {
                     .get(next_uin)
                     .cloned()
                     .unwrap_or_default();
+                self.custom_labels = self
+                    .custom_labels_by_uin
+                    .get(next_uin)
+                    .cloned()
+                    .unwrap_or_else(default_chat_labels);
                 self.chat_folders = self
                     .chat_folders_by_uin
                     .get(next_uin)
@@ -2127,6 +2278,7 @@ impl AppSettings {
                 self.muted_threads.clear();
                 self.hidden_threads.clear();
                 self.thread_labels.clear();
+                self.custom_labels = default_chat_labels();
                 self.chat_folders.clear();
                 self.active_chat_folder.clear();
                 self.recent_searches.clear();
@@ -2137,6 +2289,7 @@ impl AppSettings {
             self.muted_threads.clear();
             self.hidden_threads.clear();
             self.thread_labels.clear();
+            self.custom_labels = default_chat_labels();
             self.chat_folders.clear();
             self.active_chat_folder.clear();
             self.recent_searches.clear();
@@ -3265,6 +3418,12 @@ pub struct ZaloGuiApp {
     pub(crate) edit_history_open: Option<(String, String)>,
     /// Modal quản lý Chat Folders (WaveA3).
     pub(crate) folder_modal_open: bool,
+    /// Modal quản lý Phân loại hội thoại (#447).
+    pub(crate) label_modal_open: bool,
+    pub(crate) label_modal_name: String,
+    pub(crate) label_modal_color: [u8; 3],
+    pub(crate) label_modal_editing_idx: Option<usize>,
+    pub(crate) label_modal_error: Option<String>,
     last_typing_sent_at: Option<(String, std::time::Instant)>,
     last_synced_icon_unread: Option<usize>,
     /// System-tray icon with an unread dot; `None` when the tray thread could not start.
@@ -4192,6 +4351,11 @@ impl ZaloGuiApp {
             edit_history_cache: HashMap::new(),
             edit_history_open: None,
             folder_modal_open: false,
+            label_modal_open: false,
+            label_modal_name: String::new(),
+            label_modal_color: [239, 68, 68],
+            label_modal_editing_idx: None,
+            label_modal_error: None,
             last_typing_sent_at: None,
             last_synced_icon_unread: None,
             #[cfg(target_os = "linux")]
@@ -7188,6 +7352,9 @@ impl ZaloGuiApp {
         self.reminder_modal_open = false;
         self.remind_custom_open = false;
         self.folder_modal_open = false;
+        self.label_modal_open = false;
+        self.label_modal_editing_idx = None;
+        self.label_modal_error = None;
         self.update_modal_open = false;
         self.dev_panel_open = false;
         self.image_viewer = None;
