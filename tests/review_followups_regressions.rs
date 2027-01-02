@@ -146,7 +146,11 @@ fn send_now_and_cancel_follow_the_cancel_result() {
         claim < send,
         "send now must atomically claim before dispatching SendScheduledNow"
     );
-    for file in ["src/gui/modals.rs", "src/gui/workspace.rs"] {
+    for file in [
+        "src/gui/modals.rs",
+        "src/gui/modals/settings.rs",
+        "src/gui/workspace.rs",
+    ] {
         let src = std::fs::read_to_string(file).expect("gui").replace("\r\n", "\n");
         assert!(
             !src.contains("let _ = crate::scheduler::cancel_scheduled_message("),
