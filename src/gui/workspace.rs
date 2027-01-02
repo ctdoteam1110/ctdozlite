@@ -222,6 +222,186 @@ pub fn is_row_span_near_viewport(
         || (row_top_y <= clip_rect.max.y + m && row_top_y + row_height >= clip_rect.min.y - m)
 }
 
+pub(super) struct ChatSearchResult {
+    epoch: u64,
+    thread: String,
+    query: String,
+    starred: bool,
+    revision: u64,
+    matches: ChatSearchMatches,
+    layout: SearchLayout,
+}
+
+struct ChatSearchMatches {
+    count: usize,
+    indices: Vec<usize>,
+    runs: Vec<usize>,
+    last_outgoing: Option<usize>,
+    poll_indices: Vec<usize>,
+    replies: HashMap<String, usize>,
+}
+
+#[derive(Default)]
+struct SearchLayout {
+    positions: Vec<usize>,
+    offsets: Vec<f32>,
+    width: f32,
+    pixels_per_point: f32,
+    font_family: String,
+    text_height: f32,
+}
+
+impl SearchLayout {
+    fn visible_rows(
+        &mut self,
+        ui: &egui::Ui,
+        width: f32,
+        settings: &AppSettings,
+        jump_position: Option<usize>,
+    ) -> (std::ops::Range<usize>, bool) {
+        let scale = ui.ctx().pixels_per_point();
+        let text_height = ui.text_style_height(&egui::TextStyle::Body);
+        if self.offsets.is_empty()
+            || self.width != width
+            || self.pixels_per_point != scale
+            || self.font_family != settings.font_family
+            || self.text_height != text_height
+        {
+            self.width = width;
+            self.pixels_per_point = scale;
+            self.font_family.clone_from(&settings.font_family);
+            self.text_height = text_height;
+            self.offsets = (0..=self.positions.len())
+                .map(|row| row as f32 * 64.0)
+                .collect();
+        }
+        let origin = ui.cursor().top();
+        let clip = ui.clip_rect().expand(CHAT_MEDIA_PREFETCH_MARGIN_PX);
+        let first = self
+            .offsets
+            .partition_point(|&y| y < clip.top() - origin)
+            .saturating_sub(1)
+            .min(self.positions.len());
+        let end = self
+            .offsets
+            .partition_point(|&y| y <= clip.bottom() - origin)
+            .min(self.positions.len())
+            .max(first);
+        if let Some(pos) = jump_position {
+            let row = self
+                .positions
+                .partition_point(|&p| p <= pos)
+                .saturating_sub(1);
+            if !(first..end).contains(&row) {
+                return (row..row + 1, true);
+            }
+        }
+        (first..end, false)
+    }
+
+    fn record_heights(&mut self, range: std::ops::Range<usize>, heights: Vec<f32>) -> bool {
+        let end = range.end;
+        let old_end = self.offsets[end];
+        let mut changed = false;
+        for (row, height) in range.zip(heights) {
+            let next = self.offsets[row] + height;
+            changed |= self.offsets[row + 1] != next;
+            self.offsets[row + 1] = next;
+        }
+        let delta = self.offsets[end] - old_end;
+        if delta != 0.0 {
+            for y in &mut self.offsets[end + 1..] {
+                *y += delta;
+            }
+        }
+        changed
+    }
+}
+
+impl ZaloGuiApp {
+    fn refresh_chat_search(&mut self) {
+        let query = self.in_chat_search_query.trim();
+        let Some(thread) = self.threads.get(self.selected_thread_index) else {
+            self.chat_search_result = None;
+            return;
+        };
+        if query.is_empty() {
+            self.chat_search_result = None;
+            return;
+        }
+        if self.chat_search_result.as_ref().is_some_and(|r| {
+            r.revision == self.threads.revision
+                && r.epoch == self.active_account_epoch
+                && r.thread == thread.id
+                && r.starred == self.filter_starred_only
+                && r.query == query
+        }) {
+            return;
+        }
+        let parsed = crate::store::parse_search_query(query);
+        let mut count = 0;
+        let mut indices = Vec::new();
+        let mut messages = Vec::new();
+        let mut last_outgoing = None;
+        let mut replies = HashMap::new();
+        let mut has_reply = false;
+        let mut poll_indices = Vec::new();
+        for (index, message) in thread.messages.iter().enumerate() {
+            for id in [&message.id, &message.client_message_id] {
+                if !id.is_empty() {
+                    replies.entry(id.clone()).or_insert(index);
+                }
+            }
+            if message.is_outgoing && !is_system_notice_message(message) {
+                last_outgoing = Some(index);
+            }
+            if !crate::chat::is_hidden_deleted_or_empty_message(message)
+                && message_matches_search_query(message, Some(&thread.id), &parsed)
+            {
+                count += 1;
+                if (!self.filter_starred_only || message.is_starred)
+                    && !Self::is_hidden_board_game_text(&message.text)
+                {
+                    has_reply |= message.reply_to_id.is_some();
+                    if thread.is_group
+                        && (crate::poll::poll_ref(message).is_some()
+                            || crate::poll::extract_legacy_poll_question_from_text(&message.text)
+                                .is_some())
+                    {
+                        poll_indices.push(index);
+                    }
+                    indices.push(index);
+                    messages.push(message);
+                }
+            }
+        }
+        if !has_reply {
+            replies = HashMap::new();
+        }
+        let runs = album_run_lengths(&messages);
+        let positions = (0..runs.len()).filter(|&i| runs[i] > 0).collect();
+        self.chat_search_result = Some(ChatSearchResult {
+            epoch: self.active_account_epoch,
+            thread: thread.id.clone(),
+            query: query.into(),
+            starred: self.filter_starred_only,
+            revision: self.threads.revision,
+            matches: ChatSearchMatches {
+                count,
+                indices,
+                runs,
+                last_outgoing,
+                replies,
+                poll_indices,
+            },
+            layout: SearchLayout {
+                positions,
+                ..Default::default()
+            },
+        });
+    }
+}
+
 /// Options for [`render_chat_stream_frame`].
 pub struct ChatStreamFrameOpts<'a> {
     pub central_rect: Rect,
@@ -1151,6 +1331,7 @@ impl ZaloGuiApp {
                 );
             }
             self.filter_starred_only = false;
+            self.chat_search_result = None;
             self.in_chat_search_open = false;
             self.in_chat_search_query.clear();
             self.quote_jump = Some(QuoteJump::new(tid, reference, Duration::from_secs(3)));
@@ -9595,37 +9776,19 @@ impl ZaloGuiApp {
                             });
                     }
 
+                    if !self.in_chat_search_open {
+                        self.chat_search_result = None;
+                    }
                     // 1d. In-Conversation Message Search Bar (`self.in_chat_search_open`)
                     if self.in_chat_search_open {
                         // Consume Escape so it does not also clear the attachment queue below.
                         if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+                            self.chat_search_result = None;
                             self.in_chat_search_open = false;
                             self.in_chat_search_query.clear();
                         }
                     }
                     if self.in_chat_search_open {
-                        let q_low = self.in_chat_search_query.trim().to_string();
-                        let match_cnt = if q_low.is_empty() {
-                            0
-                        } else {
-                            let parsed_q = crate::store::parse_search_query(&q_low);
-                            self.threads
-                                .get(self.selected_thread_index)
-                                .map(|t| {
-                                    t.messages
-                                        .iter()
-                                        .filter(|m| {
-                                            !crate::chat::is_hidden_deleted_or_empty_message(m)
-                                                && message_matches_search_query(
-                                                    m,
-                                                    Some(&t.id),
-                                                    &parsed_q,
-                                                )
-                                        })
-                                        .count()
-                                })
-                                .unwrap_or(0)
-                        };
                         egui::Frame::NONE
                             .fill(pal.bg_sidebar)
                             .stroke(Stroke::new(1.0_f32, pal.border))
@@ -9635,7 +9798,7 @@ impl ZaloGuiApp {
                                 ui.set_width(bar_avail_w);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
-                                    let right_reserve = if q_low.is_empty() {
+                                    let right_reserve = if self.in_chat_search_query.trim().is_empty() {
                                         86.0
                                     } else {
                                         174.0
@@ -9721,7 +9884,9 @@ impl ZaloGuiApp {
                                             });
                                         });
 
-                                    if !q_low.is_empty() {
+                                    self.refresh_chat_search();
+                                    if let Some(result) = &self.chat_search_result {
+                                        let match_cnt = result.matches.count;
                                         let (badge_accent, badge_fg) = if match_cnt > 0 {
                                             (pal.accent_online, pal.accent_online)
                                         } else {
@@ -9763,6 +9928,7 @@ impl ZaloGuiApp {
                                             .on_hover_text("Đóng thanh tìm kiếm (Esc)")
                                             .clicked()
                                         {
+                                            self.chat_search_result = None;
                                             self.in_chat_search_open = false;
                                             self.in_chat_search_query.clear();
                                         }
@@ -10075,6 +10241,7 @@ impl ZaloGuiApp {
                         self.force_scroll_to_bottom = false;
                     }
                     let force_snap = self.force_scroll_to_bottom && jump_index.is_none();
+                    let search_jump_pending = jump_scroll_pending && self.chat_search_result.is_some();
                     let mut chat_scroll_area = egui::ScrollArea::vertical()
                         .id_salt(("chat_scroll", &thread_id))
                         .max_width(chat_host_w)
@@ -10088,7 +10255,7 @@ impl ZaloGuiApp {
                         .scroll_bar_visibility(
                             egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                         )
-                        .animated(!force_snap)
+                        .animated(!force_snap && !search_jump_pending)
                         .stick_to_bottom(jump_index.is_none());
                     if let Some(y) = pending_offset_y {
                         chat_scroll_area = chat_scroll_area.vertical_scroll_offset(y);
@@ -10183,45 +10350,24 @@ impl ZaloGuiApp {
                                                 }
                                             }
                                             let only_starred = self.filter_starred_only;
-                                            let in_chat_q = if self.in_chat_search_open {
-                                                self.in_chat_search_query.trim().to_string()
-                                            } else {
-                                                String::new()
+                                            let (search, mut geometry) = match self.chat_search_result.as_mut() {
+                                                Some(result) => (Some(&result.matches), Some(&mut result.layout)),
+                                                None => (None, None),
                                             };
-                                            let in_chat_parsed = if in_chat_q.is_empty() {
-                                                None
+                                            let active_search = search.is_some();
+                                            let mut ordinary = Vec::new();
+                                            let visible_indices = if let Some(result) = &search {
+                                                result.indices.as_slice()
                                             } else {
-                                                Some(crate::store::parse_search_query(&in_chat_q))
-                                            };
-                                            let visible_indices: Vec<usize> = thread
-                                                .messages
-                                                .iter()
-                                                .enumerate()
-                                                .filter(|(_, m)| {
-                                                    !crate::chat::is_hidden_deleted_or_empty_message(m)
+                                                ordinary.extend(thread.messages.iter().enumerate().filter_map(|(i, m)| {
+                                                    (!crate::chat::is_hidden_deleted_or_empty_message(m)
                                                         && !Self::is_hidden_board_game_text(&m.text)
-                                                        && (!only_starred || m.is_starred)
-                                                        && in_chat_parsed.as_ref().is_none_or(|pq| {
-                                                            message_matches_search_query(
-                                                                m,
-                                                                Some(&thread.id),
-                                                                pq,
-                                                            )
-                                                        })
-                                                })
-                                                .map(|(i, _)| i)
-                                                .collect();
-                                            // Search and the starred filter still scan everything.
-                                            let visible_indices: Vec<usize> =
-                                                if only_starred || !in_chat_q.is_empty() {
-                                                    visible_indices
-                                                } else {
-                                                    let skip = visible_indices
-                                                        .len()
-                                                        .saturating_sub(render_limit);
-                                                    visible_indices[skip..].to_vec()
-                                                };
-                                            if visible_indices.is_empty() && !in_chat_q.is_empty() {
+                                                        && (!only_starred || m.is_starred)).then_some(i)
+                                                }));
+                                                let skip = if only_starred { 0 } else { ordinary.len().saturating_sub(render_limit) };
+                                                &ordinary[skip..]
+                                            };
+                                            if visible_indices.is_empty() && active_search {
                                                 let empty_q = format!(
                                                     "Không tìm thấy tin nhắn nào khớp từ khóa \"{}\".",
                                                     self.in_chat_search_query.trim()
@@ -10238,7 +10384,7 @@ impl ZaloGuiApp {
                                                     );
                                                 });
                                             }
-                                            let last_outgoing_idx = thread
+                                            let last_outgoing_idx = search.as_ref().map_or_else(|| thread
                                                 .messages
                                                 .iter()
                                                 .enumerate()
@@ -10246,14 +10392,13 @@ impl ZaloGuiApp {
                                                 .find(|(_, m)| {
                                                     m.is_outgoing && !is_system_notice_message(m)
                                                 })
-                                                .map(|(i, _)| i);
-                                            let visible_msgs: Vec<&crate::chat::ChatMessage> = visible_indices
-                                                .iter()
-                                                .map(|&i| &thread.messages[i])
-                                                .collect();
-                                            let has_any_reply = visible_msgs
-                                                .iter()
-                                                .any(|m| m.reply_to_id.is_some());
+                                                .map(|(i, _)| i), |r| r.last_outgoing);
+                                            let visible_msgs: Vec<_> = if active_search {
+                                                Vec::new()
+                                            } else {
+                                                visible_indices.iter().map(|&i| &thread.messages[i]).collect()
+                                            };
+                                            let has_any_reply = visible_msgs.iter().any(|m| m.reply_to_id.is_some());
                                             let reply_lookup: HashMap<&str, &crate::chat::ChatMessage> =
                                                 if has_any_reply {
                                                     let mut map = HashMap::with_capacity(
@@ -10272,7 +10417,13 @@ impl ZaloGuiApp {
                                                 } else {
                                                     HashMap::new()
                                                 };
-                                            let album_runs = album_run_lengths(&visible_msgs);
+                                            let ordinary_runs;
+                                            let album_runs = if let Some(result) = &search {
+                                                result.runs.as_slice()
+                                            } else {
+                                                ordinary_runs = album_run_lengths(&visible_msgs);
+                                                &ordinary_runs
+                                            };
                                             // Each poll's card sits under its newest visible event
                                             // (Zalo Web `getLastMessagePoll`); index -> (poll id, question, ts).
                                             let mut poll_card_at: HashMap<usize, (String, String, i64)> =
@@ -10304,7 +10455,7 @@ impl ZaloGuiApp {
                                                 }
                                                 let mut newest: HashMap<String, (usize, String, i64)> =
                                                     HashMap::new();
-                                                for &i in &visible_indices {
+                                                for &i in search.as_ref().map_or(visible_indices, |r| r.poll_indices.as_slice()) {
                                                     let m = &thread.messages[i];
                                                     if let Some(r) = crate::poll::poll_ref(m) {
                                                         let ts = crate::clock::normalize_ts_ms(m.ts);
@@ -10381,7 +10532,19 @@ impl ZaloGuiApp {
                                                     any_chat_modal_open,
                                                 );
                                             });
-                                            for (pos, &idx) in visible_indices.iter().enumerate() {
+                                            let mut range = 0..visible_indices.len();
+                                            let mut jump_fallback = false;
+                                            let mut measured = Vec::new();
+                                            if let Some(layout) = geometry.as_mut() {
+                                                let jump = jump_index.filter(|_| jump_scroll_pending)
+                                                    .and_then(|idx| visible_indices.binary_search(&idx).ok());
+                                                (range, jump_fallback) = layout.visible_rows(ui, stream_content_w, &self.settings, jump);
+                                                ui.add_space(layout.offsets[range.start]);
+                                            }
+                                            for row_number in range.clone() {
+                                                let pos = geometry.as_ref().map_or(row_number, |layout| layout.positions[row_number]);
+                                                let idx = visible_indices[pos];
+                                                let row_top = ui.cursor().top();
                                                 // Later photos of an album are drawn inside the first one's grid.
                                                 let run_len = album_runs[pos];
                                                 if run_len == 0 {
@@ -10439,7 +10602,7 @@ impl ZaloGuiApp {
                                                     );
                                                 let row = crate::gui::with_media_fetch_allowed(
                                                     row_near_viewport,
-                                                    || ui.scope(|ui| {
+                                                    || ui.push_id((&thread_id, &msg.id, &msg.client_message_id, msg.ts), |ui| {
                                                     if is_system_notice_message(msg) {
                                                         render_system_notice_pill(ui, msg, pal);
                                                         ui.add_space(6.0);
@@ -10507,9 +10670,9 @@ impl ZaloGuiApp {
                                                     };
                                                     let quoted_target = msg.reply_to_id.as_deref().and_then(|rid| {
                                                         let trimmed = rid.trim();
-                                                        reply_lookup
-                                                            .get(trimmed)
-                                                            .copied()
+                                                        search.and_then(|r| r.replies.get(trimmed))
+                                                            .map(|&i| &thread.messages[i])
+                                                            .or_else(|| reply_lookup.get(trimmed).copied())
                                                             .or_else(|| {
                                                                 thread.messages.iter().find(|m| {
                                                                     crate::message_navigation::message_matches_reference(
@@ -10777,6 +10940,9 @@ impl ZaloGuiApp {
                                                     };
                                                     ui.add_space(space);
                                                 }));
+                                                if active_search {
+                                                    measured.push(ui.cursor().top() - row_top);
+                                                }
                                                 let row_height = row.response.rect.height();
                                                 if row_height > CHAT_ROW_HEIGHT_ALLOWANCE_PX {
                                                     self.tall_chat_rows.insert(msg.id.clone(), row_height);
@@ -10797,7 +10963,15 @@ impl ZaloGuiApp {
                                                         jump_scroll_pending,
                                                         pal.primary,
                                                     );
-                                                    jump_scrolled |= jump_scroll_pending;
+                                                    jump_scrolled |= jump_scroll_pending && !jump_fallback;
+                                                }
+                                            }
+                                            if let Some(layout) = geometry {
+                                                ui.add_space(layout.offsets[layout.positions.len()] - layout.offsets[range.end]);
+                                                let offsets_changed = layout.record_heights(range, measured);
+                                                if offsets_changed || jump_fallback {
+                                                    jump_scrolled = false;
+                                                    ctx.request_repaint();
                                                 }
                                             }
                                             let active_thread_uploads: Vec<(u64, String, String, bool, bool, u64, u64, bool, usize, usize)> = self
@@ -11327,6 +11501,7 @@ impl ZaloGuiApp {
                                                 );
                                         }
                                         self.filter_starred_only = false;
+                                        self.chat_search_result = None;
                                         self.in_chat_search_open = false;
                                         self.in_chat_search_query.clear();
                                         self.quote_jump = Some(QuoteJump::new(

@@ -5,6 +5,8 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+- Tìm kiếm trong hội thoại lưu lại kết quả và chỉ dựng các hàng gần vùng đang xem, giúp cuộn mượt hơn khi có nhiều tin nhắn khớp (#481).
+
 ## [0.2.2-beta2] - 2027-01-01
 
 > **Bản thử nghiệm `v0.2.2-beta2`:** Tổng hợp 26 PR cải tiến độ ổn định, giao diện, hiệu năng và bảo vệ dữ liệu sau `v0.2.2-beta`, bao gồm sửa toàn bộ race condition chuyển tài khoản/hết hạn phiên/wipe DB, giữ trạng thái đã đọc qua restart, avatar người đã xem, typing indicator thời gian thực, icon Windows sắc nét & toast thay thế tại chỗ, sửa triệt để Danh bạ/Thư mục chat/Tìm kiếm tin cũ và tách module giao diện.
