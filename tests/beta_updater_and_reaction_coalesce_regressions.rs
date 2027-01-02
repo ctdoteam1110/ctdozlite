@@ -39,8 +39,9 @@ fn reaction_notifications_coalesce_in_gui_before_dispatching_449() {
     assert!(
         gui.contains("pending_reaction_banners: Vec<PendingReactionBanner>")
             && gui.contains("fn flush_ready_reaction_banners(")
+            && gui.contains("REACTION_NOTIFY_SESSION_TTL_SECS")
             && gui.contains("reaction_grouped_banner_body("),
-        "GUI must coalesce rapid peer reaction events into grouped notifications (#449)"
+        "GUI must coalesce rapid & follow-up peer reaction events into cumulative grouped notifications (#449)"
     );
 }
 

@@ -2746,9 +2746,12 @@ fn reaction_os_notify_payloads(
 }
 
 /// Coalescing window (seconds) before flushing grouped reaction notifications from rapid taps.
-const REACTION_NOTIFY_COALESCE_SECS: f64 = 1.5;
+const REACTION_NOTIFY_COALESCE_SECS: f64 = 2.5;
 /// Maximum delay (seconds) before flushing a continuous reaction burst so users still see updates.
-const REACTION_NOTIFY_MAX_WAIT_SECS: f64 = 4.0;
+const REACTION_NOTIFY_MAX_WAIT_SECS: f64 = 5.0;
+/// Retention window (seconds) to keep cumulative reaction counts for the same `(thread, sender, msg)`
+/// so follow-up taps update the grouped summary instead of resetting back to a single emoji.
+const REACTION_NOTIFY_SESSION_TTL_SECS: f64 = 60.0;
 
 #[derive(Clone, Debug)]
 struct PendingReactionBanner {
@@ -2761,8 +2764,9 @@ struct PendingReactionBanner {
     reactor_name: String,
     snippet: String,
     counts: Vec<(String, usize)>,
-    first_seen_t: f64,
+    batch_started_t: f64,
     last_updated_t: f64,
+    dirty: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -7229,21 +7233,27 @@ impl ZaloGuiApp {
             return;
         }
         let now_t = ctx.input(|i| i.time);
-        let mut ready = Vec::new();
-        let mut remaining = Vec::new();
-        for item in std::mem::take(&mut self.pending_reaction_banners) {
+        self.pending_reaction_banners.retain(|item| {
+            item.dirty || (now_t - item.last_updated_t).max(0.0) < REACTION_NOTIFY_SESSION_TTL_SECS
+        });
+        let mut ready: Vec<PendingReactionBanner> = Vec::new();
+        let mut has_dirty_remaining = false;
+        for item in &mut self.pending_reaction_banners {
+            if !item.dirty {
+                continue;
+            }
             let idle_elapsed = (now_t - item.last_updated_t).max(0.0);
-            let total_elapsed = (now_t - item.first_seen_t).max(0.0);
+            let batch_elapsed = (now_t - item.batch_started_t).max(0.0);
             if idle_elapsed >= REACTION_NOTIFY_COALESCE_SECS
-                || total_elapsed >= REACTION_NOTIFY_MAX_WAIT_SECS
+                || batch_elapsed >= REACTION_NOTIFY_MAX_WAIT_SECS
             {
-                ready.push(item);
+                item.dirty = false;
+                ready.push(item.clone());
             } else {
-                remaining.push(item);
+                has_dirty_remaining = true;
             }
         }
-        self.pending_reaction_banners = remaining;
-        if !self.pending_reaction_banners.is_empty() {
+        if has_dirty_remaining {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         if ready.is_empty() {
@@ -10476,6 +10486,10 @@ impl ZaloGuiApp {
                                 } else {
                                     existing.counts.push((ev.emoji.clone(), 1));
                                 }
+                                if !existing.dirty {
+                                    existing.batch_started_t = now_ui_t;
+                                }
+                                existing.dirty = true;
                                 existing.last_updated_t = now_ui_t;
                             } else {
                                 self.pending_reaction_banners.push(PendingReactionBanner {
@@ -10491,8 +10505,9 @@ impl ZaloGuiApp {
                                     reactor_name: reactor,
                                     snippet: m.text.clone(),
                                     counts: vec![(ev.emoji.clone(), 1)],
-                                    first_seen_t: now_ui_t,
+                                    batch_started_t: now_ui_t,
                                     last_updated_t: now_ui_t,
+                                    dirty: true,
                                 });
                             }
                             queued_any_reaction_banner = true;
@@ -10500,7 +10515,7 @@ impl ZaloGuiApp {
                         }
                     }
                     if queued_any_reaction_banner {
-                        ctx.request_repaint_after(Duration::from_millis(1500));
+                        ctx.request_repaint_after(Duration::from_millis(250));
                     }
                     // Per-thread reaction unread counts (in-memory only; summaries persist).
                     // Gate mirrors the banner block + focus/active-thread skip.
