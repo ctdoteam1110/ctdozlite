@@ -26,6 +26,21 @@ pub const MAX_SCOPED_STORAGE_BYTES: usize = 1024 * 1024;
 /// Maximum time allowed for `init` handshake before marking the sidecar as failed.
 pub const INIT_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 
+/// Single clickable cell inside a [`UiNode::Grid`] board (Caro, Xiangqi, Chess, Sudoku, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridCell {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub tone: String,
+    #[serde(default)]
+    pub selected: bool,
+    #[serde(default)]
+    pub highlighted: bool,
+    #[serde(default)]
+    pub action_id: String,
+}
+
 /// Declarative native UI tree returned by Tier-2 extensions and rendered by `egui`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -110,10 +125,24 @@ pub enum UiNode {
         value: bool,
         action_id: String,
     },
+    Grid {
+        cols: u8,
+        rows: u8,
+        #[serde(default = "default_grid_cell_size")]
+        cell_size: u16,
+        #[serde(default)]
+        style: String,
+        #[serde(default)]
+        cells: Vec<GridCell>,
+    },
 }
 
 fn default_split_left() -> u16 {
     260
+}
+
+fn default_grid_cell_size() -> u16 {
+    34
 }
 
 impl UiNode {
@@ -144,6 +173,19 @@ impl UiNode {
             Self::Split { left, right, .. } => {
                 left.visit_checked(depth + 1, count)?;
                 right.visit_checked(depth + 1, count)?;
+            }
+            Self::Grid {
+                cols, rows, cells, ..
+            } => {
+                if *cols == 0 || *rows == 0 || *cols > 19 || *rows > 19 {
+                    return Err("UiNode::Grid kích thước phải nằm trong 1..=19".to_string());
+                }
+                let max_cells = usize::from(*cols) * usize::from(*rows);
+                if cells.len() > max_cells {
+                    return Err(format!(
+                        "UiNode::Grid vượt quá số ô cho phép ({max_cells})"
+                    ));
+                }
             }
             _ => {}
         }

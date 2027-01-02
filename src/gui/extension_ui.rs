@@ -6,8 +6,8 @@ use crate::extension_host::{ExtensionRuntimeStatus, UiNode};
 use crate::extension_manifest::{ExtensionRegistry, ExtensionTier, RegisteredExtension};
 use crate::extension_store::StoreIndex;
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Pos2, RichText, Sense,
-    Stroke, Vec2,
+    self, Align, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Margin, Pos2, Rect,
+    RichText, Sense, Stroke, Vec2,
 };
 use std::collections::HashMap;
 
@@ -337,6 +337,276 @@ pub(super) fn render_ui_node(
                 triggered = Some(action_id.clone());
             }
         }
+        UiNode::Grid {
+            cols,
+            rows,
+            cell_size,
+            style,
+            cells,
+        } => {
+            let c_cnt = usize::from((*cols).clamp(1, 19));
+            let r_cnt = usize::from((*rows).clamp(1, 19));
+            let avail_w = ui.available_width().max(180.0);
+            let desired_cell = f32::from(*cell_size).clamp(22.0, 56.0);
+            let cell = desired_cell
+                .min(((avail_w - 16.0) / c_cnt as f32).max(20.0))
+                .floor();
+            let board_size = Vec2::new(cell * c_cnt as f32, cell * r_cnt as f32);
+            let is_chess = style == "chess";
+            let is_xiangqi = style == "xiangqi";
+            let is_caro = style == "caro";
+
+            egui::Frame::NONE
+                .fill(if is_xiangqi || is_caro {
+                    if pal.is_dark {
+                        Color32::from_rgb(56, 44, 32)
+                    } else {
+                        Color32::from_rgb(236, 208, 165)
+                    }
+                } else {
+                    pal.bg_elevated
+                })
+                .stroke(Stroke::new(1.5_f32, pal.border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    let (board_rect, _) = ui.allocate_exact_size(board_size, Sense::hover());
+                    let painter = ui.painter();
+                    let line_col = if is_xiangqi || is_caro {
+                        if pal.is_dark {
+                            Color32::from_rgba_unmultiplied(235, 205, 160, 125)
+                        } else {
+                            Color32::from_rgba_unmultiplied(110, 74, 38, 160)
+                        }
+                    } else {
+                        pal.border.gamma_multiply(0.75)
+                    };
+
+                    if is_xiangqi && r_cnt == 10 && c_cnt == 9 {
+                        let half = cell * 0.5;
+                        for r in 0..r_cnt {
+                            let y = board_rect.top() + r as f32 * cell + half;
+                            painter.line_segment(
+                                [
+                                    Pos2::new(board_rect.left() + half, y),
+                                    Pos2::new(board_rect.right() - half, y),
+                                ],
+                                Stroke::new(1.0_f32, line_col),
+                            );
+                        }
+                        for c in 0..c_cnt {
+                            let x = board_rect.left() + c as f32 * cell + half;
+                            if c == 0 || c == c_cnt - 1 {
+                                painter.line_segment(
+                                    [
+                                        Pos2::new(x, board_rect.top() + half),
+                                        Pos2::new(x, board_rect.bottom() - half),
+                                    ],
+                                    Stroke::new(1.0_f32, line_col),
+                                );
+                            } else {
+                                painter.line_segment(
+                                    [
+                                        Pos2::new(x, board_rect.top() + half),
+                                        Pos2::new(x, board_rect.top() + 4.0 * cell + half),
+                                    ],
+                                    Stroke::new(1.0_f32, line_col),
+                                );
+                                painter.line_segment(
+                                    [
+                                        Pos2::new(x, board_rect.top() + 5.0 * cell + half),
+                                        Pos2::new(x, board_rect.bottom() - half),
+                                    ],
+                                    Stroke::new(1.0_f32, line_col),
+                                );
+                            }
+                        }
+                        let river_y = board_rect.top() + 5.0 * cell;
+                        painter.text(
+                            Pos2::new(board_rect.center().x, river_y),
+                            egui::Align2::CENTER_CENTER,
+                            "Sở Hà  ·  Hán Giới",
+                            FontId::proportional((cell * 0.34).clamp(9.0, 14.0)),
+                            line_col,
+                        );
+                    }
+
+                    for idx in 0..(c_cnt * r_cnt) {
+                        let r = idx / c_cnt;
+                        let c = idx % c_cnt;
+                        let cell_rect = Rect::from_min_size(
+                            Pos2::new(
+                                board_rect.left() + c as f32 * cell,
+                                board_rect.top() + r as f32 * cell,
+                            ),
+                            Vec2::splat(cell),
+                        );
+                        let cell_data = cells.get(idx);
+                        let action_id = cell_data.map(|d| d.action_id.as_str()).unwrap_or("");
+                        let resp = ui.interact(
+                            cell_rect,
+                            Id::new(("ext_grid_cell", r, c, action_id)),
+                            if action_id.is_empty() {
+                                Sense::hover()
+                            } else {
+                                Sense::click()
+                            },
+                        );
+
+                        if is_chess {
+                            let dark_sq = (r + c) % 2 == 1;
+                            let sq_col = if dark_sq {
+                                if pal.is_dark {
+                                    Color32::from_rgb(78, 96, 122)
+                                } else {
+                                    Color32::from_rgb(181, 136, 99)
+                                }
+                            } else if pal.is_dark {
+                                Color32::from_rgb(142, 158, 178)
+                            } else {
+                                Color32::from_rgb(240, 217, 181)
+                            };
+                            painter.rect_filled(cell_rect, CornerRadius::ZERO, sq_col);
+                        } else if !is_xiangqi {
+                            painter.rect_stroke(
+                                cell_rect,
+                                CornerRadius::ZERO,
+                                Stroke::new(0.8_f32, line_col),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+
+                        if let Some(d) = cell_data {
+                            if d.highlighted {
+                                painter.rect_filled(
+                                    cell_rect.shrink(1.0),
+                                    CornerRadius::same(4),
+                                    pal.primary.gamma_multiply(0.32),
+                                );
+                            }
+                            if d.selected {
+                                painter.rect_stroke(
+                                    cell_rect.shrink(1.5),
+                                    CornerRadius::same(5),
+                                    Stroke::new(2.0_f32, pal.primary),
+                                    egui::StrokeKind::Inside,
+                                );
+                            } else if resp.hovered() && !action_id.is_empty() {
+                                painter.rect_filled(
+                                    cell_rect.shrink(1.0),
+                                    CornerRadius::same(4),
+                                    pal.primary.gamma_multiply(0.16),
+                                );
+                            }
+                            if !d.label.is_empty() {
+                                if is_xiangqi {
+                                    let is_red = d.tone == "red";
+                                    let piece_r = (cell * 0.41).max(8.0);
+                                    painter.circle_filled(
+                                        cell_rect.center(),
+                                        piece_r,
+                                        if pal.is_dark {
+                                            Color32::from_rgb(244, 232, 206)
+                                        } else {
+                                            Color32::from_rgb(252, 245, 228)
+                                        },
+                                    );
+                                    painter.circle_stroke(
+                                        cell_rect.center(),
+                                        piece_r,
+                                        Stroke::new(
+                                            1.6_f32,
+                                            if is_red {
+                                                Color32::from_rgb(198, 40, 40)
+                                            } else {
+                                                Color32::from_rgb(33, 37, 41)
+                                            },
+                                        ),
+                                    );
+                                    painter.text(
+                                        cell_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        &d.label,
+                                        FontId::new(
+                                            (cell * 0.48).clamp(11.0, 22.0),
+                                            font_family_semibold(),
+                                        ),
+                                        if is_red {
+                                            Color32::from_rgb(198, 40, 40)
+                                        } else {
+                                            Color32::from_rgb(24, 28, 34)
+                                        },
+                                    );
+                                } else if is_chess {
+                                    let is_white = d.tone == "white";
+                                    let piece_r = (cell * 0.38).max(8.0);
+                                    painter.circle_filled(
+                                        cell_rect.center(),
+                                        piece_r,
+                                        if is_white {
+                                            Color32::from_rgb(248, 250, 252)
+                                        } else {
+                                            Color32::from_rgb(28, 33, 43)
+                                        },
+                                    );
+                                    painter.circle_stroke(
+                                        cell_rect.center(),
+                                        piece_r,
+                                        Stroke::new(
+                                            1.5_f32,
+                                            if is_white {
+                                                Color32::from_rgb(51, 65, 85)
+                                            } else {
+                                                Color32::from_rgb(203, 213, 225)
+                                            },
+                                        ),
+                                    );
+                                    painter.text(
+                                        cell_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        &d.label,
+                                        FontId::new(
+                                            (cell * 0.46).clamp(11.0, 22.0),
+                                            font_family_semibold(),
+                                        ),
+                                        if is_white {
+                                            Color32::from_rgb(15, 23, 42)
+                                        } else {
+                                            Color32::from_rgb(248, 250, 252)
+                                        },
+                                    );
+                                } else {
+                                    let fg = match d.tone.as_str() {
+                                        "red" => Color32::from_rgb(220, 53, 69),
+                                        "blue" => Color32::from_rgb(37, 99, 235),
+                                        "black" => Color32::from_rgb(20, 24, 31),
+                                        "white" => Color32::WHITE,
+                                        "accent" => pal.primary,
+                                        "muted" => pal.text_muted,
+                                        _ => pal.text_primary,
+                                    };
+                                    painter.text(
+                                        cell_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        &d.label,
+                                        FontId::new(
+                                            (cell * 0.56).clamp(12.0, 28.0),
+                                            font_family_semibold(),
+                                        ),
+                                        fg,
+                                    );
+                                }
+                            }
+                        }
+
+                        if !action_id.is_empty()
+                            && resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                        {
+                            triggered = Some(action_id.to_string());
+                        }
+                    }
+                });
+        }
     }
     triggered
 }
@@ -431,6 +701,7 @@ pub(super) fn render_permission_consent_modal(
 ) -> Option<bool> {
     let mut decision: Option<bool> = None;
     egui::Window::new("Xác nhận quyền tiện ích mở rộng")
+        .order(egui::Order::Tooltip)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
