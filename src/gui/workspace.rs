@@ -2821,20 +2821,9 @@ impl ZaloGuiApp {
                                         });
                                     },
                                 );
-                                if folder_entry.show_inline_manage_button || short_lbl.is_some() {
+                                if short_lbl.is_some() {
                                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        if folder_entry.show_inline_manage_button
-                                            && ui
-                                                .small_button(lucide::FOLDER_OPEN)
-                                                .on_hover_text(lang.pick(
-                                                    "Quản lý Chat Folders",
-                                                    "Manage Chat Folders",
-                                                ))
-                                                .clicked()
-                                        {
-                                            self.folder_modal_open = true;
-                                        }
                                         if let Some(lbl) = short_lbl {
                                             ui.add(
                                                 egui::Label::new(
@@ -2848,23 +2837,29 @@ impl ZaloGuiApp {
                                     });
                                 }
                             });
-                            if folder_entry.show_folder_tab_row {
+                            if !self.settings.custom_labels.is_empty() || !self.settings.active_chat_folder.is_empty() {
                                 ui.add_space(2.0);
-                                let folder_strip_w = ui.available_width();
+                                let label_strip_w = ui.available_width();
                                 render_scrollable_tab_strip(
                                     ui,
-                                    "chat_folder_tabs",
-                                    folder_strip_w,
+                                    "chat_label_tabs",
+                                    label_strip_w,
                                     30.0,
                                     pal,
                                     |ui| {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
-                                            let folders: Vec<(String, usize)> = self
+                                            let labels: Vec<(String, [u8; 3], usize)> = self
                                                 .settings
-                                                .chat_folders
+                                                .custom_labels
                                                 .iter()
-                                                .map(|f| (f.name.clone(), self.folder_unread_count(f)))
+                                                .map(|l| {
+                                                    (
+                                                        l.name.clone(),
+                                                        l.color,
+                                                        self.label_unread_count(&l.name),
+                                                    )
+                                                })
                                                 .collect();
                                             let mut next_active: Option<String> = None;
                                             let all_active =
@@ -2879,28 +2874,34 @@ impl ZaloGuiApp {
                                             {
                                                 next_active = Some(String::new());
                                             }
-                                            for (fname, unread) in folders {
+                                            for (lname, rgb, unread) in labels {
                                                 let is_act =
-                                                    self.settings.active_chat_folder == fname;
-                                                if Self::folder_tab_chip(
-                                                    ui, pal, &fname, unread, is_act,
-                                                ) && !is_act
-                                                {
-                                                    next_active = Some(fname.clone());
+                                                    self.settings.active_chat_folder == lname;
+                                                if Self::label_tab_chip(
+                                                    ui, pal, &lname, rgb, unread, is_act,
+                                                ) {
+                                                    next_active = Some(if is_act {
+                                                        String::new()
+                                                    } else {
+                                                        lname
+                                                    });
                                                 }
                                             }
                                             if ui
                                                 .small_button("⚙")
                                                 .on_hover_text(lang.pick(
-                                                    "Quản lý Chat Folders",
-                                                    "Manage Chat Folders",
+                                                    "Quản lý phân loại",
+                                                    "Manage labels",
                                                 ))
                                                 .clicked()
                                             {
-                                                self.folder_modal_open = true;
+                                                self.label_modal_open = true;
+                                                self.label_modal_editing_idx = None;
+                                                self.label_modal_error = None;
                                             }
                                             if let Some(name) = next_active {
                                                 self.settings.active_chat_folder = name;
+                                                self.thread_list_cache = None;
                                                 self.settings.save();
                                             }
                                         });
@@ -3059,6 +3060,16 @@ impl ZaloGuiApp {
                     self.settings.pinned_threads.hash(&mut h);
                     self.settings.active_chat_folder.hash(&mut h);
                     if !self.settings.active_chat_folder.is_empty() {
+                        self.settings.thread_labels.len().hash(&mut h);
+                        let mut lbl_acc: u64 = 0;
+                        for (tid, lbl) in &self.settings.thread_labels {
+                            if lbl == &self.settings.active_chat_folder {
+                                let mut eh = std::collections::hash_map::DefaultHasher::new();
+                                tid.hash(&mut eh);
+                                lbl_acc = lbl_acc.wrapping_add(eh.finish());
+                            }
+                        }
+                        lbl_acc.hash(&mut h);
                         if let Some(active_f) = self
                             .settings
                             .chat_folders
@@ -4324,88 +4335,6 @@ impl ZaloGuiApp {
                                     },
                                 );
 
-                                if self.settings.chat_folders.is_empty() {
-                                    if context_menu_item(
-                                        ui,
-                                        Some(lucide::FOLDER_OPEN),
-                                        lang.pick(
-                                            "Tạo / Quản lý Chat Folders…",
-                                            "Create / Manage Chat Folders…",
-                                        ),
-                                        pal,
-                                        false,
-                                    )
-                                    .clicked()
-                                    {
-                                        pending_ctx_action =
-                                            Some(ThreadCtxAction::OpenFolderModal);
-                                        ui.close();
-                                    }
-                                } else {
-                                    ui.menu_button(
-                                        RichText::new(format!(
-                                            "{}  Thêm vào folder",
-                                            lucide::FOLDER_OPEN
-                                        ))
-                                        .size(12.5)
-                                        .color(pal.text_primary),
-                                        |ui| {
-                                            style_context_menu(ui, pal, 168.0);
-                                            for fname in self
-                                                .settings
-                                                .chat_folders
-                                                .iter()
-                                                .map(|f| f.name.clone())
-                                                .collect::<Vec<_>>()
-                                            {
-                                                let has = self
-                                                    .settings
-                                                    .chat_folders
-                                                    .iter()
-                                                    .find(|f| f.name == fname)
-                                                    .is_some_and(|f| {
-                                                        f.thread_ids
-                                                            .iter()
-                                                            .any(|id| id == &tid_cl)
-                                                    });
-                                                let txt = if has {
-                                                    format!("{fname}  ✓")
-                                                } else {
-                                                    fname.clone()
-                                                };
-                                                if context_menu_item(ui, None, &txt, pal, false)
-                                                    .clicked()
-                                                {
-                                                    pending_ctx_action = Some(
-                                                        ThreadCtxAction::AssignFolder(
-                                                            tid_cl.clone(),
-                                                            fname.clone(),
-                                                            !has,
-                                                        ),
-                                                    );
-                                                    ui.close();
-                                                }
-                                            }
-                                            context_menu_divider(ui, pal);
-                                            if context_menu_item(
-                                                ui,
-                                                Some(lucide::SETTINGS),
-                                                lang.pick(
-                                                    "Quản lý Chat Folders…",
-                                                    "Manage Chat Folders…",
-                                                ),
-                                                pal,
-                                                false,
-                                            )
-                                            .clicked()
-                                            {
-                                                pending_ctx_action =
-                                                    Some(ThreadCtxAction::OpenFolderModal);
-                                                ui.close();
-                                            }
-                                        },
-                                    );
-                                }
                                 let unread_label = if unread_now {
                                     "Đánh dấu đã đọc"
                                 } else {
@@ -18769,10 +18698,96 @@ impl ZaloGuiApp {
         if name.is_empty() {
             return true;
         }
+        if self.settings.custom_labels.iter().any(|l| l.name == name) {
+            return self.settings.thread_labels.get(&t.id).map(String::as_str) == Some(name);
+        }
         let Some(f) = self.settings.chat_folders.iter().find(|f| f.name == name) else {
             return true;
         };
         self.thread_matches_folder(t, f)
+    }
+
+    /// Total unread count across threads assigned to label `label_name`.
+    pub(super) fn label_unread_count(&self, label_name: &str) -> usize {
+        if self.unread_counts.is_empty() {
+            return 0;
+        }
+        let now_unix = crate::login::unix_now() as i64;
+        self.threads
+            .iter()
+            .filter_map(|t| {
+                let count = self.unread_counts.get(&t.id).copied().unwrap_or(0);
+                if count == 0
+                    || self.settings.thread_labels.get(&t.id).map(String::as_str)
+                        != Some(label_name)
+                {
+                    return None;
+                }
+                Some(crate::unread::thread_global_unread_contribution(
+                    t,
+                    count,
+                    &self.settings.muted_threads,
+                    now_unix,
+                ))
+            })
+            .sum()
+    }
+
+    /// Colored label chip for the unified sidebar filter strip (#447).
+    pub(super) fn label_tab_chip(
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        name: &str,
+        rgb: [u8; 3],
+        unread: usize,
+        active: bool,
+    ) -> bool {
+        let label = if unread > 0 {
+            format!("{name} ({unread})")
+        } else {
+            name.to_string()
+        };
+        let text_w = ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                label.clone(),
+                FontId::proportional(12.0),
+                pal.text_primary,
+            )
+            .size()
+            .x
+        });
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_w + 30.0, 24.0), Sense::click());
+        let dot_col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        let bg = if active {
+            pal.soft_tint(dot_col)
+        } else if resp.hovered() {
+            pal.bg_hover
+        } else {
+            pal.bg_input
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
+        if active {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(12),
+                Stroke::new(1.0_f32, dot_col.gamma_multiply(0.75)),
+                egui::StrokeKind::Middle,
+            );
+        }
+        ui.painter()
+            .circle_filled(Pos2::new(rect.left() + 11.0, rect.center().y), 3.6, dot_col);
+        ui.painter().text(
+            Pos2::new(rect.left() + 20.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.0),
+            if active {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            },
+        );
+        resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
     }
 
     /// Rule match thuần (test được): label/direct/group/unread/thread_ids.

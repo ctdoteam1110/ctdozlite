@@ -2093,6 +2093,9 @@ impl AppSettings {
                     *val = trimmed.to_string();
                 }
             }
+            if self.active_chat_folder == old_name {
+                self.active_chat_folder = trimmed.to_string();
+            }
         }
         Ok(())
     }
@@ -2104,6 +2107,9 @@ impl AppSettings {
         }
         let removed = self.custom_labels.remove(index);
         self.thread_labels.retain(|_, v| v != &removed.name);
+        if self.active_chat_folder == removed.name {
+            self.active_chat_folder.clear();
+        }
         Some(removed.name)
     }
 
