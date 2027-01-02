@@ -1048,26 +1048,54 @@ pub fn notify_chat_batch(banners: &[(String, String, Option<String>)]) {
     }
 }
 
-/// Banner body for a reaction on one of my own messages.
-/// `reactor` is the display name (or uid fallback), `emoji` the reaction glyph
-/// (empty for legacy payloads → generic "cảm xúc"), `snippet` the reacted-to
-/// message text (may be empty).
-pub(crate) fn reaction_banner_body(reactor: &str, emoji: &str, snippet: &str) -> String {
+/// Banner body for one or more grouped reactions by `reactor` on one of my own messages.
+/// Single reaction (`[("👍", 1)]`) formats as `"<reactor> đã thả 👍 vào tin nhắn của bạn"`,
+/// while repeated/mixed reactions (`[("🤣", 7), ("👍", 8), ("❤️", 11)]`) coalesce into
+/// `"<reactor> đã thả 7 🤣, 8 👍, 11 ❤️ vào tin nhắn của bạn"`.
+pub fn reaction_grouped_banner_body(
+    reactor: &str,
+    counts: &[(String, usize)],
+    snippet: &str,
+) -> String {
     let reactor = reactor.trim();
-    let what = {
-        let e = emoji.trim();
-        if e.is_empty() {
-            "cảm xúc".to_string()
-        } else {
-            e.to_string()
-        }
+    let parts: Vec<String> = counts
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(emoji, n)| {
+            let what = {
+                let e = emoji.trim();
+                if e.is_empty() {
+                    "cảm xúc"
+                } else {
+                    e
+                }
+            };
+            if *n > 1 {
+                format!("{n} {what}")
+            } else {
+                what.to_string()
+            }
+        })
+        .collect();
+    let summary = if parts.is_empty() {
+        "cảm xúc".to_string()
+    } else {
+        parts.join(", ")
     };
-    let mut body = format!("{reactor} đã thả {what} vào tin nhắn của bạn");
+    let mut body = format!("{reactor} đã thả {summary} vào tin nhắn của bạn");
     let snippet = compact_text(snippet, 120);
     if !snippet.is_empty() {
         body.push_str(&format!(": {snippet}"));
     }
     body
+}
+
+/// Banner body for a reaction on one of my own messages.
+/// `reactor` is the display name (or uid fallback), `emoji` the reaction glyph
+/// (empty for legacy payloads → generic "cảm xúc"), `snippet` the reacted-to
+/// message text (may be empty).
+pub(crate) fn reaction_banner_body(reactor: &str, emoji: &str, snippet: &str) -> String {
+    reaction_grouped_banner_body(reactor, &[(emoji.to_string(), 1)], snippet)
 }
 
 /// Play the notification sound once, fire-and-forget. Only call when both
