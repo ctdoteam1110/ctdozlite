@@ -10132,8 +10132,9 @@ impl ZaloGuiApp {
                     }
                     if self.multi_select_mode {
                         let composer_id_check = Id::new(("chat_composer_input", &thread_id));
-                        let composer_focused_now = ui.memory(|m| m.has_focus(composer_id_check));
-                        if !composer_focused_now && !self.multi_select_ids.is_empty() {
+                        let text_input_focused = ui.memory(|m| m.has_focus(composer_id_check))
+                            || ui.ctx().wants_keyboard_input();
+                        if !text_input_focused && !self.multi_select_ids.is_empty() {
                             let mut copied_event = false;
                             ui.input_mut(|i| {
                                 let before = i.events.len();
@@ -11214,9 +11215,17 @@ impl ZaloGuiApp {
                                                                     lang,
                                                                     show_seen_ui,
                                                                 ) {
-                                                                    if !self.multi_select_mode
-                                                                        || action == BubbleAction::SelectMessage
-                                                                    {
+                                                                    let is_select_action = match &action {
+                                                                        BubbleAction::SelectMessage => true,
+                                                                        BubbleAction::AlbumMember { action, .. } => {
+                                                                            matches!(
+                                                                                action.as_ref(),
+                                                                                BubbleAction::SelectMessage
+                                                                            )
+                                                                        }
+                                                                        _ => false,
+                                                                    };
+                                                                    if !self.multi_select_mode || is_select_action {
                                                                         pending_action = Some((idx, action));
                                                                     }
                                                                 }
@@ -16537,6 +16546,8 @@ impl ZaloGuiApp {
                 self.drop_removed_thread_media(&del_tid, removed_open);
                 if removed_open {
                     self.reset_in_chat_search();
+                }
+                if removed_open {
                     self.clear_multi_select();
                 }
                 if let Some(tx) = WORKER_TX.get() {
@@ -16653,6 +16664,8 @@ impl ZaloGuiApp {
                 self.drop_removed_thread_media(&del_tid, removed_open);
                 if removed_open {
                     self.reset_in_chat_search();
+                }
+                if removed_open {
                     self.clear_multi_select();
                 }
                 if let Some(tx) = WORKER_TX.get() {
