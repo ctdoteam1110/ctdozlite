@@ -10133,7 +10133,7 @@ impl ZaloGuiApp {
                     if self.multi_select_mode {
                         let composer_id_check = Id::new(("chat_composer_input", &thread_id));
                         let text_input_focused = ui.memory(|m| m.has_focus(composer_id_check))
-                            || ui.ctx().wants_keyboard_input();
+                            || ui.ctx().egui_wants_keyboard_input();
                         if !text_input_focused && !self.multi_select_ids.is_empty() {
                             let mut copied_event = false;
                             ui.input_mut(|i| {
