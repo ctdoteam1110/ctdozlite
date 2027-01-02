@@ -694,7 +694,7 @@ impl AppState {
                         "type": "grid",
                         "cols": 8,
                         "rows": 8,
-                        "cell_size": 48,
+                        "cell_size": 56,
                         "style": "chess",
                         "cells": cells
                     }),
@@ -803,13 +803,7 @@ impl AppState {
                 {
                     "type": "column",
                     "children": [
-                        {
-                            "type": "row",
-                            "children": [
-                                { "type": "heading", "text": format!("Cờ Bàn Tier-2 · {title}") },
-                                { "type": "badge", "text": "Sidecar · +0 KB core" }
-                            ]
-                        },
+                        { "type": "heading", "text": title },
                         {
                             "type": "row",
                             "children": toolbar
@@ -822,7 +816,7 @@ impl AppState {
                         grid_node,
                         {
                             "type": "muted",
-                            "text": "Bấm trực tiếp vào ô trên bàn cờ để đánh/chọn quân. Có thể dùng lệnh /caro, /covua, /cotuong từ ô chat."
+                            "text": "Bấm trực tiếp vào ô trên bàn cờ để đánh/chọn quân · Lệnh nhanh: /caro, /covua, /cotuong"
                         }
                     ]
                 }

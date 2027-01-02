@@ -51,9 +51,15 @@ def main() -> int:
     if args.binary:
         built_bin = Path(args.binary).resolve()
     else:
-        cmd = ["cargo", "build", "--release", "--manifest-path", str(plugin_dir / "Cargo.toml"), "-j", "1"]
+        manifest_toml = str(plugin_dir / "Cargo.toml")
+        cmd = ["cargo", "build", "--release", "--manifest-path", manifest_toml, "-j", "1"]
         subprocess.run(cmd, check=True)
-        built_bin = plugin_dir / "target" / "release" / bin_name
+        meta_raw = subprocess.check_output(
+            ["cargo", "metadata", "--no-deps", "--format-version", "1", "--manifest-path", manifest_toml],
+            text=True,
+        )
+        target_dir = Path(json.loads(meta_raw)["target_directory"])
+        built_bin = target_dir / "release" / bin_name
 
     if not built_bin.is_file():
         print(f"ERROR: built binary not found: {built_bin}", file=sys.stderr)

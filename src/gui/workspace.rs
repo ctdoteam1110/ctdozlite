@@ -8442,6 +8442,7 @@ impl ZaloGuiApp {
                             .stroke(Stroke::new(1.0_f32, pal.border))
                             .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     if ui
                                         .small_button("← Quay lại Zalo")

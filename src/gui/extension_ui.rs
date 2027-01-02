@@ -347,30 +347,52 @@ pub(super) fn render_ui_node(
             let c_cnt = usize::from((*cols).clamp(1, 19));
             let r_cnt = usize::from((*rows).clamp(1, 19));
             let avail_w = ui.available_width().max(180.0);
-            let desired_cell = f32::from(*cell_size).clamp(22.0, 56.0);
-            let cell = desired_cell
-                .min(((avail_w - 16.0) / c_cnt as f32).max(20.0))
-                .floor();
-            let board_size = Vec2::new(cell * c_cnt as f32, cell * r_cnt as f32);
             let is_chess = style == "chess";
             let is_xiangqi = style == "xiangqi";
             let is_caro = style == "caro";
+            let coord_pad = if is_chess && c_cnt == 8 && r_cnt == 8 { 20.0 } else { 0.0 };
+            let desired_cell = f32::from(*cell_size).clamp(22.0, 62.0);
+            let cell = desired_cell
+                .min(((avail_w - 28.0 - coord_pad) / c_cnt as f32).max(20.0))
+                .floor();
+            let board_w = cell * c_cnt as f32;
+            let board_h = cell * r_cnt as f32;
+            let alloc_size = Vec2::new(board_w + coord_pad, board_h + coord_pad);
 
-            egui::Frame::NONE
-                .fill(if is_xiangqi || is_caro {
-                    if pal.is_dark {
-                        Color32::from_rgb(56, 44, 32)
-                    } else {
-                        Color32::from_rgb(236, 208, 165)
-                    }
+            let frame_fill = if is_xiangqi || is_caro {
+                if pal.is_dark {
+                    Color32::from_rgb(56, 44, 32)
                 } else {
-                    pal.bg_elevated
-                })
-                .stroke(Stroke::new(1.5_f32, pal.border))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(6))
-                .show(ui, |ui| {
-                    let (board_rect, _) = ui.allocate_exact_size(board_size, Sense::hover());
+                    Color32::from_rgb(236, 208, 165)
+                }
+            } else if is_chess {
+                Color32::from_rgb(52, 42, 34)
+            } else {
+                pal.bg_elevated
+            };
+            let frame_stroke = if is_chess {
+                Stroke::new(1.5_f32, Color32::from_rgb(108, 86, 66))
+            } else {
+                Stroke::new(1.5_f32, pal.border)
+            };
+
+            let total_w = alloc_size.x + 23.0;
+            let left_pad = ((avail_w - total_w) * 0.5).max(0.0);
+            ui.horizontal(|ui| {
+                if left_pad > 0.0 {
+                    ui.add_space(left_pad);
+                }
+                egui::Frame::NONE
+                    .fill(frame_fill)
+                    .stroke(frame_stroke)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                    let (outer_rect, _) = ui.allocate_exact_size(alloc_size, Sense::hover());
+                    let board_rect = Rect::from_min_size(
+                        Pos2::new(outer_rect.left() + coord_pad, outer_rect.top()),
+                        Vec2::new(board_w, board_h),
+                    );
                     let painter = ui.painter();
                     let line_col = if is_xiangqi || is_caro {
                         if pal.is_dark {
@@ -381,6 +403,36 @@ pub(super) fn render_ui_node(
                     } else {
                         pal.border.gamma_multiply(0.75)
                     };
+
+                    if is_chess && c_cnt == 8 && r_cnt == 8 {
+                        let coord_col = Color32::from_rgb(208, 198, 182);
+                        let coord_font = FontId::proportional(11.0);
+                        let files = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+                        for (c, ch) in files.iter().enumerate() {
+                            painter.text(
+                                Pos2::new(
+                                    board_rect.left() + (c as f32 + 0.5) * cell,
+                                    board_rect.bottom() + coord_pad * 0.55,
+                                ),
+                                egui::Align2::CENTER_CENTER,
+                                ch.to_string(),
+                                coord_font.clone(),
+                                coord_col,
+                            );
+                        }
+                        for r in 0..8usize {
+                            painter.text(
+                                Pos2::new(
+                                    outer_rect.left() + coord_pad * 0.45,
+                                    board_rect.top() + (r as f32 + 0.5) * cell,
+                                ),
+                                egui::Align2::CENTER_CENTER,
+                                (8 - r).to_string(),
+                                coord_font.clone(),
+                                coord_col,
+                            );
+                        }
+                    }
 
                     if is_xiangqi && r_cnt == 10 && c_cnt == 9 {
                         let half = cell * 0.5;
@@ -421,6 +473,16 @@ pub(super) fn render_ui_node(
                                 );
                             }
                         }
+                        let pt_xq = |r: usize, c: usize| {
+                            Pos2::new(
+                                board_rect.left() + c as f32 * cell + half,
+                                board_rect.top() + r as f32 * cell + half,
+                            )
+                        };
+                        painter.line_segment([pt_xq(0, 3), pt_xq(2, 5)], Stroke::new(1.0_f32, line_col));
+                        painter.line_segment([pt_xq(0, 5), pt_xq(2, 3)], Stroke::new(1.0_f32, line_col));
+                        painter.line_segment([pt_xq(7, 3), pt_xq(9, 5)], Stroke::new(1.0_f32, line_col));
+                        painter.line_segment([pt_xq(7, 5), pt_xq(9, 3)], Stroke::new(1.0_f32, line_col));
                         let river_y = board_rect.top() + 5.0 * cell;
                         painter.text(
                             Pos2::new(board_rect.center().x, river_y),
@@ -456,15 +518,9 @@ pub(super) fn render_ui_node(
                         if is_chess {
                             let dark_sq = (r + c) % 2 == 1;
                             let sq_col = if dark_sq {
-                                if pal.is_dark {
-                                    Color32::from_rgb(78, 96, 122)
-                                } else {
-                                    Color32::from_rgb(181, 136, 99)
-                                }
-                            } else if pal.is_dark {
-                                Color32::from_rgb(142, 158, 178)
+                                Color32::from_rgb(122, 152, 108)
                             } else {
-                                Color32::from_rgb(240, 217, 181)
+                                Color32::from_rgb(240, 232, 210)
                             };
                             painter.rect_filled(cell_rect, CornerRadius::ZERO, sq_col);
                         } else if !is_xiangqi {
@@ -479,87 +535,58 @@ pub(super) fn render_ui_node(
                         if let Some(d) = cell_data {
                             if d.highlighted {
                                 painter.rect_filled(
-                                    cell_rect.shrink(1.0),
-                                    CornerRadius::same(4),
-                                    pal.primary.gamma_multiply(0.32),
+                                    cell_rect,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(245, 198, 66, 105),
                                 );
                             }
                             if d.selected {
+                                painter.rect_filled(
+                                    cell_rect,
+                                    CornerRadius::ZERO,
+                                    pal.primary.gamma_multiply(0.30),
+                                );
                                 painter.rect_stroke(
-                                    cell_rect.shrink(1.5),
-                                    CornerRadius::same(5),
-                                    Stroke::new(2.0_f32, pal.primary),
+                                    cell_rect.shrink(1.0),
+                                    CornerRadius::ZERO,
+                                    Stroke::new(2.2_f32, pal.primary),
                                     egui::StrokeKind::Inside,
                                 );
                             } else if resp.hovered() && !action_id.is_empty() {
                                 painter.rect_filled(
-                                    cell_rect.shrink(1.0),
-                                    CornerRadius::same(4),
-                                    pal.primary.gamma_multiply(0.16),
+                                    cell_rect,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 34),
                                 );
                             }
                             if !d.label.is_empty() {
                                 if is_xiangqi {
                                     let is_red = d.tone == "red";
-                                    let piece_r = (cell * 0.41).max(8.0);
+                                    let piece_r = (cell * 0.42).max(8.0);
+                                    let ring_col = if is_red {
+                                        Color32::from_rgb(192, 36, 36)
+                                    } else {
+                                        Color32::from_rgb(30, 34, 42)
+                                    };
+                                    painter.circle_filled(
+                                        cell_rect.center() + Vec2::new(0.0, 1.5),
+                                        piece_r,
+                                        Color32::from_rgba_unmultiplied(0, 0, 0, 65),
+                                    );
                                     painter.circle_filled(
                                         cell_rect.center(),
                                         piece_r,
-                                        if pal.is_dark {
-                                            Color32::from_rgb(244, 232, 206)
-                                        } else {
-                                            Color32::from_rgb(252, 245, 228)
-                                        },
+                                        Color32::from_rgb(249, 238, 212),
                                     );
                                     painter.circle_stroke(
                                         cell_rect.center(),
                                         piece_r,
-                                        Stroke::new(
-                                            1.6_f32,
-                                            if is_red {
-                                                Color32::from_rgb(198, 40, 40)
-                                            } else {
-                                                Color32::from_rgb(33, 37, 41)
-                                            },
-                                        ),
-                                    );
-                                    painter.text(
-                                        cell_rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        &d.label,
-                                        FontId::new(
-                                            (cell * 0.48).clamp(11.0, 22.0),
-                                            font_family_semibold(),
-                                        ),
-                                        if is_red {
-                                            Color32::from_rgb(198, 40, 40)
-                                        } else {
-                                            Color32::from_rgb(24, 28, 34)
-                                        },
-                                    );
-                                } else if is_chess {
-                                    let is_white = d.tone == "white";
-                                    let piece_r = (cell * 0.38).max(8.0);
-                                    painter.circle_filled(
-                                        cell_rect.center(),
-                                        piece_r,
-                                        if is_white {
-                                            Color32::from_rgb(248, 250, 252)
-                                        } else {
-                                            Color32::from_rgb(28, 33, 43)
-                                        },
+                                        Stroke::new(1.8_f32, ring_col),
                                     );
                                     painter.circle_stroke(
                                         cell_rect.center(),
-                                        piece_r,
-                                        Stroke::new(
-                                            1.5_f32,
-                                            if is_white {
-                                                Color32::from_rgb(51, 65, 85)
-                                            } else {
-                                                Color32::from_rgb(203, 213, 225)
-                                            },
-                                        ),
+                                        (piece_r - 3.0).max(5.0),
+                                        Stroke::new(0.9_f32, ring_col.gamma_multiply(0.6)),
                                     );
                                     painter.text(
                                         cell_rect.center(),
@@ -569,16 +596,20 @@ pub(super) fn render_ui_node(
                                             (cell * 0.46).clamp(11.0, 22.0),
                                             font_family_semibold(),
                                         ),
-                                        if is_white {
-                                            Color32::from_rgb(15, 23, 42)
-                                        } else {
-                                            Color32::from_rgb(248, 250, 252)
-                                        },
+                                        ring_col,
+                                    );
+                                } else if is_chess {
+                                    draw_chess_piece_silhouette(
+                                        painter,
+                                        cell_rect.center(),
+                                        cell,
+                                        &d.label,
+                                        d.tone == "white",
                                     );
                                 } else {
                                     let fg = match d.tone.as_str() {
-                                        "red" => Color32::from_rgb(220, 53, 69),
-                                        "blue" => Color32::from_rgb(37, 99, 235),
+                                        "red" => Color32::from_rgb(239, 68, 68),
+                                        "blue" => Color32::from_rgb(59, 130, 246),
                                         "black" => Color32::from_rgb(20, 24, 31),
                                         "white" => Color32::WHITE,
                                         "accent" => pal.primary,
@@ -605,10 +636,245 @@ pub(super) fn render_ui_node(
                             triggered = Some(action_id.to_string());
                         }
                     }
-                });
+                    });
+            });
         }
     }
     triggered
+}
+
+fn draw_chess_piece_silhouette(
+    painter: &egui::Painter,
+    center: Pos2,
+    sq_size: f32,
+    kind: &str,
+    is_white: bool,
+) {
+    let r = sq_size * 0.40;
+    let (fill, outline) = if is_white {
+        (
+            Color32::from_rgb(252, 250, 245),
+            Color32::from_rgb(30, 35, 42),
+        )
+    } else {
+        (
+            Color32::from_rgb(34, 38, 46),
+            Color32::from_rgb(225, 222, 212),
+        )
+    };
+    let pt = |nx: f32, ny: f32| Pos2::new(center.x + nx * r, center.y + ny * r);
+    let stroke_w = (sq_size * 0.036).clamp(1.0, 1.8);
+    let stroke = Stroke::new(stroke_w, outline);
+
+    painter.circle_filled(
+        Pos2::new(center.x, center.y + r * 0.72),
+        r * 0.48,
+        Color32::from_rgba_unmultiplied(15, 23, 42, 42),
+    );
+
+    let draw_base = || {
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pt(-0.58, 0.80),
+                pt(0.58, 0.80),
+                pt(0.48, 0.56),
+                pt(-0.48, 0.56),
+            ],
+            fill,
+            stroke,
+        ));
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pt(-0.42, 0.56),
+                pt(0.42, 0.56),
+                pt(0.32, 0.36),
+                pt(-0.32, 0.36),
+            ],
+            fill,
+            stroke,
+        ));
+    };
+
+    match kind {
+        "K" => {
+            painter.line_segment(
+                [pt(0.0, -0.92), pt(0.0, -0.46)],
+                Stroke::new(stroke_w * 1.4, outline),
+            );
+            painter.line_segment(
+                [pt(-0.19, -0.73), pt(0.19, -0.73)],
+                Stroke::new(stroke_w * 1.4, outline),
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pt(-0.22, -0.44),
+                    pt(0.22, -0.44),
+                    pt(0.34, -0.20),
+                    pt(-0.34, -0.20),
+                ],
+                fill,
+                stroke,
+            ));
+            painter.circle_filled(pt(-0.32, -0.02), r * 0.24, fill);
+            painter.circle_stroke(pt(-0.32, -0.02), r * 0.24, stroke);
+            painter.circle_filled(pt(0.32, -0.02), r * 0.24, fill);
+            painter.circle_stroke(pt(0.32, -0.02), r * 0.24, stroke);
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pt(-0.28, -0.24),
+                    pt(0.28, -0.24),
+                    pt(0.36, 0.36),
+                    pt(-0.36, 0.36),
+                ],
+                fill,
+                stroke,
+            ));
+            draw_base();
+        }
+        "Q" => {
+            let tips = [
+                (-0.62_f32, -0.42_f32),
+                (-0.34, -0.58),
+                (0.0, -0.70),
+                (0.34, -0.58),
+                (0.62, -0.42),
+            ];
+            let base_xs = [-0.46_f32, -0.20, 0.0, 0.20, 0.46];
+            for (idx, (tx, ty)) in tips.iter().enumerate() {
+                let bx = base_xs.get(idx).copied().unwrap_or(0.0);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![pt(bx - 0.14, 0.12), pt(*tx, *ty), pt(bx + 0.14, 0.12)],
+                    fill,
+                    stroke,
+                ));
+                painter.circle_filled(pt(*tx, *ty - 0.06), r * 0.09, fill);
+                painter.circle_stroke(pt(*tx, *ty - 0.06), r * 0.09, stroke);
+            }
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pt(-0.44, 0.02),
+                    pt(0.44, 0.02),
+                    pt(0.34, 0.36),
+                    pt(-0.34, 0.36),
+                ],
+                fill,
+                stroke,
+            ));
+            draw_base();
+        }
+        "R" => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pt(-0.48, -0.34),
+                    pt(0.48, -0.34),
+                    pt(0.42, -0.10),
+                    pt(-0.42, -0.10),
+                ],
+                fill,
+                stroke,
+            ));
+            for cx in [-0.34_f32, 0.0, 0.34] {
+                let merlon = Rect::from_min_max(pt(cx - 0.12, -0.62), pt(cx + 0.12, -0.34));
+                painter.rect_filled(merlon, CornerRadius::ZERO, fill);
+                painter.rect_stroke(merlon, CornerRadius::ZERO, stroke, egui::StrokeKind::Middle);
+            }
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pt(-0.34, -0.10),
+                    pt(0.34, -0.10),
+                    pt(0.38, 0.36),
+                    pt(-0.38, 0.36),
+                ],
+                fill,
+                stroke,
+            ));
+            draw_base();
+        }
+        "B" => {
+            painter.circle_filled(pt(0.0, -0.76), r * 0.11, fill);
+            painter.circle_stroke(pt(0.0, -0.76), r * 0.11, stroke);
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pt(0.0, -0.66),
+                    pt(0.32, -0.28),
+                    pt(0.30, 0.02),
+                    pt(0.18, 0.18),
+                    pt(-0.18, 0.18),
+                    pt(-0.30, 0.02),
+                    pt(-0.32, -0.28),
+                ],
+                fill,
+                stroke,
+            ));
+            painter.line_segment(
+                [pt(-0.04, -0.38), pt(0.24, -0.12)],
+                Stroke::new(stroke_w * 1.15, outline),
+            );
+            let collar = Rect::from_min_max(pt(-0.26, 0.18), pt(0.26, 0.36));
+            painter.rect_filled(collar, CornerRadius::same(2), fill);
+            painter.rect_stroke(collar, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            draw_base();
+        }
+        "N" => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![pt(-0.10, -0.68), pt(0.06, -0.44), pt(-0.14, -0.36)],
+                fill,
+                stroke,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pt(-0.10, -0.48),
+                    pt(0.24, -0.40),
+                    pt(0.46, -0.06),
+                    pt(0.40, 0.36),
+                    pt(-0.28, 0.36),
+                    pt(-0.24, -0.06),
+                ],
+                fill,
+                stroke,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pt(-0.12, -0.46),
+                    pt(-0.52, -0.12),
+                    pt(-0.54, 0.08),
+                    pt(-0.28, 0.14),
+                    pt(-0.02, -0.06),
+                ],
+                fill,
+                stroke,
+            ));
+            painter.circle_filled(pt(-0.18, -0.22), (r * 0.065).max(1.2), outline);
+            draw_base();
+        }
+        _ => {
+            painter.circle_filled(pt(0.0, -0.36), r * 0.25, fill);
+            painter.circle_stroke(pt(0.0, -0.36), r * 0.25, stroke);
+            let collar = Rect::from_min_max(pt(-0.22, -0.10), pt(0.22, 0.02));
+            painter.rect_filled(collar, CornerRadius::same(2), fill);
+            painter.rect_stroke(collar, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pt(-0.18, 0.02),
+                    pt(0.18, 0.02),
+                    pt(0.34, 0.56),
+                    pt(-0.34, 0.56),
+                ],
+                fill,
+                stroke,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pt(-0.46, 0.80),
+                    pt(0.46, 0.80),
+                    pt(0.38, 0.56),
+                    pt(-0.38, 0.56),
+                ],
+                fill,
+                stroke,
+            ));
+        }
+    }
 }
 
 /// Render the full central view of an active sidecar extension tab (with Restart recovery on crash).
