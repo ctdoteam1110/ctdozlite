@@ -2942,6 +2942,11 @@ pub struct ZaloGuiApp {
     seen_dialog: Option<(String, String)>,
     /// Selected reaction type tab in that dialog (None = all).
     reactions_tab: Option<i32>,
+    multi_select_mode: bool,
+    multi_select_ids: HashSet<String>,
+    multi_select_anchor: Option<String>,
+    multi_select_drag_anchor: Option<String>,
+    multi_select_drag_base: HashSet<String>,
     filter_starred_only: bool,
     pub(crate) send_hd_original: bool,
     pub(crate) typing_map: HashMap<String, (String, std::time::Instant)>,
@@ -3939,6 +3944,11 @@ impl ZaloGuiApp {
             seen_tracker: crate::seen_state::ThreadSeenTracker::default(),
             seen_dialog: None,
             reactions_tab: None,
+            multi_select_mode: false,
+            multi_select_ids: HashSet::new(),
+            multi_select_anchor: None,
+            multi_select_drag_anchor: None,
+            multi_select_drag_base: HashSet::new(),
             filter_starred_only: false,
             send_hd_original: true,
             typing_map: HashMap::new(),
@@ -6389,6 +6399,14 @@ impl ZaloGuiApp {
         self.in_chat_search_focus_pending = false;
     }
 
+    pub(super) fn clear_multi_select(&mut self) {
+        self.multi_select_mode = false;
+        self.multi_select_ids.clear();
+        self.multi_select_anchor = None;
+        self.multi_select_drag_anchor = None;
+        self.multi_select_drag_base.clear();
+    }
+
     /// Returns false when a recording keeps the current chat open and asks first.
     /// Callers must not clear badges or set up a jump for the other chat in that case.
     pub(super) fn switch_thread_with_draft(&mut self, new_index: usize) -> bool {
@@ -6436,6 +6454,7 @@ impl ZaloGuiApp {
         self.load_draft_for(&new_tid);
         self.filter_starred_only = false;
         self.reset_in_chat_search();
+        self.clear_multi_select();
         self.force_scroll_to_bottom = true;
         self.chat_render_window = (new_tid, CHAT_RENDER_STEP);
         self.tall_chat_rows.clear();
@@ -7202,6 +7221,7 @@ impl ZaloGuiApp {
         self.reactions_dialog = None;
         self.seen_dialog = None;
         self.seen_tracker.clear();
+        self.clear_multi_select();
         self.pending_delete_thread = None;
         self.pending_leave_group = None;
         if let Some(em) = self.editing_message.take() {
@@ -7880,6 +7900,7 @@ impl ZaloGuiApp {
         self.invalidate_screenshot_capture();
         self.reset_board_games_state();
         self.clear_pending_attachments();
+        self.clear_multi_select();
         self.pending_unpin_confirm = None;
         self.reset_backup_ui();
         self.phone_sync_progress = 0.0;
@@ -8725,6 +8746,7 @@ impl ZaloGuiApp {
                     if !is_refresh {
                         self.invalidate_screenshot_capture();
                         self.clear_pending_attachments();
+                        self.clear_multi_select();
                     }
                     if self.user_uin != uin {
                         self.reset_board_games_state();
@@ -9848,6 +9870,7 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::LocalDataWiped { wipe_gen } => {
                     self.reset_board_games_state();
+                    self.clear_multi_select();
                     self.local_wipe_gen = wipe_gen;
                     self.clear_map_cache_and_viewer();
                     self.reset_backup_ui();
@@ -9941,6 +9964,7 @@ impl ZaloGuiApp {
                     self.invalidate_screenshot_capture();
                     self.reset_board_games_state();
                     self.clear_pending_attachments();
+                    self.clear_multi_select();
                     let prev_uin = self.user_uin.clone();
                     self.flush_group_note_pending();
                     self.clear_map_cache_and_viewer();
@@ -15509,6 +15533,7 @@ impl ZaloGuiApp {
         self.is_logged_in = false;
         self.invalidate_screenshot_capture();
         self.clear_pending_attachments();
+        self.clear_multi_select();
         self.cancel_voice_recording();
         self.account_switch_in_flight = false;
         self.clear_map_cache_and_viewer();

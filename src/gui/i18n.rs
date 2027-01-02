@@ -574,6 +574,43 @@ impl UiLang {
         self.pick("Bạn", "You")
     }
 
+    pub const fn msg_sender_member(self) -> &'static str {
+        self.pick("Thành viên", "Member")
+    }
+
+    pub const fn ctx_select_messages(self) -> &'static str {
+        self.pick("Chọn nhiều tin nhắn", "Select messages")
+    }
+
+    pub fn multi_select_count(self, count: usize) -> String {
+        match self {
+            Self::Vi => format!("Đã chọn {count} tin nhắn"),
+            Self::En => format!("{count} selected"),
+        }
+    }
+
+    pub const fn multi_select_hint(self) -> &'static str {
+        self.pick(
+            "Nhấp, Shift+Click hoặc kéo qua các tin nhắn để chọn liên tiếp",
+            "Click, Shift+Click, or drag across messages to select a range",
+        )
+    }
+
+    pub const fn multi_select_copy(self) -> &'static str {
+        self.pick("Copy đoạn đã chọn", "Copy selected")
+    }
+
+    pub const fn multi_select_cancel(self) -> &'static str {
+        self.pick("Hủy", "Cancel")
+    }
+
+    pub fn multi_select_copied(self, count: usize) -> String {
+        match self {
+            Self::Vi => format!("Đã sao chép {count} tin nhắn"),
+            Self::En => format!("Copied {count} messages"),
+        }
+    }
+
     // ── Right Sidebar (Conversation Info Drawer) ──
 
     pub const fn drawer_group_info(self) -> &'static str {

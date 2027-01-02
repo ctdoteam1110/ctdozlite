@@ -2898,6 +2898,7 @@ pub(super) fn render_message_body(
                 loading_stickers,
                 failed_stickers,
                 emoji_textures,
+                lang,
             },
         );
     }
@@ -5678,6 +5679,7 @@ pub(super) fn render_chat_bubble(
                             has_interactive_card,
                             "Bạn",
                             pending_translate,
+                            lang,
                         )
                     })
             });
@@ -5884,6 +5886,7 @@ pub(super) fn render_chat_bubble(
                             has_interactive_card,
                             display_sender,
                             pending_translate,
+                            lang,
                         )
                     })
             })
@@ -5898,6 +5901,8 @@ pub(super) enum BubbleAction {
     Reply,
     JumpToQuoted(String),
     Forward,
+    /// Enter multi-message selection mode starting at this message.
+    SelectMessage,
     /// Open the "who reacted" dialog for this message.
     ShowReactions,
     /// Open the "seen by" dialog for this outgoing message.
@@ -6104,7 +6109,7 @@ fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMe
     }
     rows += 2;
     if !vanished {
-        rows += 1;
+        rows += 2;
     }
     if !vanished && is_zalo_photo_message(msg) && photo_primary_url(msg).is_some() {
         rows += 2;
@@ -6301,6 +6306,7 @@ pub(super) fn bubble_context_menu(
     _has_interactive_card: bool,
     _display_sender: &str,
     pending_translate: bool,
+    lang: UiLang,
 ) -> Option<BubbleAction> {
     let ctx_menu_key = Id::new(BUBBLE_CTX_MENU_KEY);
     let open_time_key = Id::new(BUBBLE_CTX_OPEN_TIME_KEY);
@@ -6458,6 +6464,13 @@ pub(super) fn bubble_context_menu(
                             .clicked()
                     {
                         ui.ctx().copy_text(msg.text.clone());
+                        close_menu = true;
+                    }
+                    if !vanished
+                        && menu_item(ui, lucide::CHECK, lang.ctx_select_messages(), pal.text_primary)
+                            .clicked()
+                    {
+                        action = Some(BubbleAction::SelectMessage);
                         close_menu = true;
                     }
                     if !vanished {
