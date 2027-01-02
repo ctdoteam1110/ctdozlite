@@ -5,7 +5,27 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
-- Tìm kiếm trong hội thoại lưu lại kết quả và chỉ dựng các hàng gần vùng đang xem, giúp cuộn mượt hơn khi có nhiều tin nhắn khớp (#481).
+## [0.2.2-beta3] - 2027-01-02
+
+> **Bản thử nghiệm `v0.2.2-beta3`:** Hoàn thiện toàn bộ loạt sửa lỗi sau `v0.2.2-beta2`, bao gồm sửa treo app khi bấm Trung tâm trạng thái, làm mịn góc bo & khóa kích thước Cài đặt, gom thông báo thả cảm xúc cộng dồn + badge tim vector sắc nét, sửa tự khởi động lại bản Beta portable trên Windows, tối ưu tìm kiếm trong hội thoại 2.000 tin, chống bóp méo thumbnail ảnh siêu dài/rộng, i18n kênh cập nhật Beta và tách 3 module giao diện lớn.
+
+### Sửa lỗi & Cải tiến UI/UX
+
+- **Sửa treo cứng app khi nhấn Trung tâm trạng thái (`#521`, [PR #523](https://github.com/ctdoteam1110/ctdozlite/pull/523)):** Loại bỏ deadlock RwLock không reentrant khi gọi `ctx.cumulative_frame_nr()` bên trong `ctx.data_mut(...)`.
+- **Sửa góc nhọn & co giãn kích thước cửa sổ Cài đặt (`#522`, [PR #523](https://github.com/ctdoteam1110/ctdozlite/pull/523)):** Bo góc sidebar trái bên trong modal `12px`, khóa cứng kích thước khi chuyển tab và đồng bộ viền cửa sổ chính Windows sang bo góc `8px` khớp DWM.
+- **Gom thông báo thả cảm xúc cộng dồn & badge tim vector sắc nét (`#449`, [PR #524](https://github.com/ctdoteam1110/ctdozlite/pull/524)):** Gom nhiều lượt thả cảm xúc thành 1 thông báo duy nhất (vd `"Đtc đã thả 👍, 😮, 4 😆 vào tin nhắn của bạn"`) với bộ nhớ cộng dồn 60 giây và vẽ icon tim vector trắng không tràn viền ở thanh bên.
+- **Sửa tự cập nhật & khởi động lại bản Beta portable trên Windows (`#499`, [PR #524](https://github.com/ctdoteam1110/ctdozlite/pull/524)):** Dùng file hoán đổi theo PID tránh đụng `.exe.old` bị khóa, đồng thời gắn `CTDOZLITE_AFTER_UPDATE=1` và đóng tiến trình cũ cả khi rơi sang nhánh `Downloads`.
+- **Chống bóp méo thumbnail ảnh/video/trích dẫn tỉ lệ siêu dài hoặc rộng (`#519`, [PR #525](https://github.com/ctdoteam1110/ctdozlite/pull/525)):** Áp dụng `cover_uv_for` / `cover_uv` center-crop cho toàn bộ thumbnail ảnh đơn, video và trích dẫn.
+- **Bổ sung song ngữ VI/EN cho công tắc Kênh cập nhật Beta (`#469`, [PR #525](https://github.com/ctdoteam1110/ctdozlite/pull/525)).**
+
+### Hiệu năng & Kiến trúc
+
+- **Tối ưu tìm kiếm trong hội thoại dài (`#481`, [PR #520](https://github.com/ctdoteam1110/ctdozlite/pull/520)):** Tái sử dụng kết quả tìm kiếm theo revision và bỏ qua bố trí các hàng ngoài vùng nhìn thấy, giúp cuộn mượt kể cả khi có hàng nghìn tin khớp.
+- **Tách tiếp 3 module giao diện độc lập (`modals/settings.rs`, `messages/cards.rs`, `window_chrome.rs`) ([PR #516](https://github.com/ctdoteam1110/ctdozlite/pull/516), [PR #517](https://github.com/ctdoteam1110/ctdozlite/pull/517), [PR #518](https://github.com/ctdoteam1110/ctdozlite/pull/518)).**
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@mvanhorn](https://github.com/mvanhorn), [@ziq3](https://github.com/ziq3), [@kaiserdevondo](https://github.com/kaiserdevondo), [@Trinity030-dev](https://github.com/Trinity030-dev) và [@phanthanhsuong1207](https://github.com/phanthanhsuong1207) đã đóng góp PR và báo lỗi chi tiết cho `v0.2.2-beta3`.
 
 ## [0.2.2-beta2] - 2027-01-01
 
