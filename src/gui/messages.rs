@@ -2980,6 +2980,7 @@ pub(super) fn render_message_body(
                     let src = media_source_size(msg, Some([tw, th])).unwrap_or(Vec2::splat(1.0));
                     let disp = photo_display_size(src, max_text_width);
                     let img = egui::Image::new(tex)
+                        .uv(cover_uv_for(tw as f32, th as f32, disp.x / disp.y))
                         .fit_to_exact_size(disp)
                         .maintain_aspect_ratio(false)
                         .corner_radius(CornerRadius::same(12))
@@ -4071,13 +4072,17 @@ pub(super) fn render_video_thumb_block(
     let (thumb_w, img_h) = compute_video_thumb_size(src.x as usize, src.y as usize, max_text_width);
     let size = Vec2::new(thumb_w, img_h);
     let img_resp = match tex {
-        Some(tex) => ui.add(
-            egui::Image::new(tex)
-                .fit_to_exact_size(size)
-                .maintain_aspect_ratio(false)
-                .corner_radius(CornerRadius::same(8))
-                .sense(Sense::click()),
-        ),
+        Some(tex) => {
+            let [tw, th] = tex.size();
+            ui.add(
+                egui::Image::new(tex)
+                    .uv(cover_uv_for(tw as f32, th as f32, thumb_w / img_h))
+                    .fit_to_exact_size(size)
+                    .maintain_aspect_ratio(false)
+                    .corner_radius(CornerRadius::same(8))
+                    .sense(Sense::click()),
+            )
+        }
         None => {
             let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
             ui.painter()
@@ -7131,7 +7136,9 @@ pub(super) fn render_quote_block_with_media(
                 ui.painter()
                     .rect_filled(bar_rect, CornerRadius::same(2), bar_col);
                 if let Some(ref tex) = thumb_tex {
+                    let [tw, th] = tex.size();
                     let thumb_img = egui::Image::new(tex)
+                        .uv(cover_uv(tw as f32, th as f32))
                         .fit_to_exact_size(Vec2::splat(36.0))
                         .maintain_aspect_ratio(false)
                         .corner_radius(CornerRadius::same(5))

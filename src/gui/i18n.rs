@@ -96,6 +96,24 @@ impl UiLang {
         self.pick("Cập nhật", "Updates")
     }
 
+    pub const fn settings_update_channel_header(self) -> &'static str {
+        self.pick("Kênh cập nhật", "Update channel")
+    }
+
+    pub const fn settings_update_beta_label(self) -> &'static str {
+        self.pick(
+            "Nhận bản cập nhật thử nghiệm (Beta)",
+            "Receive beta / preview releases",
+        )
+    }
+
+    pub const fn settings_update_beta_desc(self) -> &'static str {
+        self.pick(
+            "Bao gồm các bản dựng thử nghiệm trước khi phát hành chính thức",
+            "Include prerelease beta builds before official stable releases",
+        )
+    }
+
     pub const fn nav_messages(self) -> &'static str {
         self.pick("Tin nhắn", "Messages")
     }

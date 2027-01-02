@@ -4533,7 +4533,7 @@ impl ZaloGuiApp {
                                             settings_section_header(
                                                 ui,
                                                 inner_w,
-                                                "Kênh cập nhật",
+                                                lang.settings_update_channel_header(),
                                                 None,
                                                 None,
                                                 pal,
@@ -4544,8 +4544,8 @@ impl ZaloGuiApp {
                                                 if settings_toggle_row(
                                                     ui,
                                                     card_w,
-                                                    "Nhận bản cập nhật thử nghiệm",
-                                                    Some("Bao gồm các bản dựng thử nghiệm trước khi phát hành chính thức"),
+                                                    lang.settings_update_beta_label(),
+                                                    Some(lang.settings_update_beta_desc()),
                                                     &mut self.settings.receive_beta_updates,
                                                     pal,
                                                 )
