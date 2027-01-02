@@ -79,6 +79,8 @@ pub mod group_watch;
 pub mod tui;
 pub mod ui;
 pub mod unread;
+/// Pure-Rust in-app MP4 (H.264 + AAC) video playback engine.
+pub mod video_player;
 pub mod voip_log;
 pub mod zproto_host;
 

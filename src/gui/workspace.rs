@@ -12106,6 +12106,7 @@ impl ZaloGuiApp {
                                         && std::fs::metadata(&temp_path).map(|m| m.len() > 0).unwrap_or(false);
                                     let cached_path = if is_cached { Some(temp_path.clone()) } else { None };
 
+                                    self.video_playback = None;
                                     self.video_player = Some(VideoPlayerModal {
                                         url: url.clone(),
                                         title,
@@ -12114,14 +12115,11 @@ impl ZaloGuiApp {
                                         thumb_key,
                                         is_downloaded: is_cached,
                                         is_downloading: !is_cached,
-                                        play_on_download: !is_cached,
                                         cached_path,
                                     });
 
-                                    if is_cached {
-                                        let _ = open_external_url(temp_path.to_str().unwrap_or(&url));
-                                        self.show_toast("🎬 Đang phát video bằng Windows Media Player…");
-                                    } else if !url.is_empty()
+                                    if !is_cached
+                                        && !url.is_empty()
                                         && (url.starts_with("http://") || url.starts_with("https://"))
                                     {
                                         self.show_toast("⏳ Đang tải video để phát…");

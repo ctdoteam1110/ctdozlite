@@ -65,6 +65,8 @@ ctdozlite-native-video-codec = { path = "crates/native-video-codec" }
 ctdozlite-native-video-ingress = { path = "crates/native-video-ingress" }
 emojis = "0.9"
 ctdozlite-native-video-capture = { path = "crates/native-video-capture" }
+mp4 = "0.14"
+symphonia = { version = "0.5", default-features = false, features = ["aac"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Direct X11 image clipboard ownership so large PNG copies stay alive without xclip INCR stalls (#420; already in the tree via egui-winit).

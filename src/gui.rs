@@ -1544,6 +1544,13 @@ struct MapViewerModal {
     time: String,
 }
 
+pub(crate) struct VideoPlaybackRuntime {
+    pub path: std::path::PathBuf,
+    pub player: crate::video_player::NativeVideoPlayer,
+    pub texture: Option<egui::TextureHandle>,
+    pub last_seq: u64,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct VideoPlayerModal {
     pub url: String,
@@ -1553,7 +1560,6 @@ pub(crate) struct VideoPlayerModal {
     pub thumb_key: Option<String>,
     pub is_downloaded: bool,
     pub is_downloading: bool,
-    pub play_on_download: bool,
     pub cached_path: Option<std::path::PathBuf>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2951,6 +2957,9 @@ pub struct ZaloGuiApp {
     next_print_request_id: u64,
     map_viewer: Option<MapViewerModal>,
     pub(crate) video_player: Option<VideoPlayerModal>,
+    pub(crate) video_playback: Option<VideoPlaybackRuntime>,
+    pub(crate) video_volume: f32,
+    pub(crate) video_muted: bool,
 
     info_drawer_open: bool,
     sidebar_collapsed: bool,
@@ -3948,6 +3957,9 @@ impl ZaloGuiApp {
             next_print_request_id: 0,
             map_viewer: None,
             video_player: None,
+            video_playback: None,
+            video_volume: 1.0,
+            video_muted: false,
             status_msg: "Trực tuyến · Sẵn sàng".into(),
             info_drawer_open: loaded_settings.info_drawer_open,
             sidebar_collapsed: loaded_settings.sidebar_collapsed,
