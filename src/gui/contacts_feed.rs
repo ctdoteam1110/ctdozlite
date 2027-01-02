@@ -261,9 +261,10 @@ impl ZaloGuiApp {
 
                                         let mut available_labels: Vec<String> = self
                                             .settings
-                                            .thread_labels
-                                            .values()
-                                            .cloned()
+                                            .custom_labels
+                                            .iter()
+                                            .map(|l| l.name.clone())
+                                            .chain(self.settings.thread_labels.values().cloned())
                                             .collect();
                                         available_labels.sort();
                                         available_labels.dedup();

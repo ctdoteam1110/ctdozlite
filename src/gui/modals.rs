@@ -1,5 +1,6 @@
 use super::*;
 
+mod labels;
 mod settings;
 
 fn settings_btn_fill_secondary(pal: &ThemePalette) -> Color32 {
@@ -6979,14 +6980,7 @@ impl ZaloGuiApp {
                 {
                     return None;
                 }
-                let cat_dot = label_opt.map(|lbl| match lbl {
-                    "Khách hàng" => Color32::from_rgb(239, 68, 68),
-                    "Gia đình" => Color32::from_rgb(34, 197, 94),
-                    "Công việc" => Color32::from_rgb(249, 115, 22),
-                    "Bạn bè" => Color32::from_rgb(168, 85, 247),
-                    "Trả lời sau" => Color32::from_rgb(234, 179, 8),
-                    _ => Color32::from_rgb(59, 130, 246),
-                });
+                let cat_dot = label_opt.map(|lbl| self.settings.label_color(lbl));
                 let last_ts_ms = t
                     .messages
                     .last()
@@ -7178,17 +7172,16 @@ impl ZaloGuiApp {
                                 {
                                     self.forward_category = None;
                                 }
-                                for cat in [
-                                    "Khách hàng",
-                                    "Gia đình",
-                                    "Công việc",
-                                    "Bạn bè",
-                                    "Trả lời sau",
-                                    "Đồng nghiệp",
-                                ] {
-                                    let is_cur = self.forward_category.as_deref() == Some(cat);
-                                    if ui.selectable_label(is_cur, cat).clicked() {
-                                        self.forward_category = Some(cat.to_string());
+                                let cats: Vec<String> = self
+                                    .settings
+                                    .custom_labels
+                                    .iter()
+                                    .map(|l| l.name.clone())
+                                    .collect();
+                                for cat in cats {
+                                    let is_cur = self.forward_category.as_deref() == Some(cat.as_str());
+                                    if ui.selectable_label(is_cur, &cat).clicked() {
+                                        self.forward_category = Some(cat);
                                     }
                                 }
                             });

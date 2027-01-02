@@ -2244,6 +2244,7 @@ impl ZaloGuiApp {
                                 }
                                 let other_modal_open = self.phone_modal_open
                                     || self.folder_modal_open
+                                    || self.label_modal_open
                                     || self.settings_modal_open
                                     || self.poll_detail_modal.is_some()
                                     || self.image_viewer.is_some()
@@ -3322,6 +3323,8 @@ impl ZaloGuiApp {
                     AssignFolder(String, String, bool),
                     /// Mở hộp thoại quản lý Chat Folders.
                     OpenFolderModal,
+                    /// Mở hộp thoại quản lý Phân loại hội thoại (#447).
+                    OpenLabelModal,
                 }
                 let mut pending_ctx_action: Option<ThreadCtxAction> = None;
                 let now_unix = crate::login::unix_now() as i64;
@@ -3923,14 +3926,7 @@ impl ZaloGuiApp {
                                     }
                                 }
                                 if let Some(ref lbl) = cur_label {
-                                    let tag_col = match lbl.as_str() {
-                                        "Khách hàng" => Color32::from_rgb(239, 68, 68),
-                                        "Gia đình" => Color32::from_rgb(34, 197, 94),
-                                        "Công việc" => Color32::from_rgb(249, 115, 22),
-                                        "Bạn bè" => Color32::from_rgb(168, 85, 247),
-                                        "Trả lời sau" => Color32::from_rgb(234, 179, 8),
-                                        _ => Color32::from_rgb(59, 130, 246),
-                                    };
+                                    let tag_col = self.settings.label_color(lbl);
                                     ui.painter().circle_filled(
                                         Pos2::new(text_left - 8.0, row_rect.top() + 39.5),
                                         3.5,
@@ -4269,27 +4265,23 @@ impl ZaloGuiApp {
                                         .size(12.5)
                                         .color(pal.text_primary),
                                     |ui| {
-                                        style_context_menu(ui, pal, 156.0);
-                                        let categories = [
-                                            ("Khách hàng", Color32::from_rgb(239, 68, 68)),
-                                            ("Gia đình", Color32::from_rgb(34, 197, 94)),
-                                            ("Công việc", Color32::from_rgb(249, 115, 22)),
-                                            ("Bạn bè", Color32::from_rgb(168, 85, 247)),
-                                            ("Trả lời sau", Color32::from_rgb(234, 179, 8)),
-                                            ("Đồng nghiệp", Color32::from_rgb(59, 130, 246)),
-                                        ];
-                                        for (cat_name, dot_col) in categories {
-                                            let is_cur = cur_label.as_deref() == Some(cat_name);
+                                        style_context_menu(ui, pal, 172.0);
+                                        let categories = self.settings.custom_labels.clone();
+                                        for cat in categories {
+                                            let dot_col = Color32::from_rgb(
+                                                cat.color[0],
+                                                cat.color[1],
+                                                cat.color[2],
+                                            );
+                                            let is_cur =
+                                                cur_label.as_deref() == Some(cat.name.as_str());
                                             if context_menu_color_dot_item(
-                                                ui, cat_name, dot_col, is_cur, pal,
+                                                ui, &cat.name, dot_col, is_cur, pal,
                                             )
                                             .clicked()
                                             {
-                                                let next_lbl = if is_cur {
-                                                    None
-                                                } else {
-                                                    Some(cat_name.to_string())
-                                                };
+                                                let next_lbl =
+                                                    if is_cur { None } else { Some(cat.name) };
                                                 pending_ctx_action =
                                                     Some(ThreadCtxAction::SetLabel(
                                                         tid_cl.clone(),
@@ -4314,6 +4306,20 @@ impl ZaloGuiApp {
                                                 );
                                                 ui.close();
                                             }
+                                        }
+                                        context_menu_divider(ui, pal);
+                                        if context_menu_item(
+                                            ui,
+                                            Some(lucide::SLIDERS),
+                                            "Quản lý phân loại…",
+                                            pal,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            pending_ctx_action =
+                                                Some(ThreadCtxAction::OpenLabelModal);
+                                            ui.close();
                                         }
                                     },
                                 );
@@ -4895,6 +4901,11 @@ impl ZaloGuiApp {
                         }
                         ThreadCtxAction::OpenFolderModal => {
                             self.folder_modal_open = true;
+                        }
+                        ThreadCtxAction::OpenLabelModal => {
+                            self.label_modal_open = true;
+                            self.label_modal_editing_idx = None;
+                            self.label_modal_error = None;
                         }
                         ThreadCtxAction::ToggleUnread(tid, is_group, unread) => {
                             let mut sync_server = true;
@@ -10195,6 +10206,7 @@ impl ZaloGuiApp {
                         || self.saved_modal_open
                         || self.reminder_modal_open
                         || self.folder_modal_open
+                        || self.label_modal_open
                         || self.forward_msg.is_some()
                         || self.mention_profile_sheet.is_some()
                         || self.image_viewer.is_some()
@@ -10718,6 +10730,7 @@ impl ZaloGuiApp {
                                                 || self.saved_modal_open
                                                 || self.reminder_modal_open
                                                 || self.folder_modal_open
+                                                || self.label_modal_open
                                                 || self.forward_msg.is_some()
                                                 || self.mention_profile_sheet.is_some()
                                                 || self.image_viewer.is_some()
@@ -16017,6 +16030,7 @@ impl ZaloGuiApp {
         self.render_reminder_ui(ctx, pal);
         self.render_edit_history_modal(ctx, pal);
         self.render_folder_modal(ctx, pal);
+        self.render_label_manager_modal(ctx, pal);
         self.render_excel_paste_modal(ctx, pal);
         self.render_settings_modal(ctx, pal);
         self.render_hidden_pin_modal(ctx, pal);
