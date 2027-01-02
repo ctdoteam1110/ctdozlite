@@ -11513,16 +11513,16 @@ impl ZaloGuiApp {
                     let at_bottom = (available_offset_y <= 0.0 && jump_index.is_none())
                         || post_offset_y >= max_scroll_offset - 1.0;
                     let mut search_sync_y = None;
+                    // Row heights were reset: the next pass restores the anchored message by key,
+                    // since its old offset can exceed the estimated height of its row.
+                    let mut search_restore_next = false;
                     if let Some(result) = self.chat_search_result.as_mut() {
                         let layout = &mut result.layout;
                         let user_scrolled = (post_offset_y - rendered_offset_y).abs() > 0.5;
                         if !force_snap && !jump_scroll_pending {
                             if search_metrics_changed && !layout.stuck_to_bottom {
-                                if let Some(target) = layout.anchor_restore_target() {
-                                    if (target.scroll_y - post_offset_y).abs() > 0.5 {
-                                        search_sync_y = Some(target.scroll_y);
-                                    }
-                                }
+                                search_restore_next = layout.anchor_restore_target().is_some();
+                                layout.pending_anchor_restore = search_restore_next;
                             } else if !at_bottom && !user_scrolled && search_delta_above.abs() > 0.5
                             {
                                 if let Some(target) = search_restored_anchor {
@@ -11541,7 +11541,8 @@ impl ZaloGuiApp {
                             }
                         }
                     }
-                    let resync_y = if search_sync_y.is_some()
+                    let resync_y = if search_restore_next
+                        || search_sync_y.is_some()
                         || effective_initial_offset_y.is_some()
                     {
                         None
@@ -11558,6 +11559,12 @@ impl ZaloGuiApp {
                     if force_snap {
                         self.force_scroll_to_bottom = false;
                     }
+                    if search_restore_next {
+                        ctx.request_discard("chat_search_anchor_restore");
+                        if !ctx.will_discard() {
+                            ctx.request_repaint();
+                        }
+                    }
                     if let Some(target_y) = search_sync_y.or(resync_y) {
                         sync_chat_scroll_bottom_pass(
                             ctx,
@@ -11567,7 +11574,7 @@ impl ZaloGuiApp {
                         );
                     }
                     let effective_offset_y = search_sync_y.or(resync_y).unwrap_or(post_offset_y);
-                    if search_sync_y.is_none() {
+                    if search_sync_y.is_none() && !search_restore_next {
                         if let Some(result) = self.chat_search_result.as_mut() {
                             let layout = &mut result.layout;
                             let eff_at_bottom = (available_offset_y <= 0.0 && jump_index.is_none())

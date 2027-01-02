@@ -331,6 +331,40 @@ pub fn search_frames() {
     screen_width.set(1280.0);
     for _ in 0..4 { frame(&mut app); }
 
+    // Start deep inside a tall message with measured tall messages above it, so resetting the
+    // heights moves it out of the drawn range: a resize must return to the same place in it.
+    let tall_idx = app.threads[0].messages.iter().position(|m| m.id == top_num.to_string()).unwrap();
+    for msg in &mut app.threads[0].messages[tall_idx - 5..=tall_idx] {
+        msg.text.push_str(&"\ndòng cao".repeat(40));
+    }
+    let scroll = |app: &mut ZaloGuiApp, delta: f32| {
+        events.replace(vec![
+            egui::Event::PointerMoved(Pos2::new(700., 400.)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0., delta),
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        for _ in 0..60 { frame(app); }
+    };
+    for _ in 0..10 { scroll(&mut app, 400.); }
+    for _ in 0..40 {
+        let (y, tag) = top_visible(&frame_items(&mut app));
+        if tag == top_tag && y < -100. { break; }
+        scroll(&mut app, -200.);
+    }
+    let (tall_y, tall_tag) = top_visible(&frame_items(&mut app));
+    assert_eq!(tall_tag, top_tag, "expected to start inside the tall message");
+    for width in [760.0, 1280.0] {
+        screen_width.set(width);
+        let mut after = top_visible(&frame_items(&mut app));
+        for _ in 0..6 { after = top_visible(&frame_items(&mut app)); }
+        assert_eq!(after.1, tall_tag, "resize to {width} jumped from {tall_tag} to {}", after.1);
+        assert!((after.0 - tall_y).abs() <= 2.0, "resize to {width} shifted y: {tall_y} -> {}", after.0);
+    }
+    assert_steady(&mut app, "tall message steady after resize");
+
     // Sticking to the bottom keeps working when new matching messages arrive.
     events.replace(vec![
         egui::Event::PointerMoved(Pos2::new(900., 400.)),
