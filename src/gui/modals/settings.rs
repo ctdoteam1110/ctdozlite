@@ -75,6 +75,8 @@ impl ZaloGuiApp {
         let mut switch_to_uin: Option<String> = None;
         let mut add_new_account = false;
 
+        let inner_win_w = (win_w - 2.0).max(260.0);
+        let inner_win_h = (win_h - 2.0).max(240.0);
         egui::Window::new("settings_window_modal")
             .order(egui::Order::Foreground)
             .title_bar(false)
@@ -82,6 +84,8 @@ impl ZaloGuiApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .fixed_size(Vec2::new(win_w, win_h))
+            .min_size(Vec2::new(win_w, win_h))
+            .max_size(Vec2::new(win_w, win_h))
             .frame(
                 egui::Frame::NONE
                     .fill(pal.bg_chat_canvas)
@@ -93,9 +97,11 @@ impl ZaloGuiApp {
                         spread: 6,
                         color: Color32::from_black_alpha(160),
                     })
-                    .inner_margin(Margin::ZERO),
+                    .inner_margin(Margin::same(1)),
             )
             .show(ctx, |ui| {
+                ui.set_min_size(Vec2::new(inner_win_w, inner_win_h));
+                ui.set_max_size(Vec2::new(inner_win_w, inner_win_h));
                 {
                     let v = ui.visuals_mut();
                     let r = CornerRadius::same(8);
@@ -126,10 +132,16 @@ impl ZaloGuiApp {
 
                     egui::Frame::NONE
                         .fill(pal.bg_sidebar)
+                        .corner_radius(CornerRadius {
+                            nw: 11,
+                            sw: 11,
+                            ne: 0,
+                            se: 0,
+                        })
                         .inner_margin(Margin::ZERO)
                         .show(ui, |ui| {
                             ui.set_width(sidebar_w);
-                            ui.set_height(win_h);
+                            ui.set_height(inner_win_h);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                                 let (hdr_r, _) = ui.allocate_exact_size(
@@ -148,7 +160,7 @@ impl ZaloGuiApp {
                                     Stroke::new(1.0_f32, hairline_col),
                                 );
 
-                                let nav_scroll_h = (win_h - header_h - footer_h).max(120.0);
+                                let nav_scroll_h = (inner_win_h - header_h - footer_h).max(120.0);
                                 let tab_w = (sidebar_w - 20.0).max(120.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("settings_sidebar_tabs_scroll")
@@ -315,15 +327,21 @@ impl ZaloGuiApp {
                         });
 
                     let (div_r, _) =
-                        ui.allocate_exact_size(Vec2::new(1.0, win_h), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(1.0, inner_win_h), Sense::hover());
                     ui.painter().line_segment(
                         [div_r.center_top(), div_r.center_bottom()],
                         Stroke::new(1.0_f32, pal.border),
                     );
 
-                    let content_w = (win_w - sidebar_w - 1.0).max(200.0);
+                    let content_w = (inner_win_w - sidebar_w - 1.0).max(200.0);
                     egui::Frame::NONE
-                        .fill(pal.bg_chat_canvas)
+                        .fill(Color32::TRANSPARENT)
+                        .corner_radius(CornerRadius {
+                            nw: 0,
+                            sw: 0,
+                            ne: 11,
+                            se: 11,
+                        })
                         .inner_margin(Margin::ZERO)
                         .show(ui, |ui| {
                             {
@@ -333,8 +351,10 @@ impl ZaloGuiApp {
                                 s.button_padding = Vec2::new(10.0, 6.0);
                                 s.slider_width = 160.0;
                             }
-                            ui.set_width(content_w);
-                            ui.set_height(win_h);
+                            ui.set_min_width(content_w);
+                            ui.set_max_width(content_w);
+                            ui.set_min_height(inner_win_h);
+                            ui.set_max_height(inner_win_h);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                                 let (chdr_r, _) = ui.allocate_exact_size(
@@ -401,7 +421,7 @@ impl ZaloGuiApp {
                                     Stroke::new(1.0_f32, hairline_col),
                                 );
 
-                                let body_h = (win_h - header_h).max(160.0);
+                                let body_h = (inner_win_h - header_h).max(160.0);
                                 let inner_w =
                                     (content_w - content_pad_x * 2.0 - 12.0).max(220.0);
                                 let card_w = (inner_w - 32.0).max(180.0);
