@@ -1691,6 +1691,7 @@ impl ZaloGuiApp {
                         .on_hover_text(lang.nav_messages())
                         .clicked()
                     {
+                        self.extension_active_tab = None;
                         self.feed_modal_open = false;
                         self.contacts_view_open = false;
                         self.thread_filter = ThreadFilter::All;
@@ -1739,6 +1740,7 @@ impl ZaloGuiApp {
                         .on_hover_text(lang.nav_contacts_tooltip(direct_cnt, group_cnt))
                         .clicked()
                     {
+                        self.extension_active_tab = None;
                         self.feed_modal_open = false;
                         self.contacts_view_open = !self.contacts_view_open;
                     }
@@ -1781,6 +1783,7 @@ impl ZaloGuiApp {
                         .on_hover_text(lang.nav_cloud())
                         .clicked()
                     {
+                        self.extension_active_tab = None;
                         self.feed_modal_open = false;
                         self.contacts_view_open = false;
                         if let Some((cidx, cthread)) = self
@@ -1839,9 +1842,74 @@ impl ZaloGuiApp {
                         .on_hover_text(lang.nav_feed())
                         .clicked()
                     {
+                        self.extension_active_tab = None;
                         self.contacts_view_open = false;
                         self.feed_modal_open = true;
                         self.trigger_feed_timeline_load();
+                    }
+
+                    let ext_tabs: Vec<(String, String, String, String)> = self
+                        .extension_registry
+                        .active_sidebar_tabs()
+                        .into_iter()
+                        .map(|(eid, t)| {
+                            (
+                                eid.to_string(),
+                                t.id.clone(),
+                                t.title.clone(),
+                                t.icon.clone(),
+                            )
+                        })
+                        .collect();
+                    for (eid, tid, ttitle, ticon) in ext_tabs {
+                        ui.add_space(6.0);
+                        let is_ext_active = self
+                            .extension_active_tab
+                            .as_ref()
+                            .is_some_and(|(ae, at)| ae == &eid && at == &tid);
+                        let (erect, eresp) =
+                            ui.allocate_exact_size(Vec2::new(42.0, 42.0), Sense::click());
+                        if is_ext_active {
+                            ui.painter().rect_filled(
+                                erect,
+                                CornerRadius::same(11),
+                                pal.primary.linear_multiply(0.18),
+                            );
+                            let pill = Rect::from_min_size(
+                                Pos2::new(erect.left() - 6.0, erect.center().y - 10.0),
+                                Vec2::new(3.5, 20.0),
+                            );
+                            ui.painter()
+                                .rect_filled(pill, CornerRadius::same(2), pal.primary);
+                        } else if eresp.hovered() {
+                            ui.painter()
+                                .rect_filled(erect, CornerRadius::same(11), pal.bg_hover);
+                        }
+                        let glyph = match ticon.as_str() {
+                            "gamepad" => lucide::SPARKLES,
+                            "settings" => lucide::SETTINGS,
+                            _ => lucide::SLIDERS,
+                        };
+                        draw_lucide_icon(
+                            ui.painter(),
+                            erect.center(),
+                            glyph,
+                            18.0,
+                            if is_ext_active {
+                                pal.primary_hover
+                            } else {
+                                pal.text_secondary
+                            },
+                        );
+                        if eresp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(&ttitle)
+                            .clicked()
+                        {
+                            self.contacts_view_open = false;
+                            self.feed_modal_open = false;
+                            self.extension_active_tab = Some((eid, tid));
+                        }
                     }
 
                     // Push bottom actions to the bottom of the Left Rail
@@ -8342,7 +8410,11 @@ impl ZaloGuiApp {
                             ext.resolved_runtime.clone(),
                             ext.root_dir.clone(),
                         ) {
-                            if !host.is_running(&active_ext_id) {
+                            let is_crashed = matches!(
+                                self.extension_statuses.get(&active_ext_id),
+                                Some(crate::extension_host::ExtensionRuntimeStatus::Crashed(_))
+                            );
+                            if !host.is_running(&active_ext_id) && !is_crashed {
                                 host.ensure_started(
                                     active_ext_id.clone(),
                                     root,
@@ -8370,6 +8442,7 @@ impl ZaloGuiApp {
                             .stroke(Stroke::new(1.0_f32, pal.border))
                             .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     if ui
                                         .small_button("← Quay lại Zalo")
@@ -8415,6 +8488,7 @@ impl ZaloGuiApp {
                             if let Some(host) = &self.extension_host {
                                 host.stop_extension(&active_ext_id);
                             }
+                            self.extension_statuses.remove(&active_ext_id);
                             self.extension_ui_trees
                                 .retain(|(eid, _), _| eid != &active_ext_id);
                         }

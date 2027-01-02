@@ -1,0 +1,15 @@
+[package]
+name = "ctdozlite-board-games"
+version = "1.0.0"
+edition = "2021"
+description = "Zero-bloat Tier-2 sidecar board games plugin (Caro, Chess, Xiangqi) for ctdozlite"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

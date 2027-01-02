@@ -1,0 +1,42 @@
+{
+  "manifest_version": 1,
+  "id": "board-games",
+  "name": "Cờ Bàn P2P",
+  "version": "1.0.0",
+  "author": "ctdozlite",
+  "description": "Plugin cờ Tier-2 độc lập (+0 KB vào app chính): Caro 15x15, Cờ Vua 8x8, Cờ Tướng 9x10 kèm gửi nước đi vào ô chat Zalo.",
+  "tier": "sidecar",
+  "permissions": [
+    "ui.tab",
+    "ui.toast",
+    "chat.send_draft",
+    "storage.local"
+  ],
+  "contributes": {
+    "sidebar_tabs": [
+      {
+        "id": "main",
+        "title": "Cờ Bàn",
+        "icon": "gamepad"
+      }
+    ],
+    "slash_commands": [
+      {
+        "name": "caro",
+        "description": "Mở bàn cờ Caro 15x15"
+      },
+      {
+        "name": "covua",
+        "description": "Mở bàn Cờ Vua 8x8"
+      },
+      {
+        "name": "cotuong",
+        "description": "Mở bàn Cờ Tướng 9x10"
+      }
+    ]
+  },
+  "runtime": {
+    "command": "./bin/ctdozlite-board-games",
+    "args": []
+  }
+}
