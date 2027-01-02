@@ -14039,13 +14039,18 @@ impl ZaloGuiApp {
 
         if !self.is_window_maximized(ctx) {
             let screen = ctx.content_rect();
+            let border_radius = if cfg!(target_os = "windows") {
+                CornerRadius::same(8)
+            } else {
+                CornerRadius::ZERO
+            };
             ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 Id::new("window_border_overlay"),
             ))
             .rect_stroke(
                 screen.shrink(0.5),
-                CornerRadius::ZERO,
+                border_radius,
                 Stroke::new(1.0_f32, pal.border),
                 egui::StrokeKind::Middle,
             );

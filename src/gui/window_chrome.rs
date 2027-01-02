@@ -1931,10 +1931,11 @@ impl ZaloGuiApp {
                                     self.status_center_open = !self.status_center_open;
                                     if self.status_center_open {
                                         self.sync_popover_open = false;
+                                        let opened_frame = ctx.cumulative_frame_nr();
                                         ctx.data_mut(|d| {
                                             d.insert_temp(
                                                 Id::new("status_center_opened_frame"),
-                                                ctx.cumulative_frame_nr(),
+                                                opened_frame,
                                             );
                                         });
                                     }
@@ -1984,10 +1985,11 @@ impl ZaloGuiApp {
                                     self.status_center_open = !self.status_center_open;
                                     if self.status_center_open {
                                         self.sync_popover_open = false;
+                                        let opened_frame = ctx.cumulative_frame_nr();
                                         ctx.data_mut(|d| {
                                             d.insert_temp(
                                                 Id::new("status_center_opened_frame"),
-                                                ctx.cumulative_frame_nr(),
+                                                opened_frame,
                                             );
                                         });
                                     }
