@@ -115,19 +115,47 @@ pub fn search_frames() {
     app.in_chat_search_open = true;
     let pal = app.palette();
     let events = std::cell::RefCell::new(Vec::new());
-    let frame = |app: &mut ZaloGuiApp| {
+    let screen_width = std::cell::Cell::new(1280.0_f32);
+    let frame_items = |app: &mut ZaloGuiApp| {
         let raw = egui::RawInput {
             events: events.take(),
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(screen_width.get(), 800.))),
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw, |ui| app.render_chat_workspace(ui, &pal));
         out.textures_delta.clear();
+        let min_x = app.settings.sidebar_width.unwrap_or(350.) + 62.;
         out.shapes.iter().filter_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.pos.x > app.settings.sidebar_width.unwrap_or(350.) + 62.
-                && s.clip_rect.intersects(t.visual_bounding_rect()) => Some(t.galley.text().to_owned()),
+            egui::Shape::Text(t) if t.pos.x > min_x
+                && s.clip_rect.intersects(t.visual_bounding_rect()) => Some((t.pos.y, t.galley.text().to_owned())),
             _ => None
         }).collect::<Vec<_>>()
+    };
+    let frame = |app: &mut ZaloGuiApp| {
+        frame_items(app).into_iter().map(|(_, text)| text).collect::<Vec<_>>()
+    };
+    let top_visible = |items: &[(f32, String)]| -> (f32, String) {
+        let (y, text) = items
+            .iter()
+            .filter(|(_, text)| text.contains("Thanh toán cuối tháng #"))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .expect("expected a visible search message");
+        let tag = text
+            .split("Thanh toán cuối tháng #")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("expected message tag");
+        (*y, format!("#{tag}"))
+    };
+    let assert_steady = |app: &mut ZaloGuiApp, label: &str| {
+        for _ in 0..4 { frame(app); }
+        for _ in 0..5 {
+            MATCHES.store(0, Relaxed);
+            ROWS.store(0, Relaxed);
+            frame(app);
+            let work = (MATCHES.load(Relaxed), ROWS.load(Relaxed));
+            assert!(work.0 == 0 && work.1 <= 80, "{label}: {work:?} (matches, layouts)");
+        }
     };
     for (query, count) in [("thanh toán", 2000), ("cuoi thang", 2000), ("hoanphi", 0)] {
         app.in_chat_search_query = query.into();
@@ -176,5 +204,150 @@ pub fn search_frames() {
     for _ in 0..12 { frame(&mut app); }
     assert!(!app.quote_jump.as_ref().unwrap().scroll_pending);
     assert!(frame(&mut app).iter().any(|s| s.contains("#1000")));
+
+    // Varying-height rows: verify revision bumps, inserts, and removals above the viewport
+    // keep the top message and its sub-row offset anchored.
+    app.quote_jump = None;
+    app.in_chat_search_query = "thanh toán".into();
+    for (idx, msg) in app.threads[0].messages.iter_mut().enumerate() {
+        let n = idx + 1;
+        let mut text = format!("Thanh toán cuối tháng #{n:04}");
+        match idx % 5 {
+            0 => text.push_str("\ndòng hai\ndòng ba\ndòng bốn\ndòng năm"),
+            2 => text.push_str("\ndòng hai\ndòng ba"),
+            _ => {}
+        }
+        msg.text = text;
+    }
+    for _ in 0..6 { frame(&mut app); }
+    for delta in [20_000., -19.] {
+        events.replace(vec![
+            egui::Event::PointerMoved(Pos2::new(900., 400.)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0., delta),
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        // Wheel scrolling is smoothed, so let it settle before comparing positions.
+        for _ in 0..60 { frame(&mut app); }
+    }
+    assert_steady(&mut app, "middle steady before rebuild");
+    let (top_y, top_tag) = top_visible(&frame_items(&mut app));
+    let top_num: usize = top_tag.trim_start_matches('#').parse().unwrap();
+    assert!(top_num > 100 && top_num < 1900, "expected middle row, got {top_tag}");
+
+    // Advance revision with unchanged matches (periodic compaction path).
+    app.compact_session_memory();
+    let (after_compact_y, after_compact_tag) = top_visible(&frame_items(&mut app));
+    assert_eq!(after_compact_tag, top_tag, "compaction jumped from {top_tag} to {after_compact_tag}");
+    assert!((after_compact_y - top_y).abs() <= 1.0, "compaction shifted y: {top_y} -> {after_compact_y}");
+    let _ = app.threads.as_mut_slice();
+    let (after_rev_y, after_rev_tag) = top_visible(&frame_items(&mut app));
+    assert_eq!(after_rev_tag, top_tag, "revision bump jumped from {top_tag} to {after_rev_tag}");
+    assert!((after_rev_y - top_y).abs() <= 1.0, "revision bump shifted y: {top_y} -> {after_rev_y}");
+    assert_steady(&mut app, "middle steady after revision bump");
+
+    // Insert tall matching messages both far above and immediately above the viewport.
+    let top_idx = app.threads[0]
+        .messages
+        .iter()
+        .position(|m| m.id == top_num.to_string())
+        .unwrap();
+    for k in 0..10 {
+        app.threads[0].messages.insert(0, ChatMessage {
+            id: format!("ins_far_{k}"),
+            sender: "Peer".into(),
+            ts: 1_699_999_000_000 + k as i64 * 1000,
+            text: format!("Thanh toán cuối tháng #ins_far_{k}\ndòng thêm hai\ndòng thêm ba\ndòng thêm bốn"),
+            ..Default::default()
+        });
+    }
+    let near_insert_at = top_idx + 10 - 2;
+    let base_ts = app.threads[0].messages[near_insert_at].ts;
+    for k in 0..4 {
+        app.threads[0].messages.insert(near_insert_at, ChatMessage {
+            id: format!("ins_near_{k}"),
+            sender: "Peer".into(),
+            ts: base_ts - (4 - k as i64),
+            text: format!("Thanh toán cuối tháng #ins_near_{k}\ndòng gần hai\ndòng gần ba\ndòng gần bốn\ndòng gần năm"),
+            ..Default::default()
+        });
+    }
+    let mut after_ins = top_visible(&frame_items(&mut app));
+    for _ in 0..3 { after_ins = top_visible(&frame_items(&mut app)); }
+    assert_eq!(after_ins.1, top_tag, "insert above viewport jumped from {top_tag} to {}", after_ins.1);
+    assert!((after_ins.0 - top_y).abs() <= 1.0, "insert above viewport shifted y: {top_y} -> {}", after_ins.0);
+    assert_steady(&mut app, "middle steady after insert above");
+
+    // Remove matching messages both immediately above and far above the viewport.
+    let cur_top_idx = app.threads[0]
+        .messages
+        .iter()
+        .position(|m| m.id == top_num.to_string())
+        .unwrap();
+    app.threads[0].messages.drain(cur_top_idx - 6..cur_top_idx - 1);
+    app.threads[0].messages.drain(0..15);
+    let mut after_rem = top_visible(&frame_items(&mut app));
+    for _ in 0..3 { after_rem = top_visible(&frame_items(&mut app)); }
+    assert_eq!(after_rem.1, top_tag, "remove above viewport jumped from {top_tag} to {}", after_rem.1);
+    assert!((after_rem.0 - top_y).abs() <= 1.0, "remove above viewport shifted y: {top_y} -> {}", after_rem.0);
+    assert_steady(&mut app, "middle steady after remove above");
+
+    // Mutate a row right below the top message and verify its height updates instead of staying stale.
+    let next_tag = format!("#{:04}", top_num + 1);
+    let after_next_tag = format!("#{:04}", top_num + 2);
+    let y_of = |items: &[(f32, String)], needle: &str| -> f32 {
+        items
+            .iter()
+            .find(|(_, text)| text.contains(needle))
+            .map(|(y, _)| *y)
+            .unwrap_or_else(|| panic!("missing visible message {needle}"))
+    };
+    let before_items = frame_items(&mut app);
+    let before_gap = y_of(&before_items, &after_next_tag) - y_of(&before_items, &next_tag);
+    let next_idx = app.threads[0]
+        .messages
+        .iter()
+        .position(|m| m.id == (top_num + 1).to_string())
+        .unwrap();
+    app.threads[0].messages[next_idx]
+        .text
+        .push_str("\nthêm dòng 1\nthêm dòng 2\nthêm dòng 3\nthêm dòng 4\nthêm dòng 5\nthêm dòng 6");
+    let mut after_edit_items = frame_items(&mut app);
+    for _ in 0..2 { after_edit_items = frame_items(&mut app); }
+    let after_gap = y_of(&after_edit_items, &after_next_tag) - y_of(&after_edit_items, &next_tag);
+    assert!(after_gap > before_gap + 50.0, "changed message kept stale height: gap {before_gap} -> {after_gap}");
+    assert_eq!(top_visible(&after_edit_items).1, top_tag);
+
+    // Resize width and verify layout invalidates old heights while keeping the viewport anchored.
+    screen_width.set(760.0);
+    let mut after_resize = top_visible(&frame_items(&mut app));
+    for _ in 0..4 { after_resize = top_visible(&frame_items(&mut app)); }
+    assert_eq!(after_resize.1, top_tag, "width resize jumped from {top_tag} to {}", after_resize.1);
+    assert_steady(&mut app, "middle steady after width resize");
+    screen_width.set(1280.0);
+    for _ in 0..4 { frame(&mut app); }
+
+    // Sticking to the bottom keeps working when new matching messages arrive.
+    events.replace(vec![
+        egui::Event::PointerMoved(Pos2::new(900., 400.)),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0., -300_000.),
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    let reached_bottom = (0..30).any(|_| frame(&mut app).iter().any(|s| s.contains("#2000")));
+    assert!(reached_bottom, "expected to reach bottom #2000");
+    app.threads[0].messages.push(ChatMessage {
+        id: "2001".into(),
+        sender: "Peer".into(),
+        ts: 1_700_000_000_000 + 2001 * 1000,
+        text: "Thanh toán cuối tháng #2001".into(),
+        ..Default::default()
+    });
+    let stuck_bottom = (0..8).any(|_| frame(&mut app).iter().any(|s| s.contains("#2001")));
+    assert!(stuck_bottom, "expected stick_to_bottom to show new #2001");
 }
 "##;

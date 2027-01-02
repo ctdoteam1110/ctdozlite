@@ -222,6 +222,53 @@ pub fn is_row_span_near_viewport(
         || (row_top_y <= clip_rect.max.y + m && row_top_y + row_height >= clip_rect.min.y - m)
 }
 
+const DEFAULT_SEARCH_ROW_HEIGHT: f32 = 64.0;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SearchRowKey {
+    id: String,
+    client_message_id: String,
+    ts: i64,
+}
+
+impl SearchRowKey {
+    fn from_message(msg: &crate::chat::ChatMessage) -> Self {
+        Self {
+            id: msg.id.clone(),
+            client_message_id: msg.client_message_id.clone(),
+            ts: msg.ts,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SearchLayoutMetrics {
+    width: f32,
+    pixels_per_point: f32,
+    font_family: String,
+    text_height: f32,
+    render_markdown: bool,
+    zalo_single_star_bold: bool,
+    show_seen_ui: bool,
+    language: UiLang,
+}
+
+#[derive(Clone, Debug)]
+struct SearchViewportAnchor {
+    key: SearchRowKey,
+    row_offset: f32,
+    top_margin: f32,
+    fallback_keys: Vec<SearchRowKey>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SearchAnchorTarget {
+    row: usize,
+    row_offset: f32,
+    top_margin: f32,
+    scroll_y: f32,
+}
+
 pub(super) struct ChatSearchResult {
     epoch: u64,
     thread: String,
@@ -244,35 +291,151 @@ struct ChatSearchMatches {
 #[derive(Default)]
 struct SearchLayout {
     positions: Vec<usize>,
+    row_keys: Vec<SearchRowKey>,
+    /// Last drawn height per row. An off-screen row is measured again when it is drawn.
+    heights: HashMap<SearchRowKey, f32>,
     offsets: Vec<f32>,
-    width: f32,
-    pixels_per_point: f32,
-    font_family: String,
-    text_height: f32,
+    metrics: Option<SearchLayoutMetrics>,
+    anchor: Option<SearchViewportAnchor>,
+    stuck_to_bottom: bool,
+    pending_anchor_restore: bool,
 }
 
 impl SearchLayout {
+    fn from_rebuild(
+        positions: Vec<usize>,
+        row_keys: Vec<SearchRowKey>,
+        prev: Option<Self>,
+        same_search: bool,
+    ) -> Self {
+        let mut heights = HashMap::new();
+        let mut offsets = Vec::with_capacity(positions.len() + 1);
+        offsets.push(0.0);
+        let (metrics, anchor, stuck_to_bottom, pending_anchor_restore) = if let Some(old) = prev {
+            for key in &row_keys {
+                let height = match old.heights.get(key) {
+                    Some(&height) => {
+                        heights.insert(key.clone(), height);
+                        height
+                    }
+                    None => DEFAULT_SEARCH_ROW_HEIGHT,
+                };
+                let next = offsets.last().copied().unwrap_or(0.0) + height;
+                offsets.push(next);
+            }
+            if same_search {
+                let restore = !old.stuck_to_bottom && old.anchor.is_some();
+                (old.metrics, old.anchor, old.stuck_to_bottom, restore)
+            } else {
+                (old.metrics, None, false, false)
+            }
+        } else {
+            for _ in 0..positions.len() {
+                let next = offsets.last().copied().unwrap_or(0.0) + DEFAULT_SEARCH_ROW_HEIGHT;
+                offsets.push(next);
+            }
+            (None, None, false, false)
+        };
+        Self {
+            positions,
+            row_keys,
+            heights,
+            offsets,
+            metrics,
+            anchor,
+            stuck_to_bottom,
+            pending_anchor_restore,
+        }
+    }
+
+    fn row_at_y(&self, y: f32) -> Option<(usize, f32)> {
+        if self.positions.is_empty() {
+            return None;
+        }
+        let row = self
+            .offsets
+            .partition_point(|&off| off <= y)
+            .saturating_sub(1)
+            .min(self.positions.len() - 1);
+        let row_top = self.offsets.get(row).copied().unwrap_or(0.0);
+        Some((row, y - row_top))
+    }
+
+    fn anchor_restore_target(&self) -> Option<SearchAnchorTarget> {
+        let anchor = self.anchor.as_ref()?;
+        if let Some(row) = self.row_keys.iter().position(|k| k == &anchor.key) {
+            let row_top = self.offsets.get(row).copied().unwrap_or(0.0);
+            let scroll_y = (anchor.top_margin + row_top + anchor.row_offset).max(0.0);
+            return Some(SearchAnchorTarget {
+                row,
+                row_offset: anchor.row_offset,
+                top_margin: anchor.top_margin,
+                scroll_y,
+            });
+        }
+        for key in &anchor.fallback_keys {
+            if let Some(row) = self.row_keys.iter().position(|k| k == key) {
+                let row_top = self.offsets.get(row).copied().unwrap_or(0.0);
+                let scroll_y = (anchor.top_margin + row_top).max(0.0);
+                return Some(SearchAnchorTarget {
+                    row,
+                    row_offset: 0.0,
+                    top_margin: anchor.top_margin,
+                    scroll_y,
+                });
+            }
+        }
+        None
+    }
+
+    fn update_anchor(&mut self, offset_y: f32, top_margin: f32) {
+        let view_top = offset_y - top_margin;
+        let Some((row, row_offset)) = self.row_at_y(view_top) else {
+            self.anchor = None;
+            return;
+        };
+        let Some(key) = self.row_keys.get(row).cloned() else {
+            self.anchor = None;
+            return;
+        };
+        let fallback_end = (row + 16).min(self.row_keys.len());
+        let fallback_keys = self.row_keys[row + 1..fallback_end].to_vec();
+        self.anchor = Some(SearchViewportAnchor {
+            key,
+            row_offset,
+            top_margin,
+            fallback_keys,
+        });
+    }
+
     fn visible_rows(
         &mut self,
         ui: &egui::Ui,
         width: f32,
         settings: &AppSettings,
         jump_position: Option<usize>,
-    ) -> (std::ops::Range<usize>, bool) {
-        let scale = ui.ctx().pixels_per_point();
-        let text_height = ui.text_style_height(&egui::TextStyle::Body);
-        if self.offsets.is_empty()
-            || self.width != width
-            || self.pixels_per_point != scale
-            || self.font_family != settings.font_family
-            || self.text_height != text_height
-        {
-            self.width = width;
-            self.pixels_per_point = scale;
-            self.font_family.clone_from(&settings.font_family);
-            self.text_height = text_height;
+    ) -> (std::ops::Range<usize>, bool, bool) {
+        let metrics = SearchLayoutMetrics {
+            width,
+            pixels_per_point: ui.ctx().pixels_per_point(),
+            font_family: settings.font_family.clone(),
+            text_height: ui.text_style_height(&egui::TextStyle::Body),
+            render_markdown: settings.render_markdown,
+            zalo_single_star_bold: settings.zalo_single_star_bold,
+            show_seen_ui: crate::seen_state::should_display_seen_ui(
+                settings.show_seen_status,
+                settings.block_seen,
+            ),
+            language: UiLang::from_setting(&settings.language),
+        };
+        let metrics_changed = self.metrics.as_ref() != Some(&metrics);
+        if self.offsets.len() != self.positions.len() + 1 || metrics_changed {
+            self.metrics = Some(metrics);
+            if metrics_changed {
+                self.heights.clear();
+            }
             self.offsets = (0..=self.positions.len())
-                .map(|row| row as f32 * 64.0)
+                .map(|row| row as f32 * DEFAULT_SEARCH_ROW_HEIGHT)
                 .collect();
         }
         let origin = ui.cursor().top();
@@ -293,10 +456,10 @@ impl SearchLayout {
                 .partition_point(|&p| p <= pos)
                 .saturating_sub(1);
             if !(first..end).contains(&row) {
-                return (row..row + 1, true);
+                return (row..row + 1, true, metrics_changed);
             }
         }
-        (first..end, false)
+        (first..end, false, metrics_changed)
     }
 
     fn record_heights(&mut self, range: std::ops::Range<usize>, heights: Vec<f32>) -> bool {
@@ -304,6 +467,9 @@ impl SearchLayout {
         let old_end = self.offsets[end];
         let mut changed = false;
         for (row, height) in range.zip(heights) {
+            if let Some(key) = self.row_keys.get(row) {
+                self.heights.insert(key.clone(), height);
+            }
             let next = self.offsets[row] + height;
             changed |= self.offsets[row + 1] != next;
             self.offsets[row + 1] = next;
@@ -338,6 +504,15 @@ impl ZaloGuiApp {
         }) {
             return;
         }
+        let prev = self.chat_search_result.take();
+        let same_thread = prev
+            .as_ref()
+            .is_some_and(|r| r.epoch == self.active_account_epoch && r.thread == thread.id);
+        let same_search = same_thread
+            && prev
+                .as_ref()
+                .is_some_and(|r| r.query == query && r.starred == self.filter_starred_only);
+        let prev_layout = prev.filter(|_| same_thread).map(|r| r.layout);
         let parsed = crate::store::parse_search_query(query);
         let mut count = 0;
         let mut indices = Vec::new();
@@ -379,7 +554,17 @@ impl ZaloGuiApp {
             replies = HashMap::new();
         }
         let runs = album_run_lengths(&messages);
-        let positions = (0..runs.len()).filter(|&i| runs[i] > 0).collect();
+        let positions: Vec<usize> = (0..runs.len()).filter(|&i| runs[i] > 0).collect();
+        let row_keys = positions
+            .iter()
+            .map(|&pos| SearchRowKey::from_message(&thread.messages[indices[pos]]))
+            .collect();
+        let layout = SearchLayout::from_rebuild(
+            positions,
+            row_keys,
+            prev_layout,
+            same_search,
+        );
         self.chat_search_result = Some(ChatSearchResult {
             epoch: self.active_account_epoch,
             thread: thread.id.clone(),
@@ -394,10 +579,7 @@ impl ZaloGuiApp {
                 replies,
                 poll_indices,
             },
-            layout: SearchLayout {
-                positions,
-                ..Default::default()
-            },
+            layout,
         });
     }
 }
@@ -10233,7 +10415,7 @@ impl ZaloGuiApp {
                     let pending_offset_y = ctx.data_mut(|d| {
                         d.remove_temp::<f32>(scroll_id.with("pending_offset_y"))
                     });
-                    let rendered_offset_y = pending_offset_y.unwrap_or_else(|| {
+                    let base_offset_y = pending_offset_y.unwrap_or_else(|| {
                         egui::scroll_area::State::load(ctx, scroll_id)
                             .map_or(0.0, |s| s.clamped_offset().y)
                     });
@@ -10242,6 +10424,26 @@ impl ZaloGuiApp {
                     }
                     let force_snap = self.force_scroll_to_bottom && jump_index.is_none();
                     let search_jump_pending = jump_scroll_pending && self.chat_search_result.is_some();
+                    let mut search_anchor_offset_y = None;
+                    let mut search_restored_anchor: Option<SearchAnchorTarget> = None;
+                    if let Some(result) = self.chat_search_result.as_mut() {
+                        if result.layout.pending_anchor_restore {
+                            result.layout.pending_anchor_restore = false;
+                            if pending_offset_y.is_none() && !force_snap && !jump_scroll_pending {
+                                if let Some(target) = result.layout.anchor_restore_target() {
+                                    search_restored_anchor = Some(target);
+                                    if (target.scroll_y - base_offset_y).abs() > 0.5 {
+                                        search_anchor_offset_y = Some(target.scroll_y);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let effective_initial_offset_y = pending_offset_y.or(search_anchor_offset_y);
+                    let rendered_offset_y = effective_initial_offset_y.unwrap_or(base_offset_y);
+                    let mut search_top_margin: Option<f32> = None;
+                    let mut search_metrics_changed = false;
+                    let mut search_delta_above = 0.0_f32;
                     let mut chat_scroll_area = egui::ScrollArea::vertical()
                         .id_salt(("chat_scroll", &thread_id))
                         .max_width(chat_host_w)
@@ -10257,7 +10459,7 @@ impl ZaloGuiApp {
                         )
                         .animated(!force_snap && !search_jump_pending)
                         .stick_to_bottom(jump_index.is_none());
-                    if let Some(y) = pending_offset_y {
+                    if let Some(y) = effective_initial_offset_y {
                         chat_scroll_area = chat_scroll_area.vertical_scroll_offset(y);
                     }
                     let chat_scroll_out = chat_scroll_area
@@ -10535,10 +10737,32 @@ impl ZaloGuiApp {
                                             let mut range = 0..visible_indices.len();
                                             let mut jump_fallback = false;
                                             let mut measured = Vec::new();
+                                            let mut search_pre_anchor: Option<(usize, f32)> = None;
                                             if let Some(layout) = geometry.as_mut() {
                                                 let jump = jump_index.filter(|_| jump_scroll_pending)
                                                     .and_then(|idx| visible_indices.binary_search(&idx).ok());
-                                                (range, jump_fallback) = layout.visible_rows(ui, stream_content_w, &self.settings, jump);
+                                                let (visible_range, fallback, metrics_changed) =
+                                                    layout.visible_rows(ui, stream_content_w, &self.settings, jump);
+                                                range = visible_range;
+                                                jump_fallback = fallback;
+                                                search_metrics_changed = metrics_changed;
+                                                let rows_origin = ui.cursor().top();
+                                                let top_margin =
+                                                    (rows_origin - ui.clip_rect().top()) + rendered_offset_y;
+                                                search_top_margin = Some(top_margin);
+                                                if !metrics_changed {
+                                                    let anchor_row = search_restored_anchor
+                                                        .map(|target| target.row)
+                                                        .or_else(|| {
+                                                            let view_top = ui.clip_rect().top() - rows_origin;
+                                                            layout.row_at_y(view_top).map(|(row, _)| row)
+                                                        });
+                                                    if let Some(row) = anchor_row {
+                                                        if let Some(&anchor_y) = layout.offsets.get(row) {
+                                                            search_pre_anchor = Some((row, anchor_y));
+                                                        }
+                                                    }
+                                                }
                                                 ui.add_space(layout.offsets[range.start]);
                                             }
                                             for row_number in range.clone() {
@@ -10969,6 +11193,11 @@ impl ZaloGuiApp {
                                             if let Some(layout) = geometry {
                                                 ui.add_space(layout.offsets[layout.positions.len()] - layout.offsets[range.end]);
                                                 let offsets_changed = layout.record_heights(range, measured);
+                                                if let Some((anchor_row, old_anchor_y)) = search_pre_anchor {
+                                                    if let Some(&new_anchor_y) = layout.offsets.get(anchor_row) {
+                                                        search_delta_above = new_anchor_y - old_anchor_y;
+                                                    }
+                                                }
                                                 if offsets_changed || jump_fallback {
                                                     jump_scrolled = false;
                                                     ctx.request_repaint();
@@ -11278,14 +11507,50 @@ impl ZaloGuiApp {
                     let max_scroll_offset = (chat_scroll_out.content_size.y
                         - chat_scroll_out.inner_rect.height())
                     .max(0.0);
-                    let resync_y = if pending_offset_y.is_some() {
+                    let post_offset_y = chat_scroll_out.state.clamped_offset().y;
+                    let available_offset_y =
+                        chat_scroll_out.content_size.y - chat_scroll_out.inner_rect.height();
+                    let at_bottom = (available_offset_y <= 0.0 && jump_index.is_none())
+                        || post_offset_y >= max_scroll_offset - 1.0;
+                    let mut search_sync_y = None;
+                    if let Some(result) = self.chat_search_result.as_mut() {
+                        let layout = &mut result.layout;
+                        let user_scrolled = (post_offset_y - rendered_offset_y).abs() > 0.5;
+                        if !force_snap && !jump_scroll_pending {
+                            if search_metrics_changed && !layout.stuck_to_bottom {
+                                if let Some(target) = layout.anchor_restore_target() {
+                                    if (target.scroll_y - post_offset_y).abs() > 0.5 {
+                                        search_sync_y = Some(target.scroll_y);
+                                    }
+                                }
+                            } else if !at_bottom && !user_scrolled && search_delta_above.abs() > 0.5
+                            {
+                                if let Some(target) = search_restored_anchor {
+                                    let row_top = layout
+                                        .offsets
+                                        .get(target.row)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                    search_sync_y = Some(
+                                        (target.top_margin + row_top + target.row_offset).max(0.0),
+                                    );
+                                } else if post_offset_y > 0.5 {
+                                    search_sync_y =
+                                        Some((post_offset_y + search_delta_above).max(0.0));
+                                }
+                            }
+                        }
+                    }
+                    let resync_y = if search_sync_y.is_some()
+                        || effective_initial_offset_y.is_some()
+                    {
                         None
                     } else {
                         compute_chat_scroll_resync(
                             force_snap,
                             jump_index.is_some(),
                             rendered_offset_y,
-                            chat_scroll_out.state.clamped_offset().y,
+                            post_offset_y,
                             chat_scroll_out.content_size.y,
                             chat_scroll_out.inner_rect.height(),
                         )
@@ -11293,7 +11558,7 @@ impl ZaloGuiApp {
                     if force_snap {
                         self.force_scroll_to_bottom = false;
                     }
-                    if let Some(target_y) = resync_y {
+                    if let Some(target_y) = search_sync_y.or(resync_y) {
                         sync_chat_scroll_bottom_pass(
                             ctx,
                             chat_scroll_out.id,
@@ -11301,8 +11566,19 @@ impl ZaloGuiApp {
                             chat_scroll_out.state.clamped_offset().x,
                         );
                     }
-                    let effective_offset_y =
-                        resync_y.unwrap_or(chat_scroll_out.state.clamped_offset().y);
+                    let effective_offset_y = search_sync_y.or(resync_y).unwrap_or(post_offset_y);
+                    if search_sync_y.is_none() {
+                        if let Some(result) = self.chat_search_result.as_mut() {
+                            let layout = &mut result.layout;
+                            let eff_at_bottom = (available_offset_y <= 0.0 && jump_index.is_none())
+                                || (jump_index.is_none()
+                                    && effective_offset_y >= max_scroll_offset - 1.0);
+                            layout.stuck_to_bottom = eff_at_bottom;
+                            if let Some(top_margin) = search_top_margin {
+                                layout.update_anchor(effective_offset_y, top_margin);
+                            }
+                        }
+                    }
                     let dist_from_bottom = (chat_scroll_out.content_size.y
                         - (effective_offset_y + chat_scroll_out.inner_rect.height()))
                         .max(0.0);
